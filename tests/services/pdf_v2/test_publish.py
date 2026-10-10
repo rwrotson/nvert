@@ -206,6 +206,62 @@ def test_changed_source_during_verification_is_rejected(
     assert not destination.exists()
 
 
+def test_replaced_source_with_identical_bytes_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    destination = tmp_path / "output.pdf"
+    original = source.read_bytes()
+
+    def replace_source(*_args: object) -> None:
+        replacement = tmp_path / "replacement.pdf"
+        replacement.write_bytes(original)
+        os.replace(replacement, source)
+
+    monkeypatch.setattr(publish, "verify_comment_candidate", replace_source)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+
+    assert error.value.code == "SOURCE_CHANGED"
+    assert source.read_bytes() == original
+    assert not destination.exists()
+
+
+def test_removed_source_during_verification_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    destination = tmp_path / "output.pdf"
+
+    def remove_source(*_args: object) -> None:
+        source.unlink()
+
+    monkeypatch.setattr(publish, "verify_comment_candidate", remove_source)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+
+    assert error.value.code == "SOURCE_CHANGED"
+    assert not destination.exists()
+
+
+def test_source_metadata_change_during_verification_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    destination = tmp_path / "output.pdf"
+
+    def change_source_timestamp(*_args: object) -> None:
+        state = source.stat()
+        os.utime(source, ns=(state.st_atime_ns, state.st_mtime_ns + 2_000_000_000))
+
+    monkeypatch.setattr(publish, "verify_comment_candidate", change_source_timestamp)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+
+    assert error.value.code == "SOURCE_CHANGED"
+    assert not destination.exists()
+
+
 def test_output_created_during_verification_is_not_overwritten(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

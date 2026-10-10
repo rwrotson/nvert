@@ -4,6 +4,7 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from nvert.services.pdf_v2.types import ContentRevision, ObjectRef
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_patch_candidate
@@ -56,6 +57,29 @@ def _publish_bytes(destination: Path, candidate: bytes, overwrite: bool) -> None
             temporary.unlink(missing_ok=True)
 
 
+def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
+
+
+def _check_snapshot(
+    source: Path, stream: BinaryIO, initial: os.stat_result, expected_sha256: str
+) -> None:
+    stream.seek(0)
+    current_sha256 = hashlib.sha256(stream.read()).hexdigest()
+    try:
+        current_path = source.stat()
+    except OSError as error:
+        raise PublicationError(
+            "SOURCE_CHANGED", "input path changed during verification"
+        ) from error
+    if _file_identity(os.fstat(stream.fileno())) != _file_identity(initial) or _file_identity(
+        current_path
+    ) != _file_identity(initial):
+        raise PublicationError("SOURCE_CHANGED", "input identity changed during verification")
+    if current_sha256 != expected_sha256:
+        raise PublicationError("SOURCE_CHANGED", "input bytes changed during verification")
+
+
 def _publish_verified(
     source: Path,
     destination: Path,
@@ -66,15 +90,17 @@ def _publish_verified(
 ) -> PublicationResult:
     _check_destination(source, destination, overwrite)
     try:
-        original = source.read_bytes()
-        digest = hashlib.sha256(original).hexdigest()
-        if digest != expected_sha256:
-            raise PublicationError("SOURCE_CHANGED", "input differs from the planned hash")
-        candidate = produce(original, digest)
-        if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
-            raise PublicationError("SOURCE_CHANGED", "input changed during verification")
-        _check_destination(source, destination, overwrite)
-        _publish_bytes(destination, candidate, overwrite)
+        with source.open("rb") as stream:
+            initial = os.fstat(stream.fileno())
+            original = stream.read()
+            digest = hashlib.sha256(original).hexdigest()
+            if digest != expected_sha256:
+                raise PublicationError("SOURCE_CHANGED", "input differs from the planned hash")
+            _check_snapshot(source, stream, initial, digest)
+            candidate = produce(original, digest)
+            _check_snapshot(source, stream, initial, digest)
+            _check_destination(source, destination, overwrite)
+            _publish_bytes(destination, candidate, overwrite)
     except OSError as error:
         raise PublicationError("OUTPUT_IO", f"cannot publish output: {error}") from error
     return PublicationResult(

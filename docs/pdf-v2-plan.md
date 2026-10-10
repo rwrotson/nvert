@@ -915,6 +915,14 @@ failure, and source modification during verification. `uv run poe check` passes 
 95.73% branch coverage. The path remains diagnostic; immutable source-snapshot qualification,
 multi-stream plans, and operation-aware verification remain open.
 
+Further progress (2026-10-10): Publication now keeps the source file descriptor open while using
+an immutable in-memory byte snapshot for writing and verification. Before publication it rechecks
+the descriptor and path identity, size, modification/change times, and content hash. Tests reject
+source replacement with identical bytes, path removal, in-place content changes, and timestamp
+changes during verification. `uv run poe check` passes with 221 tests and 95.63% branch coverage.
+There remains a narrow interprocess race after the final source check; a stronger publication
+protocol is required before claiming full source-snapshot race qualification.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
