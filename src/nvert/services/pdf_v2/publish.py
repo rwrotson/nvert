@@ -1,12 +1,13 @@
 import hashlib
 import os
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from nvert.services.pdf_v2.types import ObjectRef
-from nvert.services.pdf_v2.verify import verify_comment_candidate
-from nvert.services.pdf_v2.writer import append_comment_revision
+from nvert.services.pdf_v2.types import ContentRevision, ObjectRef
+from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_patch_candidate
+from nvert.services.pdf_v2.writer import append_comment_revision, append_content_patch_revision
 
 
 class PublicationError(Exception):
@@ -19,7 +20,7 @@ class PublicationError(Exception):
 
 @dataclass(frozen=True, slots=True)
 class PublicationResult:
-    """Record the hashes and location of a published probe output."""
+    """Record the hashes and location of a verified published output."""
 
     destination: Path
     input_sha256: str
@@ -55,26 +56,21 @@ def _publish_bytes(destination: Path, candidate: bytes, overwrite: bool) -> None
             temporary.unlink(missing_ok=True)
 
 
-def publish_comment_probe(
+def _publish_verified(
     source: Path,
     destination: Path,
     expected_sha256: str,
-    edited: ObjectRef | None,
+    produce: Callable[[bytes, str], bytes],
     *,
     overwrite: bool = False,
 ) -> PublicationResult:
-    """Publish a verified comment probe or byte-identical no-op atomically."""
     _check_destination(source, destination, overwrite)
     try:
         original = source.read_bytes()
         digest = hashlib.sha256(original).hexdigest()
         if digest != expected_sha256:
             raise PublicationError("SOURCE_CHANGED", "input differs from the planned hash")
-        candidate = (
-            original if edited is None else append_comment_revision(original, edited, digest)
-        )
-        if edited is not None:
-            verify_comment_candidate(original, candidate, edited)
+        candidate = produce(original, digest)
         if hashlib.sha256(source.read_bytes()).hexdigest() != digest:
             raise PublicationError("SOURCE_CHANGED", "input changed during verification")
         _check_destination(source, destination, overwrite)
@@ -85,5 +81,57 @@ def publish_comment_probe(
         destination=destination,
         input_sha256=digest,
         output_sha256=hashlib.sha256(candidate).hexdigest(),
-        unchanged=edited is None,
+        unchanged=candidate == original,
     )
+
+
+def publish_comment_probe(
+    source: Path,
+    destination: Path,
+    expected_sha256: str,
+    edited: ObjectRef | None,
+    *,
+    overwrite: bool = False,
+) -> PublicationResult:
+    """Publish a verified comment probe or byte-identical no-op atomically."""
+
+    def produce(original: bytes, digest: str) -> bytes:
+        if edited is None:
+            return original
+        candidate = append_comment_revision(original, edited, digest)
+        verify_comment_candidate(original, candidate, edited)
+        return candidate
+
+    return _publish_verified(source, destination, expected_sha256, produce, overwrite=overwrite)
+
+
+def publish_content_revision(
+    source: Path,
+    destination: Path,
+    expected_sha256: str,
+    revision: ContentRevision | None,
+    *,
+    overwrite: bool = False,
+) -> PublicationResult:
+    """Publish one verified stream patch revision or a byte-identical no-op."""
+
+    def produce(original: bytes, digest: str) -> bytes:
+        if revision is None:
+            return original
+        candidate = append_content_patch_revision(
+            original,
+            revision.stream,
+            digest,
+            revision.decoded_sha256,
+            revision.patches,
+        )
+        verify_content_patch_candidate(
+            original,
+            candidate,
+            revision.stream,
+            revision.decoded_sha256,
+            revision.patches,
+        )
+        return candidate
+
+    return _publish_verified(source, destination, expected_sha256, produce, overwrite=overwrite)

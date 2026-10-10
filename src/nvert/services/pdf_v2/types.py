@@ -29,6 +29,15 @@ class ContentPatch:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentRevision:
+    """Describe one verified page-content stream revision."""
+
+    stream: ObjectRef
+    decoded_sha256: str
+    patches: tuple[ContentPatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class InspectionPolicy:
     """Bound the input accepted by the initial inventory reader."""
 

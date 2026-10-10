@@ -7,8 +7,12 @@ import pikepdf
 import pytest
 
 from nvert.services.pdf_v2 import publish
-from nvert.services.pdf_v2.publish import PublicationError, publish_comment_probe
-from nvert.services.pdf_v2.types import ObjectRef
+from nvert.services.pdf_v2.publish import (
+    PublicationError,
+    publish_comment_probe,
+    publish_content_revision,
+)
+from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 from nvert.services.pdf_v2.verify import VerificationError
 
 
@@ -19,6 +23,82 @@ def _hash(path: Path) -> str:
 def _content_ref(path: Path) -> ObjectRef:
     with pikepdf.open(path) as pdf:
         return ObjectRef(*pdf.pages[0].Contents.objgen)
+
+
+def _revision(path: Path, content: bytes) -> ContentRevision:
+    ref = _content_ref(path)
+    patch = ContentPatch(
+        source=SourceSpan(ref, 0, 1, "test_operand", hashlib.sha256(content[:1]).hexdigest()),
+        replacement=b"0",
+    )
+    return ContentRevision(ref, hashlib.sha256(content).hexdigest(), (patch,))
+
+
+def test_content_revision_publication_is_verified(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content)
+    destination = tmp_path / "patched.pdf"
+
+    result = publish_content_revision(
+        source, destination, _hash(source), _revision(source, content)
+    )
+
+    assert not result.unchanged
+    assert destination.read_bytes().startswith(source.read_bytes())
+    assert _hash(destination) == result.output_sha256
+    with pikepdf.open(destination) as pdf:
+        assert pdf.pages[0].Contents.read_bytes() == b"0 0 0 rg\n"
+
+
+def test_content_revision_noop_is_byte_identical(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    destination = tmp_path / "copy.pdf"
+
+    result = publish_content_revision(source, destination, _hash(source), None)
+
+    assert result.unchanged
+    assert result.input_sha256 == result.output_sha256
+    assert destination.read_bytes() == source.read_bytes()
+
+
+def test_content_revision_verification_failure_leaves_no_output(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content)
+    destination = tmp_path / "rejected.pdf"
+
+    def fail_verification(*_args: object) -> None:
+        raise VerificationError("forced failure")
+
+    monkeypatch.setattr(publish, "verify_content_patch_candidate", fail_verification)
+    with pytest.raises(VerificationError, match="forced failure"):
+        publish_content_revision(source, destination, _hash(source), _revision(source, content))
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+def test_content_revision_rejects_source_change_after_verification(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content)
+    destination = tmp_path / "rejected.pdf"
+
+    def change_source(*_args: object) -> None:
+        source.write_bytes(source.read_bytes() + b"% changed\n")
+
+    monkeypatch.setattr(publish, "verify_content_patch_candidate", change_source)
+    with pytest.raises(PublicationError) as error:
+        publish_content_revision(source, destination, _hash(source), _revision(source, content))
+
+    assert error.value.code == "SOURCE_CHANGED"
+    assert not destination.exists()
 
 
 def test_noop_publication_is_byte_identical(make_pdf: Callable[..., Path], tmp_path: Path) -> None:

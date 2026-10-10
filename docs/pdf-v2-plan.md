@@ -907,6 +907,14 @@ plans, and unexpected extra content. `uv run poe check` passes with 214 tests an
 coverage. This is a single-stream diagnostic path, not the final operation-aware
 verifier or a multi-object transformation writer.
 
+Further progress (2026-10-10): Added a typed single-stream revision request and connected the
+verified patch writer to atomic publication. The common publication path checks the planned input
+hash, verifies the candidate before creating the destination, rechecks source and output paths,
+and supports a byte-identical no-op. Tests cover published content, no-op copies, verification
+failure, and source modification during verification. `uv run poe check` passes with 218 tests and
+95.73% branch coverage. The path remains diagnostic; immutable source-snapshot qualification,
+multi-stream plans, and operation-aware verification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
