@@ -43,3 +43,13 @@ class DocumentInventory:
     has_xref_stream: bool
     encrypted: bool
     signed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class VerificationReport:
+    """Record the outcome of an independently checked probe revision."""
+
+    input_sha256: str
+    output_sha256: str
+    changed_objects: tuple[ObjectRef, ...]
+    original_prefix: bool

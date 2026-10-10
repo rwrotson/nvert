@@ -1,0 +1,86 @@
+import hashlib
+from io import BytesIO
+
+from pyhanko.pdf_utils import generic
+from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pypdf import PdfReader
+from pypdf.generic import ArrayObject, IndirectObject
+
+from nvert.services.pdf_v2.types import ObjectRef
+
+
+class WriterError(Exception):
+    """Describe a rejected preservation writer request."""
+
+
+class _PreservationWriter(IncrementalPdfFileWriter):
+    output_version = (1, 0)
+
+    def __init__(self, stream: BytesIO, reader: PdfFileReader) -> None:
+        super().__init__(stream, prev=reader)
+        # pyHanko expects the last allocated ID, while /Size is the next free ID.
+        self._lastobj_id = int(reader.trailer["/Size"]) - 1
+
+    def _update_meta(self) -> None:
+        pass
+
+
+def _is_page_content(source: bytes, ref: ObjectRef) -> bool:
+    reader = PdfReader(BytesIO(source), strict=True)
+    for page in reader.pages:
+        contents = page.raw_get("/Contents") if "/Contents" in page else None
+        if isinstance(contents, IndirectObject):
+            if (contents.idnum, contents.generation) == (ref.number, ref.generation):
+                return True
+            contents = contents.get_object()
+        if isinstance(contents, ArrayObject):
+            for item in contents:
+                if isinstance(item, IndirectObject) and (
+                    item.idnum,
+                    item.generation,
+                ) == (ref.number, ref.generation):
+                    return True
+    return False
+
+
+def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str) -> bytes:
+    """Append a diagnostic content comment in a new PDF revision."""
+    if hashlib.sha256(source).hexdigest() != expected_sha256:
+        raise WriterError("source hash changed")
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    if reader.encrypt_dict:
+        raise WriterError("encrypted input requires a qualified writer path")
+    if reader.embedded_signatures:
+        raise WriterError("signed input is inspect-only")
+    if not _is_page_content(source, ref):
+        raise WriterError("target is not a page content stream")
+    # pyHanko leaves these PDF object and writer methods untyped.
+    obj_ref = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        ref.number, ref.generation, reader
+    )
+    original = obj_ref.get_object()  # type: ignore[no-untyped-call]
+    if not isinstance(original, generic.StreamObject):
+        raise WriterError("target is not a stream")
+    if "/DecodeParms" in original:
+        raise WriterError("filtered stream parameters are not qualified")
+    # qpdf accepts an empty encoded stream with /FlateDecode; pyHanko's decoder does not.
+    decoded = b"" if not original.encoded_data else original.data
+    replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
+        {
+            key: original.raw_get(key)
+            for key in original
+            if key not in ("/Length", "/Filter", "/DecodeParms")
+        }
+    )
+    replacement = generic.StreamObject(
+        dict_data=replacement_dict,
+        stream_data=decoded + b"\n% nvert preservation probe\n",
+    )
+    replacement.compress()  # type: ignore[no-untyped-call]
+    writer = _PreservationWriter(input_stream, reader)
+    writer.objects[(ref.generation, ref.number)] = replacement
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    return output_stream.getvalue()

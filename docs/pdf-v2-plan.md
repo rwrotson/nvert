@@ -847,7 +847,19 @@ headers, parser disagreement, oversized inputs, and encrypted inputs without cre
 synthetic inventory tests pass, and inspection succeeded on all five local PDFs (1226 pages).
 `uv sync --locked --all-groups`, `uv run poe check` (180 tests, 98.01% coverage), and
 `uv run --group docs properdocs build --strict` passed. The native reader, full feature inventory,
-writer, verifier, and remaining acceptance fixtures are not implemented; Stage 1 is not complete.
+production writer, general verifier, and remaining acceptance fixtures are not implemented;
+Stage 1 is not complete.
+
+Further progress (2026-10-10): Added an isolated pyHanko incremental writer probe for a harmless
+page-content comment and a structural verifier for that probe. The probe preserves the exact input
+prefix, original object generation, page `Contents` references, metadata, and effective version in
+synthetic tests. It succeeded on all five local PDFs, including the xref-stream sample; independent
+pypdf and pikepdf checks found only the selected stream and required revision bookkeeping changed.
+The verifier rejects an undeclared stream edit and a changed original prefix. This is a narrow
+diagnostic path, not the production patch planner, publication service, or fully qualified writer.
+The follow-up `uv run poe check` passed with 188 tests and 95.17% branch coverage; the synthetic
+verifier tests also reject a protected catalog change. The full local corpus probe and verifier
+passed for one first-page content stream in each document.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
