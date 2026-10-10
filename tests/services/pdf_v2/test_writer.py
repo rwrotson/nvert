@@ -9,6 +9,7 @@ import pytest
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
+from pypdf.generic import IndirectObject, NullObject
 
 from nvert.services.pdf_v2.patches import PatchError
 from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
@@ -40,6 +41,106 @@ def _content_patch(
         ),
         replacement=replacement,
     )
+
+
+def _sparse_pdf(content: bytes) -> bytes:
+    parts = [b"%PDF-1.4\n"]
+    objects = {
+        1: (0, b"<< /Type /Catalog /Pages 2 0 R >>"),
+        2: (0, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+        3: (
+            0,
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] "
+            b"/Resources << >> /Contents 8 2 R >>",
+        ),
+        4: (0, b"null"),
+    }
+    offsets = {}
+    for number, (generation, body) in objects.items():
+        offsets[number] = sum(map(len, parts))
+        parts.append(f"{number} {generation} obj\n".encode() + body + b"\nendobj\n")
+    xref = sum(map(len, parts))
+    parts.append(b"xref\n0 11\n")
+    free_next = {0: 5, 5: 6, 6: 7, 7: 8, 8: 9, 9: 10, 10: 0}
+    for number in range(11):
+        if number in objects:
+            parts.append(f"{offsets[number]:010} {objects[number][0]:05} n \n".encode())
+        else:
+            generation = 65535 if number == 0 else (2 if number == 8 else 1)
+            parts.append(f"{free_next[number]:010} {generation:05} f \n".encode())
+    parts.append(f"trailer\n<< /Size 11 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    stream_offset = sum(map(len, parts))
+    parts.append(
+        f"8 2 obj\n<< /Length {len(content)} >>\nstream\n".encode()
+        + content
+        + b"\nendstream\nendobj\n"
+    )
+    update_xref = sum(map(len, parts))
+    parts.append(f"xref\n8 1\n{stream_offset:010} 00002 n \n".encode())
+    parts.append(
+        f"trailer\n<< /Size 11 /Root 1 0 R /Prev {xref} >>\n"
+        f"startxref\n{update_xref}\n%%EOF\n".encode()
+    )
+    return b"".join(parts)
+
+
+def test_sparse_xref_preserves_generation_null_and_free_entries() -> None:
+    source = _sparse_pdf(b"1.000 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    report = verify_comment_candidate(source, candidate, ref)
+
+    assert report.changed_objects == (ref,)
+    assert candidate.startswith(source)
+    reader = PdfReader(BytesIO(candidate), strict=True)
+    assert str(reader.trailer["/Size"]) == "11"
+    assert 8 in reader.xref[2]
+    assert reader.xref_free_entry[1][5]
+    assert isinstance(reader.get_object(IndirectObject(4, 0, reader)), NullObject)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Contents.objgen == (8, 2)
+        assert pdf.pages[0].Contents.read_bytes() == b"1.000 0 0 rg\n\n% nvert preservation probe\n"
+
+
+def test_patch_revision_preserves_prior_update_chain() -> None:
+    source = _sparse_pdf(b"1.000 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    first = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    content = b"1.000 0 0 rg\n\n% nvert preservation probe\n"
+    patch = _content_patch(content, ref, b"1.000", b"0.5")
+    decoded_hash = hashlib.sha256(content).hexdigest()
+
+    second = append_content_patch_revision(
+        first, ref, hashlib.sha256(first).hexdigest(), decoded_hash, (patch,)
+    )
+    report = verify_content_patch_candidate(first, second, ref, decoded_hash, (patch,))
+
+    assert report.changed_objects == (ref,)
+    assert second.startswith(first)
+    assert PdfFileReader(BytesIO(first), strict=True).total_revisions == 3
+    assert PdfFileReader(BytesIO(second), strict=True).total_revisions == 4
+    with pikepdf.open(BytesIO(second)) as pdf:
+        assert pdf.pages[0].Contents.objgen == (8, 2)
+        assert pdf.pages[0].Contents.read_bytes() == (b"0.5 0 0 rg\n\n% nvert preservation probe\n")
+
+
+@pytest.mark.parametrize(("number", "generation"), [(4, 0), (5, 1)])
+def test_verifier_rejects_null_or_free_object_override(number: int, generation: int) -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    input_stream = BytesIO(candidate)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    writer.objects[(generation, number)] = generic.BooleanObject(  # type: ignore[no-untyped-call]
+        value=True
+    )
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+
+    with pytest.raises(VerificationError, match=r"unexpected new object|object changed"):
+        verify_comment_candidate(source, output_stream.getvalue(), ref)
 
 
 def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Path]) -> None:

@@ -4,6 +4,7 @@ from io import BytesIO
 
 import pikepdf
 from pypdf import PdfReader
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject
 
 from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, VerificationReport
 
@@ -52,7 +53,7 @@ def _check_existing_objects(
     original: pikepdf.Pdf, candidate: pikepdf.Pdf, edited: ObjectRef, expected_content: bytes
 ) -> None:
     for item in original.objects:
-        if item is None:
+        if item is None or not isinstance(item, pikepdf.Object):
             continue
         ref = ObjectRef(*item.objgen)
         try:
@@ -65,13 +66,44 @@ def _check_existing_objects(
             _check_untouched_object(item, updated, ref)
 
 
-def _check_added_objects(original: pikepdf.Pdf, candidate: pikepdf.Pdf) -> None:
-    prior = {item.objgen for item in original.objects if item is not None}
-    for item in candidate.objects:
-        if item is None or item.objgen in prior:
-            continue
+def _live_refs(reader: PdfReader) -> set[ObjectRef]:
+    refs = {
+        ObjectRef(number, generation)
+        for generation, entries in reader.xref.items()
+        for number in entries
+        if number != 0
+    }
+    refs.update(ObjectRef(number, 0) for number in reader.xref_objStm)
+    return refs
+
+
+def _serialized_object(value: PdfObject | None) -> bytes:
+    if value is None:
+        raise VerificationError("unresolved indirect object")
+    output = BytesIO()
+    value.write_to_stream(output)
+    return output.getvalue()
+
+
+def _check_xref_objects(
+    original: PdfReader, candidate: PdfReader, updated: pikepdf.Pdf, edited: ObjectRef
+) -> None:
+    prior = _live_refs(original)
+    current = _live_refs(candidate)
+    for ref in prior - current:
+        raise VerificationError(f"original object disappeared: {ref}")
+    for ref in current - prior:
+        item = updated.get_object((ref.number, ref.generation))
         if not isinstance(item, pikepdf.Stream) or item.stream_dict.get("/Type") != "/XRef":
-            raise VerificationError(f"unexpected new object: {item.objgen}")
+            raise VerificationError(f"unexpected new object: {ref}")
+    for ref in prior - {edited}:
+        old = original.get_object(IndirectObject(ref.number, ref.generation, original))
+        new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
+        if (
+            not isinstance(old, (DictionaryObject, ArrayObject))
+            or not isinstance(new, (DictionaryObject, ArrayObject))
+        ) and (type(old) is not type(new) or _serialized_object(old) != _serialized_object(new)):
+            raise VerificationError(f"object changed: {ref}")
 
 
 def _verify_candidate(
@@ -85,7 +117,7 @@ def _verify_candidate(
         raise VerificationError("page count changed")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(original, updated, edited, expected_content)
-        _check_added_objects(original, updated)
+        _check_xref_objects(original_reader, candidate_reader, updated, edited)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
         output_sha256=hashlib.sha256(candidate).hexdigest(),

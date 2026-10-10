@@ -931,6 +931,15 @@ token, and stream-count limits apply. Eleven native tests cover arrays, compress
 content, ownership, boundary rejection, and limits. Root checks and native package build remain
 separate; inline-image parsing and full content interpretation remain open.
 
+Further progress (2026-10-10): Added a committed synthetic classic-xref fixture with sparse used
+IDs, free entries, an indirect null, a content stream at generation 2, and an existing incremental
+revision. The writer and verifier preserve the content reference, `/Size`, original prefix, and
+revision chain through two additional updates. The verifier now compares live xref references and
+serializes scalar objects through pypdf, so mutation tests reject replacement of the indirect null
+or reuse of a free entry instead of crashing on a primitive pikepdf value. `uv run poe check` passes
+with 225 tests and 95.88% branch coverage. Hybrid xref, malformed `/Size`, and complete changed-
+object accounting remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
