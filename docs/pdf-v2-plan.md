@@ -1,0 +1,966 @@
+# PDF V2: precise color editing with verifiable preservation
+
+## 1. Status and handoff
+
+This is the implementation specification for a new PDF engine. It is intended to be sufficient for
+an engineer or coding agent starting without the planning conversation.
+
+- Status: research and design complete; implementation has not started.
+- Research and repository handoff date: 2026-10-10.
+- The existing V1 implementation is not an architectural foundation or a correctness oracle.
+- Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
+  where they do not conflict with this design. Read `AGENTS.md` before every implementation stage.
+- Implement one stage at a time. Update the progress table and evidence in this document, run the
+  applicable checks, and pause at the stage boundary. Do not create commits on the user's behalf.
+- The first implementation stage is Stage 1 in Section 12, not the color transformer.
+
+The product must edit PDF objects and content instructions directly. It must preserve text,
+fonts, geometry, pagination, and document behavior, subject only to the explicit exceptions below.
+There must be no silent rasterization, flattening, blend-mode inversion, or reconstruction from a
+renderer display list.
+
+### 1.1 Accepted user decisions
+
+These decisions were explicitly agreed during planning. They do not need to be asked again.
+
+| Topic | Decision |
+| --- | --- |
+| Local color state | Color-setting and color-restoring operators may be inserted when changing existing operands alone cannot isolate the requested paint. |
+| Missing background | A page-background fill may be added when the apparent white background is the viewer canvas. This is an explicit exception to the prohibition on adding painted elements. |
+| Images | Preserve image pixel content by default. Offer an explicit option to recolor images. |
+| Color meaning | User hex colors and inversion use screen sRGB, with source color profiles respected. An unknown required profile or a nonreproducible transformation is a blocker. |
+| Resource sharing | Minimal resource clones and new ICC resources are allowed when necessary to isolate uses and represent the intended color. |
+| Unsupported content | Reject the complete requested operation by default. An explicit partial-processing option may produce a partial result with a report. |
+| Inversion and canvas | Inversion makes an implicit white canvas black by default. Provide an option to preserve the canvas. |
+| PDF version | Automatically raise the effective PDF version by the minimum needed for introduced features and the mechanism used to declare that version. |
+
+### 1.2 Preservation contract
+
+The invariant is unchanged document semantics outside the authorized color edits and explicit
+exceptions. It cannot mean an identical object graph in every case: resource clones, an optional
+background stream, and incremental-update bookkeeping necessarily add objects.
+
+Protect all of the following:
+
+- Page count, order, boxes, rotation, inherited geometry, and `UserUnit`.
+- Path construction, coordinates, transforms, clipping, stroke geometry, and paint order.
+- Text string bytes, character codes, glyph selection, positioning, spacing, text matrices,
+  rendering modes, font references, metrics, encodings, and `ToUnicode` mappings.
+- Font-program bytes. The only exception is a required color edit inside a Type 3 `CharProc`,
+  where glyph geometry, metrics, and non-color instructions remain unchanged.
+- Alpha, soft-mask content, blend modes, transparency-group properties, overprint settings,
+  transfer behavior, and other non-color graphics-state parameters.
+- Images and masks unless the selected image policy authorizes color sample changes; even then,
+  dimensions, placement, coverage, and alpha remain unchanged.
+- Annotations, links, actions, outlines, destinations, forms, optional-content configuration,
+  tagging, accessibility structure, attachments, metadata, and unknown unrelated objects.
+- Existing object identities and sharing unless an approved isolation clone is required.
+
+Unchanged decoded content spans must retain their original lexical bytes, including comments and
+number spellings. Untouched objects must retain their effective values; original file bytes must
+remain an exact prefix of an incrementally updated output. A true no-op returns a byte-identical
+file without appending a revision.
+
+Allowed changes are enumerated in a manifest: color operands and color-space resources; local
+color instructions; necessary resource references and isolation clones; authorized background
+content; explicitly requested image color data; stream lengths and encoding bookkeeping; xref and
+trailer revision data; a required catalog version declaration. This is a narrow allowlist, not
+permission to rewrite surrounding document structures.
+
+### 1.3 Limits of the promise
+
+Standards-conforming output and unchanged document geometry are testable. Identical pixels in
+every past, present, and future viewer are not: viewers differ in color management, antialiasing,
+font substitution, optional-feature support, and handling of malformed inputs. Publish a tested
+viewer matrix and feature coverage instead of an unqualified universal-viewer guarantee.
+
+Inverting source paint colors is not necessarily the same as complementing rendered pixels when
+the document uses transparency, blending, overprint, or interacting paints. Preserve these
+mechanisms. Never change them to make a screenshot look inverted.
+
+Signed documents are inspect-only in the initial V2. An incremental update preserves the signed
+byte range but does not make the existing signature approve the changed document. Do not claim
+signature preservation for transformed output.
+
+## 2. Specification research and technical consequences
+
+### 2.1 Normative baseline
+
+Use both PDF 1.7 and PDF 2.0, including published errata, as implementation references:
+
+1. [ISO 32000-1:2008, public Adobe copy](https://opensource.adobe.com/dc-acrobat-sdk-docs/standards/pdfstandards/pdf/PDF32000_2008.pdf).
+2. [PDF Association sponsored standards](https://pdfa.org/sponsored-standards/), including
+   ISO 32000-2:2020 and the errata collection.
+3. [PDF 2.0 clause 7 errata: syntax](https://pdf-issues.pdfa.org/32000-2-2020/clause07.html).
+4. [PDF 2.0 clause 8 errata: graphics](https://pdf-issues.pdfa.org/32000-2-2020/clause08.html).
+5. [PDF 2.0 clause 9 errata: text](https://pdf-issues.pdfa.org/32000-2-2020/clause09.html).
+6. [PDF 2.0 clause 11 errata: transparency](https://pdf-issues.pdfa.org/32000-2-2020/clause11.html).
+7. [PDF 2.0 clause 12 errata: interactive features](https://pdf-issues.pdfa.org/32000-2-2020/clause12.html).
+8. [PDF 2.0 Annex F errata: linearization](https://pdf-issues.pdfa.org/32000-2-2020/clauseAnnexF.html).
+
+Research inspected the public PDF 1.7 text and relevant PDF 2.0 errata. The complete licensed
+PDF 2.0 text was not downloaded during the experiments. Obtain it through the sponsored-standards
+process before claiming complete PDF 2.0 conformance; do not treat errata as a replacement for it.
+Do not commit licensed or personally stamped specification copies to the repository.
+
+| Specification area | Implementation consequence |
+| --- | --- |
+| 7.5.6, incremental updates | Append revised objects and xref information; retain original object generations and connect revisions through `Prev`. |
+| Content streams and page `Contents` | An array is interpreted as ordered concatenated content. State continues across members; stream boundaries must remain intact. Valid boundaries are between lexical tokens. |
+| 8.4, graphics state | Color belongs to graphics state. Initial stroking and nonstroking colors are black in `DeviceGray`, including when no color operator appears. |
+| 8.6, color spaces | Resolve device, calibrated, ICC, indexed, separation, DeviceN, and pattern spaces in context. `cs` and `CS` reset the corresponding current color to the space's initial value. |
+| 8.7, patterns and shadings | Shading colors come from functions or mesh data. `sh` does not use the current fill color. |
+| 8.8, images | Samples, `Decode`, color spaces, filters, image masks, and soft masks have different roles. Bytes that represent coverage are not visible color samples. |
+| Form XObjects | Interpret each invocation using the applicable inherited state, form matrix, bounds, resources, and transparency-group rules. Object identity alone is not an execution context. |
+| 9, text and Type 3 fonts | Preserve text advancement and glyph selection. Type 3 glyph programs need their own paint analysis. |
+| PDF 2.0 text errata | Do not bracket individual text-show operations with `q`/`Q`: saved/restored text matrices can undo advancement. Use color state restoration instead. |
+| 11, transparency | Recoloring a luminosity mask changes coverage, not merely color. Protect mask execution contexts. |
+| 12, annotations and forms | Appearance streams and typed color entries are separate color-bearing surfaces. Dynamic regeneration can invalidate an edit. |
+
+The current path is not part of saved graphics state. Treat path and clipping semantics explicitly;
+do not assume a generic graphics-state stack models all interpreter state.
+
+### 2.2 Why a low-level interpreter is necessary
+
+A PDF normally has no editable list of elements with independent RGB attributes. One color-setting
+operator can affect both text and paths, including paints in later content streams or reused
+objects. The same Form can execute under different inherited colors. A black glyph may be painted
+without any color-setting instruction at all.
+
+A correct edit therefore requires all three of:
+
+1. A lexical representation that preserves untouched bytes.
+2. A semantic interpreter that identifies paint uses and effective color state.
+3. A planner that changes or inserts only the instructions and resources necessary for selected uses.
+
+Regex replacement, operator-list rewriting without state, and global deduplication by object number
+alone cannot satisfy this contract.
+
+## 3. Libraries and selected architecture
+
+### 3.1 Evaluation
+
+| Library | Useful capabilities | Decision and constraints |
+| --- | --- | --- |
+| libqpdf, C++ | Object graph access, encryption/filter handling, tokenizer raw values and offsets, content filtering | Use for native reading and tokenization. Build the preservation model above it. Its normal writer is not the preservation writer. |
+| pikepdf | Python access to qpdf, convenient synthetic PDF construction, token filters | Use for fixtures and independent checks. Normal save rewrites the file; page-level filtering can coalesce a `Contents` array. |
+| pyHanko | Python incremental writer, revision handling, encryption support | Use a narrow, pinned writer adapter. Default metadata/version behavior must be overridden and tested. |
+| pypdf | Independent Python reader and incremental facilities | Use as a secondary parser where useful. Do not select its writer as the encrypted-input baseline. |
+| PoDoFo | C++ editing and incremental `SaveUpdate` | Evaluated, not selected. Writer source needs additional policy controls for metadata, garbage collection, and encryption dictionary handling. |
+| MuPDF / PyMuPDF | Detailed PDF interpretation and rendering | Independent render oracle. Do not reconstruct output from its display representation. Review AGPL/commercial licensing before distribution. |
+| PDFium / pypdfium2 | Widely deployed rendering engine and page APIs | Independent render oracle. Page editing APIs are not a lexical preservation contract. |
+| Ghostscript | Independent rendering | Optional rendering oracle only. `pdfwrite` creates a new document representation. |
+| Little CMS 2 | ICC transformations in C | Use the core color engine. Do not substitute ad hoc CMYK formulas. |
+| nanobind | C++ bindings, CMake packaging, Python 3.14 support | Use for a narrow typed bridge to the native engine. |
+
+Sources and specific APIs:
+
+- [qpdf design and limitations](https://qpdf.readthedocs.io/en/stable/design.html),
+  [QPDFTokenizer 12.4.2](https://raw.githubusercontent.com/qpdf/qpdf/v12.4.2/include/qpdf/QPDFTokenizer.hh),
+  [QPDFObjectHandle interfaces](https://raw.githubusercontent.com/qpdf/qpdf/main/include/qpdf/QPDFObjectHandle.hh),
+  [qpdf development TODO](https://raw.githubusercontent.com/qpdf/qpdf/main/TODO.md).
+- [pikepdf token filters](https://pikepdf.readthedocs.io/en/latest/api/filters.html) and
+  [save API](https://pikepdf.readthedocs.io/en/stable/api/main.html).
+- [pyHanko 0.37.0 incremental writer](https://raw.githubusercontent.com/MatthiasValvekens/pyHanko/v0.37.0/pkgs/pyhanko/src/pyhanko/pdf_utils/incremental_writer.py)
+  and [base writer](https://raw.githubusercontent.com/MatthiasValvekens/pyHanko/v0.37.0/pkgs/pyhanko/src/pyhanko/pdf_utils/writer.py).
+- [pypdf writer API](https://pypdf.readthedocs.io/en/stable/modules/PdfWriter.html) and
+  [writer implementation](https://pypdf.readthedocs.io/en/latest/_modules/pypdf/_writer.html).
+- [PoDoFo 1.1.2 release](https://github.com/podofo/podofo/releases/tag/1.1.2),
+  [PdfMemDocument](https://raw.githubusercontent.com/podofo/podofo/1.1.2/src/podofo/main/PdfMemDocument.cpp),
+  [PdfWriter](https://raw.githubusercontent.com/podofo/podofo/1.1.2/src/podofo/private/PdfWriter.cpp).
+- [MuPDF PDFProcessor](https://mupdf.readthedocs.io/en/1.27.1/reference/javascript/types/PDFProcessor.html),
+  [PDFium editing API](https://pdfium.googlesource.com/pdfium/+/refs/heads/main/public/fpdf_edit.h),
+  [pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html).
+- [Ghostscript document reconstruction](https://ghostscript.com/blog/optimizing-pdfs.html).
+- [Little CMS core](https://littlecms.com/color-engine/),
+  [Little CMS plugin licensing](https://littlecms.com/plugin/),
+  [ICC sRGB profiles](https://registry.color.org/rgb-registry/srgbprofiles).
+- [nanobind packaging](https://nanobind.readthedocs.io/en/latest/packaging.html) and
+  [release history](https://nanobind.readthedocs.io/en/latest/changelog.html).
+
+License review baseline: qpdf is Apache-2.0; pyHanko is MIT; Little CMS core is MIT, with separate
+terms for plugins; PoDoFo offers LGPL/MPL licensing; MuPDF has AGPL/commercial terms. Validate exact
+bundled versions, profiles, codecs, and renderer licenses before publishing wheels or CI images.
+See [qpdf licensing](https://qpdf.readthedocs.io/en/stable/license.html),
+[pyHanko repository](https://github.com/MatthiasValvekens/pyHanko), and
+[MuPDF licensing](https://mupdf.readthedocs.io/en/1.28.5/license.html).
+
+### 3.2 Concrete component choices
+
+- Native engine: C++20, libqpdf, and Little CMS 2 core.
+- Python bridge: nanobind; expose immutable typed records and bounded operations, not arbitrary
+  mutable qpdf handles.
+- Packaging: a separate native package in the uv workspace, built using scikit-build-core and
+  CMake. Retain the main application's `uv_build` backend.
+- Incremental output: a version-pinned pyHanko adapter behind a writer interface.
+- Python services: orchestration, operation policy, reports, atomic publication, and CLI integration.
+- Verification: native preservation checks plus independent Python parsing and independent renderers
+  in the test suite. A second qpdf wrapper is not an independent parser implementation.
+
+The research baseline was pikepdf 10.16.0 with libqpdf 12.4.2, pyHanko 0.37.0, and pypdf 6.20.0.
+Pin pyHanko 0.37.0 initially because the adapter relies on private implementation details. These
+versions describe tested research, not an assertion that future releases behave identically.
+Record exact versions and hashes of all native libraries, profiles, and renderers in qualification
+artifacts. New writer versions must pass the complete writer suite before updating the pin.
+
+The writer is a qualification risk. pyHanko is principally a signing toolkit, and its project
+maturity statements must not be converted into a blanket reliability claim for this use case.
+If the selected adapter cannot satisfy a mandatory preservation fixture, stop that release and
+address the adapter or replace it with a separately reviewed writer. Never fall back to a full save.
+
+## 4. Corpus and completed experiments
+
+### 4.1 Local corpus
+
+The actual directory is `test_files/`. These PDFs are local and ignored by Git. Do not commit or
+upload the books. Use short fixture IDs in reports and a local hash manifest.
+
+| ID | Filename | Bytes | Version | Pages | qpdf object count | Relevant content |
+| --- | --- | ---: | --- | ---: | ---: | --- |
+| APIs | `Junker A., Lazzaretti F. - Crafting Great APIs with Domain-Driven Design - 2025.pdf` | 32576843 | 1.7 | 335 | 30860 | 118 image XObjects; 8716 empty Form appearance streams; 8717 Link annotations; Type 1 fonts; RGB, Indexed, ICC gray, Separation Black. |
+| Mastering | `Junker Annegret - Mastering Domain-Driven Design - 2025.pdf` | 49048509 | 1.6 | 391 | 17476 | 189 images; CMYK operators; Indexed and ICC; 30 soft masks; tagging; two ExtGStates with overprint enabled; an indirect null object. |
+| Test | `test.pdf` | 2152511 | 1.4 | 176 | 450 | Three images; Gray text; composite fonts; chained Flate/DCT filters; 29 Links. |
+| Test2 | `test2.pdf` | 309454 | 1.4 | 4 | 396 | Eight images; 19 Forms; 308 Links; ICC and soft masks; `Contents` arrays; text is inside Forms, not root page streams. |
+| DDD | `Хононов В. - Изучаем DDD - предметно-ориентированное проектирование - 2024.pdf` | 20162470 | 1.6 | 320 | 7704 | 1066 images, including 1043 DCT and 21 CCITT stencils; 319 Forms with text; optional content; tagging; empty AcroForm fields; xref stream. |
+
+Total: 1226 pages. All five were unencrypted and non-linearized, and none had a document
+`OutputIntents` entry. Their diversity is useful, but they are not a complete PDF conformance corpus.
+
+SHA-256 identifiers, rechecked when this document was saved:
+
+```text
+APIs       d68b8148ac988835bd0044c7f6af3802bcfa324dbe9b0c2de179d180d0770266
+Mastering  dfbc1e6b306a8adfa423de1cfb995ddc1bbef1ffd9250584fa2a9407b58336c0
+Test       a8d69dc5e3590606925840530d3accb7e125821d73c205d7d07b658f13e174e8
+Test2      cf6d7d946792a8903f77411a5fd3bfea1925f9cfb13d590df064dab4db95d628
+DDD        f56add849ecfb3e5a3c4be3ef05e5dae21ae55cd1d2c55a5d5f1910adcd82469
+```
+
+### 4.2 Experiment A: lexical filtering versus page rewriting
+
+A synthetic page had `Contents [a b]` with comments, whitespace, and noncanonical numeric spellings.
+An identity token filter preserved the decoded lexical bytes. Reading filtered page content yielded
+the concatenation without modifying the array. Attaching a page content filter and saving through
+pikepdf coalesced the array and did not retain the original file as a byte prefix.
+
+Conclusion: raw token facilities are useful; a high-level page filter/save is not the output path.
+Ordinary parse/unparse may preserve rendering while still losing comments and lexical identity.
+
+### 4.3 Experiment B: incremental writer policy
+
+Default pyHanko behavior updates metadata and uses a writer output version of 1.7. The experiment
+used an isolated subclass to suppress metadata updates, avoid an unconditional version upgrade,
+and correct allocation bookkeeping when replacing an existing object without allocating a new one.
+
+Research-only sketch; these private hooks are not a production implementation:
+
+```python
+class PreservationProbeWriter(IncrementalPdfFileWriter):
+    output_version = (1, 0)
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._lastobj_id = int(self.prev.trailer["/Size"]) - 1
+
+    def _update_meta(self):
+        pass
+```
+
+The replacement stream was registered under its original generation and object number, with the
+original non-encoding dictionary entries preserved and a new compressed stream payload. Without
+the allocation correction, a synthetic replacement-only case produced an incorrect `/Size`
+warning from qpdf. Production allocation must additionally validate sparse IDs, free entries,
+malformed `/Size`, and dangling references; copying this sketch alone is insufficient.
+
+The following synthetic combinations passed the experiment with no qpdf syntax warnings:
+
+| File organization | Encryption | Effective input version |
+| --- | --- | --- |
+| Classic xref | None | 1.3 |
+| Object streams / xref stream | None | 1.5 |
+| Classic xref | AES-256, R6 | 1.7 |
+| Object streams / xref stream | AES-256, R6 | 1.7 |
+
+The original byte prefix, replacement stream identity, and encryption dictionary reference were
+preserved. No-op output was byte-identical. This is evidence for feasibility, not coverage of all
+encryption revisions or writer edge cases.
+
+### 4.4 Experiment C: all five real documents
+
+Strict pyHanko opening and a no-op path preserved all five files byte-for-byte. A second probe
+prepended the harmless comment `% nvert preservation probe` to one page content stream in memory.
+It then compared the effective object graph through pikepdf: serialized values for non-stream
+objects, and stream dictionaries plus hashes of raw stream data for streams.
+
+| Corpus ID | Changed stream `(object, generation)` | Other added objects | qpdf syntax warnings |
+| --- | --- | --- | --- |
+| APIs | `(6, 0)` | None | None |
+| Mastering | `(19814, 0)` | None | None |
+| Test | `(196, 0)` | None | None |
+| Test2 | `(385, 0)` | None | None |
+| DDD | `(10071, 0)` | New xref stream `(10270, 0)` | None |
+
+Every original file remained an exact output prefix. Apart from the intended stream and xref
+bookkeeping, the compared objects were unchanged. Mastering's indirect null remained present;
+`pdf.objects` can expose this as Python `None`, so an audit must not assume every entry has `objgen`.
+
+All edits were temporary in-memory probes. No production implementation or reusable experiment
+suite was committed. Recreate these probes as Stage 1 regression tests. No rendering or actual
+recoloring was tested in these experiments, and the object comparison is not a complete semantic
+preservation proof. High-precision numbers and dictionary serialization still need dedicated tests.
+
+## 5. Processing architecture and interfaces
+
+### 5.1 Pipeline
+
+```text
+input bytes + operation + policy
+    -> preflight and feature inventory
+    -> lexical stream index + resource/use graph
+    -> graphics-state interpretation and paint-use records
+    -> source color resolution and target selection
+    -> immutable patch plan + preservation manifest
+    -> append-only writer into temporary output
+    -> independent structural verification
+    -> atomic publication + machine-readable report
+```
+
+Plan the whole request before writing. A rejected strict operation publishes no transformed file.
+Keep the immutable input snapshot open throughout planning and application. Verify its hash before
+applying a persisted plan; never apply offsets against a changed input.
+
+### 5.2 Service boundary
+
+Expose these use cases from the services layer:
+
+- `inspect_document(source, policy) -> DocumentInventory`
+- `plan_transform(source, operation, policy) -> TransformPlan`
+- `apply_transform(source, plan, destination) -> TransformResult`
+- `verify_transform(source, candidate, plan) -> VerificationReport`
+
+Use frozen typed records. A versioned JSON report is public; internal patch serialization is not a
+stable external API in the first release.
+
+| Record | Required information |
+| --- | --- |
+| `ObjectRef` | Object number and generation; distinguish indirect null, missing reference, free entry, and direct value. |
+| `SourceSpan` | Owning stream reference, decoded byte offset and length, token role, original-byte hash. |
+| `PaintUse` | Page, invocation path, paint kind, source span, effective state, resource scope, visible/mask role, selected status. |
+| `ColorValue` | Source color-space identity, components, rendering intent, profile provenance, resolved sRGB value or blocker. |
+| `Patch` | Typed replacement/insertion/clone/reference update with preconditions and the invariant permitting it. |
+| `TransformPlan` | Schema version, input hash, operation, policy, tool/profile versions, patches, affected pages, blockers, manifest. |
+| `VerificationReport` | Checked invariants, pass/fail details, changed object inventory, unsupported features, coverage, output hash. |
+| `TransformResult` | `complete`, `unchanged`, `partial`, or `rejected`; output/report locations and counts. |
+
+CLI modules do not import native or PDF library APIs. Keep services independent of Typer, Rich,
+settings, and structlog. Extend import-linter contracts to cover the new native package and writer
+adapter. Use stdlib logging in services, and explicit settings-to-policy conversion at the boundary.
+
+### 5.3 Preflight and parsing
+
+Inventory the effective revision chain, object generations, page tree, inherited resources,
+encryption, signatures, version declarations, conformance claims, and all reachable color-bearing
+features. Preserve unknown unrelated objects without interpreting or reserializing them.
+
+Do not silently repair malformed files. qpdf can perform some repairs even when recovery is
+disabled, so `attemptRecovery=false` is not a sufficient strictness guarantee. Capture diagnostics,
+compare independent parser findings, and reject ambiguous structural interpretations. A qpdf
+syntax check is useful but is not a complete conformance validator.
+
+Track exact decoded token spans. Parse inline images with PDF-aware tokenization and filter/length
+knowledge; do not search for an arbitrary `EI` byte sequence. Reject ambiguous inline-image endings.
+Handle escaped names, literal and hexadecimal strings, comments, arrays, nested dictionaries,
+indirect values, object streams, chained filters, and crypt filters through tested parser layers.
+
+Maintain stream ownership while interpreting a `Contents` array as one logical sequence. Preserve
+the array, its order, and its individual stream references. Do not normalize all operators through
+a parse/unparse round trip. Apply disjoint patches against original spans, with original-byte
+preconditions, so earlier patches cannot shift later offsets.
+
+Unknown execution operators outside supported compatibility rules, unresolved rendering-affecting
+resources, invalid graphics stacks, recursion cycles, and parser disagreements are blockers.
+Do not equate an unknown metadata dictionary key with an unsupported paint feature.
+
+### 5.4 Interpreter
+
+Track source state and planned output state separately. Model:
+
+- `q`/`Q`, `cm`, stroke and fill color spaces and components, and their initial/reset values.
+- Resource inheritance, default color spaces, rendering intent, and ExtGState effects.
+- Path construction, current path, painting, clipping, and deferred text clipping.
+- `BT`/`ET`, all text-state operators, text matrices and advancement, and `Tr` modes 0 through 7.
+- Form invocations, matrices, bounds, local resources, and transparency-group initialization.
+- Colored and uncolored tiling patterns, shading patterns, and direct shading operations.
+- Type 3 glyph execution and metrics operators, annotation appearances, and nested resources.
+- Mask/group execution roles, optional-content membership, and marked content.
+
+Interpret all potentially visible optional-content branches without changing the selected layer
+configuration. Do not drop hidden content or consider it nonexistent. Preserve marked-content IDs
+and structure references.
+
+When all dependent paint uses need the same change, edit an existing color operand or resource.
+When only some uses are selected, insert the minimal legal color-setting/restoring instructions at
+operator boundaries. Restore the effective original color state before any unselected dependent
+paint. Never introduce geometry or substitute text instructions to achieve local coloring.
+
+### 5.5 Resource use graph and cloning
+
+Represent a resource use as an invocation with resource scope, effective inherited state, role,
+and operation selection. Cache analysis and transformations by this context, not only `objgen`.
+
+If a resource serves selected and unselected uses, or visible paint and a protected mask, clone
+only the necessary resource and ancestors needed to route the selected invocation. Allocate
+collision-free resource names deterministically. Preserve original objects for other invocations.
+Use copy-on-write for inherited/shared resource dictionaries; do not mutate a page-tree resource
+dictionary merely because one descendant needs a new color space.
+
+Detect cycles and enforce traversal limits. Tagged Form cloning is supported only when structure
+associations remain valid without an unauthorized tagging change; otherwise reject that edit.
+Do not silently duplicate `StructParent` identities or detach marked content from its structure.
+
+## 6. Color operations
+
+### 6.1 Common color policy
+
+Interpret user `#RRGGBB` values as encoded sRGB. Resolve source colors using their declared color
+space, embedded profiles, applicable default spaces and output intent, and source rendering intent.
+Use Little CMS for supported profile conversions; fix and report conversion flags, profile hashes,
+and engine version. Do not enable black-point compensation unless an explicitly supported policy
+requires it; the baseline is disabled. If no rendering intent is specified, use the applicable PDF
+default, not an unrecorded library default.
+
+For unprofiled `DeviceRGB`, use the documented screen assumption of sRGB; for unprofiled
+`DeviceGray`, use the corresponding neutral screen gray assumption. Record these assumptions in
+the report. They are a chosen screen policy, not a claim that device colors inherently define sRGB.
+Unprofiled CMYK requires an applicable source profile or an explicit `--cmyk-profile`; never use
+the V1 CMYK/RGB arithmetic as a fallback. Conflicting or invalid profiles are blockers.
+
+Use a bundled, licensed, hashed sRGB ICC profile when new color resources are necessary. Add it
+only to the affected resource scope. Never globally change `DefaultRGB` or `DefaultCMYK` to force
+the appearance of unrelated content. Preserve existing output intents.
+
+| Operation | Defined behavior |
+| --- | --- |
+| Replace | Resolve source paint to sRGB, quantize channels using `floor(255 * clamp(c) + 0.5)`, and match the requested 8-bit triplet. Default tolerance is zero; an explicit integer tolerance is a per-channel 8-bit bound. Replace every selected matching paint. |
+| Invert | Compute `1 - c` for each encoded sRGB channel. This is encoded sRGB complement, not linear-light or perceptual inversion. |
+| Set text color | Assign the requested sRGB color to visible text paint, preserving text content and coverage. |
+| Background | Change a proven explicit background or add an authorized missing canvas fill according to Section 6.3. |
+
+Use adequate internal precision; quantization for matching must not implicitly quantize every output
+color. A constant target may use an isolated ICCBased color resource. Prefer a simpler exact
+representation when the source space and its semantics already support it.
+
+`Separation` and `DeviceN` require their tint functions and alternate spaces to be understood.
+Preserve special `None` behavior. Do not assume that changing an alternate space controls a real
+spot plate in every renderer or printer. Replacements that cannot preserve non-color coverage,
+overprint behavior, and the requested screen meaning must be reported as unsupported. Screen
+policy is not a promise of identical print separations.
+
+### 6.2 Text
+
+Cover `Tj`, `TJ`, `'`, and `"`, including text inside Forms, appearances, patterns, and Type 3 glyphs.
+Keep string bytes, array contents, positioning operands, and text-state instructions unchanged.
+Do not decode/re-encode text or rebuild fonts merely to select text paints.
+
+Change fill, stroke, or both according to `Tr`. Invisible and clipping-only text retains its
+nonpainting behavior. Changing color must not change text clipping. Glyph outlines converted to
+ordinary paths are paths, not text; do not guess their origin or run OCR.
+
+For colored Type 3 glyphs, recolor their visible internal paints while preserving glyph coverage
+and `d0`/`d1` metrics semantics. For uncolored glyphs, change the applicable inherited paint color.
+Mask uses remain protected. Pattern-painted text must preserve pattern coverage and holes; a
+solid-color replacement that fills previously empty pattern regions violates preservation.
+Reject unsupported glyph/pattern combinations instead of silently substituting solid paint.
+
+### 6.3 Background and canvas
+
+Distinguish four cases: explicit page-wide background paint, implicit viewer canvas, an opaque
+image that looks like a background, and ordinary white foreground objects.
+
+An automatic explicit-background candidate must be provably an opaque solid fill covering the
+page's relevant box under the actual CTM and clipping, behind existing content, with compatible
+compositing. Bounding-box coincidence alone is insufficient. Start with a conservative provable
+subset. Report ambiguity and do not recolor arbitrary large white objects.
+
+When no explicit background exists, add a dedicated first content stream containing a scoped
+background rectangle. Use default page coordinates, account for nonzero box origins and `UserUnit`,
+and preserve page rotation and boxes. Fill the MediaBox behind existing content; CropBox still
+controls normal display. Mark new background content as an artifact where appropriate. Use
+balanced graphics-state isolation around this new background stream; the prohibition on `q`/`Q`
+around text-show operations does not prohibit a separate background prelude.
+
+The background operation replaces a proven white background with the requested color, or supplies
+that color for an implicit white canvas. A proven nonwhite background is not an implicit white one.
+Ambiguous classification is a blocker rather than a reason to add an ineffective fill.
+
+Inversion also supplies black for implicit white canvas by default. `--canvas preserve` disables
+only this implicit-canvas addition; explicit backgrounds remain normal selected paints. An opaque
+white scan still stays white when images are skipped. Report that limitation; do not claim that a
+hidden black rectangle recolored the image.
+
+### 6.4 Patterns, functions, and shadings
+
+Support functions of types 0, 2, 3, and 4 and shadings of types 1 through 7 only through explicitly
+qualified transformations. Preserve domains, geometry, topology, coordinates, mesh flags, and
+non-color bits. A type 4 function requires a parsed calculator program and a verified output
+transformation; replacing numeric literals is invalid.
+
+An affine color transform can commute with interpolation in compatible circumstances. This
+permits exact RGB-complement transformations of qualifying endpoints, samples, or mesh colors.
+Test range clipping, decode arrays, function ranges, and color-space semantics before selecting
+that strategy. Do not assert that every RGB-looking ICC function has this property.
+
+Nonlinear profile conversion, especially CMYK-to-sRGB, generally cannot be made exact by converting
+gradient endpoints or mesh vertices. A selective replacement of one gradient color also cannot be
+implemented by globally changing a stop. If an exact representable transformation is unavailable,
+reject or skip the page in partial mode. No sampled approximation or new dense mesh is permitted
+under the exact preservation contract.
+
+### 6.5 Images
+
+Default `--images skip` preserves color image data. Stencil image bits always represent coverage;
+their effective paint color may still change through graphics state. Distinguish this from image
+pixel recoloring in reports.
+
+With `--images recolor`, decode an existing image through its actual filters, bit depth, color
+space, and `Decode` mapping. Transform its color samples, then encode losslessly. This is editing
+an existing image, not rasterizing a page. Preserve width, height, interpolation setting, placement,
+image-mask behavior, and alpha/coverage. Do not introduce a new lossy JPEG generation.
+
+Qualify Flate, LZW, RunLength, ASCII filter chains, DCT, JPX, and CCITT where their semantics are
+supported by audited dependencies. JBIG2 pixel recoloring is initially unsupported pending a
+qualified decoder. A skipped JBIG2 image is allowed when no requested edit needs its samples.
+
+Handle Indexed palettes without changing index geometry or transparency semantics. Color-key
+masks, explicit masks, `SMask`, `Matte`, and JPX embedded alpha require dedicated tests. If a color
+replacement merges transparent and opaque sample values such that the existing color-key mask
+cannot represent the original coverage, reject that transformation rather than changing coverage.
+Do not recolor luminosity-mask samples or alpha channels. Unqualified premultiplication/Matte cases
+are blockers for pixel recoloring.
+
+### 6.6 Annotations, forms, and dynamic content
+
+Visit all applicable normal, rollover, and down appearance streams, including named appearance
+states. Handle typed color entries such as annotation `/C`, `/IC`, and appropriate `/MK` entries
+according to their object schema, not by matching dictionary key names globally.
+
+Parse default-appearance strings as their own restricted PDF instruction context. Do not flatten
+annotations or regenerate existing appearances. Preserve field values and interactivity. Dynamic
+XFA, JavaScript-driven colors, rich-text appearance regeneration, and inconsistent appearance/default
+appearance behavior are unsupported when they prevent a stable requested result. Inspect and
+report them; do not silently delete dynamic behavior.
+
+## 7. Incremental writer and publication
+
+### 7.1 Writer rules
+
+Implement a small adapter with explicit object replacement, new-object allocation, and trailer
+policy. Keep all private pyHanko access inside it. Qualify these rules before color features:
+
+1. Copy original bytes exactly and append the update; never perform garbage collection, object
+   renumbering, page-tree rebuilding, stream coalescing, or unrelated object normalization.
+2. Replace existing objects under their original object number and generation. Preserve unknown
+   dictionary entries and exact non-color scalar values, including high-precision numbers.
+3. Preserve unmodified streams in the original revision. Re-encode only modified stream payloads
+   and update their encoding metadata consistently. Reject unsupported writer serialization rather
+   than rounding unrelated values.
+4. Suppress automatic `Info`, XMP, producer, and modification-time edits. Preserve `/ID[0]`; allow a
+   standards-appropriate new revision identifier in `/ID[1]` and report it. Preserve encryption keys
+   and the original encryption dictionary reference.
+5. Correctly calculate `/Size`, xref entries, and `/Prev`; handle classic xref, xref streams, hybrid
+   references, object streams, multiple prior updates, sparse IDs, free entries, and nonzero
+   generations. New allocations must not accidentally resolve a previously dangling reference.
+6. Preserve trailer entries unless a specific revision rule requires changing them. Do not emit an
+   unconditional PDF 1.7 upgrade. With an immutable header, use a valid catalog `/Version` upgrade;
+   its own PDF 1.4 requirement sets a floor when that mechanism is needed. Respect extension levels.
+7. Authenticate encrypted input using provided credentials and retain its encryption scheme and
+   crypt-filter semantics. Unsupported encryption variants are explicit blockers. Never emit
+   unencrypted output as a fallback, and never log passwords or decrypted content.
+8. Signed input remains inspect-only. Linearized input may become nonoptimized after an incremental
+   edit; report loss of effective linearization. Do not relinearize through a full rewrite.
+9. A no-op bypasses the writer and retains exact input bytes.
+
+The use of a normalizing serializer for a changed dictionary is acceptable only when every
+protected value is preserved exactly in meaning. Numeric rounding is not an acceptable formatting
+change. Test this independently of stream token preservation.
+
+### 7.2 Atomicity, partial output, and reports
+
+Use a temporary output on the destination filesystem. Verify it before atomic publication. Refuse
+an output path that resolves to the input, including aliases/hardlinks; do not overwrite an existing
+output without an explicit overwrite option. Failed transformations must not leave a plausible
+success file. Clean up temporary data on failure and cancellation.
+
+Partial mode is page-atomic: if a required transformation on a selected page is unsupported, skip
+that whole page, including its new canvas fill and appearance changes. Isolate shared resources
+so skipped/unselected pages retain their original effective objects and rendering. If a document-wide
+dependency cannot be isolated, reject the request even with partial mode. Images excluded by
+policy are not unsupported edits and do not by themselves make a result partial.
+
+Suggested stable process outcomes:
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Complete transformation or verified no-op. |
+| 2 | Invalid invocation or policy. |
+| 3 | Input or required feature unsupported; no output. |
+| 4 | Explicit partial output published with report. |
+| 5 | Verification failure; no output. |
+| 6 | I/O or execution failure; no output. |
+
+Write a versioned JSON report with input/output hashes, requested operation, assumptions, effective
+versions, profile hashes, dependencies, changed objects and reasons, preserved-invariant results,
+selected/changed/skipped page counts, and stable diagnostic codes. Distinguish complete support from
+excluded images and protected mask uses. Include object references and invocation paths for
+diagnostics. Do not include document text, image content, or credentials by default.
+
+Initial diagnostic families include `MISSING_SOURCE_PROFILE`, `AMBIGUOUS_BACKGROUND`,
+`UNSUPPORTED_COLOR_FUNCTION`, `UNSUPPORTED_IMAGE_TRANSFORM`, `UNSUPPORTED_DYNAMIC_APPEARANCE`,
+`UNSAFE_RESOURCE_ISOLATION`, `SIGNED_INPUT`, `MALFORMED_INPUT`, `RESOURCE_LIMIT`, and
+`PRESERVATION_CHECK_FAILED`. Diagnostics must explain which selected paint cannot be transformed.
+
+## 8. CLI and compatibility
+
+Introduce explicit commands at final CLI integration:
+
+```text
+nvert inspect input.pdf --report inventory.json
+nvert background input.pdf --color '#F2F2F2' -o output.pdf
+nvert invert input.pdf -o output.pdf
+nvert invert input.pdf --canvas preserve --images recolor -o output.pdf
+nvert replace input.pdf --from '#FF0000' --to '#E32636' -o output.pdf
+nvert set input.pdf --target text --color '#474A51' -o output.pdf
+```
+
+Shared transformation options: `--pages`, `--dry-run`, `--report`, `--allow-partial`,
+`--cmyk-profile`, `--images skip|recolor`, and explicit destination/overwrite handling. Inversion
+adds `--canvas invert|preserve`; replacement adds `--tolerance` with default zero. Page selection is
+one-based inclusive ranges, validated before work. Dry-run runs full planning and reports blockers
+without writing a transformed PDF. Obtain passwords interactively or from a designated credential
+source; avoid passwords in command-line arguments and reports.
+
+During engine development retain the existing CLI and tests. Do not route failures through V1.
+At Stage 7, make the explicit-command CLI the V2 interface and document migration from
+`nvert INPUT` and the old image modes. Do not claim that `skip|decode|pixels` has identical semantics
+to the new image policy. Move global CLI options to the root callback and adapt error handling to
+a command group following repository conventions.
+
+Update README, configuration examples, architecture docs, and settings descriptions with the actual
+interface when implemented. Do not edit generated documentation pages by hand.
+
+## 9. Verification strategy
+
+### 9.1 Mandatory runtime checks
+
+Verification must derive allowed differences from the operation contract as well as the manifest.
+Blindly accepting every mutation declared by the planner would allow a faulty planner to certify
+its own mistake.
+
+- Reopen output with independent parser implementations; capture all diagnostics.
+- Verify the exact original-byte prefix, revision chain, object generations, and effective version.
+- Compare page geometry, tree order, resource resolution, and protected dictionary values.
+- Compare decoded non-color content spans and instructions; validate that inserted instructions
+  are only permitted color instructions or the separately authorized background program.
+- Compare text bytes, positioning, font resources, font-program hashes, metrics, and mappings.
+- Compare image dimensions, protected sample data, stencil/alpha/mask data, and transparency state.
+- Verify that clones have only approved differences and that unselected invocations still resolve
+  to the original semantics. Check marked-content and structure associations.
+- Compare metadata, annotations, navigation, optional-content configuration, attachments, and
+  unknown unrelated objects. Explicitly model indirect nulls and missing/free references.
+- Account for every changed or added object. An unexplained difference fails publication.
+
+Render comparison supplements these checks in testing; it cannot prove preservation of metadata,
+text extraction, fonts, links, or hidden content. Runtime verification need not launch every viewer.
+
+### 9.2 Synthetic fixture matrix
+
+Use small handcrafted PDFs with independently specified expected results. Fixture construction
+must not share the transformer's color or state logic. Keep adversarial lexical fixtures as literal
+bytes where a normal serializer would erase the condition being tested.
+
+| Area | Required cases |
+| --- | --- |
+| Syntax | Comments; escaped names; varied number spellings; literal/hex strings; CR/LF variants; inline image data containing `EI`; chained filters; indirect nulls; sparse and dangling references. |
+| Stream boundaries | Color state set in one `Contents` member and used in the next; empty streams; shared stream references; operand/operator sequences crossing valid token boundaries. |
+| Initial and nested state | No color operators; `cs`/`CS` resets; nested `q`/`Q`; inherited page resources; Form matrices and local resources; shared Forms called with different colors. |
+| Selectivity | One color setter controls text and paths; selected/unselected pages share resources; the same resource is used visibly and as a mask. |
+| Text | All show operators; every `Tr`; fill/stroke text; text clipping; composite/subset fonts; Type 3 colored/uncolored glyphs; ligatures; vertical writing; text entirely inside Forms. |
+| Color spaces | Gray/RGB/CMYK; calibrated spaces; Lab; ICC; default spaces; Indexed; Separation including `All` and `None`; DeviceN; invalid/missing profiles; overprint. |
+| Patterns and gradients | Colored/uncolored tiling; functions 0/2/3/4; shadings 1–7; meshes with packed geometry/color bits; exact affine cases; required rejection of nonlinear approximations. |
+| Transparency | Constant alpha; soft masks; luminosity versus alpha masks; isolated/nonisolated groups; knockout; nonnormal blend modes; transfer functions; shared visible/mask objects. |
+| Images | Bit depths and `Decode`; palette images; DCT/JPX/CCITT/chained filters; masks; color-key collisions; `Matte`; embedded alpha; inline images; unsupported JBIG2 recoloring. |
+| Background | Implicit canvas; explicit white/nonwhite fill; rotated page; nonzero origins; differing CropBox/MediaBox; `UserUnit`; ambiguous white objects; opaque white scan. |
+| Interactive content | All appearance states; default appearance; annotation colors; empty/nonempty AcroForm; dynamic-content rejection; links; optional layers; tagging-sensitive clones. |
+| File organization | PDF 1.x and 2.0; header/catalog versions; classic/xref-stream/hybrid files; object streams; multiple updates; nonzero generations; encryption; linearized inputs; signed-input rejection. |
+| Serialization | Exact fractions/high-precision reals; negative zero; binary strings; unknown trailer/dictionary keys; `/ID`; replacement-only `/Size`; unchanged metadata. |
+| Failure handling | Broken stacks; cycles; invalid xref; parser disagreement; oversized decompression; timeout/cancellation; output collisions; source changed after plan; disk/write failure. |
+
+### 9.3 Renderer and viewer matrix
+
+Automate PDFium, MuPDF, PDF.js, and Poppler for supported release fixtures. Use pinned versions and
+record build options, fonts, ICC profiles, operating system, page box, DPI, and background policy.
+Use PDFKit/Preview on macOS and Adobe Acrobat/Reader for release qualification; include representative
+mobile viewers in the manual release checklist. Chrome and Edge are not independent engines simply
+because they are different applications.
+
+Render at 72, 144, and 300 DPI where relevant. Compare original and output within the same engine:
+
+- No-op cases require exact image identity under fixed rendering conditions.
+- Transformation cases compare against independently constructed expected-color fixtures and
+  unchanged geometry/coverage assertions, not a global screenshot inversion.
+- Cross-engine comparisons use documented tolerances for antialiasing and color conversion, with
+  difference images and bounding boxes retained for diagnosis.
+- Never use a high SSIM score as proof that text, geometry, or colors are correct.
+- Check text extraction and glyph positioning separately; raster similarity alone misses changes.
+
+Sources: [MuPDF rendering tool](https://mupdf.readthedocs.io/en/latest/tools/mutool-draw.html),
+[pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html), and
+[PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs).
+
+### 9.4 Standards and conformance
+
+Use the [Arlington PDF model](https://github.com/pdf-association/arlington-pdf-model) as a source of
+schema-level constraints, not as a complete rendering validator. Use
+[veraPDF validation](https://docs.verapdf.org/validation/) and its
+[test corpus](https://github.com/veraPDF/veraPDF-corpus) for claimed PDF/A and PDF/UA profiles.
+veraPDF does not validate every ordinary PDF feature or prove visual equivalence.
+
+If an edit would violate an existing conformance claim, reject it until a preserving strategy is
+supported. Do not strip the claim, remove tagging, or overwrite an output intent to get a validator
+pass. Profile-specific constraints can override the general permission to add an ICC resource or
+raise a PDF version.
+
+### 9.5 Properties, fuzzing, and negative verification tests
+
+Property tests cover byte-identical no-op, no-match replacement, idempotent fixed-color assignment,
+resource isolation, protected-mask identity, page selection, deterministic planning, and repeated
+incremental edits. Double inversion is a valid property only for an exactly reversible supported
+color path; quantization, profile conversion, and adding a missing canvas prevent a universal
+byte-level involution claim.
+
+Fuzz the native tokenizer adapter, state interpreter, function parser, and resource traversal with
+libFuzzer and ASan/UBSan. Bound recursion, decoded bytes, object count, execution steps, pixel count,
+and wall time. Run risky native processing in a worker process so cancellation or a native crash
+cannot publish an unverified output. Resource-limit defaults must be established against the corpus
+in Stage 1, exposed as a typed policy, and included in diagnostic reports.
+
+Test the verifier by deliberately altering one protected property at a time: coordinate, glyph
+string, font bytes, text advance, mask sample, alpha, annotation action, metadata value, or an
+unselected resource reference. Each mutation must be rejected. These tests are more useful than
+tests that merely reproduce the planner's own allowlist implementation.
+
+### 9.6 Corpus and CI configuration
+
+Commit small redistributable fixtures and their provenance. Keep the five local books untracked;
+commit only a manifest and opt-in local runner. Structural checks cover all 1226 local pages.
+Regular local runs render a fixed representative subset chosen by feature inventory; release
+qualification renders all pages when the local corpus is available. Do not require copyrighted
+books on public CI or upload screenshots/text from them as public artifacts.
+
+| Lane | Work |
+| --- | --- |
+| Every change | Existing Python checks; native unit tests; writer regression suite; small synthetic preservation and two-engine render suite. |
+| Native changes | ASan/UBSan jobs, compiler warnings, native coverage, binding lifetime/error tests. |
+| Nightly | Broader PDF feature corpus, four-engine rendering, bounded fuzzing, repeated-update and resource-limit tests. |
+| Release | Full supported-feature matrix; macOS/Linux/Windows wheels; Python 3.14; lowest supported dependencies; PDFKit and Acrobat/manual viewer checks; optional local book corpus. |
+
+Keep the existing 95% Python branch-coverage gate. Track native coverage separately; Python
+coverage must not be represented as coverage of the C++ engine. Do not reduce existing checks or
+import boundaries to accommodate the new engine. Expensive renderer/fuzz suites need dedicated
+jobs with explicit time limits, separate from the ordinary 30-second unit-test limit.
+
+For code stages run `uv run poe check`. For documentation and public docstring changes also run
+`uv run --group docs properdocs build --strict`. Validate dependency changes using
+`uv sync --locked --all-groups`, plus the lowest-dependency and wheel qualification lanes at the
+appropriate stage. Add dependencies through uv; do not install packages manually into `.venv`.
+
+Debug artifacts are opt-in: operator traces, resource-use graphs, patch manifests, profile details,
+and render differences. Treat decoded content dumps as document data and keep them local by default.
+
+## 10. Initial capability and rejection policy
+
+The architecture must recognize more features than the first release can transform. Inspection
+coverage and transformation coverage are separate report fields.
+
+Ship a capability only after its positive and negative fixtures, writer checks, and relevant viewer
+tests pass. Unsupported required features receive stable diagnostics, not best-effort output.
+In particular, initially reject:
+
+- Signed-document transformation.
+- Unresolved required CMYK/ICC interpretation.
+- Nonlinear gradient/function transformations without an exact supported representation.
+- Resource clones that would invalidate tagging or alter unselected/mask uses.
+- Unqualified alpha/Matte/color-key image transformations and JBIG2 pixel recoloring.
+- Dynamic appearances whose future regeneration would defeat the requested operation.
+- Malformed or ambiguous input that would require repair.
+- Encryption/version/conformance combinations not covered by the qualified writer.
+
+An unrelated unsupported object that is copied untouched does not automatically block a request.
+The planner must establish that it cannot affect the selected paint or any protected dependency.
+Conservative rejection is preferable to an unproven assumption, and the report must identify the
+dependency that caused it.
+
+## 11. Remaining engineering risks and qualification gates
+
+These are implementation gates, not unanswered product preferences:
+
+1. **Writer fidelity:** qualify exact non-color numeric values, hybrid xref, sparse IDs, encryption
+   revisions, and metadata suppression. The in-memory probes did not exhaust these cases.
+2. **Parser strictness:** identify repairs and parser disagreement rather than trusting qpdf's
+   recovery flag. Test malformed inputs against independent readers.
+3. **Context-sensitive reuse:** prove that cloning and cache keys distinguish inherited state,
+   selected pages, mask roles, and tagging constraints.
+4. **Color exactness:** separate representable solid/affine edits from nonlinear transformations
+   that cannot meet the contract. Do not expand coverage through unreported approximation.
+5. **Background classification:** support a conservative provable subset and explicit canvas
+   addition; do not infer semantics solely from color or bounding boxes.
+6. **Native distribution:** qualify Python 3.14 bindings and wheels on target platforms, dependency
+   licenses, profile redistribution, and native failure isolation.
+7. **PDF 2.0:** acquire the complete normative text and test applicable errata before advertising
+   broad PDF 2.0 coverage.
+8. **Viewer compatibility:** record tested engines and limitations. The current research contains
+   no rendering validation and must not be presented as completed cross-viewer qualification.
+
+## 12. Implementation stages and acceptance criteria
+
+Each stage produces a reviewable change, tests, and an update to this document. Stop at its boundary
+and provide an English Conventional Commit suggestion. Do not proceed to the next stage until the
+user resumes. Do not claim the full engine is complete when only a stage has passed.
+
+| Stage | Status | Deliverable |
+| --- | --- | --- |
+| 0 | Complete | Research, accepted contract, and this handoff document. |
+| 1 | Not started | Reader inventory, preservation verifier foundation, qualified incremental writer. |
+| 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
+| 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
+| 4 | Not started | Explicit-background recognition and authorized canvas handling. |
+| 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
+| 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
+| 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
+
+### Stage 1: preservation infrastructure before recoloring
+
+Build the native package skeleton and service types, input inventory, lexical span model, independent
+object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
+committed synthetic regression tests. Add local corpus inventory support without bundling the books.
+
+Acceptance:
+
+- No-op is byte-identical for all synthetic organizations and available local samples.
+- A harmless comment change affects only the intended stream and required revision bookkeeping.
+- Metadata, text, geometry, unrelated objects, and stream-array structure remain unchanged.
+- Tests cover `/Size`, generations, nulls, sparse IDs, high-precision numbers, prior revisions,
+  classic/xref-stream/hybrid organization, encrypted cases, and source/output path safety.
+- Unsupported encryption, signed input, malformed input, and resource limits produce explicit
+  inspectable rejection without output.
+- Independent verifier mutation tests catch unauthorized changes.
+- Native build, type boundaries, and existing quality gates pass. Record concrete native dependency
+  pins and resource-limit defaults before marking the stage complete.
+
+Suggested handoff: `feat(pdf): add V2 preservation infrastructure and incremental writer`.
+
+### Stage 2: lexical interpretation and solid paints
+
+Implement state tracking, raw-span patching, initial/default colors, RGB/Gray solid paints,
+profile-backed solid color resolution, replacement, and inversion. Support local color restoration
+without reserializing whole content streams. Recognize unsupported dependent features explicitly.
+
+Acceptance:
+
+- Mixed path/text uses and colors crossing `Contents` boundaries are handled correctly.
+- Non-color tokens remain byte-identical and state after selected paint remains correct.
+- Exact matching, quantization boundaries, no-match, and unsupported-profile cases are tested.
+- Two independent renderers agree with handcrafted expected-color fixtures within documented
+  rendering tolerances, and structural checks show unchanged geometry and text.
+
+Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
+
+### Stage 3: text and resource contexts
+
+Implement text selection, text rendering modes, nested Forms, invocation-sensitive caching,
+copy-on-write resource isolation, protected-mask roles, and qualified Type 3 cases.
+
+Acceptance:
+
+- Every text-show operator retains exact operands and advancement.
+- `Test2` is correctly inventoried as containing text through Forms.
+- A shared Form can be recolored for one use without changing another page or a mask invocation.
+- Clipping-only text and Type 3 metrics remain unchanged.
+- Unsafe tagging/resource clones are rejected with a minimal explanatory fixture.
+
+Suggested handoff: `feat(pdf): isolate text recoloring across shared resource contexts`.
+
+### Stage 4: background operations
+
+Implement conservative explicit-background proof, canvas prelude generation, inversion canvas
+defaults, and `--canvas preserve` at the service-policy level.
+
+Acceptance:
+
+- Page boxes, rotation, nonzero origins, and `UserUnit` fixtures pass.
+- White foreground objects are not misclassified as page backgrounds.
+- Opaque scans with skipped images are reported accurately.
+- The only new painted element is the approved background fill; no geometry changes occur in
+  original content. Partial pages do not receive a background without their other required edits.
+
+Suggested handoff: `feat(pdf): add verified background and canvas color handling`.
+
+### Stage 5: complex colors and exact gradients
+
+Add qualified calibrated/ICC/Indexed/spot handling, tiling patterns, supported function rewrites,
+and exact affine shading transformations. Preserve a clear capability table for rejected cases.
+
+Acceptance:
+
+- Every supported function/shading family has independent expected-result and preservation tests.
+- Mesh geometry and packed non-color bits are unchanged.
+- Nonlinear endpoint conversion and nonrepresentable selective gradient replacement are rejected.
+- Overprint, special separation names, transparency, and profile provenance are tested and reported.
+
+Suggested handoff: `feat(pdf): support qualified complex color and shading transforms`.
+
+### Stage 6: optional images and interactive surfaces
+
+Implement lossless pixel recoloring for qualified formats, palette handling, protected alpha/masks,
+and supported annotation appearance/default-appearance color edits.
+
+Acceptance:
+
+- Default image skipping preserves original image data.
+- Recolored images preserve dimensions, placement, and exact coverage/alpha.
+- Shared image/mask roles, color-key collisions, and unqualified premultiplication are tested.
+- Annotation behavior, links, fields, and appearance-state selection remain intact.
+- Dynamic cases and unsupported codecs are explicit blockers, with no flattening fallback.
+
+Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
+
+### Stage 7: CLI and release qualification
+
+Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
+platform wheels, renderer CI, and the published feature/viewer matrix. Keep unsupported features
+honest and visible; the release need not falsely claim every PDF feature is transformable.
+
+Acceptance:
+
+- All four user scenarios work for their supported feature sets with verified preservation.
+- Strict rejection and page-atomic partial output have end-to-end CLI tests and stable exit codes.
+- Full repository checks and strict documentation build pass; lowest-dependency and platform wheel
+  jobs pass; license/profile provenance is recorded.
+- Release viewer matrix is executed and results are attached to qualification artifacts.
+- Available local corpus passes full structural checks and selected/full render lanes as specified.
+- V1 is never invoked as a hidden fallback. Migration and known limitations are documented.
+
+Suggested handoff: `feat(cli): expose and qualify the V2 PDF color engine`.
+
+## 13. Resume instructions
+
+For a new implementation session, use:
+
+> Read AGENTS.md and docs/pdf-v2-plan.md. Implement the first incomplete V2 stage. Preserve the
+> accepted decisions and exact preservation contract. Do not use V1 as an architectural foundation
+> or silently fall back to it. Run the stage's checks, update its status and evidence in the plan,
+> and stop at the stage boundary. Do not create commits.
+
+When reporting progress, distinguish implemented capability, tested capability, and planned
+capability. Completion requires both the intended color changes and preservation of every protected
+invariant. A successfully opened output PDF alone is not an acceptance criterion.
