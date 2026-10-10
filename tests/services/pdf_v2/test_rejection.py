@@ -1,4 +1,5 @@
 import hashlib
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from io import BytesIO
@@ -93,6 +94,44 @@ def test_malformed_startxref_is_rejected_without_output(
     with pytest.raises(InspectionError) as error:
         publish_comment_probe(source, destination, digest, ObjectRef(3, 0))
     assert error.value.code == "MALFORMED_INPUT"
+    with pytest.raises(InspectionError) as error:
+        publish_content_revision(source, destination, digest, None)
+    assert error.value.code == "MALFORMED_INPUT"
+    assert not destination.exists()
+
+
+@pytest.mark.parametrize("revision", ["first", "last"])
+@pytest.mark.parametrize("organization", ["classic", "xref_stream"])
+def test_malformed_size_in_revision_is_rejected_without_output(
+    make_pdf: Callable[..., Path], tmp_path: Path, revision: str, organization: str
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    if organization == "xref_stream":
+        organized = tmp_path / "object-streams.pdf"
+        with pikepdf.open(source) as pdf:
+            pdf.save(
+                organized,
+                min_version="1.5",
+                object_stream_mode=pikepdf.ObjectStreamMode.generate,
+            )
+        source = organized
+    with pikepdf.open(source) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Contents.objgen)
+    original = source.read_bytes()
+    updated = append_comment_revision(original, ref, hashlib.sha256(original).hexdigest())
+    declarations = list(re.finditer(rb"/Size (\d+)", updated))
+    assert len(declarations) == 2
+    target = declarations[0] if revision == "first" else declarations[-1]
+    start, end = target.span(1)
+    source.write_bytes(updated[:start] + b"0" * (end - start) + updated[end:])
+    destination = tmp_path / "malformed-size-output.pdf"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    with pytest.raises(InspectionError) as error:
+        inspect_document(source)
+    assert error.value.code == "MALFORMED_INPUT"
+    with pytest.raises(WriterError, match="malformed input"):
+        append_comment_revision(source.read_bytes(), ref, digest)
     with pytest.raises(InspectionError) as error:
         publish_content_revision(source, destination, digest, None)
     assert error.value.code == "MALFORMED_INPUT"

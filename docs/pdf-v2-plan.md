@@ -956,6 +956,12 @@ classified as `MALFORMED_INPUT` by inventory and publication; the direct writer 
 for the signing fixture. `uv run poe check` passes with 229 tests and 96.43% branch coverage.
 Malformed `/Size`, hybrid xref, and broader signed-file qualification remain open.
 
+Further progress (2026-10-10): Regression tests now corrupt `/Size` in either the original or
+latest revision of classic-xref and xref-stream PDFs. Strict inventory reports `MALFORMED_INPUT`,
+the direct writer reports a malformed-input `WriterError`, and even no-op publication leaves no
+output. `uv run poe check` passes with 233 tests and 96.43% branch coverage. Hybrid xref and
+dangling-reference qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
