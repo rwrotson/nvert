@@ -890,6 +890,14 @@ strict docs build passes. The scanner is a foundation for
 the span model, not yet a complete PDF content interpreter: inline images, cross-stream lexical
 boundaries, original-byte hashes, worker isolation, and production patch application remain open.
 
+Further progress (2026-10-10): Added typed decoded-content patches with a whole-stream hash and
+per-span SHA-256 preconditions. The patch applier uses original offsets, preserves all unselected
+bytes, and rejects overlapping, out-of-range, and wrong-stream edits. The diagnostic incremental
+writer now uses it for its comment insertion. Nine new patch tests pass; `uv run poe check` passes
+with 209 tests and 95.58% branch coverage. This is still a diagnostic writer path; native span
+conversion, general transform planning, and independent verification of arbitrary patches remain
+open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

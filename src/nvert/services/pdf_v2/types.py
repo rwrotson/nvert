@@ -21,6 +21,14 @@ class SourceSpan:
 
 
 @dataclass(frozen=True, slots=True)
+class ContentPatch:
+    """Replace one verified decoded content span with exact bytes."""
+
+    source: SourceSpan
+    replacement: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class InspectionPolicy:
     """Bound the input accepted by the initial inventory reader."""
 

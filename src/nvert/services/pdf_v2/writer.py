@@ -7,7 +7,8 @@ from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, IndirectObject
 
-from nvert.services.pdf_v2.types import ObjectRef
+from nvert.services.pdf_v2.patches import apply_content_patches
+from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
 
 
 class WriterError(Exception):
@@ -67,6 +68,17 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
         raise WriterError("filtered stream parameters are not qualified")
     # qpdf accepts an empty encoded stream with /FlateDecode; pyHanko's decoder does not.
     decoded = b"" if not original.encoded_data else original.data
+    insertion = ContentPatch(
+        source=SourceSpan(
+            stream=ref,
+            offset=len(decoded),
+            length=0,
+            role="diagnostic_comment",
+            sha256=hashlib.sha256(b"").hexdigest(),
+        ),
+        replacement=b"\n% nvert preservation probe\n",
+    )
+    updated = apply_content_patches(decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,))
     replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
         {
             key: original.raw_get(key)
@@ -76,7 +88,7 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
     )
     replacement = generic.StreamObject(
         dict_data=replacement_dict,
-        stream_data=decoded + b"\n% nvert preservation probe\n",
+        stream_data=updated,
     )
     replacement.compress()  # type: ignore[no-untyped-call]
     writer = _PreservationWriter(input_stream, reader)
