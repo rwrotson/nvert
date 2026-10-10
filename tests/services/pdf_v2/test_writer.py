@@ -15,16 +15,18 @@ from pypdf.generic import IndirectObject, NullObject
 from nvert.services.pdf_v2 import inspect_document
 from nvert.services.pdf_v2.patches import PatchError
 from nvert.services.pdf_v2.publish import publish_comment_probe
-from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 from nvert.services.pdf_v2.verify import (
     VerificationError,
     verify_comment_candidate,
+    verify_content_batch_candidate,
     verify_content_patch_candidate,
 )
 from nvert.services.pdf_v2.writer import (
     WriterError,
     _PreservationWriter,
     append_comment_revision,
+    append_content_batch_revision,
     append_content_patch_revision,
 )
 
@@ -350,6 +352,64 @@ def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Pa
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert pdf.pages[0].Contents.objgen == (ref.number, ref.generation)
         assert pdf.pages[0].Contents.read_bytes() == b"% keep\r\n0.5 0 0 rg\n20 20 m\n"
+
+
+def test_batch_revision_updates_two_content_streams_once(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    first_content = b"1 0 0 rg\n"
+    second_content = b"0 0 10 10 re f\n"
+    path = make_pdf(first_content)
+    organized = tmp_path / "two-streams.pdf"
+    with pikepdf.open(path) as pdf:
+        first = pdf.pages[0].Contents
+        second = pikepdf.Stream(pdf, second_content)
+        pdf.pages[0].Contents = pikepdf.Array([first, second])
+        pdf.save(organized)
+    source = organized.read_bytes()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        first_ref, second_ref = (ObjectRef(*stream.objgen) for stream in pdf.pages[0].Contents)
+    revisions = (
+        ContentRevision(
+            second_ref,
+            hashlib.sha256(second_content).hexdigest(),
+            (_content_patch(second_content, second_ref, b"10", b"20"),),
+        ),
+        ContentRevision(
+            first_ref,
+            hashlib.sha256(first_content).hexdigest(),
+            (_content_patch(first_content, first_ref, b"1", b"0"),),
+        ),
+    )
+
+    candidate = append_content_batch_revision(source, hashlib.sha256(source).hexdigest(), revisions)
+    report = verify_content_batch_candidate(source, candidate, revisions)
+
+    assert candidate.startswith(source)
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    assert report.changed_objects == tuple(
+        sorted((first_ref, second_ref), key=lambda ref: (ref.number, ref.generation))
+    )
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        contents = pdf.pages[0].Contents
+        assert tuple(ObjectRef(*stream.objgen) for stream in contents) == (first_ref, second_ref)
+        assert contents[0].read_bytes() == b"0 0 0 rg\n"
+        assert contents[1].read_bytes() == b"0 0 20 10 re f\n"
+
+    with pytest.raises(WriterError, match="repeats a stream"):
+        append_content_batch_revision(
+            source, hashlib.sha256(source).hexdigest(), (revisions[0], revisions[0])
+        )
+    with pytest.raises(VerificationError, match="repeats a stream"):
+        verify_content_batch_candidate(source, candidate, (revisions[0], revisions[0]))
+    stale = replace(revisions[0], decoded_sha256="0" * 64)
+    with pytest.raises(PatchError, match="decoded stream hash changed"):
+        append_content_batch_revision(
+            source, hashlib.sha256(source).hexdigest(), (revisions[1], stale)
+        )
+    tampered = append_comment_revision(candidate, second_ref, hashlib.sha256(candidate).hexdigest())
+    with pytest.raises(VerificationError, match="unexpected content"):
+        verify_content_batch_candidate(source, tampered, revisions)
 
 
 def test_patch_revision_rejects_stale_span(make_pdf: Callable[..., Path]) -> None:

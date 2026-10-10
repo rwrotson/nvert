@@ -992,6 +992,13 @@ after a verified incremental probe. Malformed version spellings produce `MALFORM
 `uv run poe check` passes with 243 tests and 96.10% branch coverage. This does not establish
 general PDF 2.0 conformance.
 
+Further progress (2026-10-10): The diagnostic writer and independent verifier now accept a batch
+of typed page-content revisions and replace multiple existing streams in one incremental update.
+They reject duplicate stream requests, stale decoded hashes, and an undeclared change to either
+stream; the verifier reports all edited object references in stable order. The single-stream API
+uses the same path. `uv run poe check` passes with 244 tests and 95.78% branch coverage. Atomic
+publication of multi-stream batches and operation-aware verification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

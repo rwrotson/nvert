@@ -11,7 +11,7 @@ from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import ArrayObject, IndirectObject
 
 from nvert.services.pdf_v2.patches import apply_content_patches
-from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 
 
 class WriterError(Exception):
@@ -48,23 +48,7 @@ def _is_page_content(source: bytes, ref: ObjectRef) -> bool:
     return False
 
 
-def _check_reader_policy(reader: PdfFileReader, source: bytes, ref: ObjectRef) -> None:
-    if reader.encrypt_dict:
-        raise WriterError("encrypted input requires a qualified writer path")
-    try:
-        signed = bool(reader.embedded_signatures)
-        is_page_content = _is_page_content(source, ref)
-    except (ValueError, KeyError, TypeError, PyHankoReadError, PyPdfReadError) as error:
-        raise WriterError(f"malformed input: {error}") from error
-    if signed:
-        raise WriterError("signed input is inspect-only")
-    if not is_page_content:
-        raise WriterError("target is not a page content stream")
-
-
-def _read_content(
-    source: bytes, ref: ObjectRef, expected_sha256: str
-) -> tuple[BytesIO, PdfFileReader, generic.StreamObject, bytes]:
+def _open_source(source: bytes, expected_sha256: str) -> tuple[BytesIO, PdfFileReader]:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError("source hash changed")
     input_stream = BytesIO(source)
@@ -72,7 +56,26 @@ def _read_content(
         reader = PdfFileReader(input_stream, strict=True)
     except (ValueError, KeyError, TypeError, PyHankoReadError) as error:
         raise WriterError(f"malformed input: {error}") from error
-    _check_reader_policy(reader, source, ref)
+    if reader.encrypt_dict:
+        raise WriterError("encrypted input requires a qualified writer path")
+    try:
+        signed = bool(reader.embedded_signatures)
+    except (ValueError, KeyError, TypeError, PyHankoReadError) as error:
+        raise WriterError(f"malformed input: {error}") from error
+    if signed:
+        raise WriterError("signed input is inspect-only")
+    return input_stream, reader
+
+
+def _read_content(
+    source: bytes, reader: PdfFileReader, ref: ObjectRef
+) -> tuple[generic.StreamObject, bytes]:
+    try:
+        is_page_content = _is_page_content(source, ref)
+    except (ValueError, KeyError, TypeError, PyPdfReadError) as error:
+        raise WriterError(f"malformed input: {error}") from error
+    if not is_page_content:
+        raise WriterError("target is not a page content stream")
     # pyHanko leaves these PDF object and writer methods untyped.
     obj_ref = generic.IndirectObject(  # type: ignore[no-untyped-call]
         ref.number, ref.generation, reader
@@ -84,16 +87,10 @@ def _read_content(
         raise WriterError("filtered stream parameters are not qualified")
     # qpdf accepts an empty encoded stream with /FlateDecode; pyHanko's decoder does not.
     decoded = b"" if not original.encoded_data else original.data
-    return input_stream, reader, original, decoded
+    return original, decoded
 
 
-def _write_revision(
-    input_stream: BytesIO,
-    reader: PdfFileReader,
-    original: generic.StreamObject,
-    ref: ObjectRef,
-    updated: bytes,
-) -> bytes:
+def _replacement_stream(original: generic.StreamObject, updated: bytes) -> generic.StreamObject:
     replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
         {
             key: original.raw_get(key)
@@ -103,8 +100,17 @@ def _write_revision(
     )
     replacement = generic.StreamObject(dict_data=replacement_dict, stream_data=updated)
     replacement.compress()  # type: ignore[no-untyped-call]
+    return replacement
+
+
+def _write_revision(
+    input_stream: BytesIO,
+    reader: PdfFileReader,
+    edits: Sequence[tuple[ObjectRef, generic.StreamObject, bytes]],
+) -> bytes:
     writer = _PreservationWriter(input_stream, reader)
-    writer.objects[(ref.generation, ref.number)] = replacement
+    for ref, original, updated in edits:
+        writer.objects[(ref.generation, ref.number)] = _replacement_stream(original, updated)
     output_stream = BytesIO()
     writer.write(output_stream)  # type: ignore[no-untyped-call]
     return output_stream.getvalue()
@@ -118,16 +124,36 @@ def append_content_patch_revision(
     patches: Sequence[ContentPatch],
 ) -> bytes:
     """Append one verified page-content stream revision."""
-    input_stream, reader, original, decoded = _read_content(source, ref, expected_sha256)
-    if not patches:
-        raise WriterError("content revision requires at least one patch")
-    updated = apply_content_patches(decoded, ref, expected_decoded_sha256, patches)
-    return _write_revision(input_stream, reader, original, ref, updated)
+    revision = ContentRevision(ref, expected_decoded_sha256, tuple(patches))
+    return append_content_batch_revision(source, expected_sha256, (revision,))
+
+
+def append_content_batch_revision(
+    source: bytes, expected_sha256: str, revisions: Sequence[ContentRevision]
+) -> bytes:
+    """Append one revision replacing every declared page-content stream."""
+    if not revisions:
+        raise WriterError("content revision requires at least one stream")
+    refs = [revision.stream for revision in revisions]
+    if len(set(refs)) != len(refs):
+        raise WriterError("content revision repeats a stream")
+    input_stream, reader = _open_source(source, expected_sha256)
+    edits = []
+    for revision in revisions:
+        if not revision.patches:
+            raise WriterError("content revision requires at least one patch")
+        original, decoded = _read_content(source, reader, revision.stream)
+        updated = apply_content_patches(
+            decoded, revision.stream, revision.decoded_sha256, revision.patches
+        )
+        edits.append((revision.stream, original, updated))
+    return _write_revision(input_stream, reader, edits)
 
 
 def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str) -> bytes:
     """Append a diagnostic content comment in a new PDF revision."""
-    input_stream, reader, original, decoded = _read_content(source, ref, expected_sha256)
+    input_stream, reader = _open_source(source, expected_sha256)
+    original, decoded = _read_content(source, reader, ref)
     insertion = ContentPatch(
         source=SourceSpan(
             stream=ref,
@@ -139,4 +165,4 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
         replacement=b"\n% nvert preservation probe\n",
     )
     updated = apply_content_patches(decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,))
-    return _write_revision(input_stream, reader, original, ref, updated)
+    return _write_revision(input_stream, reader, ((ref, original, updated),))

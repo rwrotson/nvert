@@ -7,7 +7,12 @@ import pikepdf
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject
 
-from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, VerificationReport
+from nvert.services.pdf_v2.types import (
+    ContentPatch,
+    ContentRevision,
+    ObjectRef,
+    VerificationReport,
+)
 
 
 class VerificationError(Exception):
@@ -51,7 +56,7 @@ def _check_untouched_object(
 
 
 def _check_existing_objects(
-    original: pikepdf.Pdf, candidate: pikepdf.Pdf, edited: ObjectRef, expected_content: bytes
+    original: pikepdf.Pdf, candidate: pikepdf.Pdf, expected_content: dict[ObjectRef, bytes]
 ) -> None:
     for item in original.objects:
         if item is None or not isinstance(item, pikepdf.Object):
@@ -61,8 +66,8 @@ def _check_existing_objects(
             updated = candidate.get_object(item.objgen)
         except (KeyError, RuntimeError) as error:
             raise VerificationError(f"original object disappeared: {ref}") from error
-        if ref == edited:
-            _check_edited_stream(item, updated, expected_content)
+        if ref in expected_content:
+            _check_edited_stream(item, updated, expected_content[ref])
         else:
             _check_untouched_object(item, updated, ref)
 
@@ -119,7 +124,7 @@ def _check_xref_objects(
     original: PdfReader,
     candidate: PdfReader,
     updated: pikepdf.Pdf,
-    edited: ObjectRef,
+    edited: set[ObjectRef],
     candidate_bytes: bytes,
 ) -> None:
     prior = _live_refs(original)
@@ -135,7 +140,7 @@ def _check_xref_objects(
         item = updated.get_object((ref.number, ref.generation))
         if not isinstance(item, pikepdf.Stream) or item.stream_dict.get("/Type") != "/XRef":
             raise VerificationError(f"unexpected new object: {ref}")
-    for ref in prior - {edited}:
+    for ref in prior - edited:
         old = original.get_object(IndirectObject(ref.number, ref.generation, original))
         new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
         if (
@@ -146,7 +151,7 @@ def _check_xref_objects(
 
 
 def _verify_candidate(
-    source: bytes, candidate: bytes, edited: ObjectRef, expected_content: bytes
+    source: bytes, candidate: bytes, expected_content: dict[ObjectRef, bytes]
 ) -> VerificationReport:
     if not candidate.startswith(source):
         raise VerificationError("original bytes are not an exact prefix")
@@ -155,13 +160,17 @@ def _verify_candidate(
     if len(original_reader.pages) != len(candidate_reader.pages):
         raise VerificationError("page count changed")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
-        _check_existing_objects(original, updated, edited, expected_content)
-        _check_xref_objects(original_reader, candidate_reader, updated, edited, candidate)
+        _check_existing_objects(original, updated, expected_content)
+        _check_xref_objects(
+            original_reader, candidate_reader, updated, set(expected_content), candidate
+        )
         _check_revision_link(source, candidate, candidate_reader, updated)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
         output_sha256=hashlib.sha256(candidate).hexdigest(),
-        changed_objects=(edited,),
+        changed_objects=tuple(
+            sorted(expected_content, key=lambda ref: (ref.number, ref.generation))
+        ),
         original_prefix=True,
     )
 
@@ -213,9 +222,26 @@ def verify_content_patch_candidate(
     patches: Sequence[ContentPatch],
 ) -> VerificationReport:
     """Check one stream patch revision against original bytes and protected objects."""
-    original = _original_content(source, edited)
-    expected = _expected_patched_content(original, edited, expected_decoded_sha256, patches)
-    return _verify_candidate(source, candidate, edited, expected)
+    revision = ContentRevision(edited, expected_decoded_sha256, tuple(patches))
+    return verify_content_batch_candidate(source, candidate, (revision,))
+
+
+def verify_content_batch_candidate(
+    source: bytes, candidate: bytes, revisions: Sequence[ContentRevision]
+) -> VerificationReport:
+    """Check a revision against every declared content stream and protected object."""
+    if not revisions:
+        raise VerificationError("content revision requires at least one stream")
+    expected: dict[ObjectRef, bytes] = {}
+    for revision in revisions:
+        ref = revision.stream
+        if ref in expected:
+            raise VerificationError("content revision repeats a stream")
+        original = _original_content(source, ref)
+        expected[ref] = _expected_patched_content(
+            original, ref, revision.decoded_sha256, revision.patches
+        )
+    return _verify_candidate(source, candidate, expected)
 
 
 def verify_comment_candidate(
@@ -223,4 +249,4 @@ def verify_comment_candidate(
 ) -> VerificationReport:
     """Check that a candidate only adds a comment and revision bookkeeping."""
     expected = _original_content(source, edited) + b"\n% nvert preservation probe\n"
-    return _verify_candidate(source, candidate, edited, expected)
+    return _verify_candidate(source, candidate, {edited: expected})
