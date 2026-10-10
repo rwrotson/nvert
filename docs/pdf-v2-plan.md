@@ -1006,6 +1006,13 @@ publishes two stream edits in one revision and confirms that a stale second-stre
 output or temporary file. `uv run poe check` passes with 245 tests and 95.80% branch coverage.
 Operation-aware verification and a stronger final source-snapshot race protocol remain open.
 
+Further progress (2026-10-10): Content patches whose final decoded stream bytes equal the
+original are omitted from the incremental update. A fully unchanged patch batch returns the exact
+source bytes without a new revision; a mixed batch updates only changed streams, and the verifier
+reports only their references. Atomic publication accepts the verified identity patch as a
+byte-identical copy. `uv run poe check` passes with 246 tests and 95.86% branch coverage.
+Operation-aware semantic no-op detection beyond decoded-byte equality remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

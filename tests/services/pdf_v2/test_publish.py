@@ -1,6 +1,7 @@
 import hashlib
 import os
 from collections.abc import Callable
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -66,6 +67,23 @@ def test_content_revision_noop_is_byte_identical(
     destination = tmp_path / "copy.pdf"
 
     result = publish_content_revision(source, destination, _hash(source), None)
+
+    assert result.unchanged
+    assert result.input_sha256 == result.output_sha256
+    assert destination.read_bytes() == source.read_bytes()
+
+
+def test_identity_patch_publishes_byte_identical_copy(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content)
+    destination = tmp_path / "identity.pdf"
+    revision = _revision(source, content)
+    identity_patch = replace(revision.patches[0], replacement=b"1")
+    identity_revision = replace(revision, patches=(identity_patch,))
+
+    result = publish_content_revision(source, destination, _hash(source), identity_revision)
 
     assert result.unchanged
     assert result.input_sha256 == result.output_sha256

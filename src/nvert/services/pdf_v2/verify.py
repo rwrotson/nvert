@@ -153,6 +153,16 @@ def _check_xref_objects(
 def _verify_candidate(
     source: bytes, candidate: bytes, expected_content: dict[ObjectRef, bytes]
 ) -> VerificationReport:
+    if not expected_content:
+        if candidate != source:
+            raise VerificationError("no-op candidate differs from source")
+        digest = hashlib.sha256(source).hexdigest()
+        return VerificationReport(
+            input_sha256=digest,
+            output_sha256=digest,
+            changed_objects=(),
+            original_prefix=True,
+        )
     if not candidate.startswith(source):
         raise VerificationError("original bytes are not an exact prefix")
     original_reader = PdfReader(BytesIO(source), strict=True)
@@ -221,7 +231,7 @@ def verify_content_patch_candidate(
     expected_decoded_sha256: str,
     patches: Sequence[ContentPatch],
 ) -> VerificationReport:
-    """Check one stream patch revision against original bytes and protected objects."""
+    """Check one stream patch revision or byte-identical no-op."""
     revision = ContentRevision(edited, expected_decoded_sha256, tuple(patches))
     return verify_content_batch_candidate(source, candidate, (revision,))
 
@@ -229,18 +239,22 @@ def verify_content_patch_candidate(
 def verify_content_batch_candidate(
     source: bytes, candidate: bytes, revisions: Sequence[ContentRevision]
 ) -> VerificationReport:
-    """Check a revision against every declared content stream and protected object."""
+    """Check changed streams, untouched objects, and byte-identical no-ops."""
     if not revisions:
         raise VerificationError("content revision requires at least one stream")
     expected: dict[ObjectRef, bytes] = {}
+    seen: set[ObjectRef] = set()
     for revision in revisions:
         ref = revision.stream
-        if ref in expected:
+        if ref in seen:
             raise VerificationError("content revision repeats a stream")
+        seen.add(ref)
         original = _original_content(source, ref)
-        expected[ref] = _expected_patched_content(
+        patched = _expected_patched_content(
             original, ref, revision.decoded_sha256, revision.patches
         )
+        if patched != original:
+            expected[ref] = patched
     return _verify_candidate(source, candidate, expected)
 
 

@@ -123,7 +123,7 @@ def append_content_patch_revision(
     expected_decoded_sha256: str,
     patches: Sequence[ContentPatch],
 ) -> bytes:
-    """Append one verified page-content stream revision."""
+    """Apply one page-content patch set, retaining source bytes on no-op."""
     revision = ContentRevision(ref, expected_decoded_sha256, tuple(patches))
     return append_content_batch_revision(source, expected_sha256, (revision,))
 
@@ -131,7 +131,7 @@ def append_content_patch_revision(
 def append_content_batch_revision(
     source: bytes, expected_sha256: str, revisions: Sequence[ContentRevision]
 ) -> bytes:
-    """Append one revision replacing every declared page-content stream."""
+    """Replace changed page-content streams in one revision, or keep source bytes."""
     if not revisions:
         raise WriterError("content revision requires at least one stream")
     refs = [revision.stream for revision in revisions]
@@ -146,7 +146,10 @@ def append_content_batch_revision(
         updated = apply_content_patches(
             decoded, revision.stream, revision.decoded_sha256, revision.patches
         )
-        edits.append((revision.stream, original, updated))
+        if updated != decoded:
+            edits.append((revision.stream, original, updated))
+    if not edits:
+        return source
     return _write_revision(input_stream, reader, edits)
 
 

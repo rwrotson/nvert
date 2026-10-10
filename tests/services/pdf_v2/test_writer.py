@@ -411,6 +411,32 @@ def test_batch_revision_updates_two_content_streams_once(
     with pytest.raises(VerificationError, match="unexpected content"):
         verify_content_batch_candidate(source, tampered, revisions)
 
+    identity_patch = replace(revisions[1].patches[0], replacement=b"1")
+    identity_first = replace(revisions[1], patches=(identity_patch,))
+    mixed = (revisions[0], identity_first)
+    mixed_candidate = append_content_batch_revision(
+        source, hashlib.sha256(source).hexdigest(), mixed
+    )
+    mixed_report = verify_content_batch_candidate(source, mixed_candidate, mixed)
+    assert mixed_report.changed_objects == (second_ref,)
+    with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(mixed_candidate)) as pdf:
+        assert pdf.get_object((first_ref.number, first_ref.generation)).read_raw_bytes() == (
+            original.get_object((first_ref.number, first_ref.generation)).read_raw_bytes()
+        )
+
+    identity_second = replace(
+        revisions[0], patches=(_content_patch(second_content, second_ref, b"10", b"10"),)
+    )
+    identity_batch = (identity_first, identity_second)
+    identical = append_content_batch_revision(
+        source, hashlib.sha256(source).hexdigest(), identity_batch
+    )
+    identity_report = verify_content_batch_candidate(source, identical, identity_batch)
+    assert identical == source
+    assert identity_report.changed_objects == ()
+    with pytest.raises(VerificationError, match="no-op candidate differs"):
+        verify_content_batch_candidate(source, candidate, identity_batch)
+
 
 def test_patch_revision_rejects_stale_span(make_pdf: Callable[..., Path]) -> None:
     content = b"1 0 0 rg\n"
