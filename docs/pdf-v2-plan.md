@@ -962,6 +962,14 @@ the direct writer reports a malformed-input `WriterError`, and even no-op public
 output. `uv run poe check` passes with 233 tests and 96.43% branch coverage. Hybrid xref and
 dangling-reference qualification remain open.
 
+Further progress (2026-10-10): Added a synthetic hybrid-reference PDF whose classic xref table
+points to an xref stream containing compressed objects. Inventory now includes pyHanko's separate
+hybrid-reference flag when reporting xref-stream presence. Strict pyHanko, pypdf, and pikepdf
+readers accept the fixture; byte-identical no-op publication and a verified incremental content
+probe preserve its object references and original byte prefix. `uv run poe check` passes with
+234 tests and 96.43% branch coverage. Dangling-reference and complete changed-object
+qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

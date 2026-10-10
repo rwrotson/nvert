@@ -1,4 +1,5 @@
 import hashlib
+import re
 from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
@@ -11,7 +12,9 @@ from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.generic import IndirectObject, NullObject
 
+from nvert.services.pdf_v2 import inspect_document
 from nvert.services.pdf_v2.patches import PatchError
+from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
 from nvert.services.pdf_v2.verify import (
     VerificationError,
@@ -86,6 +89,30 @@ def _sparse_pdf(content: bytes, *, stream_dictionary_extra: bytes = b"") -> byte
     return b"".join(parts)
 
 
+def _hybrid_pdf(source: bytes) -> bytes:
+    organized = BytesIO()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.save(organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    base = organized.getvalue()
+    marker = base.rfind(b"startxref\n")
+    assert marker >= 0
+    stream_offset = int(base[marker + len(b"startxref\n") :].splitlines()[0])
+    stream_header = re.match(rb"(\d+) (\d+) obj\b", base[stream_offset:])
+    assert stream_header is not None
+    stream_number, stream_generation = map(int, stream_header.groups())
+    with pikepdf.open(BytesIO(base)) as pdf:
+        root_number, root_generation = pdf.Root.objgen
+        size = int(pdf.trailer.Size)
+    table_offset = marker
+    table = (
+        b"xref\n0 1\n0000000000 65535 f \n"
+        + f"{stream_number} 1\n{stream_offset:010} {stream_generation:05} n \n".encode()
+        + f"trailer\n<< /Size {size} /Root {root_number} {root_generation} R ".encode()
+        + f"/XRefStm {stream_offset} >>\nstartxref\n{table_offset}\n%%EOF\n".encode()
+    )
+    return base[:marker] + table
+
+
 def test_sparse_xref_preserves_generation_null_and_free_entries() -> None:
     source = _sparse_pdf(b"1.000 0 0 rg\n")
     ref = ObjectRef(8, 2)
@@ -103,6 +130,35 @@ def test_sparse_xref_preserves_generation_null_and_free_entries() -> None:
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert pdf.pages[0].Contents.objgen == (8, 2)
         assert pdf.pages[0].Contents.read_bytes() == b"1.000 0 0 rg\n\n% nvert preservation probe\n"
+
+
+def test_hybrid_xref_preserves_compressed_objects_and_noop(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = _hybrid_pdf(make_pdf(b"1 0 0 rg\n").read_bytes())
+    source_path = tmp_path / "hybrid.pdf"
+    source_path.write_bytes(source)
+    ref = _content_ref(source)
+    original_reader = PdfReader(BytesIO(source), strict=True)
+    assert original_reader.xref_objStm
+    assert "/XRefStm" in original_reader.trailer
+    inventory = inspect_document(source_path)
+    assert inventory.has_xref_stream
+    assert inventory.revision_count == 1
+
+    copy = tmp_path / "hybrid-copy.pdf"
+    result = publish_comment_probe(source_path, copy, inventory.input_sha256, None)
+    assert result.unchanged
+    assert copy.read_bytes() == source
+
+    candidate = append_comment_revision(source, ref, inventory.input_sha256)
+    report = verify_comment_candidate(source, candidate, ref)
+    assert report.changed_objects == (ref,)
+    assert candidate.startswith(source)
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Contents.objgen == (ref.number, ref.generation)
+        assert pdf.pages[0].Contents.read_bytes() == b"1 0 0 rg\n\n% nvert preservation probe\n"
 
 
 def test_xref_stream_revision_preserves_compressed_objects(

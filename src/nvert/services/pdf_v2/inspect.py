@@ -59,7 +59,7 @@ def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> Do
             primary = PdfFileReader(stream, strict=True)
             version = ".".join(map(str, primary.input_version))
             revisions = primary.total_revisions
-            has_xref_stream = primary.has_xref_stream
+            has_xref_stream = primary.has_xref_stream or primary.xrefs.hybrid_xrefs_present
             signed = bool(primary.embedded_signatures)
             encrypted = bool(primary.encrypt_dict)
             stream.seek(0)
