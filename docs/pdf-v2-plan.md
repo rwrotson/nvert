@@ -970,6 +970,14 @@ probe preserve its object references and original byte prefix. `uv run poe check
 234 tests and 96.43% branch coverage. Dangling-reference and complete changed-object
 qualification remain open.
 
+Further progress (2026-10-10): The inventory now traverses indirect references reachable from the
+effective trailer, including page content and resource dictionaries. It rejects references absent
+from the live xref or marked free, and a typed 100,000-object limit bounds the traversal while
+allowing shared objects and cycles. Tests corrupt `/Contents` and `/Resources` references and
+confirm that even no-op publication leaves no output; a low object limit has its own rejection
+test. `uv run poe check` passes with 237 tests and 96.40% branch coverage. Full feature inventory
+and complete changed-object accounting remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

@@ -5,6 +5,7 @@ from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject
 
 from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
 
@@ -30,8 +31,40 @@ def _page_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
     return tuple(refs)
 
 
+def _resolve_allocated(reader: PdfReader, value: IndirectObject, ref: ObjectRef) -> PdfObject:
+    allocated = (ref.generation == 0 and ref.number in reader.xref_objStm) or (
+        ref.number in reader.xref.get(ref.generation, {})
+        and not reader.xref_free_entry.get(ref.generation, {}).get(ref.number, False)
+    )
+    if not allocated:
+        raise InspectionError("MALFORMED_INPUT", f"dangling object reference: {ref}")
+    resolved = value.get_object()
+    if resolved is None:
+        raise InspectionError("MALFORMED_INPUT", f"unresolved object reference: {ref}")
+    return resolved
+
+
+def _check_reachable_refs(reader: PdfReader, limit: int) -> None:
+    pending: list[PdfObject] = [reader.trailer]
+    seen: set[ObjectRef] = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, IndirectObject):
+            ref = ObjectRef(value.idnum, value.generation)
+            if ref in seen:
+                continue
+            seen.add(ref)
+            if len(seen) > limit:
+                raise InspectionError("RESOURCE_LIMIT", "input exceeds reachable-object limit")
+            pending.append(_resolve_allocated(reader, value, ref))
+        elif isinstance(value, DictionaryObject):
+            pending.extend(value.values())
+        elif isinstance(value, ArrayObject):
+            pending.extend(value)
+
+
 def _check_input(source: Path, policy: InspectionPolicy) -> int:
-    if policy.max_input_bytes <= 0 or policy.max_pages <= 0:
+    if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
         raise ValueError("inspection limits must be positive")
     try:
         size = source.stat().st_size
@@ -71,6 +104,7 @@ def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> Do
                     "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
                 )
             page_refs = _page_refs(independent, policy.max_pages)
+            _check_reachable_refs(independent, policy.max_reachable_objects)
             page_count = len(page_refs)
             if page_count != int(primary.root["/Pages"]["/Count"]):
                 raise InspectionError("PARSER_DISAGREEMENT", "page count differs")

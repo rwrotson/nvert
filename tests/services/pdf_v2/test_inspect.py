@@ -34,11 +34,22 @@ def test_inventory_rejects_byte_limit(make_pdf: Callable[..., Path]) -> None:
     assert error.value.code == "RESOURCE_LIMIT"
 
 
+def test_inventory_rejects_reachable_object_limit(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf()
+
+    with pytest.raises(InspectionError, match="reachable-object limit") as error:
+        inspect_document(source, InspectionPolicy(max_reachable_objects=1))
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
 def test_inventory_rejects_invalid_policy(make_pdf: Callable[..., Path]) -> None:
     source = make_pdf()
 
     with pytest.raises(ValueError, match="positive"):
         inspect_document(source, InspectionPolicy(max_pages=0))
+    with pytest.raises(ValueError, match="positive"):
+        inspect_document(source, InspectionPolicy(max_reachable_objects=0))
 
 
 def test_inventory_rejects_missing_header(tmp_path: Path) -> None:

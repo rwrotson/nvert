@@ -136,3 +136,31 @@ def test_malformed_size_in_revision_is_rejected_without_output(
         publish_content_revision(source, destination, digest, None)
     assert error.value.code == "MALFORMED_INPUT"
     assert not destination.exists()
+
+
+@pytest.mark.parametrize("entry", ["Contents", "Resources"])
+def test_dangling_page_reference_is_rejected_without_output(
+    make_pdf: Callable[..., Path], tmp_path: Path, entry: str
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    if entry == "Resources":
+        organized = tmp_path / "indirect-resources.pdf"
+        with pikepdf.open(source) as pdf:
+            pdf.pages[0].Resources = pdf.make_indirect(pikepdf.Dictionary())
+            pdf.save(organized)
+        source = organized
+    original = source.read_bytes()
+    target = re.search(rb"/" + entry.encode() + rb" (\d+) (\d+) R", original)
+    assert target is not None
+    start, end = target.span(1)
+    source.write_bytes(original[:start] + b"9" * (end - start) + original[end:])
+    destination = tmp_path / "dangling-output.pdf"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    with pytest.raises(InspectionError, match="dangling object reference") as error:
+        inspect_document(source)
+    assert error.value.code == "MALFORMED_INPUT"
+    with pytest.raises(InspectionError) as error:
+        publish_comment_probe(source, destination, digest, None)
+    assert error.value.code == "MALFORMED_INPUT"
+    assert not destination.exists()

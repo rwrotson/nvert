@@ -43,6 +43,7 @@ class InspectionPolicy:
 
     max_input_bytes: int = 128 * 1024 * 1024
     max_pages: int = 2_000
+    max_reachable_objects: int = 100_000
 
 
 @dataclass(frozen=True, slots=True)
