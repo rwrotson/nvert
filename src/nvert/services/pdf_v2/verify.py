@@ -14,6 +14,8 @@ from nvert.services.pdf_v2.types import (
     VerificationReport,
 )
 
+_DOCUMENT_ID_PARTS = 2
+
 
 class VerificationError(Exception):
     """Report an unauthorized change in a probe revision."""
@@ -120,6 +122,51 @@ def _check_revision_link(
         raise VerificationError("revision chain does not point to the source")
 
 
+def _trailer_value(value: object) -> bytes:
+    if isinstance(value, pikepdf.Object):
+        return value.unparse()
+    return str(value).encode("ascii")
+
+
+def _protected_trailer(pdf: pikepdf.Pdf, has_xref_stream: bool) -> dict[str, bytes]:
+    bookkeeping = {"/Prev", "/Size", "/ID", "/XRefStm"}
+    if has_xref_stream:
+        bookkeeping.update({"/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms"})
+    return {
+        str(key): _trailer_value(pdf.trailer[str(key)])
+        for key in pdf.trailer
+        if str(key) not in bookkeeping
+    }
+
+
+def _check_trailer(
+    source: bytes, candidate: bytes, original: pikepdf.Pdf, updated: pikepdf.Pdf
+) -> None:
+    before = _protected_trailer(original, _latest_xref_stream_ref(source) is not None)
+    after = _protected_trailer(updated, _latest_xref_stream_ref(candidate) is not None)
+    if before != after:
+        raise VerificationError("protected trailer entry changed")
+    original_id = original.trailer.get("/ID")
+    updated_id = updated.trailer.get("/ID")
+    if updated_id is not None and (
+        not isinstance(updated_id, pikepdf.Array) or len(updated_id) != _DOCUMENT_ID_PARTS
+    ):
+        raise VerificationError("invalid trailer ID")
+    if original_id is not None and (
+        updated_id is None
+        or not isinstance(original_id, pikepdf.Array)
+        or len(original_id) != _DOCUMENT_ID_PARTS
+        or _trailer_value(original_id[0]) != _trailer_value(updated_id[0])
+    ):
+        raise VerificationError("first trailer ID changed")
+    expected_size = max(
+        int(original.trailer["/Size"]),
+        (_latest_xref_stream_ref(candidate) or ObjectRef(0, 0)).number + 1,
+    )
+    if int(updated.trailer["/Size"]) != expected_size:
+        raise VerificationError("trailer size changed")
+
+
 def _check_xref_objects(
     original: PdfReader,
     candidate: PdfReader,
@@ -174,6 +221,7 @@ def _verify_candidate(
         _check_xref_objects(
             original_reader, candidate_reader, updated, set(expected_content), candidate
         )
+        _check_trailer(source, candidate, original, updated)
         _check_revision_link(source, candidate, candidate_reader, updated)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),

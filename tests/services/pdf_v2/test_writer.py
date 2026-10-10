@@ -600,6 +600,62 @@ def test_verifier_rejects_catalog_change(make_pdf: Callable[..., Path]) -> None:
         verify_comment_candidate(source, output_stream.getvalue(), ref)
 
 
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [("unknown", "protected trailer"), ("id", "first trailer ID"), ("size", "trailer size")],
+)
+def test_verifier_rejects_trailer_mutation(
+    make_pdf: Callable[..., Path], tmp_path: Path, entry: str, message: str
+) -> None:
+    path = make_pdf(b"1 0 0 rg\n")
+    source_path = tmp_path / "custom-trailer.pdf"
+    with pikepdf.open(path) as pdf:
+        pdf.trailer.NVertProbe = pikepdf.String("keep")
+        pdf.save(source_path)
+    source = source_path.read_bytes()
+    ref = _content_ref(source)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    revision = candidate[len(source) :]
+    if entry == "unknown":
+        mutated = revision.replace(b"/NVertProbe (keep)", b"/NVertProbe (evil)")
+    elif entry == "id":
+        mutated = re.sub(rb"(/ID \[ <)[0-9a-f]", rb"\g<1>0", revision, count=1)
+        if mutated == revision:
+            mutated = re.sub(rb"(/ID \[ <)[0-9a-f]", rb"\g<1>1", revision, count=1)
+    else:
+        mutated = re.sub(
+            rb"/Size (\d+)",
+            lambda match: b"/Size " + str(int(match.group(1)) + 1).encode(),
+            revision,
+            count=1,
+        )
+    assert mutated != revision
+
+    with pytest.raises(VerificationError, match=message):
+        verify_comment_candidate(source, source + mutated, ref)
+
+
+def test_verifier_rejects_xref_stream_trailer_mutation(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    path = make_pdf(b"1 0 0 rg\n")
+    source_path = tmp_path / "custom-xref-stream.pdf"
+    with pikepdf.open(path) as pdf:
+        pdf.trailer.NVertProbe = pikepdf.String("keep")
+        pdf.save(
+            source_path, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate
+        )
+    source = source_path.read_bytes()
+    ref = _content_ref(source)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    revision = candidate[len(source) :]
+    mutated = revision.replace(b"/NVertProbe (keep)", b"/NVertProbe (evil)")
+    assert mutated != revision
+
+    with pytest.raises(VerificationError, match="protected trailer"):
+        verify_comment_candidate(source, source + mutated, ref)
+
+
 def test_comment_revision_rejects_changed_source(make_pdf: Callable[..., Path]) -> None:
     source = make_pdf().read_bytes()
 

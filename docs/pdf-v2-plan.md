@@ -1011,6 +1011,12 @@ original are omitted from the incremental update. A fully unchanged patch batch 
 source bytes without a new revision; a mixed batch updates only changed streams, and the verifier
 reports only their references. Atomic publication accepts the verified identity patch as a
 byte-identical copy. `uv run poe check` passes with 246 tests and 95.86% branch coverage.
+
+Further progress (2026-10-10): The verifier now compares protected trailer entries across
+revisions, including unknown keys, and checks that `/ID[0]` is preserved while allowing `/ID[1]`
+to change or a new ID pair on an ID-less input. It also checks `/Size` against the highest
+permitted xref-stream bookkeeping object. Mutation tests cover classic and xref-stream trailers.
+`uv run poe check` passes with 250 tests and 95.69% branch coverage.
 Operation-aware semantic no-op detection beyond decoded-byte equality remains open.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
