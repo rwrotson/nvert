@@ -1,0 +1,67 @@
+{
+  "agent": "language-router",
+  "outputStyle": "Explanatory",
+  "lang": null,
+  "pipeline": {
+    "skipReview": false,
+    "skipPlanner": false,
+    "autoPerformance": false,
+    "maxIterations": 3,
+    "maxDebugCycles": 2,
+    "disableAgents": [],
+    "dockerSecurity": false
+  },
+  "context": {
+    "maxFiles": 20
+  },
+  "tools": [],
+  "skills": {
+    "exclude": [],
+    "include": [
+      "analyze-complexity",
+      "ci-pipeline",
+      "debug-pipeline",
+      "dependency-audit",
+      "detect-code-smells",
+      "detect-n-plus-one",
+      "docs-api",
+      "docs-changelog",
+      "docs-readme",
+      "docs-review",
+      "docs-write",
+      "extract-api",
+      "find-references",
+      "find-symbol",
+      "input-validation",
+      "map-project",
+      "owasp-check",
+      "py-analyze-trace",
+      "py-apply-types",
+      "py-check-async",
+      "py-check-bugs",
+      "py-code-review",
+      "py-detect-bugs",
+      "py-extract-func",
+      "py-generate-class",
+      "py-generate-func",
+      "py-generate-test",
+      "py-profile-hotspot",
+      "py-remove-dup",
+      "py-rename-sym",
+      "py-split-module",
+      "py-suggest-vectorize",
+      "py-trace-vars",
+      "py-update-imports",
+      "py-verify-tests",
+      "read-file",
+      "secrets-scan",
+      "security-scan",
+      "suggest-cache",
+      "summarize-module",
+      "trace-call-graph"
+    ]
+  },
+  "enabledPlugins": {
+    "uye@uye": true
+  }
+}

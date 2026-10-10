@@ -1,0 +1,52 @@
+# Architecture
+
+The command is a thin adapter: it reads arguments, calls a use case, and renders its result. Use cases do not know about Typer, Rich, or configuration.
+
+| Layer | Location | Responsibility | May import |
+| --- | --- | --- | --- |
+| Services | `nvert/services/` | Use cases, document processors, result types, and `ServiceError` subclasses | Services, pikepdf, and the standard library |
+| CLI | `nvert/cli/` | Typer app, options, `AppContext`, error reporting, output | All layers except pikepdf |
+| Configuration | `nvert/config/` | `Settings` with defaults in code, loaded from `NVERT_*` and `.env` | Pydantic and the standard library |
+| Utilities | `nvert/utils/` | Console, logging, output, stdin, metadata helpers | Configuration and third-party libraries |
+| Entry point | `nvert/main.py` | Validate configuration, set up logging, run the app | All layers except pikepdf |
+
+import-linter checks these boundaries with `uv run poe lint-imports`; the contracts are in `pyproject.toml`.
+
+## An invocation through the layers
+
+1. `main()` loads `Settings`. Invalid configuration is printed to stderr and exits with code 2. It then configures logging from `settings.log`.
+2. The app has a single command, so Typer runs it as the root command (`nvert INPUT`). The command calls `init_app_context()`, which stores an `AppContext` (settings, console, output format) in `ctx.obj` and applies `--verbose`.
+3. The command calls `run_invert()` in `services/invert.py`. It checks the input, picks a processor by file extension from `services/registry.py`, and computes the default output path.
+4. The processor writes the inverted document, or the use case raises a `ServiceError` subclass for an expected failure.
+5. The command renders the `InvertResult` with `render_output()`: JSON on stdout for `--output-format json`, Rich text otherwise.
+
+## Errors and exit codes
+
+`ServiceErrorCommand` (`cli/errors.py`) catches `ServiceError`, writes the message to stderr, and exits with the error's `exit_code`. With `--output-format json` the message is a JSON object, so stdout stays empty:
+
+```json
+{"error": {"type": "UnsupportedFormatError", "message": "unsupported format '.docx'; supported: .pdf"}}
+```
+
+| Error | Exit code | Raised when |
+| --- | --- | --- |
+| `InputNotFoundError` | 1 | The input path is not a file |
+| `DocumentError` | 1 | The document cannot be parsed or the output cannot be written |
+| `UnsupportedFormatError` | 2 | No processor is registered for the extension |
+| `InvalidInputError` | 2 | Base class for invalid input, the same code as Click usage errors |
+
+Unexpected exceptions are not caught and keep their traceback.
+
+## PDF inversion
+
+`PdfProcessor` (`services/pdf/processor.py`) opens the file with pikepdf, which handles parsing, cross-references, encryption, and stream compression. nvert only rewrites color data:
+
+- `pdf/content.py` patches parsed content stream instructions. Device operators (`g`, `rg`, `k` and their stroke variants) are inverted directly. `sc`/`scn` values are inverted only when the color space selected by `cs`/`CS` is Gray, RGB, CMYK, CalGray, CalRGB, or Lab; others are logged and left unchanged. Each stream starts in DeviceGray, as the PDF specification requires. Inline images pass through.
+- CMYK is inverted through RGB (`services/color.py`): a per-component complement `(1−c, 1−m, 1−y, 1−k)` turns black into over-saturated color.
+- `pdf/images.py` handles image XObjects by mode: `decode` swaps each `/Decode` range pair; `pixels` complements every bit of the decoded samples (valid for 1, 8, and 16 bits per component) and falls back to `decode` for streams qpdf cannot decode, such as JPEG. Image masks are stencils and are left alone.
+- Pages get a black rectangle covering the media box before their content, since the white paper is not drawn and would otherwise stay white.
+- Form XObjects are patched like page content, and their resources are visited recursively. Indirect XObjects are tracked by object number, so a form shared by several pages is inverted once.
+
+## Adding a document format
+
+Implement the `DocumentProcessor` protocol (`services/base.py`) in a new package under `services/`, register it there with `register("ext", MyProcessor)`, and import the package in `services/invert.py` next to `nvert.services.pdf`. Raise `DocumentError` for unreadable documents.

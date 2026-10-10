@@ -1,16 +1,17 @@
-site_name: lib-template
-site_description: A template for building Python Libraries with structured logging
-repo_url: https://github.com/rwrotson/python-lib-template
-repo_name: rwrotson/python-lib-template
+site_name: nvert
+site_description: Invert PDF color schemes without rasterizing content
+repo_url: https://github.com/rwrotson/nvert
+repo_name: rwrotson/nvert
 
 watch:
-  - src/lib/
+  - src/nvert/
   - .env.example
   - README.md
 
 nav:
   - Home: index.md
   - Getting Started: getting_started.md
+  - Architecture: architecture.md
   - Configuration: configuration.md
   - Notes: notes.md
   - API Reference: reference/

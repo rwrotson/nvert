@@ -1,233 +1,206 @@
 # PROJECT ----------------------------------------------------------------------
 [project]
-name = "lib"
+name = "nvert"
 version = "0.1.0"
-description = "Add your description here"
+description = "CLI tool to invert document color schemes without rasterization"
 authors = [
-    { name = "Igor Lashkov", email = "rwrotson@yandex.ru" },
+    { name = "Igor Lashkov", email = "igorlashkov23@gmail.com" },
 ]
 maintainers = []
 keywords = [
-    "python",
-    "library",
-    "template",
-    "example",
-    "structlog",
-    "uv",
-    "pytest",
-    "ruff",
-    "mypy",
-    "precommit",
-    "mkdocs",
-
+    "pdf",
+    "color",
+    "invert",
+    "dark-mode",
+    "cli",
+    "document",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
-    "Intended Audience :: Developers",
-    "Programming Language :: Python :: 3.13",
+    "Intended Audience :: End Users/Desktop",
+    "Environment :: Console",
+    "Topic :: Multimedia :: Graphics",
+    "Programming Language :: Python :: 3.14",
 ]
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
-requires-python = ">=3.13"
+requires-python = ">=3.14"
 dependencies = [
-    "pydantic-settings>=2.0",
-    "structlog>=25.5.0",
+    "pikepdf>=10.16.0",
+    "platformdirs>=4.12.4",
+    "pydantic-settings>=2.15.0",
+    "rich>=15.0.0",
+    "structlog>=26.1.0",
+    "typer>=0.27.3",
 ]
-
-[project.urls]
-Repository = "https://github.com/rwrotson/python-lib-template"
-Documentation = "https://rwrotson.github.io/python-lib-template"
-Changelog = "https://github.com/rwrotson/python-lib-template/blob/main/CHANGELOG.md"
 
 [dependency-groups]
 dev = [
-    "commitizen>=4.13.9",
-    "mypy>=1.19.1",
-    "pre-commit>=4.5.1",
-    "pytest>=9.0.2",
-    "pytest-cov>=7.0.0",
-    "pytest-mock>=3.15.1",
-    "pytest-timeout>=0.5",
-    "pytest-xdist>=3.0",
-    "ruff>=0.15.6",
-    "taskipy>=1.14.1",
+    "commitizen>=4.19.2",
+    "emojis>=0.7.0",
+    "import-linter>=2.15",
+    "mypy>=2.4.0",
+    "poethepoet>=0.48.0",
+    "pre-commit>=4.6.2",
+    "pytest>=9.1.1",
+    "pytest-cov>=7.1.0",
+    "pytest-randomly>=5.0.0",
+    "pytest-timeout>=2.4.0",
+    "pytest-xdist>=3.8.0",
+    "ruff>=0.16.10",
 ]
 docs = [
-    "mkdocs-gen-files>=0.6.0",
-    "mkdocs-literate-nav>=0.6.2",
-    "mkdocs-material>=9.7.5",
+    "mkdocs-gen-files>=0.6.1",
+    "mkdocs-literate-nav>=0.6.3",
+    "mkdocs-material>=9.7.7",
     "mkdocs-minify-plugin>=0.8.0",
-    "mkdocstrings[python]>=1.0.3",
+    "mkdocstrings[python]>=1.0.6",
+    "properdocs>=1.6.7",
 ]
+
+[project.scripts]
+nvert = "nvert.main:main"
+
+[project.urls]
+Repository = "https://github.com/rwrotson/nvert"
+
 
 
 # BUILD BACKEND ----------------------------------------------------------------
 [build-system]
-requires = ["uv_build>=0.10.10"]
+requires = ["uv_build>=0.12.24,<0.13"]
 build-backend = "uv_build"
 
+[tool.uv]
+# Security floors for transitive dependencies.
+constraint-dependencies = ["urllib3>=2.8.0", "virtualenv>=21.7.13"]
+
 [tool.uv.build-backend]
-module-name = "lib"
+module-name = "nvert"
 module-root = "src"
 
 
 # PYTEST -----------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--maxfail=3 --tb=short --cov --cov-report=term-missing -n auto --timeout=30"
+addopts = "-ra --tb=short --strict-markers --strict-config -n auto"
+xfail_strict = true
+filterwarnings = ["error"]
+timeout = 30
 
 [tool.coverage.run]
-source = ["lib"]
+source = ["nvert"]
 omit = ["*/__init__.py"]
+branch = true
 parallel = true
 concurrency = ["multiprocessing"]
 
 [tool.coverage.report]
 show_missing = true
 skip_covered = false
-fail_under = 80
+fail_under = 95
 
 
 # MYPY -------------------------------------------------------------------------
 [tool.mypy]
+python_version = "3.14"
 mypy_path = "src"
-files = ["src", "tests"]
-python_version = "3.13"
-disallow_untyped_defs = true
+explicit_package_bases = true
+files = ["src", "tests", "docs"]
+exclude_gitignore = true
+strict = true
 disallow_any_unimported = true
-disallow_any_generics = true
-disallow_subclassing_any = true
-disallow_untyped_calls = true
-disallow_incomplete_defs = true
-disallow_untyped_decorators = true
-no_implicit_optional = true
-no_implicit_reexport = true
-check_untyped_defs = true
-warn_return_any = true
-warn_redundant_casts = true
 warn_unused_ignores = true
-warn_unused_configs = true
-strict_equality = true
-show_error_codes = true
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_forbid_extra = true
+init_typed = true
+warn_required_dynamic_aliases = true
 
 
 # RUFF -------------------------------------------------------------------------
 [tool.ruff]
-exclude = [
-    ".bzr",
-    ".direnv",
-    ".eggs",
-    ".git",
-    ".git-rewrite",
-    ".hg",
-    ".ipynb_checkpoints",
-    ".mypy_cache",
-    ".nox",
-    ".pants.d",
-    ".pyenv",
-    ".pytest_cache",
-    ".pytype",
-    ".ruff_cache",
-    ".svn",
-    ".tox",
-    ".venv",
-    ".vscode",
-    "__pypackages__",
-    "_build",
-    "buck-out",
-    "build",
-    "dist",
-    "node_modules",
-    "site-packages",
-    "venv",
-    "migrations",
-    "examples",
-]
 line-length = 100
-indent-width = 4
-target-version = "py313"
+target-version = "py314"
 src = ["src", "tests"]
 
 [tool.ruff.lint]
 select = [
-    "ERA",
-    "YTT",
-    "ANN",
-    "ASYNC",
-    "S",
-    "BLE",
-    "B",
-    "A",
-    "COM",
-    "C4",
-    "DTZ",
-    "ICN",
-    "LOG",
-    "G",
-    "INP",
-    "PIE",
-    "PYI",
-    "PT",
-    "Q",
-    "RSE",
-    "RET",
-    "SLF",
-    "SIM",
-    "SLOT",
-    "TID",
-    "ARG",
-    "PTH",
-    "FLY",
-    "I",
-    "C90",
-    "N",
-    "PERF",
     "E",
-    "W",
-    "DOC",
-    "D",
     "F",
-    "PL",
-    "PLC",
-    "PLE",
-    "PLR",
-    "PLW",
+    "I",
     "UP",
-    "FURB",
+    "B",
+    "ASYNC",
+    "ANN",
+    "S",
     "RUF",
-    "TRY"
-]
-ignore = [
-    "FBT001",
-    "FBT002",
-    "F811",
-    "D100",
+    "TID",
+    "C4",
+    "SIM",
+    "PT",
+    "RET",
+    "ARG",
+    "PERF",
+    "FURB",
+    "PL",
+    "DTZ",
+    "T20",
+    "ERA",
+    "BLE",
+    "N",
+    "PIE",
     "D101",
     "D102",
     "D103",
-    "D104",
-    "D105",
-    "D106",
-    "D107",
-    "D203",
-    "D213",
-    "D407",
-    "D413",
-    "S101",
-    "ANN201",
-    "PLR1711",
-    "PLR0913",
-    "PIE790",
-    "N817",
-    "TRY003",
-    "COM812",
+    "PGH003",
+    "PGH004",
+    "T100",
+    "C901",
+    "FBT003",
+    "A001",
+    "A002",
+    "A004",
+    "A005",
+    "A006",
+    "G001",
+    "G002",
+    "G003",
+    "G004",
+    "G101",
+    "G201",
+    "G202",
+    "LOG001",
+    "LOG002",
+    "LOG014",
+    "LOG015"
 ]
-fixable = ["I", "D2"]
-unfixable = []
-dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"  # Allow unused variables when underscore-prefixed.
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "PLR2004",
+    "ARG",
+    "S101",
+    "S105",
+    "S106",
+    "D101",
+    "D102",
+    "D103"
+]
+"docs/**" = ["T20"]
+# Package __init__ files re-export from sibling modules.
+"src/**/__init__.py" = ["TID252"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 8
 
 [tool.ruff.lint.isort]
-known-local-folder = ["lib"]
+known-first-party = ["nvert"]
 
 [tool.ruff.format]
 quote-style = "double"
@@ -248,11 +221,57 @@ update_changelog_on_bump = true
 major_version_zero = true
 
 
-# TASKIPY ---------------------------------------------------------------------
-[tool.taskipy.tasks]
-lint = "ruff check ."
+# IMPORT-LINTER ----------------------------------------------------------------
+[tool.importlinter]
+root_package = "nvert"
+include_external_packages = true
+
+[[tool.importlinter.contracts]]
+name = "Services stay independent of the CLI, configuration, and output"
+type = "forbidden"
+source_modules = ["nvert.services"]
+forbidden_modules = [
+    "typer", "click", "rich", "structlog", "pydantic_settings", "platformdirs",
+    "nvert.cli", "nvert.config", "nvert.utils",
+]
+
+[[tool.importlinter.contracts]]
+name = "Configuration has no application dependencies"
+type = "forbidden"
+source_modules = ["nvert.config"]
+forbidden_modules = [
+    "typer", "rich", "pikepdf", "nvert.cli", "nvert.services", "nvert.utils",
+]
+
+[[tool.importlinter.contracts]]
+name = "Utilities do not depend on commands or use cases"
+type = "forbidden"
+source_modules = ["nvert.utils"]
+forbidden_modules = ["pikepdf", "nvert.cli", "nvert.services"]
+
+[[tool.importlinter.contracts]]
+name = "Only use cases work with PDF objects"
+type = "forbidden"
+source_modules = ["nvert.cli", "nvert.main"]
+forbidden_modules = ["pikepdf"]
+# The CLI reaches pikepdf through use cases; it must not import it directly.
+allow_indirect_imports = true
+
+
+# POETHEPOET -------------------------------------------------------------------
+[tool.poe.tasks]
 fmt = "ruff format ."
-typecheck = "mypy src/lib tests/"
-test = "pytest"
-test-fast = "pytest --no-cov -n auto"
-audit = "uv run --with pip-audit pip-audit"
+fmt-check = "ruff format --check ."
+lint = "ruff check ."
+lint-imports = "lint-imports"
+typecheck = "mypy"
+test = "pytest --cov"
+test-fast = "pytest"
+docs = "properdocs serve"
+check = ["fmt-check", "lint", "lint-imports", "typecheck", "test"]
+
+[tool.poe.tasks.audit]
+shell = """
+uv export --quiet --format requirements-txt --all-groups --locked --no-emit-project --no-hashes --output-file requirements-audit.txt
+uv run --locked --with pip-audit pip-audit --requirement requirements-audit.txt --no-deps
+"""

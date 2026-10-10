@@ -2,53 +2,67 @@
 
 ## Build Backend
 
-The project uses `uv_build` with the standard `src/` layout: source lives in `src/lib/`. This is the conventional approach and is configured with:
+`uv_build` loads the `nvert` package from `src/`:
 
 ```toml
 [tool.uv.build-backend]
-module-name = "lib"
+module-name = "nvert"
 module-root = "src"
 ```
 
-`module-root = "src"` tells uv_build to look for `./src/lib/__init__.py` as the package root.
+## Package Metadata at Runtime
+
+`nvert.utils.meta` reads the installed distribution's name, version, and dependencies. Editable `uv_build` installs omit `top_level.txt`, so `Meta.load_from_installed_package()` resolves the distribution through `direct_url.json` before using `packages_distributions()`.
 
 ## structlog Integration
 
-Logging is built on [structlog](https://www.structlog.org/) bridged through stdlib's `logging` module via `ProcessorFormatter`. This means:
+`nvert.utils.log` connects [structlog](https://www.structlog.org/) to stdlib logging through `ProcessorFormatter`:
 
-- **First-party loggers** use `structlog.get_logger()` with keyword-argument context binding (`log.info("event", key=value)`).
-- **Third-party stdlib loggers** (e.g. `httpx`, `sqlalchemy`) are automatically picked up by the same handler chain.
-- **Console output** uses `ConsoleRenderer` (colourised, human-readable) by default, switching to `JSONRenderer` when `LIB_LOG_USE_JSON_FORMATTER=true`.
-- **File output** always writes JSON for structured log analysis.
-- `structlog.contextvars.bind_contextvars()` lets you attach fields that appear on every subsequent log line within a request or operation.
+- `get_logger()` creates first-party loggers; third-party stdlib loggers use the same handlers.
+- Console logs use Rich-style output or JSON when `NVERT_LOG__FORMAT=json`.
+- File logs use JSON in the user log directory; `NVERT_LOG__DIR` overrides the directory.
+- Timestamps are ISO 8601 in UTC.
+- `structlog.contextvars.bind_contextvars()` adds fields to subsequent logs in the current context.
 
-`setup_logging()` in `utils/log.py` must be called once at startup before any logger is used. Before it is called (e.g. during tests), structlog is configured to output to stderr via `PrintLoggerFactory` so it never pollutes stdout.
+`main()` calls `setup_logging()`. Before setup, structlog writes to stderr to keep JSON command output on stdout valid.
+
+## Output Format Pattern
+
+The command stores an `AppContext` with `init_app_context()` and calls `render_output()`:
+
+```python
+app_context = init_app_context(ctx, output_format, verbose=verbose)
+render_output(
+    {"key": value},
+    app_context.output_format,
+    text_render=lambda: app_context.console.print(...),
+)
+```
+
+JSON output goes to stdout; diagnostics go to stderr. In text mode, `render_output()` uses `text_render` when provided and the Rich console otherwise.
+
+## Single-Command App
+
+`cli/app.py` registers one command and no callback, so Typer runs it as the root command and `nvert INPUT` needs no subcommand name. Global options such as `--version` and `--output-format` are options of that command. Adding a second command turns the app into a group, which then needs a callback for shared options and a group class that reports `ServiceError`.
+
+## pikepdf Content Streams
+
+`pikepdf.parse_content_stream()` returns `ContentStreamInstruction` and `ContentStreamInlineImage` objects. `patch_content_stream()` returns new `ContentStreamInstruction` objects for patched operators and the original inline images, and `pikepdf.unparse_content_stream()` serializes them. Numbers are written with five decimal places.
+
+## Documentation Toolchain
+
+The site is built with [ProperDocs](https://properdocs.org/), a maintained continuation of MkDocs 1.x that reads the same configuration (`properdocs.yml`) and runs MkDocs themes and plugins unchanged. MkDocs 2.0 drops the plugin and theme system, and Material for MkDocs requires `mkdocs<2`, so the `mkdocs` package stays on 1.x as a library dependency of the plugins. Running `properdocs` instead of `mkdocs` also avoids the MkDocs 2.0 warnings printed by Material and the plugins.
+
+[Zensical](https://zensical.org/), the successor to Material for MkDocs, does not support `mkdocs-gen-files` yet; the API reference and configuration pages depend on it.
 
 ## Commitizen & Versioning
 
-[Commitizen](https://commitizen-tools.github.io/commitizen/) reads Conventional Commit messages to determine the next version and generate CHANGELOG entries. Configuration lives in `[tool.commitizen]` in `pyproject.toml`:
+[Commitizen](https://commitizen-tools.github.io/commitizen/) reads Conventional Commit messages to select the next version and update `CHANGELOG.md`. Its settings are in `pyproject.toml`:
 
 ```toml
-version_provider = "uv"          # reads/writes the version in pyproject.toml
+version_provider = "uv"
 update_changelog_on_bump = true
-major_version_zero = true        # 0.x.y — breaking changes don't force 1.0
+major_version_zero = true
 ```
 
-The `commit-msg` pre-commit hook rejects commits that don't follow the format (`feat:`, `fix:`, `chore:`, etc.).
-
-## `find_project_root()` Caching
-
-`find_project_root()` is decorated with `@functools.cache`, so the filesystem walk happens only once per process — subsequent calls return the cached result immediately. This matters because `LogConfig` now uses a `Field(default_factory=...)` that calls `find_project_root()` at instantiation time; without caching, every `LogConfig()` call would trigger a directory walk.
-
-If you need to reset the cache (e.g. in tests that change the working directory), call `find_project_root.cache_clear()`.
-
-## Renaming the Template
-
-To use this as a real project:
-
-1. Rename `src/lib/` to your package name (e.g. `src/mylib/`)
-2. Update `name` in `pyproject.toml`
-3. Update `module-name` in `[tool.uv.build-backend]` to match the new directory name
-4. Update `[tool.coverage.run]` source and `[tool.ruff.lint.isort]` known-local-folder
-5. Update env-var prefix (`LIB_LOG_*`) in `LogConfig`
-6. Do a global find-and-replace of `lib.` imports to your new package name
+The `commit-msg` hook checks Conventional Commit format.
