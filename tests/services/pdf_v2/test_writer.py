@@ -252,6 +252,53 @@ def test_verifier_rejects_null_or_free_object_override(number: int, generation: 
         verify_comment_candidate(source, output_stream.getvalue(), ref)
 
 
+def test_verifier_rejects_extra_xref_stream_object(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    path = make_pdf(b"1 0 0 rg\n")
+    organized = tmp_path / "object-streams.pdf"
+    with pikepdf.open(path) as pdf:
+        pdf.save(organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    source = organized.read_bytes()
+    ref = _content_ref(source)
+    first = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    input_stream = BytesIO(first)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    fake_xref = generic.StreamObject(
+        dict_data=generic.DictionaryObject(  # type: ignore[no-untyped-call]
+            {generic.pdf_name("/Type"): generic.pdf_name("/XRef")}
+        ),
+        stream_data=b"",
+    )
+    writer.add_object(fake_xref)
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+
+    with pytest.raises(VerificationError, match="unexpected new object"):
+        verify_comment_candidate(source, output_stream.getvalue(), ref)
+
+
+def test_verifier_rejects_extra_revision_without_content_change(
+    make_pdf: Callable[..., Path],
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n").read_bytes()
+    ref = _content_ref(source)
+    first = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    input_stream = BytesIO(first)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    existing = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        ref.number, ref.generation, reader
+    ).get_object()
+    writer.objects[(ref.generation, ref.number)] = existing
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+
+    with pytest.raises(VerificationError, match="revision chain"):
+        verify_comment_candidate(source, output_stream.getvalue(), ref)
+
+
 def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Path]) -> None:
     original_content = b"% keep\r\n1.000 0 0 rg\n10 10 m\n"
     source = make_pdf(original_content).read_bytes()

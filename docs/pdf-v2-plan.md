@@ -978,6 +978,13 @@ confirm that even no-op publication leaves no output; a low object limit has its
 test. `uv run poe check` passes with 237 tests and 96.40% branch coverage. Full feature inventory
 and complete changed-object accounting remain open.
 
+Further progress (2026-10-10): The diagnostic verifier now permits a newly allocated xref-stream
+object only when it is the target of the candidate's final `startxref`. It also checks that the
+new revision's `/Prev` points directly to the source's final xref section. Mutation tests reject
+an extra object disguised as `/Type /XRef` and an extra content-identical revision. The full
+`uv run poe check` gate passes with 239 tests and 96.05% branch coverage. General operation-aware
+changed-object accounting remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

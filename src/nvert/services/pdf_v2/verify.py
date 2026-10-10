@@ -1,4 +1,5 @@
 import hashlib
+import re
 from collections.abc import Sequence
 from io import BytesIO
 
@@ -85,14 +86,52 @@ def _serialized_object(value: PdfObject | None) -> bytes:
     return output.getvalue()
 
 
+def _last_startxref(candidate: bytes) -> int:
+    pointer = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", candidate)
+    if pointer is None:
+        raise VerificationError("last startxref is missing")
+    return int(pointer.group(1))
+
+
+def _latest_xref_stream_ref(candidate: bytes) -> ObjectRef | None:
+    offset = _last_startxref(candidate)
+    if candidate.startswith(b"xref", offset):
+        return None
+    header = re.match(rb"(\d+)\s+(\d+)\s+obj\b", candidate[offset:])
+    if header is None:
+        raise VerificationError("last startxref does not identify an xref stream")
+    return ObjectRef(int(header.group(1)), int(header.group(2)))
+
+
+def _check_revision_link(
+    source: bytes, candidate: bytes, reader: PdfReader, updated: pikepdf.Pdf
+) -> None:
+    latest = _latest_xref_stream_ref(candidate)
+    if latest is None:
+        previous = reader.trailer.get("/Prev")
+    else:
+        previous = updated.get_object((latest.number, latest.generation)).get("/Prev")
+    if previous is None or int(previous) != _last_startxref(source):
+        raise VerificationError("revision chain does not point to the source")
+
+
 def _check_xref_objects(
-    original: PdfReader, candidate: PdfReader, updated: pikepdf.Pdf, edited: ObjectRef
+    original: PdfReader,
+    candidate: PdfReader,
+    updated: pikepdf.Pdf,
+    edited: ObjectRef,
+    candidate_bytes: bytes,
 ) -> None:
     prior = _live_refs(original)
     current = _live_refs(candidate)
     for ref in prior - current:
         raise VerificationError(f"original object disappeared: {ref}")
-    for ref in current - prior:
+    added = current - prior
+    bookkeeping = _latest_xref_stream_ref(candidate_bytes)
+    allowed = {bookkeeping} if bookkeeping is not None else set()
+    if added != allowed:
+        raise VerificationError(f"unexpected new object: {added ^ allowed}")
+    for ref in added:
         item = updated.get_object((ref.number, ref.generation))
         if not isinstance(item, pikepdf.Stream) or item.stream_dict.get("/Type") != "/XRef":
             raise VerificationError(f"unexpected new object: {ref}")
@@ -117,7 +156,8 @@ def _verify_candidate(
         raise VerificationError("page count changed")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(original, updated, edited, expected_content)
-        _check_xref_objects(original_reader, candidate_reader, updated, edited)
+        _check_xref_objects(original_reader, candidate_reader, updated, edited, candidate)
+        _check_revision_link(source, candidate, candidate_reader, updated)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
         output_sha256=hashlib.sha256(candidate).hexdigest(),
