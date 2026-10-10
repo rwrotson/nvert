@@ -1,15 +1,15 @@
 import hashlib
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
 from nvert.services.pdf_v2.inspect import inspect_document
 from nvert.services.pdf_v2.types import ContentRevision, ObjectRef
-from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_patch_candidate
-from nvert.services.pdf_v2.writer import append_comment_revision, append_content_patch_revision
+from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_batch_candidate
+from nvert.services.pdf_v2.writer import append_comment_revision, append_content_batch_revision
 
 
 class PublicationError(Exception):
@@ -145,24 +145,28 @@ def publish_content_revision(
     overwrite: bool = False,
 ) -> PublicationResult:
     """Publish one verified stream patch revision or a byte-identical no-op."""
+    revisions = (revision,) if revision is not None else None
+    return publish_content_batch_revision(
+        source, destination, expected_sha256, revisions, overwrite=overwrite
+    )
+
+
+def publish_content_batch_revision(
+    source: Path,
+    destination: Path,
+    expected_sha256: str,
+    revisions: Sequence[ContentRevision] | None,
+    *,
+    overwrite: bool = False,
+) -> PublicationResult:
+    """Publish one verified multi-stream revision or a byte-identical no-op."""
+    planned = tuple(revisions) if revisions is not None else None
 
     def produce(original: bytes, digest: str) -> bytes:
-        if revision is None:
+        if planned is None:
             return original
-        candidate = append_content_patch_revision(
-            original,
-            revision.stream,
-            digest,
-            revision.decoded_sha256,
-            revision.patches,
-        )
-        verify_content_patch_candidate(
-            original,
-            candidate,
-            revision.stream,
-            revision.decoded_sha256,
-            revision.patches,
-        )
+        candidate = append_content_batch_revision(original, digest, planned)
+        verify_content_batch_candidate(original, candidate, planned)
         return candidate
 
     return _publish_verified(source, destination, expected_sha256, produce, overwrite=overwrite)

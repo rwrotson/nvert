@@ -999,6 +999,13 @@ stream; the verifier reports all edited object references in stable order. The s
 uses the same path. `uv run poe check` passes with 244 tests and 95.78% branch coverage. Atomic
 publication of multi-stream batches and operation-aware verification remain open.
 
+Further progress (2026-10-10): Atomic publication now accepts a typed batch of content-stream
+revisions, verifies the complete candidate before creating output, and reuses the existing source
+snapshot and destination checks. The single-stream publication API delegates to this path. A test
+publishes two stream edits in one revision and confirms that a stale second-stream hash leaves no
+output or temporary file. `uv run poe check` passes with 245 tests and 95.80% branch coverage.
+Operation-aware verification and a stronger final source-snapshot race protocol remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

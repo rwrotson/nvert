@@ -1,15 +1,19 @@
 import hashlib
 import os
 from collections.abc import Callable
+from io import BytesIO
 from pathlib import Path
 
 import pikepdf
 import pytest
+from pyhanko.pdf_utils.reader import PdfFileReader
 
 from nvert.services.pdf_v2 import publish
+from nvert.services.pdf_v2.patches import PatchError
 from nvert.services.pdf_v2.publish import (
     PublicationError,
     publish_comment_probe,
+    publish_content_batch_revision,
     publish_content_revision,
 )
 from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
@@ -25,13 +29,16 @@ def _content_ref(path: Path) -> ObjectRef:
         return ObjectRef(*pdf.pages[0].Contents.objgen)
 
 
-def _revision(path: Path, content: bytes) -> ContentRevision:
-    ref = _content_ref(path)
+def _stream_revision(ref: ObjectRef, content: bytes) -> ContentRevision:
     patch = ContentPatch(
         source=SourceSpan(ref, 0, 1, "test_operand", hashlib.sha256(content[:1]).hexdigest()),
         replacement=b"0",
     )
     return ContentRevision(ref, hashlib.sha256(content).hexdigest(), (patch,))
+
+
+def _revision(path: Path, content: bytes) -> ContentRevision:
+    return _stream_revision(_content_ref(path), content)
 
 
 def test_content_revision_publication_is_verified(
@@ -75,7 +82,7 @@ def test_content_revision_verification_failure_leaves_no_output(
     def fail_verification(*_args: object) -> None:
         raise VerificationError("forced failure")
 
-    monkeypatch.setattr(publish, "verify_content_patch_candidate", fail_verification)
+    monkeypatch.setattr(publish, "verify_content_batch_candidate", fail_verification)
     with pytest.raises(VerificationError, match="forced failure"):
         publish_content_revision(source, destination, _hash(source), _revision(source, content))
 
@@ -93,12 +100,50 @@ def test_content_revision_rejects_source_change_after_verification(
     def change_source(*_args: object) -> None:
         source.write_bytes(source.read_bytes() + b"% changed\n")
 
-    monkeypatch.setattr(publish, "verify_content_patch_candidate", change_source)
+    monkeypatch.setattr(publish, "verify_content_batch_candidate", change_source)
     with pytest.raises(PublicationError) as error:
         publish_content_revision(source, destination, _hash(source), _revision(source, content))
 
     assert error.value.code == "SOURCE_CHANGED"
     assert not destination.exists()
+
+
+def test_multi_stream_publication_is_atomic(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+    first_content = b"1 0 0 rg\n"
+    second_content = b"1 0 0 RG\n"
+    path = make_pdf(first_content)
+    source = tmp_path / "two-streams.pdf"
+    with pikepdf.open(path) as pdf:
+        first = pdf.pages[0].Contents
+        second = pikepdf.Stream(pdf, second_content)
+        pdf.pages[0].Contents = pikepdf.Array([first, second])
+        pdf.save(source)
+    with pikepdf.open(source) as pdf:
+        first_ref, second_ref = (ObjectRef(*item.objgen) for item in pdf.pages[0].Contents)
+    revisions = (
+        _stream_revision(first_ref, first_content),
+        _stream_revision(second_ref, second_content),
+    )
+    destination = tmp_path / "multi-output.pdf"
+
+    result = publish_content_batch_revision(source, destination, _hash(source), revisions)
+
+    assert not result.unchanged
+    assert destination.read_bytes().startswith(source.read_bytes())
+    assert PdfFileReader(BytesIO(destination.read_bytes()), strict=True).total_revisions == 2
+    with pikepdf.open(destination) as pdf:
+        assert [item.read_bytes() for item in pdf.pages[0].Contents] == [
+            b"0 0 0 rg\n",
+            b"0 0 0 RG\n",
+        ]
+    rejected = tmp_path / "rejected-multi.pdf"
+    stale_second = ContentRevision(second_ref, "0" * 64, revisions[1].patches)
+    with pytest.raises(PatchError, match="decoded stream hash changed"):
+        publish_content_batch_revision(
+            source, rejected, _hash(source), (revisions[0], stale_second)
+        )
+    assert not rejected.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
 def test_noop_publication_is_byte_identical(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
