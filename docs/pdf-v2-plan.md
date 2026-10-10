@@ -861,6 +861,14 @@ The follow-up `uv run poe check` passed with 188 tests and 95.17% branch coverag
 verifier tests also reject a protected catalog change. The full local corpus probe and verifier
 passed for one first-page content stream in each document.
 
+Further progress (2026-10-10): Added an atomic publication path for the diagnostic probe and a
+byte-identical no-op copy. It verifies the candidate before writing a temporary file on the
+destination filesystem, rechecks the input hash and output collision, and publishes with an atomic
+link or explicit replacement. Synthetic tests cover aliases and hardlinks to the input, existing
+outputs, source changes, verification failure, output creation during verification, and temporary
+file cleanup after a write failure. This path remains diagnostic; general patch publication and
+source-snapshot race qualification remain open Stage 1 work.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
