@@ -22,3 +22,10 @@ def scan_stream(
     max_decoded_bytes: int,
     max_tokens: int,
 ) -> list[LexicalSpan]: ...
+def scan_page_contents(
+    path: str,
+    page_index: int,
+    max_decoded_bytes: int,
+    max_tokens: int,
+    max_streams: int,
+) -> list[LexicalSpan]: ...

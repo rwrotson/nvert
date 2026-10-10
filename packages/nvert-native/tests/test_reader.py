@@ -2,31 +2,50 @@ import zlib
 from pathlib import Path
 
 import pytest
-from nvert_native import inspect_file, scan_stream
+from nvert_native import inspect_file, scan_page_contents, scan_stream
 
 
-def _make_pdf(path: Path, content: bytes = b"", *, compress: bool = False) -> None:
+def _make_pdf(
+    path: Path,
+    content: bytes = b"",
+    *,
+    compress: bool = False,
+    streams: tuple[bytes, ...] | None = None,
+) -> None:
     parts = [b"%PDF-1.4\n"]
     offsets = [0]
-    stream = zlib.compress(content) if compress else content
-    filter_entry = b" /Filter /FlateDecode" if compress else b""
-    objects = (
+    contents = (content,) if streams is None else streams
+    content_ref = (
+        b"4 0 R"
+        if streams is None
+        else b"["
+        + b" ".join(f"{index} 0 R".encode() for index in range(4, 4 + len(contents)))
+        + b"]"
+    )
+    objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R >>",
-        f"<< /Length {len(stream)}".encode()
-        + filter_entry
-        + b" >>\nstream\n"
-        + stream
-        + b"\nendstream",
-    )
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents " + content_ref + b" >>",
+    ]
+    for item in contents:
+        stream = zlib.compress(item) if compress else item
+        filter_entry = b" /Filter /FlateDecode" if compress else b""
+        objects.append(
+            f"<< /Length {len(stream)}".encode()
+            + filter_entry
+            + b" >>\nstream\n"
+            + stream
+            + b"\nendstream"
+        )
     for number, body in enumerate(objects, start=1):
         offsets.append(sum(map(len, parts)))
         parts.append(f"{number} 0 obj\n".encode() + body + b"\nendobj\n")
     xref = sum(map(len, parts))
-    parts.extend((b"xref\n0 5\n0000000000 65535 f \n",))
+    parts.append(f"xref\n0 {len(objects) + 1}\n0000000000 65535 f \n".encode())
     parts.extend(f"{offset:010} 00000 n \n".encode() for offset in offsets[1:])
-    parts.append(f"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
+    parts.append(
+        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    )
     path.write_bytes(b"".join(parts))
 
 
@@ -108,3 +127,51 @@ def test_native_scan_rejects_inline_images(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError, match="UNSUPPORTED_INLINE_IMAGE"):
         scan_stream(str(source), 4, 0, 1024, 100)
+
+
+def test_page_contents_preserve_stream_ownership(tmp_path: Path) -> None:
+    source = tmp_path / "array.pdf"
+    streams = (b"1 0 0 rg\n", b"", b" 0 0 10 10 re f\n")
+    _make_pdf(source, streams=streams)
+
+    spans = scan_page_contents(str(source), 0, 1024, 100, 3)
+
+    assert b"".join(span.raw for span in spans) == b"".join(streams)
+    assert {span.object_number for span in spans} == {4, 6}
+    assert all(span.generation == 0 for span in spans)
+    assert b"".join(span.raw for span in spans if span.object_number == 4) == streams[0]
+    assert b"".join(span.raw for span in spans if span.object_number == 6) == streams[2]
+    assert all(
+        span.offset
+        == sum(len(item.raw) for item in spans[:index] if item.object_number == span.object_number)
+        for index, span in enumerate(spans)
+    )
+
+
+def test_page_contents_reject_token_crossing_stream_boundary(tmp_path: Path) -> None:
+    source = tmp_path / "split-token.pdf"
+    _make_pdf(source, streams=(b"1", b".000 0 0 rg\n"))
+
+    with pytest.raises(RuntimeError, match="token crosses content stream boundary"):
+        scan_page_contents(str(source), 0, 1024, 100, 2)
+
+
+def test_page_contents_enforce_aggregate_limits(tmp_path: Path) -> None:
+    source = tmp_path / "limits-array.pdf"
+    _make_pdf(source, streams=(b"0 0 m\n", b"10 10 l S\n"), compress=True)
+
+    with pytest.raises(RuntimeError, match="RESOURCE_LIMIT: page content streams"):
+        scan_page_contents(str(source), 0, 1024, 100, 1)
+    with pytest.raises(RuntimeError, match="RESOURCE_LIMIT: decoded stream bytes"):
+        scan_page_contents(str(source), 0, 10, 100, 2)
+    with pytest.raises(RuntimeError, match="RESOURCE_LIMIT: content tokens"):
+        scan_page_contents(str(source), 0, 1024, 1, 2)
+
+
+def test_page_contents_handle_empty_array_and_invalid_page(tmp_path: Path) -> None:
+    source = tmp_path / "empty-array.pdf"
+    _make_pdf(source, streams=())
+
+    assert scan_page_contents(str(source), 0, 1024, 100, 1) == []
+    with pytest.raises(ValueError, match="page index is outside"):
+        scan_page_contents(str(source), 1, 1024, 100, 1)

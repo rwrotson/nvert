@@ -4,9 +4,11 @@ This workspace package exposes a bounded Python interface to libqpdf and Little 
 The `inspect_file(path)` record reports PDF version, page count, an approximate indirect-object
 count, encryption status, and native library versions. `scan_stream()` decodes a referenced stream
 and returns read-only token records with exact decoded byte offsets and raw bytes, including
-whitespace and comments. Callers must supply decoded-byte and token limits. Inline images are
-currently rejected because their data requires a separate PDF-aware scanner. Color transformation
-is not implemented in this package yet.
+whitespace and comments. `scan_page_contents()` scans the ordered `Contents` streams as one
+logical sequence while keeping each span's original stream reference and offset. It rejects
+non-whitespace tokens that cross stream boundaries. Callers must supply decoded-byte, token, and
+stream-count limits. Inline images are currently rejected because their data requires a separate
+PDF-aware scanner. Color transformation is not implemented in this package yet.
 
 Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2 or newer,
 and Little CMS 2.19 or newer. The isolated Python build pins nanobind 2.15.0 and

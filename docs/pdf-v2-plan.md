@@ -923,6 +923,14 @@ changes during verification. `uv run poe check` passes with 221 tests and 95.63%
 There remains a narrow interprocess race after the final source check; a stronger publication
 protocol is required before claiming full source-snapshot race qualification.
 
+Further progress (2026-10-10): The native scanner can read an ordered page `Contents` array as
+one lexical sequence while returning spans with each source stream's object reference and local
+decoded-byte offset. Empty members are retained as boundaries, whitespace tokens may be split
+across streams, and a non-whitespace token crossing a boundary is rejected. Aggregate decoded-byte,
+token, and stream-count limits apply. Eleven native tests cover arrays, compressed streams, empty
+content, ownership, boundary rejection, and limits. Root checks and native package build remain
+separate; inline-image parsing and full content interpretation remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
