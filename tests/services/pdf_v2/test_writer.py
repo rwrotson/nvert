@@ -43,7 +43,7 @@ def _content_patch(
     )
 
 
-def _sparse_pdf(content: bytes) -> bytes:
+def _sparse_pdf(content: bytes, *, stream_dictionary_extra: bytes = b"") -> bytes:
     parts = [b"%PDF-1.4\n"]
     objects = {
         1: (0, b"<< /Type /Catalog /Pages 2 0 R >>"),
@@ -71,7 +71,9 @@ def _sparse_pdf(content: bytes) -> bytes:
     parts.append(f"trailer\n<< /Size 11 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode())
     stream_offset = sum(map(len, parts))
     parts.append(
-        f"8 2 obj\n<< /Length {len(content)} >>\nstream\n".encode()
+        f"8 2 obj\n<< /Length {len(content)}".encode()
+        + stream_dictionary_extra
+        + b" >>\nstream\n"
         + content
         + b"\nendstream\nendobj\n"
     )
@@ -101,6 +103,57 @@ def test_sparse_xref_preserves_generation_null_and_free_entries() -> None:
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert pdf.pages[0].Contents.objgen == (8, 2)
         assert pdf.pages[0].Contents.read_bytes() == b"1.000 0 0 rg\n\n% nvert preservation probe\n"
+
+
+def test_xref_stream_revision_preserves_compressed_objects(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    path = make_pdf(b"1 0 0 rg\n")
+    organized = tmp_path / "object-streams.pdf"
+    with pikepdf.open(path) as pdf:
+        pdf.save(organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    source = organized.read_bytes()
+    ref = _content_ref(source)
+    original_reader = PdfReader(BytesIO(source), strict=True)
+    assert original_reader.xref_objStm
+    assert PdfFileReader(BytesIO(source), strict=True).has_xref_stream
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    report = verify_comment_candidate(source, candidate, ref)
+
+    assert report.changed_objects == (ref,)
+    assert candidate.startswith(source)
+    candidate_reader = PdfFileReader(BytesIO(candidate), strict=True)
+    assert candidate_reader.has_xref_stream
+    assert candidate_reader.total_revisions == 2
+    with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
+        prior_refs = {item.objgen for item in original.objects if isinstance(item, pikepdf.Object)}
+        added = [
+            item
+            for item in updated.objects
+            if isinstance(item, pikepdf.Stream) and item.objgen not in prior_refs
+        ]
+        assert len(added) == 1
+        assert added[0].Type == pikepdf.Name.XRef
+        assert updated.pages[0].Contents.objgen == (ref.number, ref.generation)
+        assert updated.pages[0].Contents.read_bytes() == b"1 0 0 rg\n\n% nvert preservation probe\n"
+
+
+def test_writer_preserves_high_precision_stream_dictionary() -> None:
+    source = _sparse_pdf(
+        b"1 0 0 rg\n",
+        stream_dictionary_extra=b" /NVertPrecision 0.12345678901234567890123456789",
+    )
+    ref = ObjectRef(8, 2)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    verify_comment_candidate(source, candidate, ref)
+
+    assert b"0.12345678901234567890123456789" in candidate[len(source) :]
+    with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
+        assert (
+            original.get_object((8, 2)).NVertPrecision == updated.get_object((8, 2)).NVertPrecision
+        )
 
 
 def test_patch_revision_preserves_prior_update_chain() -> None:

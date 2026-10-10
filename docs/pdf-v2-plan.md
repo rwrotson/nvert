@@ -940,6 +940,14 @@ or reuse of a free entry instead of crashing on a primitive pikepdf value. `uv r
 with 225 tests and 95.88% branch coverage. Hybrid xref, malformed `/Size`, and complete changed-
 object accounting remain open.
 
+Further progress (2026-10-10): Added a synthetic PDF 1.5 fixture with compressed objects and an
+xref stream. The incremental probe keeps the original byte prefix, content-stream reference, and
+compressed objects while adding exactly one required xref stream in a second revision; the
+independent verifier accepts only that bookkeeping object. A separate fixture confirms that a
+29-digit decimal in a protected stream dictionary retains its exact spelling in the replacement
+object. `uv run poe check` passes with 227 tests and 96.21% branch coverage. Hybrid xref and
+broader numeric serialization qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
