@@ -1,0 +1,63 @@
+import hashlib
+from collections.abc import Callable
+from pathlib import Path
+
+import pikepdf
+import pytest
+
+from nvert.services.pdf_v2 import InspectionPolicy, inspect_document
+from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.types import ObjectRef
+
+
+def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf(b"% retained comment\n0 0 m 10 10 l S\n")
+
+    result = inspect_document(source)
+
+    assert result.input_sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert result.header_version == "1.3"
+    assert result.effective_version == "1.3"
+    assert result.page_count == 1
+    assert result.page_refs == (ObjectRef(3, 0),)
+    assert result.revision_count == 1
+    assert not result.encrypted
+    assert not result.signed
+
+
+def test_inventory_rejects_byte_limit(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf()
+
+    with pytest.raises(InspectionError, match="byte limit") as error:
+        inspect_document(source, InspectionPolicy(max_input_bytes=1))
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_inventory_rejects_invalid_policy(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf()
+
+    with pytest.raises(ValueError, match="positive"):
+        inspect_document(source, InspectionPolicy(max_pages=0))
+
+
+def test_inventory_rejects_missing_header(tmp_path: Path) -> None:
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"not a PDF")
+
+    with pytest.raises(InspectionError, match="PDF header") as error:
+        inspect_document(source)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_encrypted_input(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+    source = make_pdf()
+    encrypted = tmp_path / "encrypted.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.save(encrypted, encryption=pikepdf.Encryption(owner="owner", user="user"))
+
+    with pytest.raises(InspectionError, match="requires credentials") as error:
+        inspect_document(encrypted)
+
+    assert error.value.code == "UNSUPPORTED_ENCRYPTION"

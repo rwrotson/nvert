@@ -830,7 +830,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | Stage | Status | Deliverable |
 | --- | --- | --- |
 | 0 | Complete | Research, accepted contract, and this handoff document. |
-| 1 | Not started | Reader inventory, preservation verifier foundation, qualified incremental writer. |
+| 1 | In progress | Reader inventory, preservation verifier foundation, qualified incremental writer. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
@@ -839,6 +839,15 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
 
 ### Stage 1: preservation infrastructure before recoloring
+
+Progress (2026-10-10): Added the first V2 service records and a strict inventory reader using
+pyHanko 0.37.0 and pypdf 6.20.0 as independent structural readers. The reader records input hash,
+versions, revision count, page references, encryption and signature presence; it rejects malformed
+headers, parser disagreement, oversized inputs, and encrypted inputs without credentials. Five
+synthetic inventory tests pass, and inspection succeeded on all five local PDFs (1226 pages).
+`uv sync --locked --all-groups`, `uv run poe check` (180 tests, 98.01% coverage), and
+`uv run --group docs properdocs build --strict` passed. The native reader, full feature inventory,
+writer, verifier, and remaining acceptance fixtures are not implemented; Stage 1 is not complete.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into

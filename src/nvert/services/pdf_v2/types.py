@@ -1,0 +1,45 @@
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True, slots=True)
+class ObjectRef:
+    """Identify an indirect PDF object without discarding its generation."""
+
+    number: int
+    generation: int
+
+
+@dataclass(frozen=True, slots=True)
+class SourceSpan:
+    """Locate original decoded bytes within one content stream."""
+
+    stream: ObjectRef
+    offset: int
+    length: int
+    role: str
+    sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class InspectionPolicy:
+    """Bound the input accepted by the initial inventory reader."""
+
+    max_input_bytes: int = 128 * 1024 * 1024
+    max_pages: int = 2_000
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentInventory:
+    """Summarize structural facts agreed by independent PDF parsers."""
+
+    schema_version: int
+    input_sha256: str
+    input_bytes: int
+    header_version: str
+    effective_version: str
+    page_count: int
+    page_refs: tuple[ObjectRef, ...]
+    revision_count: int
+    has_xref_stream: bool
+    encrypted: bool
+    signed: bool
