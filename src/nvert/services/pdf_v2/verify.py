@@ -1,10 +1,11 @@
 import hashlib
+from collections.abc import Sequence
 from io import BytesIO
 
 import pikepdf
 from pypdf import PdfReader
 
-from nvert.services.pdf_v2.types import ObjectRef, VerificationReport
+from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, VerificationReport
 
 
 class VerificationError(Exception):
@@ -22,12 +23,14 @@ def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
     return protected.unparse()
 
 
-def _check_edited_stream(original: pikepdf.Object, updated: pikepdf.Object) -> None:
+def _check_edited_stream(
+    original: pikepdf.Object, updated: pikepdf.Object, expected_content: bytes
+) -> None:
     if not isinstance(original, pikepdf.Stream) or not isinstance(updated, pikepdf.Stream):
         raise VerificationError("edited object is not a stream")
     if _protected_stream_dictionary(original) != _protected_stream_dictionary(updated):
         raise VerificationError("edited stream dictionary changed")
-    if updated.read_bytes() != original.read_bytes() + b"\n% nvert preservation probe\n":
+    if updated.read_bytes() != expected_content:
         raise VerificationError("edited stream has unexpected content")
 
 
@@ -46,7 +49,7 @@ def _check_untouched_object(
 
 
 def _check_existing_objects(
-    original: pikepdf.Pdf, candidate: pikepdf.Pdf, edited: ObjectRef
+    original: pikepdf.Pdf, candidate: pikepdf.Pdf, edited: ObjectRef, expected_content: bytes
 ) -> None:
     for item in original.objects:
         if item is None:
@@ -57,7 +60,7 @@ def _check_existing_objects(
         except (KeyError, RuntimeError) as error:
             raise VerificationError(f"original object disappeared: {ref}") from error
         if ref == edited:
-            _check_edited_stream(item, updated)
+            _check_edited_stream(item, updated, expected_content)
         else:
             _check_untouched_object(item, updated, ref)
 
@@ -71,10 +74,9 @@ def _check_added_objects(original: pikepdf.Pdf, candidate: pikepdf.Pdf) -> None:
             raise VerificationError(f"unexpected new object: {item.objgen}")
 
 
-def verify_comment_candidate(
-    source: bytes, candidate: bytes, edited: ObjectRef
+def _verify_candidate(
+    source: bytes, candidate: bytes, edited: ObjectRef, expected_content: bytes
 ) -> VerificationReport:
-    """Check that a candidate only adds a comment and revision bookkeeping."""
     if not candidate.startswith(source):
         raise VerificationError("original bytes are not an exact prefix")
     original_reader = PdfReader(BytesIO(source), strict=True)
@@ -82,7 +84,7 @@ def verify_comment_candidate(
     if len(original_reader.pages) != len(candidate_reader.pages):
         raise VerificationError("page count changed")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
-        _check_existing_objects(original, updated, edited)
+        _check_existing_objects(original, updated, edited, expected_content)
         _check_added_objects(original, updated)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
@@ -90,3 +92,63 @@ def verify_comment_candidate(
         changed_objects=(edited,),
         original_prefix=True,
     )
+
+
+def _original_content(source: bytes, edited: ObjectRef) -> bytes:
+    with pikepdf.open(BytesIO(source)) as pdf:
+        obj = pdf.get_object((edited.number, edited.generation))
+        if not isinstance(obj, pikepdf.Stream):
+            raise VerificationError("edited object is not a stream")
+        return obj.read_bytes()
+
+
+def _expected_patched_content(
+    original: bytes,
+    edited: ObjectRef,
+    expected_decoded_sha256: str,
+    patches: Sequence[ContentPatch],
+) -> bytes:
+    if hashlib.sha256(original).hexdigest() != expected_decoded_sha256:
+        raise VerificationError("decoded stream hash changed")
+    if not patches:
+        raise VerificationError("content revision requires at least one patch")
+    cursor = 0
+    last_offset: int | None = None
+    chunks: list[bytes] = []
+    for patch in sorted(patches, key=lambda item: item.source.offset):
+        span = patch.source
+        end = span.offset + span.length
+        if span.stream != edited:
+            raise VerificationError("patch belongs to a different stream")
+        if span.offset < 0 or span.length < 0 or end > len(original):
+            raise VerificationError("patch span is outside the decoded stream")
+        if span.offset < cursor or span.offset == last_offset:
+            raise VerificationError("patch spans overlap")
+        if hashlib.sha256(original[span.offset : end]).hexdigest() != span.sha256:
+            raise VerificationError("patch source bytes changed")
+        chunks.extend((original[cursor : span.offset], patch.replacement))
+        cursor = end
+        last_offset = span.offset
+    chunks.append(original[cursor:])
+    return b"".join(chunks)
+
+
+def verify_content_patch_candidate(
+    source: bytes,
+    candidate: bytes,
+    edited: ObjectRef,
+    expected_decoded_sha256: str,
+    patches: Sequence[ContentPatch],
+) -> VerificationReport:
+    """Check one stream patch revision against original bytes and protected objects."""
+    original = _original_content(source, edited)
+    expected = _expected_patched_content(original, edited, expected_decoded_sha256, patches)
+    return _verify_candidate(source, candidate, edited, expected)
+
+
+def verify_comment_candidate(
+    source: bytes, candidate: bytes, edited: ObjectRef
+) -> VerificationReport:
+    """Check that a candidate only adds a comment and revision bookkeeping."""
+    expected = _original_content(source, edited) + b"\n% nvert preservation probe\n"
+    return _verify_candidate(source, candidate, edited, expected)

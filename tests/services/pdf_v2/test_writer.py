@@ -1,5 +1,6 @@
 import hashlib
 from collections.abc import Callable
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -9,14 +10,122 @@ from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 
-from nvert.services.pdf_v2.types import ObjectRef
-from nvert.services.pdf_v2.verify import VerificationError, verify_comment_candidate
-from nvert.services.pdf_v2.writer import WriterError, _PreservationWriter, append_comment_revision
+from nvert.services.pdf_v2.patches import PatchError
+from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.verify import (
+    VerificationError,
+    verify_comment_candidate,
+    verify_content_patch_candidate,
+)
+from nvert.services.pdf_v2.writer import (
+    WriterError,
+    _PreservationWriter,
+    append_comment_revision,
+    append_content_patch_revision,
+)
 
 
 def _content_ref(source: bytes) -> ObjectRef:
     with pikepdf.open(BytesIO(source)) as pdf:
         return ObjectRef(*pdf.pages[0].Contents.objgen)
+
+
+def _content_patch(
+    original: bytes, ref: ObjectRef, token: bytes, replacement: bytes
+) -> ContentPatch:
+    offset = original.index(token)
+    return ContentPatch(
+        source=SourceSpan(
+            ref, offset, len(token), "test_operand", hashlib.sha256(token).hexdigest()
+        ),
+        replacement=replacement,
+    )
+
+
+def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Path]) -> None:
+    original_content = b"% keep\r\n1.000 0 0 rg\n10 10 m\n"
+    source = make_pdf(original_content).read_bytes()
+    ref = _content_ref(source)
+    patches = (
+        _content_patch(original_content, ref, b"10 10", b"20 20"),
+        _content_patch(original_content, ref, b"1.000", b"0.5"),
+    )
+    decoded_hash = hashlib.sha256(original_content).hexdigest()
+
+    candidate = append_content_patch_revision(
+        source, ref, hashlib.sha256(source).hexdigest(), decoded_hash, patches
+    )
+    report = verify_content_patch_candidate(source, candidate, ref, decoded_hash, patches)
+
+    assert report.changed_objects == (ref,)
+    assert candidate.startswith(source)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Contents.objgen == (ref.number, ref.generation)
+        assert pdf.pages[0].Contents.read_bytes() == b"% keep\r\n0.5 0 0 rg\n20 20 m\n"
+
+
+def test_patch_revision_rejects_stale_span(make_pdf: Callable[..., Path]) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content).read_bytes()
+    ref = _content_ref(source)
+    stale = _content_patch(b"2 0 0 rg\n", ref, b"2", b"0")
+    decoded_hash = hashlib.sha256(content).hexdigest()
+
+    with pytest.raises(PatchError, match="patch source bytes changed"):
+        append_content_patch_revision(
+            source, ref, hashlib.sha256(source).hexdigest(), decoded_hash, (stale,)
+        )
+    with pytest.raises(VerificationError, match="patch source bytes changed"):
+        verify_content_patch_candidate(source, source, ref, decoded_hash, (stale,))
+
+
+def test_patch_verifier_rejects_undeclared_content(make_pdf: Callable[..., Path]) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content).read_bytes()
+    ref = _content_ref(source)
+    patch = _content_patch(content, ref, b"1", b"0")
+    decoded_hash = hashlib.sha256(content).hexdigest()
+    candidate = append_content_patch_revision(
+        source, ref, hashlib.sha256(source).hexdigest(), decoded_hash, (patch,)
+    )
+    altered = append_comment_revision(candidate, ref, hashlib.sha256(candidate).hexdigest())
+
+    with pytest.raises(VerificationError, match="unexpected content"):
+        verify_content_patch_candidate(source, altered, ref, decoded_hash, (patch,))
+
+
+def test_patch_revision_rejects_empty_plan(make_pdf: Callable[..., Path]) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content).read_bytes()
+    ref = _content_ref(source)
+    decoded_hash = hashlib.sha256(content).hexdigest()
+
+    with pytest.raises(WriterError, match="at least one patch"):
+        append_content_patch_revision(
+            source, ref, hashlib.sha256(source).hexdigest(), decoded_hash, ()
+        )
+    with pytest.raises(VerificationError, match="at least one patch"):
+        verify_content_patch_candidate(source, source, ref, decoded_hash, ())
+
+
+def test_patch_verifier_rejects_invalid_plan(make_pdf: Callable[..., Path]) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content).read_bytes()
+    ref = _content_ref(source)
+    decoded_hash = hashlib.sha256(content).hexdigest()
+    valid = _content_patch(content, ref, b"1", b"0")
+    cases = (
+        ((replace(valid, source=replace(valid.source, stream=ObjectRef(9, 0))),), "different"),
+        ((replace(valid, source=replace(valid.source, offset=-1)),), "outside"),
+        ((replace(valid, source=replace(valid.source, length=len(content) + 1)),), "outside"),
+        ((valid, valid), "overlap"),
+    )
+
+    with pytest.raises(VerificationError, match="decoded stream hash changed"):
+        verify_content_patch_candidate(source, source, ref, "0" * 64, (valid,))
+    for patches, message in cases:
+        with pytest.raises(VerificationError, match=message):
+            verify_content_patch_candidate(source, source, ref, decoded_hash, patches)
 
 
 def test_comment_revision_preserves_prefix_and_page(make_pdf: Callable[..., Path]) -> None:

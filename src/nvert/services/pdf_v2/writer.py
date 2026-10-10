@@ -1,4 +1,5 @@
 import hashlib
+from collections.abc import Sequence
 from io import BytesIO
 
 from pyhanko.pdf_utils import generic
@@ -45,8 +46,9 @@ def _is_page_content(source: bytes, ref: ObjectRef) -> bool:
     return False
 
 
-def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str) -> bytes:
-    """Append a diagnostic content comment in a new PDF revision."""
+def _read_content(
+    source: bytes, ref: ObjectRef, expected_sha256: str
+) -> tuple[BytesIO, PdfFileReader, generic.StreamObject, bytes]:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError("source hash changed")
     input_stream = BytesIO(source)
@@ -68,6 +70,50 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
         raise WriterError("filtered stream parameters are not qualified")
     # qpdf accepts an empty encoded stream with /FlateDecode; pyHanko's decoder does not.
     decoded = b"" if not original.encoded_data else original.data
+    return input_stream, reader, original, decoded
+
+
+def _write_revision(
+    input_stream: BytesIO,
+    reader: PdfFileReader,
+    original: generic.StreamObject,
+    ref: ObjectRef,
+    updated: bytes,
+) -> bytes:
+    replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
+        {
+            key: original.raw_get(key)
+            for key in original
+            if key not in ("/Length", "/Filter", "/DecodeParms")
+        }
+    )
+    replacement = generic.StreamObject(dict_data=replacement_dict, stream_data=updated)
+    replacement.compress()  # type: ignore[no-untyped-call]
+    writer = _PreservationWriter(input_stream, reader)
+    writer.objects[(ref.generation, ref.number)] = replacement
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    return output_stream.getvalue()
+
+
+def append_content_patch_revision(
+    source: bytes,
+    ref: ObjectRef,
+    expected_sha256: str,
+    expected_decoded_sha256: str,
+    patches: Sequence[ContentPatch],
+) -> bytes:
+    """Append one verified page-content stream revision."""
+    input_stream, reader, original, decoded = _read_content(source, ref, expected_sha256)
+    if not patches:
+        raise WriterError("content revision requires at least one patch")
+    updated = apply_content_patches(decoded, ref, expected_decoded_sha256, patches)
+    return _write_revision(input_stream, reader, original, ref, updated)
+
+
+def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str) -> bytes:
+    """Append a diagnostic content comment in a new PDF revision."""
+    input_stream, reader, original, decoded = _read_content(source, ref, expected_sha256)
     insertion = ContentPatch(
         source=SourceSpan(
             stream=ref,
@@ -79,20 +125,4 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
         replacement=b"\n% nvert preservation probe\n",
     )
     updated = apply_content_patches(decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,))
-    replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
-        {
-            key: original.raw_get(key)
-            for key in original
-            if key not in ("/Length", "/Filter", "/DecodeParms")
-        }
-    )
-    replacement = generic.StreamObject(
-        dict_data=replacement_dict,
-        stream_data=updated,
-    )
-    replacement.compress()  # type: ignore[no-untyped-call]
-    writer = _PreservationWriter(input_stream, reader)
-    writer.objects[(ref.generation, ref.number)] = replacement
-    output_stream = BytesIO()
-    writer.write(output_stream)  # type: ignore[no-untyped-call]
-    return output_stream.getvalue()
+    return _write_revision(input_stream, reader, original, ref, updated)

@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: research and design complete; implementation has not started.
+- Status: research and design complete; Stage 1 implementation in progress.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -897,6 +897,15 @@ writer now uses it for its comment insertion. Nine new patch tests pass; `uv run
 with 209 tests and 95.58% branch coverage. This is still a diagnostic writer path; native span
 conversion, general transform planning, and independent verification of arbitrary patches remain
 open.
+
+Further progress (2026-10-10): The incremental writer accepts a verified set of patches for one
+page-content stream. The independent pikepdf-based candidate check reconstructs expected content
+from original spans and rejects undeclared content changes while checking the original prefix,
+page count, stream dictionary, and unrelated objects. The fixed comment probe remains available
+through the same writer core. Tests cover multiple out-of-order patches, stale spans, invalid
+plans, and unexpected extra content. `uv run poe check` passes with 214 tests and 95.66% branch
+coverage. This is a single-stream diagnostic path, not the final operation-aware
+verifier or a multi-object transformation writer.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
