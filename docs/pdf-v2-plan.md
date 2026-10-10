@@ -880,6 +880,16 @@ remain open.
 Import-linter boundaries now keep native and independent PDF libraries out of CLI, configuration,
 and utility modules. The root Python suite remains separate from the native test lane.
 
+Further progress (2026-10-10): Added a native decoded-content scanner that returns immutable
+lexical spans with owning object reference, exact byte offset, length, token kind, and raw bytes.
+It retains whitespace, comments, and original token spelling. Decoded-byte and token limits are
+enforced, including for Flate-compressed streams. Seven native tests cover byte reconstruction,
+limits, invalid references, and explicit inline-image rejection. The native wheel and source
+distribution build, `uv run poe check` passes with 200 tests and 95.38% branch coverage, and the
+strict docs build passes. The scanner is a foundation for
+the span model, not yet a complete PDF content interpreter: inline images, cross-stream lexical
+boundaries, original-byte hashes, worker isolation, and production patch application remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
