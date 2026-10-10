@@ -7,6 +7,10 @@ resolution-markers = [
 ]
 
 [manifest]
+members = [
+    "nvert",
+    "nvert-native",
+]
 constraints = [
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "virtualenv", specifier = ">=21.7.13" },
@@ -1501,6 +1505,11 @@ docs = [
     { name = "mkdocstrings", extras = ["python"], specifier = ">=1.0.6" },
     { name = "properdocs", specifier = ">=1.6.7" },
 ]
+
+[[package]]
+name = "nvert-native"
+version = "0.1.0"
+source = { editable = "packages/nvert-native" }
 
 [[package]]
 name = "oscrypto"

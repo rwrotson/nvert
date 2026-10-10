@@ -78,6 +78,9 @@ build-backend = "uv_build"
 # Security floors for transitive dependencies.
 constraint-dependencies = ["urllib3>=2.8.0", "virtualenv>=21.7.13"]
 
+[tool.uv.workspace]
+members = ["packages/nvert-native"]
+
 [tool.uv.build-backend]
 module-name = "nvert"
 module-root = "src"
@@ -191,6 +194,16 @@ select = [
     "D102",
     "D103"
 ]
+"packages/nvert-native/tests/**" = [
+    "PLR2004",
+    "ARG",
+    "S101",
+    "S105",
+    "S106",
+    "D101",
+    "D102",
+    "D103"
+]
 "docs/**" = ["T20"]
 # Package __init__ files re-export from sibling modules.
 "src/**/__init__.py" = ["TID252"]
@@ -242,20 +255,21 @@ name = "Configuration has no application dependencies"
 type = "forbidden"
 source_modules = ["nvert.config"]
 forbidden_modules = [
-    "typer", "rich", "pikepdf", "nvert.cli", "nvert.services", "nvert.utils",
+    "typer", "rich", "pikepdf", "pyhanko", "pypdf", "nvert_native",
+    "nvert.cli", "nvert.services", "nvert.utils",
 ]
 
 [[tool.importlinter.contracts]]
 name = "Utilities do not depend on commands or use cases"
 type = "forbidden"
 source_modules = ["nvert.utils"]
-forbidden_modules = ["pikepdf", "nvert.cli", "nvert.services"]
+forbidden_modules = ["pikepdf", "pyhanko", "pypdf", "nvert_native", "nvert.cli", "nvert.services"]
 
 [[tool.importlinter.contracts]]
 name = "Only use cases work with PDF objects"
 type = "forbidden"
 source_modules = ["nvert.cli", "nvert.main"]
-forbidden_modules = ["pikepdf"]
+forbidden_modules = ["pikepdf", "pyhanko", "pypdf", "nvert_native"]
 # The CLI reaches pikepdf through use cases; it must not import it directly.
 allow_indirect_imports = true
 

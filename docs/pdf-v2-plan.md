@@ -869,6 +869,17 @@ outputs, source changes, verification failure, output creation during verificati
 file cleanup after a write failure. This path remains diagnostic; general patch publication and
 source-snapshot race qualification remain open Stage 1 work.
 
+Further progress (2026-10-10): Created the separate `nvert-native` uv workspace member with
+scikit-build-core 1.1.1, nanobind 2.15.0, C++20, libqpdf, and Little CMS 2. The narrow
+read-only binding reports structural counts and native library versions. Its wheel and source
+distribution built locally with libqpdf 12.4.2, Little CMS 2.19.1, CMake 4.4.4, and Ninja
+1.13.2; two standalone native binding tests passed. The reader opened all five local PDFs.
+The native package is not yet a dependency of the main application, and platform CI, native
+failure isolation, lexical spans, exact native dependency hashes, and release wheel qualification
+remain open.
+Import-linter boundaries now keep native and independent PDF libraries out of CLI, configuration,
+and utility modules. The root Python suite remains separate from the native test lane.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
