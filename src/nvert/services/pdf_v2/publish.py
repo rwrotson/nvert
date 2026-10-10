@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from nvert.services.pdf_v2.inspect import inspect_document
 from nvert.services.pdf_v2.types import ContentRevision, ObjectRef
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_patch_candidate
 from nvert.services.pdf_v2.writer import append_comment_revision, append_content_patch_revision
@@ -97,6 +98,10 @@ def _publish_verified(
             if digest != expected_sha256:
                 raise PublicationError("SOURCE_CHANGED", "input differs from the planned hash")
             _check_snapshot(source, stream, initial, digest)
+            inventory = inspect_document(source)
+            _check_snapshot(source, stream, initial, digest)
+            if inventory.signed:
+                raise PublicationError("SIGNED_INPUT", "signed input is inspect-only")
             candidate = produce(original, digest)
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)

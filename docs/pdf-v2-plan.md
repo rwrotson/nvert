@@ -948,6 +948,14 @@ independent verifier accepts only that bookkeeping object. A separate fixture co
 object. `uv run poe check` passes with 227 tests and 96.21% branch coverage. Hybrid xref and
 broader numeric serialization qualification remain open.
 
+Further progress (2026-10-10): A test now generates a genuinely signed PDF with a temporary
+self-signed certificate. Inventory detects its signature, and publication rejects both a patch
+probe and a no-op copy with `SIGNED_INPUT` before creating output. A damaged `startxref` is
+classified as `MALFORMED_INPUT` by inventory and publication; the direct writer reports a
+`WriterError` instead of leaking a parser exception. Cryptography is an explicit dev dependency
+for the signing fixture. `uv run poe check` passes with 229 tests and 96.43% branch coverage.
+Malformed `/Size`, hybrid xref, and broader signed-file qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

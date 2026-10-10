@@ -1449,6 +1449,7 @@ dependencies = [
 [package.dev-dependencies]
 dev = [
     { name = "commitizen" },
+    { name = "cryptography" },
     { name = "emojis" },
     { name = "import-linter" },
     { name = "mypy" },
@@ -1485,6 +1486,7 @@ requires-dist = [
 [package.metadata.requires-dev]
 dev = [
     { name = "commitizen", specifier = ">=4.19.2" },
+    { name = "cryptography", specifier = ">=50.0.2" },
     { name = "emojis", specifier = ">=0.7.0" },
     { name = "import-linter", specifier = ">=2.15" },
     { name = "mypy", specifier = ">=2.4.0" },

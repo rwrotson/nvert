@@ -4,8 +4,10 @@ from io import BytesIO
 
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
+from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import ArrayObject, IndirectObject
 
 from nvert.services.pdf_v2.patches import apply_content_patches
@@ -46,19 +48,31 @@ def _is_page_content(source: bytes, ref: ObjectRef) -> bool:
     return False
 
 
+def _check_reader_policy(reader: PdfFileReader, source: bytes, ref: ObjectRef) -> None:
+    if reader.encrypt_dict:
+        raise WriterError("encrypted input requires a qualified writer path")
+    try:
+        signed = bool(reader.embedded_signatures)
+        is_page_content = _is_page_content(source, ref)
+    except (ValueError, KeyError, TypeError, PyHankoReadError, PyPdfReadError) as error:
+        raise WriterError(f"malformed input: {error}") from error
+    if signed:
+        raise WriterError("signed input is inspect-only")
+    if not is_page_content:
+        raise WriterError("target is not a page content stream")
+
+
 def _read_content(
     source: bytes, ref: ObjectRef, expected_sha256: str
 ) -> tuple[BytesIO, PdfFileReader, generic.StreamObject, bytes]:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError("source hash changed")
     input_stream = BytesIO(source)
-    reader = PdfFileReader(input_stream, strict=True)
-    if reader.encrypt_dict:
-        raise WriterError("encrypted input requires a qualified writer path")
-    if reader.embedded_signatures:
-        raise WriterError("signed input is inspect-only")
-    if not _is_page_content(source, ref):
-        raise WriterError("target is not a page content stream")
+    try:
+        reader = PdfFileReader(input_stream, strict=True)
+    except (ValueError, KeyError, TypeError, PyHankoReadError) as error:
+        raise WriterError(f"malformed input: {error}") from error
+    _check_reader_policy(reader, source, ref)
     # pyHanko leaves these PDF object and writer methods untyped.
     obj_ref = generic.IndirectObject(  # type: ignore[no-untyped-call]
         ref.number, ref.generation, reader
