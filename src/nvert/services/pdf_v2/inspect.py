@@ -1,5 +1,7 @@
 import hashlib
+import re
 from pathlib import Path
+from typing import BinaryIO
 
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -16,6 +18,10 @@ class InspectionError(Exception):
     def __init__(self, code: str, message: str) -> None:
         super().__init__(message)
         self.code = code
+
+
+_VERSION = re.compile(r"(?:1\.[0-7]|2\.0)\Z")
+_CATALOG_VERSION = re.compile(r"/(?:1\.[0-7]|2\.0)\Z")
 
 
 def _page_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
@@ -75,6 +81,22 @@ def _check_input(source: Path, policy: InspectionPolicy) -> int:
     return size
 
 
+def _header_version(stream: BinaryIO) -> str:
+    header = stream.read(len(b"%PDF-1.0"))
+    if len(header) != len(b"%PDF-1.0") or not header.startswith(b"%PDF-"):
+        raise InspectionError("MALFORMED_INPUT", "missing PDF header")
+    version = header[5:].decode("ascii")
+    if _VERSION.fullmatch(version) is None:
+        raise InspectionError("MALFORMED_INPUT", "invalid PDF header version")
+    return version
+
+
+def _check_catalog_version(reader: PdfFileReader) -> None:
+    version = reader.root.get("/Version")
+    if version is not None and _CATALOG_VERSION.fullmatch(str(version)) is None:
+        raise InspectionError("MALFORMED_INPUT", "invalid catalog version")
+
+
 def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> DocumentInventory:
     """Read a PDF with two parsers and reject inconsistent structural results."""
     policy = policy or InspectionPolicy()
@@ -83,13 +105,10 @@ def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> Do
         with source.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
             stream.seek(0)
-            header_length = len(b"%PDF-1.0")
-            header = stream.read(header_length)
-            if len(header) != header_length or not header.startswith(b"%PDF-"):
-                raise InspectionError("MALFORMED_INPUT", "missing PDF header")
-            header_version = header[5:header_length].decode("ascii")
+            header_version = _header_version(stream)
             stream.seek(0)
             primary = PdfFileReader(stream, strict=True)
+            _check_catalog_version(primary)
             version = ".".join(map(str, primary.input_version))
             revisions = primary.total_revisions
             has_xref_stream = primary.has_xref_stream or primary.xrefs.hybrid_xrefs_present

@@ -985,6 +985,13 @@ an extra object disguised as `/Type /XRef` and an extra content-identical revisi
 `uv run poe check` gate passes with 239 tests and 96.05% branch coverage. General operation-aware
 changed-object accounting remains open.
 
+Further progress (2026-10-10): Strict inventory now validates PDF header and catalog `/Version`
+syntax instead of accepting pyHanko's permissive pattern matching. A PDF 1.4 header with a 2.0
+catalog override and a PDF 2.0 header without an override both retain their effective version
+after a verified incremental probe. Malformed version spellings produce `MALFORMED_INPUT`.
+`uv run poe check` passes with 243 tests and 96.10% branch coverage. This does not establish
+general PDF 2.0 conformance.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

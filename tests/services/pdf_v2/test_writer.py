@@ -195,6 +195,37 @@ def test_xref_stream_revision_preserves_compressed_objects(
         assert updated.pages[0].Contents.read_bytes() == b"1 0 0 rg\n\n% nvert preservation probe\n"
 
 
+@pytest.mark.parametrize(("header_version", "catalog_version"), [("1.4", "2.0"), ("2.0", None)])
+def test_effective_version_preserved_across_revision(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    header_version: str,
+    catalog_version: str | None,
+) -> None:
+    path = make_pdf(b"1 0 0 rg\n")
+    versioned = tmp_path / "versioned.pdf"
+    with pikepdf.open(path) as pdf:
+        if catalog_version is not None:
+            pdf.Root.Version = pikepdf.Name(f"/{catalog_version}")
+        pdf.save(versioned, min_version=header_version)
+    inventory = inspect_document(versioned)
+    source = versioned.read_bytes()
+    ref = _content_ref(source)
+
+    candidate = append_comment_revision(source, ref, inventory.input_sha256)
+    verify_comment_candidate(source, candidate, ref)
+
+    assert inventory.header_version == header_version
+    assert inventory.effective_version == "2.0"
+    assert candidate.startswith(f"%PDF-{header_version}".encode())
+    assert PdfFileReader(BytesIO(candidate), strict=True).input_version == (2, 0)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        if catalog_version is None:
+            assert "/Version" not in pdf.Root
+        else:
+            assert pdf.Root.Version == pikepdf.Name(f"/{catalog_version}")
+
+
 def test_writer_preserves_high_precision_stream_dictionary() -> None:
     source = _sparse_pdf(
         b"1 0 0 rg\n",

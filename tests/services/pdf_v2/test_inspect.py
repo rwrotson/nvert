@@ -62,6 +62,32 @@ def test_inventory_rejects_missing_header(tmp_path: Path) -> None:
     assert error.value.code == "MALFORMED_INPUT"
 
 
+def test_inventory_rejects_invalid_header_version(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf()
+    original = source.read_bytes()
+    source.write_bytes(b"%PDF-1x3" + original[len(b"%PDF-1.3") :])
+
+    with pytest.raises(InspectionError, match="invalid PDF header version") as error:
+        inspect_document(source)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_invalid_catalog_version(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "malformed-version.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.Root.Version = pikepdf.Name("/2x0")
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="invalid catalog version") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
 def test_inventory_rejects_encrypted_input(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
     source = make_pdf()
     encrypted = tmp_path / "encrypted.pdf"
