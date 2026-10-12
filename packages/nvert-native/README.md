@@ -22,3 +22,12 @@ From the repository root, build and test with:
 uv build --package nvert-native
 uv run --package nvert-native --reinstall-package nvert-native --with pytest pytest -q -n 0 packages/nvert-native/tests
 ```
+
+To measure an optional local PDF corpus without committing documents or content, run:
+
+```bash
+uv run --package nvert-native python packages/nvert-native/tools/corpus_probe.py test_files/*.pdf
+```
+
+The probe prints one JSON record per input with its position, SHA-256, page count, maximum decoded
+page bytes and token count, and rejection-code counts. Maxima exclude rejected pages.

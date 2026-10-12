@@ -1062,6 +1062,13 @@ with scikit-build-core 1.1.1, nanobind 2.15.0, CMake 4.4.4, libqpdf 12.4.2, and 
 12 native tests pass. The root `uv run poe check` passes with 267 tests and 95.99% branch coverage.
 Platform CI and exact native dependency hashes remain open.
 
+Further progress (2026-10-12): Added an opt-in local corpus probe that reports only input hashes,
+page counts, maximum decoded page bytes and token counts, and rejection-code counts. All five
+ignored local PDFs matched the recorded hashes and all 1226 pages passed the default native scan;
+the largest page had 16,947 tokens. The 250,000-token default is above this observed maximum, but
+adversarial and broader-corpus qualification remain open. No book contents or filenames are stored
+in the report.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
