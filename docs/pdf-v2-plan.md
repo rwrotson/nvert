@@ -1052,6 +1052,16 @@ The diagnostic content revision changes only the selected stream; the independen
 it, and the protected values remain unchanged after reopening the candidate. `uv run poe check`
 passes with 267 tests and 95.99% branch coverage.
 
+Further progress (2026-10-12): The native package now exposes a typed `ScanPolicy` with provisional
+defaults of 4 MiB decoded content, 250,000 tokens, and 64 content streams per page. Bounded page
+and object-stream wrappers use it; lower-level calls retain explicit limits. Across the five ignored
+local PDFs (1226 pages), the largest decoded page content was 47,083 bytes and the largest page
+had 8 content streams; no document content was retained. The token limit still needs corpus-wide
+measurement and adversarial qualification. The native sdist and wheel rebuilt on Python 3.14.5
+with scikit-build-core 1.1.1, nanobind 2.15.0, CMake 4.4.4, libqpdf 12.4.2, and Little CMS 2.19;
+12 native tests pass. The root `uv run poe check` passes with 267 tests and 95.99% branch coverage.
+Platform CI and exact native dependency hashes remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

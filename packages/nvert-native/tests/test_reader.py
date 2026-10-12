@@ -2,7 +2,14 @@ import zlib
 from pathlib import Path
 
 import pytest
-from nvert_native import inspect_file, scan_page_contents, scan_stream
+from nvert_native import (
+    ScanPolicy,
+    inspect_file,
+    scan_object_stream,
+    scan_page,
+    scan_page_contents,
+    scan_stream,
+)
 
 
 def _make_pdf(
@@ -71,6 +78,25 @@ def test_native_reader_rejects_invalid_input(tmp_path: Path) -> None:
 
     with pytest.raises(RuntimeError):
         inspect_file(str(source))
+
+
+def test_typed_scan_policy_bounds_page_and_object_scans(tmp_path: Path) -> None:
+    source = tmp_path / "bounded.pdf"
+    content = b"0 0 m 10 10 l S\n"
+    _make_pdf(source, content)
+    defaults = ScanPolicy()
+
+    assert defaults.max_decoded_bytes == 4 * 1024 * 1024
+    assert defaults.max_tokens == 250_000
+    assert defaults.max_streams == 64
+    assert b"".join(span.raw for span in scan_page(str(source), 0)) == content
+    assert b"".join(span.raw for span in scan_object_stream(str(source), 4, 0)) == content
+    with pytest.raises(RuntimeError, match="RESOURCE_LIMIT: decoded stream bytes"):
+        scan_page(str(source), 0, ScanPolicy(max_decoded_bytes=1))
+    with pytest.raises(RuntimeError, match="RESOURCE_LIMIT: content tokens"):
+        scan_object_stream(str(source), 4, 0, ScanPolicy(max_tokens=1))
+    with pytest.raises(ValueError, match="positive"):
+        ScanPolicy(max_streams=0)
 
 
 def test_native_scan_preserves_every_decoded_byte(tmp_path: Path) -> None:
