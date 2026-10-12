@@ -231,7 +231,11 @@ def test_effective_version_preserved_across_revision(
 def test_writer_preserves_high_precision_stream_dictionary() -> None:
     source = _sparse_pdf(
         b"1 0 0 rg\n",
-        stream_dictionary_extra=b" /NVertPrecision 0.12345678901234567890123456789",
+        stream_dictionary_extra=(
+            b" /NVertPrecision 0.12345678901234567890123456789"
+            b" /NVertBinary <00ff80>"
+            b" /NVertNested << /Precise 0.98765432109876543210987654321 >>"
+        ),
     )
     ref = ObjectRef(8, 2)
 
@@ -239,10 +243,33 @@ def test_writer_preserves_high_precision_stream_dictionary() -> None:
     verify_comment_candidate(source, candidate, ref)
 
     assert b"0.12345678901234567890123456789" in candidate[len(source) :]
+    assert b"<00ff80>" in candidate[len(source) :]
+    assert b"0.98765432109876543210987654321" in candidate[len(source) :]
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         assert (
             original.get_object((8, 2)).NVertPrecision == updated.get_object((8, 2)).NVertPrecision
         )
+
+
+@pytest.mark.parametrize("negative_zero", [b"-0", b"-0.", b"-.0", b"-0.000"])
+def test_writer_rejects_negative_zero_in_stream_dictionary(negative_zero: bytes) -> None:
+    source = _sparse_pdf(
+        b"1 0 0 rg\n", stream_dictionary_extra=b" /NVertNested << /Zero " + negative_zero + b" >>"
+    )
+
+    with pytest.raises(WriterError, match="negative-zero serialization"):
+        append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
+
+
+def test_writer_allows_negative_zero_in_content_bytes() -> None:
+    source = _sparse_pdf(b"-0 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Contents.read_bytes().startswith(b"-0 0 0 rg\n")
 
 
 def test_patch_revision_preserves_prior_update_chain() -> None:

@@ -1,4 +1,5 @@
 import hashlib
+import re
 from collections.abc import Sequence
 from io import BytesIO
 
@@ -16,6 +17,9 @@ from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef
 
 class WriterError(Exception):
     """Describe a rejected preservation writer request."""
+
+
+_NEGATIVE_ZERO = re.compile(rb"(?<![\w.])-(?:0+(?:\.0*)?|\.0+)(?![\d.])")
 
 
 class _PreservationWriter(IncrementalPdfFileWriter):
@@ -83,6 +87,13 @@ def _read_content(
     original = obj_ref.get_object()  # type: ignore[no-untyped-call]
     if not isinstance(original, generic.StreamObject):
         raise WriterError("target is not a stream")
+    xref_offset = PdfReader(BytesIO(source), strict=True).xref[ref.generation][ref.number]
+    raw_object = source[xref_offset:]
+    stream_marker = re.search(rb"\sstream(?:\r\n|\r|\n)", raw_object)
+    if stream_marker is None:
+        raise WriterError("malformed input: stream marker is missing")
+    if _NEGATIVE_ZERO.search(raw_object[: stream_marker.start()]):
+        raise WriterError("unsupported negative-zero serialization in stream dictionary")
     if "/DecodeParms" in original:
         raise WriterError("filtered stream parameters are not qualified")
     # qpdf accepts an empty encoded stream with /FlateDecode; pyHanko's decoder does not.

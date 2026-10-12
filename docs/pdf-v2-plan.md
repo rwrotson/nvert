@@ -1026,6 +1026,14 @@ passes with 252 tests and 95.70% branch coverage. An external mutation between t
 the filesystem publication call remains a race to qualify before Stage 1 completion.
 Operation-aware semantic no-op detection beyond decoded-byte equality remains open.
 
+Further progress (2026-10-12): A serialization probe found that pyHanko rewrites a protected
+negative-zero value in a replaced stream dictionary as positive zero, and the effective-value
+verifier had accepted it. The writer now rejects this unsupported dictionary serialization before
+output; content bytes with negative zero remain eligible for editing. Tests also cover nested
+high-precision decimals and binary strings that the writer preserves. The current lexical gate is
+conservative and may reject negative-zero text inside a dictionary string or comment; exact token
+classification remains open. `uv run poe check` passes with 257 tests and 95.60% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
