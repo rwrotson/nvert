@@ -1069,6 +1069,12 @@ the largest page had 16,947 tokens. The 250,000-token default is above this obse
 adversarial and broader-corpus qualification remain open. No book contents or filenames are stored
 in the report.
 
+Further progress (2026-10-12): Same-revision mutation tests now replace the allowed content
+stream while also changing either the Info title or a link annotation's URI action. Both candidates
+have exactly one new revision and are rejected by the independent verifier as protected-object
+changes. `uv run poe check` passes with 269 tests and 95.99% branch coverage. Other protected
+surfaces still need targeted mutation fixtures.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

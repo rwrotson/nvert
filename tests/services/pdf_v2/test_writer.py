@@ -25,6 +25,7 @@ from nvert.services.pdf_v2.verify import (
 from nvert.services.pdf_v2.writer import (
     WriterError,
     _PreservationWriter,
+    _replacement_stream,
     append_comment_revision,
     append_content_batch_revision,
     append_content_patch_revision,
@@ -728,6 +729,57 @@ def test_verifier_rejects_catalog_change(make_pdf: Callable[..., Path]) -> None:
 
     with pytest.raises(VerificationError, match="object changed"):
         verify_comment_candidate(source, output_stream.getvalue(), ref)
+
+
+@pytest.mark.parametrize("entry", ["info", "annotation"])
+def test_verifier_rejects_protected_object_change_in_same_revision(
+    make_pdf: Callable[..., Path], tmp_path: Path, entry: str
+) -> None:
+    source_path = tmp_path / "protected.pdf"
+    with pikepdf.open(make_pdf(b"1 0 0 rg\n")) as pdf:
+        pdf.docinfo["/Title"] = "Original"
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name("/Annot"),
+                Subtype=pikepdf.Name("/Link"),
+                Rect=pikepdf.Array([0, 0, 5, 5]),
+                A=pikepdf.Dictionary(S=pikepdf.Name("/URI"), URI="https://example.test/"),
+            )
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(source_path)
+    source = source_path.read_bytes()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        content_ref = ObjectRef(*pdf.pages[0].Contents.objgen)
+        protected_ref = ObjectRef(
+            *(pdf.docinfo.objgen if entry == "info" else pdf.pages[0].Annots[0].objgen)
+        )
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    content = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        content_ref.number, content_ref.generation, reader
+    ).get_object()
+    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+        content, content.data + b"\n% nvert preservation probe\n"
+    )
+    protected = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        protected_ref.number, protected_ref.generation, reader
+    ).get_object()
+    if entry == "info":
+        protected[generic.pdf_name("/Title")] = generic.TextStringObject("Changed")
+    else:
+        protected[generic.pdf_name("/A")][generic.pdf_name("/URI")] = generic.TextStringObject(
+            "https://changed.example/"
+        )
+    writer.objects[(protected_ref.generation, protected_ref.number)] = protected
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    candidate = output_stream.getvalue()
+
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    with pytest.raises(VerificationError, match="object changed"):
+        verify_comment_candidate(source, candidate, content_ref)
 
 
 @pytest.mark.parametrize(
