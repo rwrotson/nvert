@@ -259,6 +259,38 @@ def test_publication_rejects_oversized_source_before_loading_it(
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
+def test_publication_rejects_source_growth_during_initial_read(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    original = source.read_bytes()
+    inode = source.stat().st_ino
+    real_fstat = os.fstat
+    grown = False
+
+    def grow_after_fstat(descriptor: int) -> os.stat_result:
+        nonlocal grown
+        state = real_fstat(descriptor)
+        if state.st_ino == inode and not grown:
+            grown = True
+            with source.open("ab") as stream:
+                stream.write(b"xx")
+        return state
+
+    monkeypatch.setattr(
+        publish, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(original) + 1)
+    )
+    monkeypatch.setattr(os, "fstat", grow_after_fstat)
+    with pytest.raises(PublicationError, match="byte limit") as error:
+        publish_comment_probe(source, destination, hashlib.sha256(original).hexdigest(), None)
+
+    assert grown
+    assert error.value.code == "RESOURCE_LIMIT"
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
 def test_verification_failure_leaves_no_output(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

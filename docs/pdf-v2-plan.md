@@ -1109,6 +1109,11 @@ at most the original size plus one byte and compare file and path identity aroun
 oversized sparse input is rejected with `RESOURCE_LIMIT` before any output is created. The full
 `uv run poe check` passes with 279 tests and 95.64% branch coverage.
 
+Further progress (2026-10-12): A deterministic publication test grows the source immediately
+after its initial `fstat`, past the byte limit but before the bounded read. Publication returns
+`RESOURCE_LIMIT` without a temporary or final output. `uv run poe check` passes with 280 tests
+and 95.76% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
