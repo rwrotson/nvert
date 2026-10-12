@@ -1046,6 +1046,12 @@ published, including a requested no-op copy. Byte-identical no-op publication is
 sparse classic-xref and xref-stream PDFs, alongside the existing hybrid-reference and ordinary
 classic fixtures. `uv run poe check` passes with 266 tests and 95.99% branch coverage.
 
+Further progress (2026-10-12): A synthetic preservation fixture now combines Info and XMP metadata,
+a link annotation with a URI action, an unknown catalog entry, text content, and page rotation.
+The diagnostic content revision changes only the selected stream; the independent verifier accepts
+it, and the protected values remain unchanged after reopening the candidate. `uv run poe check`
+passes with 267 tests and 95.99% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

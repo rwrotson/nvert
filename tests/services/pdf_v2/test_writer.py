@@ -606,6 +606,56 @@ def test_comment_revision_preserves_prefix_and_page(make_pdf: Callable[..., Path
         )
 
 
+def test_comment_revision_preserves_metadata_and_annotation(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    path = make_pdf(b"BT /F1 8 Tf (retained text) Tj ET\n0 0 10 10 re S\n")
+    source_path = tmp_path / "protected-objects.pdf"
+    xmp = (
+        b'<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+        b'<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        b'<rdf:Description rdf:about="" xmlns:dc="http://purl.org/dc/elements/1.1/">'
+        b"<dc:description>retained metadata</dc:description>"
+        b"</rdf:Description></rdf:RDF></x:xmpmeta>"
+    )
+    with pikepdf.open(path) as pdf:
+        pdf.docinfo["/Title"] = "Retained title"
+        pdf.Root.Metadata = pikepdf.Stream(
+            pdf,
+            xmp,
+            pikepdf.Dictionary(Type=pikepdf.Name("/Metadata"), Subtype=pikepdf.Name("/XML")),
+        )
+        pdf.Root.NVertExtra = pikepdf.Dictionary(Flag=True)
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name("/Annot"),
+                Subtype=pikepdf.Name("/Link"),
+                Rect=pikepdf.Array([0, 0, 5, 5]),
+                A=pikepdf.Dictionary(S=pikepdf.Name("/URI"), URI="https://example.test/"),
+            )
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.pages[0].Rotate = 90
+        pdf.save(source_path)
+    source = source_path.read_bytes()
+    ref = _content_ref(source)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        original_xmp = pdf.Root.Metadata.read_bytes()
+    assert b"retained metadata" in original_xmp
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    report = verify_comment_candidate(source, candidate, ref)
+
+    assert report.changed_objects == (ref,)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.docinfo.Title == "Retained title"
+        assert pdf.Root.Metadata.read_bytes() == original_xmp
+        assert bool(pdf.Root.NVertExtra.Flag)
+        assert pdf.pages[0].Annots[0].A.URI == "https://example.test/"
+        assert pdf.pages[0].Rotate == 90
+        assert pdf.pages[0].Contents.read_bytes().startswith(b"BT /F1 8 Tf (retained text) Tj ET\n")
+
+
 def test_comment_revision_preserves_contents_array(make_pdf: Callable[..., Path]) -> None:
     path = make_pdf(b"1 0 0 rg\n")
     with pikepdf.open(path) as pdf:
