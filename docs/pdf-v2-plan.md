@@ -1114,6 +1114,12 @@ after its initial `fstat`, past the byte limit but before the bounded read. Publ
 `RESOURCE_LIMIT` without a temporary or final output. `uv run poe check` passes with 280 tests
 and 95.76% branch coverage.
 
+Further progress (2026-10-12): The main CI workflow now has a separate macOS native job that
+installs libqpdf, Little CMS 2, pkg-config, CMake, and Ninja, builds the native sdist and wheel,
+and runs the standalone native tests from the locked workspace environment. The same build and
+test commands pass locally with 12 native tests. Platform-wide wheel, sanitizer, and native
+coverage qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

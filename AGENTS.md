@@ -55,6 +55,10 @@ uv run poe docs
 
 # Build static docs site as CI does (CI deploys it to GitHub Pages via actions/deploy-pages)
 uv run --group docs properdocs build --strict
+
+# Native workspace package
+uv build --package nvert-native
+uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
 ```
 
 ## Dependencies
@@ -84,6 +88,7 @@ Parallel jobs:
 
 - **`quality`** — `poe fmt-check`, `poe lint`, `poe lint-imports`, `poe typecheck`.
 - **`test`** — `poe test` (95% branch coverage).
+- **`native`** — macOS native sdist/wheel build and standalone `nvert-native` tests with libqpdf and Little CMS 2.
 - **`lowest`** — installs the lowest allowed direct dependencies (`--resolution lowest-direct`)
   and runs pytest; it checks the declared lower bounds, which the lock does not.
 - **`build`** — `uv build`, `properdocs build --strict`, `poe audit`, trivy filesystem scan
