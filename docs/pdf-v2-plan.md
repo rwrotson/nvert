@@ -1017,6 +1017,13 @@ revisions, including unknown keys, and checks that `/ID[0]` is preserved while a
 to change or a new ID pair on an ID-less input. It also checks `/Size` against the highest
 permitted xref-stream bookkeeping object. Mutation tests cover classic and xref-stream trailers.
 `uv run poe check` passes with 250 tests and 95.69% branch coverage.
+
+Further progress (2026-10-12): Atomic publication now rechecks the open source snapshot and
+destination after the temporary output has been flushed and synced, immediately before linking or
+replacing the destination. Tests change the source and create a destination alias during temporary
+output writing; both operations reject publication and remove the temporary file. `uv run poe check`
+passes with 252 tests and 95.70% branch coverage. An external mutation between the final check and
+the filesystem publication call remains a race to qualify before Stage 1 completion.
 Operation-aware semantic no-op detection beyond decoded-byte equality remains open.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent

@@ -325,6 +325,40 @@ def test_source_metadata_change_during_verification_is_rejected(
     assert not destination.exists()
 
 
+@pytest.mark.parametrize(
+    ("mutation", "code"),
+    [("source", "SOURCE_CHANGED"), ("destination", "OUTPUT_COLLISION")],
+)
+def test_change_during_temporary_write_is_rejected(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mutation: str,
+    code: str,
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    destination = tmp_path / "output.pdf"
+    original_fsync = os.fsync
+
+    def mutate_after_fsync(descriptor: int) -> None:
+        original_fsync(descriptor)
+        if mutation == "source":
+            source.write_bytes(source.read_bytes() + b"% changed\n")
+        else:
+            destination.symlink_to(source)
+
+    monkeypatch.setattr(os, "fsync", mutate_after_fsync)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+
+    assert error.value.code == code
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+    if mutation == "source":
+        assert not destination.exists()
+    else:
+        assert os.path.samefile(source, destination)
+
+
 def test_output_created_during_verification_is_not_overwritten(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

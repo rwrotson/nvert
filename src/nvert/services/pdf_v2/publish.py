@@ -39,7 +39,12 @@ def _check_destination(source: Path, destination: Path, overwrite: bool) -> None
         raise PublicationError("OUTPUT_EXISTS", "output already exists")
 
 
-def _publish_bytes(destination: Path, candidate: bytes, overwrite: bool) -> None:
+def _publish_bytes(
+    destination: Path,
+    candidate: bytes,
+    overwrite: bool,
+    before_publish: Callable[[], None],
+) -> None:
     temporary: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -49,6 +54,7 @@ def _publish_bytes(destination: Path, candidate: bytes, overwrite: bool) -> None
             stream.write(candidate)
             stream.flush()
             os.fsync(stream.fileno())
+        before_publish()
         if overwrite:
             os.replace(temporary, destination)
         else:
@@ -105,7 +111,12 @@ def _publish_verified(
             candidate = produce(original, digest)
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)
-            _publish_bytes(destination, candidate, overwrite)
+
+            def before_publish() -> None:
+                _check_snapshot(source, stream, initial, digest)
+                _check_destination(source, destination, overwrite)
+
+            _publish_bytes(destination, candidate, overwrite, before_publish)
     except OSError as error:
         raise PublicationError("OUTPUT_IO", f"cannot publish output: {error}") from error
     return PublicationResult(
