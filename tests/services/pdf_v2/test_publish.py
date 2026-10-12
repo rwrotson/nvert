@@ -10,6 +10,7 @@ import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 
 from nvert.services.pdf_v2 import publish
+from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.patches import PatchError
 from nvert.services.pdf_v2.publish import (
     PublicationError,
@@ -17,7 +18,13 @@ from nvert.services.pdf_v2.publish import (
     publish_content_batch_revision,
     publish_content_revision,
 )
-from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.types import (
+    ContentPatch,
+    ContentRevision,
+    DocumentInventory,
+    ObjectRef,
+    SourceSpan,
+)
 from nvert.services.pdf_v2.verify import VerificationError
 
 
@@ -287,6 +294,28 @@ def test_replaced_source_with_identical_bytes_is_rejected(
 
     assert error.value.code == "SOURCE_CHANGED"
     assert source.read_bytes() == original
+    assert not destination.exists()
+
+
+def test_publication_inspects_original_snapshot_after_path_replacement(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    destination = tmp_path / "output.pdf"
+    original = source.read_bytes()
+
+    def inspect_snapshot(snapshot: bytes) -> DocumentInventory:
+        assert snapshot == original
+        replacement = tmp_path / "replacement.pdf"
+        replacement.write_bytes(original)
+        os.replace(replacement, source)
+        return inspect_bytes(snapshot)
+
+    monkeypatch.setattr(publish, "inspect_bytes", inspect_snapshot)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+
+    assert error.value.code == "SOURCE_CHANGED"
     assert not destination.exists()
 
 

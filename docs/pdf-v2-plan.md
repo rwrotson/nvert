@@ -1096,6 +1096,13 @@ content comment. The verifier rejects the changed font stream bytes. This comple
 single-property verifier mutation cases in Section 9.5; broader operation-aware verification is
 still open. `uv run poe check` passes with 276 tests and 96.12% branch coverage.
 
+Further progress (2026-10-12): Publication now inventories the immutable input byte snapshot
+already held for writing and verification, instead of reopening the source path for structural
+inspection. A path replacement during inventory is rejected after the snapshot inspection; byte
+and path inventory agree on unchanged input. `uv run poe check` passes with 278 tests and 96.09%
+branch coverage. The separate race between the last source check and filesystem publication still
+requires qualification.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

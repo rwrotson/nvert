@@ -1,5 +1,6 @@
 import hashlib
 import re
+from io import BufferedReader, BytesIO
 from pathlib import Path
 from typing import BinaryIO
 
@@ -69,15 +70,19 @@ def _check_reachable_refs(reader: PdfReader, limit: int) -> None:
             pending.extend(value)
 
 
-def _check_input(source: Path, policy: InspectionPolicy) -> int:
+def _check_size(size: int, policy: InspectionPolicy) -> None:
     if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
         raise ValueError("inspection limits must be positive")
+    if size > policy.max_input_bytes:
+        raise InspectionError("RESOURCE_LIMIT", "input exceeds byte limit")
+
+
+def _check_input(source: Path, policy: InspectionPolicy) -> int:
     try:
         size = source.stat().st_size
     except OSError as error:
         raise InspectionError("INPUT_IO", f"cannot stat input: {error}") from error
-    if size > policy.max_input_bytes:
-        raise InspectionError("RESOURCE_LIMIT", "input exceeds byte limit")
+    _check_size(size, policy)
     return size
 
 
@@ -97,50 +102,67 @@ def _check_catalog_version(reader: PdfFileReader) -> None:
         raise InspectionError("MALFORMED_INPUT", "invalid catalog version")
 
 
+def _inspect_stream(
+    stream: BytesIO | BufferedReader, size: int, policy: InspectionPolicy
+) -> DocumentInventory:
+    try:
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        stream.seek(0)
+        header_version = _header_version(stream)
+        stream.seek(0)
+        primary = PdfFileReader(stream, strict=True)
+        _check_catalog_version(primary)
+        version = ".".join(map(str, primary.input_version))
+        revisions = primary.total_revisions
+        has_xref_stream = primary.has_xref_stream or primary.xrefs.hybrid_xrefs_present
+        signed = bool(primary.embedded_signatures)
+        encrypted = bool(primary.encrypt_dict)
+        stream.seek(0)
+        independent = PdfReader(stream, strict=True)
+        if independent.is_encrypted != encrypted:
+            raise InspectionError("PARSER_DISAGREEMENT", "encryption status differs")
+        if encrypted:
+            raise InspectionError(
+                "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
+            )
+        page_refs = _page_refs(independent, policy.max_pages)
+        _check_reachable_refs(independent, policy.max_reachable_objects)
+        page_count = len(page_refs)
+        if page_count != int(primary.root["/Pages"]["/Count"]):
+            raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
+        return DocumentInventory(
+            schema_version=1,
+            input_sha256=digest,
+            input_bytes=size,
+            header_version=header_version,
+            effective_version=version,
+            page_count=page_count,
+            page_refs=page_refs,
+            revision_count=revisions,
+            has_xref_stream=has_xref_stream,
+            encrypted=encrypted,
+            signed=signed,
+        )
+    except InspectionError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, PyHankoReadError, PyPdfReadError) as error:
+        raise InspectionError("MALFORMED_INPUT", f"cannot inspect PDF: {error}") from error
+
+
+def inspect_bytes(source: bytes, policy: InspectionPolicy | None = None) -> DocumentInventory:
+    """Inventory an immutable PDF byte snapshot with two independent parsers."""
+    policy = policy or InspectionPolicy()
+    _check_size(len(source), policy)
+    with BytesIO(source) as stream:
+        return _inspect_stream(stream, len(source), policy)
+
+
 def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> DocumentInventory:
     """Read a PDF with two parsers and reject inconsistent structural results."""
     policy = policy or InspectionPolicy()
     size = _check_input(source, policy)
     try:
         with source.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            stream.seek(0)
-            header_version = _header_version(stream)
-            stream.seek(0)
-            primary = PdfFileReader(stream, strict=True)
-            _check_catalog_version(primary)
-            version = ".".join(map(str, primary.input_version))
-            revisions = primary.total_revisions
-            has_xref_stream = primary.has_xref_stream or primary.xrefs.hybrid_xrefs_present
-            signed = bool(primary.embedded_signatures)
-            encrypted = bool(primary.encrypt_dict)
-            stream.seek(0)
-            independent = PdfReader(stream, strict=True)
-            if independent.is_encrypted != encrypted:
-                raise InspectionError("PARSER_DISAGREEMENT", "encryption status differs")
-            if encrypted:
-                raise InspectionError(
-                    "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
-                )
-            page_refs = _page_refs(independent, policy.max_pages)
-            _check_reachable_refs(independent, policy.max_reachable_objects)
-            page_count = len(page_refs)
-            if page_count != int(primary.root["/Pages"]["/Count"]):
-                raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
-            return DocumentInventory(
-                schema_version=1,
-                input_sha256=digest,
-                input_bytes=size,
-                header_version=header_version,
-                effective_version=version,
-                page_count=page_count,
-                page_refs=page_refs,
-                revision_count=revisions,
-                has_xref_stream=has_xref_stream,
-                encrypted=encrypted,
-                signed=signed,
-            )
-    except InspectionError:
-        raise
-    except (OSError, ValueError, KeyError, TypeError, PyHankoReadError, PyPdfReadError) as error:
+            return _inspect_stream(stream, size, policy)
+    except OSError as error:
         raise InspectionError("MALFORMED_INPUT", f"cannot inspect PDF: {error}") from error

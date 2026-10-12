@@ -5,7 +5,7 @@ from pathlib import Path
 import pikepdf
 import pytest
 
-from nvert.services.pdf_v2 import InspectionPolicy, inspect_document
+from nvert.services.pdf_v2 import InspectionPolicy, inspect_bytes, inspect_document
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.types import ObjectRef
 
@@ -25,6 +25,12 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
     assert not result.signed
 
 
+def test_byte_snapshot_inventory_matches_file_inventory(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+
+    assert inspect_bytes(source.read_bytes()) == inspect_document(source)
+
+
 def test_inventory_rejects_byte_limit(make_pdf: Callable[..., Path]) -> None:
     source = make_pdf()
 
@@ -32,6 +38,11 @@ def test_inventory_rejects_byte_limit(make_pdf: Callable[..., Path]) -> None:
         inspect_document(source, InspectionPolicy(max_input_bytes=1))
 
     assert error.value.code == "RESOURCE_LIMIT"
+
+    with pytest.raises(InspectionError, match="byte limit") as snapshot_error:
+        inspect_bytes(source.read_bytes(), InspectionPolicy(max_input_bytes=1))
+
+    assert snapshot_error.value.code == "RESOURCE_LIMIT"
 
 
 def test_inventory_rejects_reachable_object_limit(make_pdf: Callable[..., Path]) -> None:
