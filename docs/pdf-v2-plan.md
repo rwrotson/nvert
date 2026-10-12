@@ -1080,6 +1080,11 @@ string, or a text-position advance inside the permitted content stream while add
 diagnostic comment. The independent verifier rejects all three as unexpected stream content.
 `uv run poe check` passes with 272 tests and 95.99% branch coverage.
 
+Further progress (2026-10-12): A same-revision mutation test now swaps an unselected page font
+reference to a distinct but value-identical font object while making the permitted content edit.
+The fixture confirms the candidate's reference changed, and the verifier rejects the page-object
+mutation. `uv run poe check` passes with 273 tests and 95.99% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

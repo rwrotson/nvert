@@ -815,6 +815,59 @@ def test_verifier_rejects_text_or_geometry_change_in_same_revision(
         verify_comment_candidate(source, candidate, content_ref)
 
 
+def test_verifier_rejects_unselected_resource_reference_swap(make_pdf: Callable[..., Path]) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        def font() -> pikepdf.Dictionary:
+            return pikepdf.Dictionary(
+                Type=pikepdf.Name.Font,
+                Subtype=pikepdf.Name.Type1,
+                BaseFont=pikepdf.Name.Helvetica,
+            )
+
+        return pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(F1=pdf.make_indirect(font()), F2=pdf.make_indirect(font()))
+        )
+
+    source = make_pdf(b"1 0 0 rg\n", resources=resources).read_bytes()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        content_ref = ObjectRef(*pdf.pages[0].Contents.objgen)
+        page_ref = ObjectRef(*pdf.pages[0].objgen)
+        first_ref = ObjectRef(*pdf.pages[0].Resources.Font.F1.objgen)
+        second_ref = ObjectRef(*pdf.pages[0].Resources.Font.F2.objgen)
+        assert pdf.pages[0].Resources.Font.F1.unparse(resolved=True) == pdf.pages[
+            0
+        ].Resources.Font.F2.unparse(resolved=True)
+    assert first_ref != second_ref
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    content = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        content_ref.number, content_ref.generation, reader
+    ).get_object()
+    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+        content, content.data + b"\n% nvert preservation probe\n"
+    )
+    page = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        page_ref.number, page_ref.generation, reader
+    ).get_object()
+    page[generic.pdf_name("/Resources")][generic.pdf_name("/Font")][generic.pdf_name("/F1")] = (
+        generic.IndirectObject(  # type: ignore[no-untyped-call]
+            second_ref.number, second_ref.generation, reader
+        )
+    )
+    writer.objects[(page_ref.generation, page_ref.number)] = page
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    candidate = output_stream.getvalue()
+
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert ObjectRef(*pdf.pages[0].Resources.Font.F1.objgen) == second_ref
+        assert ObjectRef(*pdf.pages[0].Resources.Font.F2.objgen) == second_ref
+    with pytest.raises(VerificationError, match="object changed"):
+        verify_comment_candidate(source, candidate, content_ref)
+
+
 @pytest.mark.parametrize(
     ("entry", "message"),
     [("unknown", "protected trailer"), ("id", "first trailer ID"), ("size", "trailer size")],
