@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert.services.pdf_v2.types import ContentRevision, ObjectRef
+from nvert.services.pdf_v2.types import ContentRevision, InspectionPolicy, ObjectRef
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_batch_candidate
 from nvert.services.pdf_v2.writer import append_comment_revision, append_content_batch_revision
 
@@ -71,8 +71,21 @@ def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
 def _check_snapshot(
     source: Path, stream: BinaryIO, initial: os.stat_result, expected_sha256: str
 ) -> None:
+    try:
+        current_path = source.stat()
+    except OSError as error:
+        raise PublicationError(
+            "SOURCE_CHANGED", "input path changed during verification"
+        ) from error
+    if _file_identity(os.fstat(stream.fileno())) != _file_identity(initial) or _file_identity(
+        current_path
+    ) != _file_identity(initial):
+        raise PublicationError("SOURCE_CHANGED", "input identity changed during verification")
     stream.seek(0)
-    current_sha256 = hashlib.sha256(stream.read()).hexdigest()
+    current = stream.read(initial.st_size + 1)
+    if len(current) != initial.st_size:
+        raise PublicationError("SOURCE_CHANGED", "input size changed during verification")
+    current_sha256 = hashlib.sha256(current).hexdigest()
     try:
         current_path = source.stat()
     except OSError as error:
@@ -99,12 +112,17 @@ def _publish_verified(
     try:
         with source.open("rb") as stream:
             initial = os.fstat(stream.fileno())
-            original = stream.read()
+            policy = InspectionPolicy()
+            if initial.st_size > policy.max_input_bytes:
+                raise PublicationError("RESOURCE_LIMIT", "input exceeds byte limit")
+            original = stream.read(policy.max_input_bytes + 1)
+            if len(original) > policy.max_input_bytes:
+                raise PublicationError("RESOURCE_LIMIT", "input exceeds byte limit")
             digest = hashlib.sha256(original).hexdigest()
             if digest != expected_sha256:
                 raise PublicationError("SOURCE_CHANGED", "input differs from the planned hash")
             _check_snapshot(source, stream, initial, digest)
-            inventory = inspect_bytes(original)
+            inventory = inspect_bytes(original, policy)
             _check_snapshot(source, stream, initial, digest)
             if inventory.signed:
                 raise PublicationError("SIGNED_INPUT", "signed input is inspect-only")

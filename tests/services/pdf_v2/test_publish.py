@@ -22,6 +22,7 @@ from nvert.services.pdf_v2.types import (
     ContentPatch,
     ContentRevision,
     DocumentInventory,
+    InspectionPolicy,
     ObjectRef,
     SourceSpan,
 )
@@ -242,6 +243,22 @@ def test_rejects_changed_source(make_pdf: Callable[..., Path], tmp_path: Path) -
     assert not destination.exists()
 
 
+def test_publication_rejects_oversized_source_before_loading_it(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    with source.open("r+b") as stream:
+        stream.truncate(InspectionPolicy().max_input_bytes + 1)
+
+    with pytest.raises(PublicationError, match="byte limit") as error:
+        publish_comment_probe(source, destination, "0" * 64, None)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
 def test_verification_failure_leaves_no_output(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -304,12 +321,12 @@ def test_publication_inspects_original_snapshot_after_path_replacement(
     destination = tmp_path / "output.pdf"
     original = source.read_bytes()
 
-    def inspect_snapshot(snapshot: bytes) -> DocumentInventory:
+    def inspect_snapshot(snapshot: bytes, policy: InspectionPolicy) -> DocumentInventory:
         assert snapshot == original
         replacement = tmp_path / "replacement.pdf"
         replacement.write_bytes(original)
         os.replace(replacement, source)
-        return inspect_bytes(snapshot)
+        return inspect_bytes(snapshot, policy)
 
     monkeypatch.setattr(publish, "inspect_bytes", inspect_snapshot)
     with pytest.raises(PublicationError) as error:

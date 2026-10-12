@@ -1103,6 +1103,12 @@ and path inventory agree on unchanged input. `uv run poe check` passes with 278 
 branch coverage. The separate race between the last source check and filesystem publication still
 requires qualification.
 
+Further progress (2026-10-12): Publication now enforces the inspection byte limit before loading
+the source and bounds the initial read to that limit plus one byte. Repeated snapshot checks read
+at most the original size plus one byte and compare file and path identity around the read. An
+oversized sparse input is rejected with `RESOURCE_LIMIT` before any output is created. The full
+`uv run poe check` passes with 279 tests and 95.64% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
