@@ -1,0 +1,57 @@
+import hashlib
+import json
+import platform
+import shutil
+import subprocess
+import sys
+from importlib.metadata import version
+from pathlib import Path
+
+from nvert_native import _core
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _pkg_config(option: str, module: str) -> str:
+    executable = shutil.which("pkg-config")
+    if executable is None:
+        raise RuntimeError("pkg-config is required for native qualification")
+    # The executable is resolved and arguments are passed without a shell.
+    return subprocess.check_output([executable, option, module], text=True).strip()  # noqa: S603
+
+
+def _library_record(module: str, library: str) -> dict[str, str]:
+    version = _pkg_config("--modversion", module)
+    directory = Path(_pkg_config("--variable=libdir", module))
+    if sys.platform == "darwin":
+        suffix = ".dylib"
+    elif sys.platform.startswith("linux"):
+        suffix = ".so"
+    else:
+        raise RuntimeError(f"unsupported library layout: {sys.platform}")
+    path = (directory / f"lib{library}{suffix}").resolve(strict=True)
+    return {"version": version, "path": str(path), "sha256": _sha256(path)}
+
+
+def main() -> None:
+    """Print the native build's library and extension identities as JSON."""
+    extension = Path(_core.__file__).resolve(strict=True)
+    record = {
+        "schema_version": 1,
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "package_version": version("nvert-native"),
+        "libraries": {
+            "libqpdf": _library_record("libqpdf", "qpdf"),
+            "lcms2": _library_record("lcms2", "lcms2"),
+        },
+        "extension": {"path": str(extension), "sha256": _sha256(extension)},
+    }
+    sys.stdout.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
+
+
+if __name__ == "__main__":
+    main()

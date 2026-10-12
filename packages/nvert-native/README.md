@@ -21,7 +21,12 @@ From the repository root, build and test with:
 ```bash
 uv build --package nvert-native
 uv run --package nvert-native --reinstall-package nvert-native --with pytest pytest -q -n 0 packages/nvert-native/tests
+uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py
 ```
+
+The qualification command prints the native package version and SHA-256 hashes for the installed
+extension and the libqpdf and Little CMS shared libraries selected by `pkg-config`. CI saves this
+JSON record as a run artifact.
 
 To measure an optional local PDF corpus without committing documents or content, run:
 

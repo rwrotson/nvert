@@ -49,6 +49,13 @@ jobs:
       - run: uv sync --locked --all-groups
       - run: uv build --package nvert-native
       - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
+      - run: cat dist/native-qualification.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-qualification-macos
+          path: dist/native-qualification.json
+          if-no-files-found: error
 
   # Verify direct-dependency lower bounds with current transitive dependencies.
   lowest:

@@ -1120,6 +1120,13 @@ and runs the standalone native tests from the locked workspace environment. The 
 test commands pass locally with 12 native tests. Platform-wide wheel, sanitizer, and native
 coverage qualification remain open.
 
+Further progress (2026-10-12): The native lane now records a JSON qualification artifact with
+the package and Python versions, platform, and resolved paths and SHA-256 hashes of the installed
+extension, libqpdf, and Little CMS 2 shared libraries. The record is generated from the
+`pkg-config` library paths, printed in the CI log, and uploaded as a pinned-action artifact. A
+local run records libqpdf 12.4.2 and Little CMS 2.19; profiles and renderers are not yet used.
+Homebrew formula revisions are still not pinned for release builds.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

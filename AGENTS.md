@@ -59,6 +59,7 @@ uv run --group docs properdocs build --strict
 # Native workspace package
 uv build --package nvert-native
 uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py
 ```
 
 ## Dependencies
@@ -88,7 +89,7 @@ Parallel jobs:
 
 - **`quality`** — `poe fmt-check`, `poe lint`, `poe lint-imports`, `poe typecheck`.
 - **`test`** — `poe test` (95% branch coverage).
-- **`native`** — macOS native sdist/wheel build and standalone `nvert-native` tests with libqpdf and Little CMS 2.
+- **`native`** — macOS native sdist/wheel build, standalone `nvert-native` tests, and a library-hash qualification artifact.
 - **`lowest`** — installs the lowest allowed direct dependencies (`--resolution lowest-direct`)
   and runs pytest; it checks the declared lower bounds, which the lock does not.
 - **`build`** — `uv build`, `properdocs build --strict`, `poe audit`, trivy filesystem scan
