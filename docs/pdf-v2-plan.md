@@ -1075,6 +1075,11 @@ have exactly one new revision and are rejected by the independent verifier as pr
 changes. `uv run poe check` passes with 269 tests and 95.99% branch coverage. Other protected
 surfaces still need targeted mutation fixtures.
 
+Further progress (2026-10-12): Same-revision mutation tests now alter a path coordinate, a text
+string, or a text-position advance inside the permitted content stream while adding the expected
+diagnostic comment. The independent verifier rejects all three as unexpected stream content.
+`uv run poe check` passes with 272 tests and 95.99% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

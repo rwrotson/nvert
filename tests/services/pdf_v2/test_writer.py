@@ -783,6 +783,39 @@ def test_verifier_rejects_protected_object_change_in_same_revision(
 
 
 @pytest.mark.parametrize(
+    ("original_token", "mutated_token"),
+    [
+        (b"10 10 m", b"20 10 m"),
+        (b"(Glyph)", b"(Other)"),
+        (b"10 0 Td", b"20 0 Td"),
+    ],
+)
+def test_verifier_rejects_text_or_geometry_change_in_same_revision(
+    make_pdf: Callable[..., Path], original_token: bytes, mutated_token: bytes
+) -> None:
+    original_content = b"BT /F1 8 Tf 10 0 Td (Glyph) Tj ET\n10 10 m 20 20 l S\n"
+    source = make_pdf(original_content).read_bytes()
+    content_ref = _content_ref(source)
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    content = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        content_ref.number, content_ref.generation, reader
+    ).get_object()
+    changed_content = original_content.replace(original_token, mutated_token)
+    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+        content, changed_content + b"\n% nvert preservation probe\n"
+    )
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    candidate = output_stream.getvalue()
+
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    with pytest.raises(VerificationError, match="unexpected content"):
+        verify_comment_candidate(source, candidate, content_ref)
+
+
+@pytest.mark.parametrize(
     ("entry", "message"),
     [("unknown", "protected trailer"), ("id", "first trailer ID"), ("size", "trailer size")],
 )
