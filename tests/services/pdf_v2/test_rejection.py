@@ -73,6 +73,32 @@ def test_signed_input_is_inspect_only(make_pdf: Callable[..., Path], tmp_path: P
     assert not destination.exists()
 
 
+def test_encrypted_input_is_rejected_without_output(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    encrypted = tmp_path / "encrypted.pdf"
+    destination = tmp_path / "encrypted-output.pdf"
+    with pikepdf.open(source) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Contents.objgen)
+        pdf.save(encrypted, encryption=pikepdf.Encryption(owner="owner", user="user"))
+    digest = hashlib.sha256(encrypted.read_bytes()).hexdigest()
+
+    with pytest.raises(InspectionError) as error:
+        inspect_document(encrypted)
+    assert error.value.code == "UNSUPPORTED_ENCRYPTION"
+    with pytest.raises(WriterError, match="encrypted input requires"):
+        append_comment_revision(encrypted.read_bytes(), ref, digest)
+    with pytest.raises(InspectionError) as error:
+        publish_comment_probe(encrypted, destination, digest, ref)
+    assert error.value.code == "UNSUPPORTED_ENCRYPTION"
+    with pytest.raises(InspectionError) as error:
+        publish_content_revision(encrypted, destination, digest, None)
+    assert error.value.code == "UNSUPPORTED_ENCRYPTION"
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
 def test_malformed_startxref_is_rejected_without_output(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:

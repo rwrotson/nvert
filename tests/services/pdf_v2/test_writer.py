@@ -134,6 +134,31 @@ def test_sparse_xref_preserves_generation_null_and_free_entries() -> None:
         assert pdf.pages[0].Contents.read_bytes() == b"1.000 0 0 rg\n\n% nvert preservation probe\n"
 
 
+@pytest.mark.parametrize("organization", ["sparse", "xref_stream"])
+def test_noop_preserves_organized_input_bytes(
+    make_pdf: Callable[..., Path], tmp_path: Path, organization: str
+) -> None:
+    source_path = tmp_path / f"{organization}.pdf"
+    if organization == "sparse":
+        source_path.write_bytes(_sparse_pdf(b"1 0 0 rg\n"))
+    else:
+        with pikepdf.open(make_pdf(b"1 0 0 rg\n")) as pdf:
+            pdf.save(
+                source_path,
+                min_version="1.5",
+                object_stream_mode=pikepdf.ObjectStreamMode.generate,
+            )
+    source = source_path.read_bytes()
+    destination = tmp_path / "copy.pdf"
+
+    result = publish_comment_probe(
+        source_path, destination, hashlib.sha256(source).hexdigest(), None
+    )
+
+    assert result.unchanged
+    assert destination.read_bytes() == source
+
+
 def test_hybrid_xref_preserves_compressed_objects_and_noop(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:

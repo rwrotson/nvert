@@ -1040,6 +1040,12 @@ close. Tests confirm that these protected text values pass while numeric negativ
 one after a string containing `stream`, still fails before writing. `uv run poe check` passes with
 263 tests and 95.86% branch coverage.
 
+Further progress (2026-10-12): End-to-end rejection tests now confirm that an encrypted PDF is
+reported as `UNSUPPORTED_ENCRYPTION` by inventory, rejected by the direct writer, and never
+published, including a requested no-op copy. Byte-identical no-op publication is also covered for
+sparse classic-xref and xref-stream PDFs, alongside the existing hybrid-reference and ordinary
+classic fixtures. `uv run poe check` passes with 266 tests and 95.99% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
