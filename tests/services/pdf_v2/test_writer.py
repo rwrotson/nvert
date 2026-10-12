@@ -935,6 +935,81 @@ def test_verifier_rejects_protected_paint_property_in_same_revision(
         verify_comment_candidate(source, candidate, content_ref)
 
 
+def test_verifier_rejects_font_program_change_in_same_revision(
+    make_pdf: Callable[..., Path],
+) -> None:
+    original_program = b"%!PS-AdobeFont-1.0: Probe 1.0\n"
+    changed_program = original_program.replace(b"Probe", b"Qrobe")
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        program = pikepdf.Stream(pdf, original_program)
+        program.Length1 = len(original_program)
+        descriptor = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.FontDescriptor,
+                FontName=pikepdf.Name.Probe,
+                Flags=4,
+                FontBBox=pikepdf.Array([0, -200, 1000, 900]),
+                ItalicAngle=0,
+                Ascent=800,
+                Descent=-200,
+                CapHeight=700,
+                StemV=80,
+                FontFile=program,
+            )
+        )
+        font = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Font,
+                Subtype=pikepdf.Name.Type1,
+                BaseFont=pikepdf.Name.Probe,
+                FirstChar=65,
+                LastChar=65,
+                Widths=pikepdf.Array([500]),
+                FontDescriptor=descriptor,
+            )
+        )
+        return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+    source = make_pdf(b"BT /F1 12 Tf (A) Tj ET\n", resources=resources).read_bytes()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        content_ref = ObjectRef(*pdf.pages[0].Contents.objgen)
+        program_ref = ObjectRef(*pdf.pages[0].Resources.Font.F1.FontDescriptor.FontFile.objgen)
+        assert (
+            pdf.pages[0].Resources.Font.F1.FontDescriptor.FontFile.read_bytes() == original_program
+        )
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    content = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        content_ref.number, content_ref.generation, reader
+    ).get_object()
+    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+        content, content.data + b"\n% nvert preservation probe\n"
+    )
+    program = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        program_ref.number, program_ref.generation, reader
+    ).get_object()
+    writer.objects[(program_ref.generation, program_ref.number)] = _replacement_stream(
+        program, changed_program
+    )
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    candidate = output_stream.getvalue()
+
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as pdf:
+        original_font = original.pages[0].Resources.Font.F1.FontDescriptor.FontFile
+        updated_font = pdf.pages[0].Resources.Font.F1.FontDescriptor.FontFile
+        assert original_font.stream_dict.unparse() == updated_font.stream_dict.unparse(), (
+            original_font.stream_dict.unparse(),
+            updated_font.stream_dict.unparse(),
+        )
+        assert updated_font.read_bytes() == changed_program
+    with pytest.raises(VerificationError, match="stream bytes changed"):
+        verify_comment_candidate(source, candidate, content_ref)
+
+
 @pytest.mark.parametrize(
     ("entry", "message"),
     [("unknown", "protected trailer"), ("id", "first trailer ID"), ("size", "trailer size")],

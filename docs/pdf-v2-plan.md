@@ -1090,6 +1090,12 @@ sample or the referenced graphics state's nonstroking alpha while adding the per
 comment. The verifier rejects the mask as changed stream bytes and the alpha as a changed
 protected object. `uv run poe check` passes with 275 tests and 96.12% branch coverage.
 
+Further progress (2026-10-12): A same-revision mutation fixture now changes the bytes of an
+embedded font program while keeping its stream dictionary identical and adding the permitted
+content comment. The verifier rejects the changed font stream bytes. This completes the listed
+single-property verifier mutation cases in Section 9.5; broader operation-aware verification is
+still open. `uv run poe check` passes with 276 tests and 96.12% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
