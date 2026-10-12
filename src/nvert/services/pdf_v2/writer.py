@@ -19,7 +19,76 @@ class WriterError(Exception):
     """Describe a rejected preservation writer request."""
 
 
-_NEGATIVE_ZERO = re.compile(rb"(?<![\w.])-(?:0+(?:\.0*)?|\.0+)(?![\d.])")
+_NEGATIVE_ZERO = re.compile(rb"-(?:0+(?:\.0*)?|\.0+)")
+_PDF_DELIMITERS = b"\x00\t\n\x0c\r ()<>[]{}/%"
+
+
+def _after_literal_string(data: bytes, start: int) -> int:
+    depth = 1
+    cursor = start + 1
+    while cursor < len(data) and depth:
+        char = data[cursor]
+        if char == ord("\\"):
+            cursor += 2
+            continue
+        if char == ord("("):
+            depth += 1
+        elif char == ord(")"):
+            depth -= 1
+        cursor += 1
+    return cursor
+
+
+def _after_ignored_token(data: bytes, cursor: int) -> int | None:
+    char = data[cursor]
+    if char == ord("%"):
+        cursor += 1
+        while cursor < len(data) and data[cursor] not in b"\r\n":
+            cursor += 1
+        return cursor
+    if char == ord("("):
+        return _after_literal_string(data, cursor)
+    if char == ord("<") and not data.startswith(b"<<", cursor):
+        close = data.find(b">", cursor + 1)
+        return close + 1 if close >= 0 else len(data)
+    if char == ord("/"):
+        cursor += 1
+        while cursor < len(data) and data[cursor] not in _PDF_DELIMITERS:
+            cursor += 1
+        return cursor
+    return None
+
+
+def _after_pdf_word(data: bytes, cursor: int) -> int:
+    cursor += 1
+    while cursor < len(data) and data[cursor] not in _PDF_DELIMITERS:
+        cursor += 1
+    return cursor
+
+
+def _has_negative_zero_in_dictionary(data: bytes) -> bool:
+    depth = 0
+    cursor = 0
+    while cursor < len(data):
+        ignored_end = _after_ignored_token(data, cursor)
+        if ignored_end is not None:
+            cursor = ignored_end
+        elif data.startswith(b"<<", cursor):
+            depth += 1
+            cursor += 2
+        elif data.startswith(b">>", cursor):
+            depth -= 1
+            cursor += 2
+            if depth == 0:
+                return False
+        elif data[cursor] in _PDF_DELIMITERS:
+            cursor += 1
+        else:
+            end = _after_pdf_word(data, cursor)
+            if depth and _NEGATIVE_ZERO.fullmatch(data[cursor:end]):
+                return True
+            cursor = end
+    return False
 
 
 class _PreservationWriter(IncrementalPdfFileWriter):
@@ -88,11 +157,7 @@ def _read_content(
     if not isinstance(original, generic.StreamObject):
         raise WriterError("target is not a stream")
     xref_offset = PdfReader(BytesIO(source), strict=True).xref[ref.generation][ref.number]
-    raw_object = source[xref_offset:]
-    stream_marker = re.search(rb"\sstream(?:\r\n|\r|\n)", raw_object)
-    if stream_marker is None:
-        raise WriterError("malformed input: stream marker is missing")
-    if _NEGATIVE_ZERO.search(raw_object[: stream_marker.start()]):
+    if _has_negative_zero_in_dictionary(source[xref_offset:]):
         raise WriterError("unsupported negative-zero serialization in stream dictionary")
     if "/DecodeParms" in original:
         raise WriterError("filtered stream parameters are not qualified")

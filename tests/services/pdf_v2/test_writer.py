@@ -261,6 +261,34 @@ def test_writer_rejects_negative_zero_in_stream_dictionary(negative_zero: bytes)
         append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
 
 
+@pytest.mark.parametrize(
+    "extra",
+    [
+        b" /NVertText (literal -0)",
+        b" /NVertText (nested (value -0))",
+        b" /NVertText (escaped \\) -0)",
+        b" /NVertName /-0",
+        b" % -0 comment\n /NVertFlag true",
+    ],
+)
+def test_writer_allows_negative_zero_text_in_dictionary(extra: bytes) -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n", stream_dictionary_extra=extra)
+    ref = ObjectRef(8, 2)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+
+
+def test_writer_finds_negative_zero_after_stream_text_in_dictionary() -> None:
+    source = _sparse_pdf(
+        b"1 0 0 rg\n", stream_dictionary_extra=b" /NVertText (stream\n) /NVertZero -0"
+    )
+
+    with pytest.raises(WriterError, match="negative-zero serialization"):
+        append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
+
+
 def test_writer_allows_negative_zero_in_content_bytes() -> None:
     source = _sparse_pdf(b"-0 0 0 rg\n")
     ref = ObjectRef(8, 2)

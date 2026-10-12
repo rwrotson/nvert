@@ -1030,9 +1030,15 @@ Further progress (2026-10-12): A serialization probe found that pyHanko rewrites
 negative-zero value in a replaced stream dictionary as positive zero, and the effective-value
 verifier had accepted it. The writer now rejects this unsupported dictionary serialization before
 output; content bytes with negative zero remain eligible for editing. Tests also cover nested
-high-precision decimals and binary strings that the writer preserves. The current lexical gate is
-conservative and may reject negative-zero text inside a dictionary string or comment; exact token
-classification remains open. `uv run poe check` passes with 257 tests and 95.60% branch coverage.
+high-precision decimals and binary strings that the writer preserves. The initial lexical gate was
+conservative and could reject negative-zero text inside a dictionary string or comment.
+`uv run poe check` passes with 257 tests and 95.60% branch coverage.
+
+Further progress (2026-10-12): The negative-zero gate now walks the raw stream dictionary's PDF
+tokens, skipping literal and hex strings, names, and comments, and stops at the matching dictionary
+close. Tests confirm that these protected text values pass while numeric negative zero, including
+one after a string containing `stream`, still fails before writing. `uv run poe check` passes with
+263 tests and 95.86% branch coverage.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
