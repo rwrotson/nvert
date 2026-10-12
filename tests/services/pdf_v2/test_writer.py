@@ -868,6 +868,73 @@ def test_verifier_rejects_unselected_resource_reference_swap(make_pdf: Callable[
         verify_comment_candidate(source, candidate, content_ref)
 
 
+@pytest.mark.parametrize("property_name", ["mask_sample", "alpha"])
+def test_verifier_rejects_protected_paint_property_in_same_revision(
+    make_pdf: Callable[..., Path], property_name: str
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = pikepdf.Stream(pdf, b"\x80")
+        mask.Type = pikepdf.Name.XObject
+        mask.Subtype = pikepdf.Name.Image
+        mask.Width = mask.Height = 1
+        mask.BitsPerComponent = 8
+        mask.ColorSpace = pikepdf.Name.DeviceGray
+        image = pikepdf.Stream(pdf, b"\xff\x00\x00")
+        image.Type = pikepdf.Name.XObject
+        image.Subtype = pikepdf.Name.Image
+        image.Width = image.Height = 1
+        image.BitsPerComponent = 8
+        image.ColorSpace = pikepdf.Name.DeviceRGB
+        image.SMask = mask
+        state = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.ExtGState, ca=0.5, CA=0.5))
+        return pikepdf.Dictionary(
+            XObject=pikepdf.Dictionary(Im1=image),
+            ExtGState=pikepdf.Dictionary(GS1=state),
+        )
+
+    source = make_pdf(b"/GS1 gs\n/Im1 Do\n", resources=resources).read_bytes()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        content_ref = ObjectRef(*pdf.pages[0].Contents.objgen)
+        mask_ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im1.SMask.objgen)
+        state_ref = ObjectRef(*pdf.pages[0].Resources.ExtGState.GS1.objgen)
+        assert pdf.pages[0].Resources.XObject.Im1.SMask.read_bytes() == b"\x80"
+        assert float(pdf.pages[0].Resources.ExtGState.GS1.ca) == 0.5
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    content = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        content_ref.number, content_ref.generation, reader
+    ).get_object()
+    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+        content, content.data + b"\n% nvert preservation probe\n"
+    )
+    if property_name == "mask_sample":
+        mask = generic.IndirectObject(  # type: ignore[no-untyped-call]
+            mask_ref.number, mask_ref.generation, reader
+        ).get_object()
+        writer.objects[(mask_ref.generation, mask_ref.number)] = _replacement_stream(mask, b"\x40")
+    else:
+        state = generic.IndirectObject(  # type: ignore[no-untyped-call]
+            state_ref.number, state_ref.generation, reader
+        ).get_object()
+        # pyHanko leaves the PDF scalar constructor untyped.
+        state[generic.pdf_name("/ca")] = generic.FloatObject("0.25")  # type: ignore[no-untyped-call]
+        writer.objects[(state_ref.generation, state_ref.number)] = state
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    candidate = output_stream.getvalue()
+
+    assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        if property_name == "mask_sample":
+            assert pdf.pages[0].Resources.XObject.Im1.SMask.read_bytes() == b"\x40"
+        else:
+            assert float(pdf.pages[0].Resources.ExtGState.GS1.ca) == 0.25
+    expected_error = "stream bytes changed" if property_name == "mask_sample" else "object changed"
+    with pytest.raises(VerificationError, match=expected_error):
+        verify_comment_candidate(source, candidate, content_ref)
+
+
 @pytest.mark.parametrize(
     ("entry", "message"),
     [("unknown", "protected trailer"), ("id", "first trailer ID"), ("size", "trailer size")],

@@ -1085,6 +1085,11 @@ reference to a distinct but value-identical font object while making the permitt
 The fixture confirms the candidate's reference changed, and the verifier rejects the page-object
 mutation. `uv run poe check` passes with 273 tests and 95.99% branch coverage.
 
+Further progress (2026-10-12): Same-revision mutation fixtures now change a soft-mask image
+sample or the referenced graphics state's nonstroking alpha while adding the permitted content
+comment. The verifier rejects the mask as changed stream bytes and the alpha as a changed
+protected object. `uv run poe check` passes with 275 tests and 96.12% branch coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
