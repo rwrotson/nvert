@@ -6,6 +6,7 @@ import subprocess
 import sys
 import zlib
 from pathlib import Path
+from typing import Literal
 
 import pytest
 from nvert_native import (
@@ -33,12 +34,12 @@ def _make_pdf(
     *,
     compress: bool = False,
     streams: tuple[bytes, ...] | None = None,
-    repeat_first: bool = False,
+    layout: Literal["single", "repeated", "two_pages"] = "single",
 ) -> None:
     parts = [b"%PDF-1.4\n"]
     offsets = [0]
     contents = (content,) if streams is None else streams
-    if repeat_first:
+    if layout == "repeated":
         content_ref = b"[4 0 R 4 0 R]"
     elif streams is None:
         content_ref = b"4 0 R"
@@ -48,9 +49,13 @@ def _make_pdf(
             + b" ".join(f"{index} 0 R".encode() for index in range(4, 4 + len(contents)))
             + b"]"
         )
+    second_page = layout == "two_pages"
+    second_page_number = 4 + len(contents)
+    page_kids = b"[3 0 R]" if not second_page else f"[3 0 R {second_page_number} 0 R]".encode()
+    page_count = 1 if not second_page else 2
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
-        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Pages /Kids " + page_kids + f" /Count {page_count} >>".encode(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents " + content_ref + b" >>",
     ]
     for item in contents:
@@ -63,6 +68,8 @@ def _make_pdf(
             + stream
             + b"\nendstream"
         )
+    if second_page:
+        objects.append(b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 4 0 R >>")
     for number, body in enumerate(objects, start=1):
         offsets.append(sum(map(len, parts)))
         parts.append(f"{number} 0 obj\n".encode() + body + b"\nendobj\n")
@@ -141,7 +148,7 @@ def test_isolated_scan_matches_direct_native_spans(tmp_path: Path) -> None:
 def test_isolated_scan_accepts_repeated_content_stream_reference(tmp_path: Path) -> None:
     source = tmp_path / "repeated.pdf"
     content = b"1 0 0 rg\n"
-    _make_pdf(source, content, repeat_first=True)
+    _make_pdf(source, content, layout="repeated")
 
     spans = scan_page_isolated(source, 0)
 
@@ -730,8 +737,10 @@ def test_corpus_probe_isolated_mode_reports_page_outcome(
     record = json.loads(process.stdout)
     assert record["mode"] == "isolated"
     assert record["pages"] == 1
+    assert record["pages_selected"] == 1
     assert record["pages_scanned"] == 1 - sum(rejections.values())
     assert record["rejections"] == rejections
+    assert record["file_rejection"] is None
 
 
 def test_corpus_probe_verifies_both_noop_publication_paths(tmp_path: Path) -> None:
@@ -751,6 +760,62 @@ def test_corpus_probe_verifies_both_noop_publication_paths(tmp_path: Path) -> No
     assert record["pages_scanned"] == 1
     assert record["noop_checks"] == {"comment": True, "content": True}
     assert record["noop_verified"]
+
+
+def test_corpus_probe_bounds_pages_and_continues_after_file_rejection(tmp_path: Path) -> None:
+    rejected = tmp_path / "rejected.pdf"
+    accepted = tmp_path / "two-pages.pdf"
+    rejected.write_bytes(b"not a PDF")
+    _make_pdf(accepted, b"1 0 0 rg\n", layout="two_pages")
+    script = Path(__file__).parents[1] / "tools" / "corpus_probe.py"
+
+    process = subprocess.run(  # noqa: S603 - fixed local script argv, no shell
+        [
+            sys.executable,
+            str(script),
+            "--isolated",
+            "--max-pages-per-file",
+            "1",
+            str(rejected),
+            str(accepted),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert process.returncode == 1
+    invalid, valid = (json.loads(line) for line in process.stdout.splitlines())
+    assert invalid["file_rejection"] == "MALFORMED_INPUT"
+    assert invalid["pages_selected"] == 0
+    assert valid["file_rejection"] is None
+    assert valid["pages"] == 2
+    assert valid["pages_selected"] == 1
+    assert valid["pages_scanned"] == 1
+
+
+def test_corpus_probe_reports_noop_rejections_and_continues(tmp_path: Path) -> None:
+    plain = tmp_path / "plain.pdf"
+    malformed = tmp_path / "malformed.pdf"
+    _make_pdf(plain, b"1 0 0 rg\n")
+    malformed.write_bytes(plain.read_bytes().replace(b"/Size 5", b"/Size 0"))
+    script = Path(__file__).parents[1] / "tools" / "corpus_probe.py"
+
+    process = subprocess.run(  # noqa: S603 - fixed local script argv, no shell
+        [sys.executable, str(script), "--isolated", "--verify-noop", str(malformed), str(plain)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert process.returncode == 1
+    rejected, accepted = (json.loads(line) for line in process.stdout.splitlines())
+    assert rejected["noop_rejections"] == {
+        "comment": "MALFORMED_INPUT",
+        "content": "MALFORMED_INPUT",
+    }
+    assert not rejected["noop_verified"]
+    assert accepted["noop_verified"]
 
 
 def test_native_scan_preserves_every_decoded_byte(tmp_path: Path) -> None:

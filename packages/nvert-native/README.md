@@ -62,8 +62,12 @@ uv run --package nvert-native python packages/nvert-native/tools/corpus_probe.py
 
 `--isolated` reads each PDF once, scans every page in a separate worker, and fails if any page is
 rejected. Add `--verify-noop` to publish temporary byte-identical copies through both the comment
-probe and content-revision no-op APIs. Each JSON record includes `noop_checks` for the two paths
-and their combined `noop_verified` result; this optional check requires the root `nvert` package.
+probe and content-revision no-op APIs. Each JSON record includes `noop_checks`, any
+`noop_rejections`, and their combined `noop_verified` result; this optional check requires the
+root `nvert` package.
+Use `--max-pages-per-file N` for a bounded sample of each document. The record keeps the full
+`pages` count and reports `pages_selected`, `pages_scanned`, page `rejections`, and any
+`file_rejection` separately. A rejected file does not prevent later inputs from being measured.
 
 The probe prints one JSON record per input with its position, SHA-256, page count, scanned-page
 count, maximum decoded page bytes and token count, and rejection-code counts. Maxima exclude

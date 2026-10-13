@@ -1482,6 +1482,16 @@ separately. Its synthetic runner test exercises both paths. All five ignored loc
 the expanded check, and the direct native scan accepted all 1226 pages without rejection. The
 isolated scan with the original comment-probe no-op check also accepted all 1226 pages.
 
+Further progress (2026-10-13): The corpus runner now supports a per-file page cap and records
+document-level rejections without aborting later inputs. Against 99 user-authorized PDFs from a
+separate local Books directory, one exceeds the 128 MiB input limit. Of the other 98, isolated
+structure inspection and first-page scanning accept 94; four first pages exceed the 250,000-token
+default. Temporary higher limits measured 286,899 and 661,143 tokens in two cases, while the
+other two exceed 750,000. Both V2 no-op publication paths produce byte-identical copies for 85
+files; strict inventory rejects two as `UNSUPPORTED_ENCRYPTION` and 11 as `MALFORMED_INPUT`.
+No document names or content are retained. The default token limit remains 250,000 pending
+broader evidence for a safe increase.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
