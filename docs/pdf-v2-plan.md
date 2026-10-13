@@ -1508,6 +1508,17 @@ passed the complete byte comparison on 1226 of 1226 pages. The independent decod
 this qualification is not yet a bounded production path; native worker memory qualification and
 production integration remain open.
 
+Further progress (2026-10-13): The independent pypdf content decoder now checks the inventory
+snapshot hash and applies a 128 MiB input limit, a 64-stream page limit, a 4 MiB aggregate decoded
+page limit, and pypdf limits for Flate output and decoding work. It preserves empty and repeated
+stream occurrences. Synthetic tests cover these limits and parser disagreement. All five ignored
+local PDFs passed a complete native-versus-independent byte comparison with this decoder on 1226
+of 1226 pages. Among 99 user-authorized PDFs in the separate Books directory, first-page checks
+accepted 82; 11 were rejected as `MALFORMED_INPUT`, four as `RESOURCE_LIMIT`, and two as
+`UNSUPPORTED_ENCRYPTION`. The decoder's aggregate check runs after each stream decode and is not
+a hard process-memory cap. A qualified process-memory boundary remains required before production
+use.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

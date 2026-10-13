@@ -1,3 +1,4 @@
+from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert.services.pdf_v2.lexical import validate_decoded_page_spans, validate_page_spans
 from nvert.services.pdf_v2.types import (
@@ -18,6 +19,7 @@ __all__ = [
     "AppearanceUse",
     "CatalogFeatures",
     "DocumentInventory",
+    "IndependentContentDecoder",
     "InspectionPolicy",
     "ObjectRef",
     "PageAnnotations",
