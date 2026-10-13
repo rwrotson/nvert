@@ -10,7 +10,12 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject
 
-from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
+from nvert.services.pdf_v2.types import (
+    CatalogFeatures,
+    DocumentInventory,
+    InspectionPolicy,
+    ObjectRef,
+)
 
 
 class InspectionError(Exception):
@@ -51,7 +56,7 @@ def _resolve_allocated(reader: PdfReader, value: IndirectObject, ref: ObjectRef)
     return resolved
 
 
-def _check_reachable_refs(reader: PdfReader, limit: int) -> None:
+def _reachable_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
     pending: list[PdfObject] = [reader.trailer]
     seen: set[ObjectRef] = set()
     while pending:
@@ -68,6 +73,24 @@ def _check_reachable_refs(reader: PdfReader, limit: int) -> None:
             pending.extend(value.values())
         elif isinstance(value, ArrayObject):
             pending.extend(value)
+    return tuple(sorted(seen, key=lambda ref: (ref.number, ref.generation)))
+
+
+def _catalog_features(primary: PdfFileReader, independent: PdfReader) -> CatalogFeatures:
+    catalog = independent.trailer["/Root"]
+    if not isinstance(catalog, DictionaryObject):
+        raise InspectionError("MALFORMED_INPUT", "catalog is not a dictionary")
+    entries = {
+        "output_intents": "/OutputIntents",
+        "optional_content": "/OCProperties",
+        "structure_tree": "/StructTreeRoot",
+        "acroform": "/AcroForm",
+        "metadata": "/Metadata",
+    }
+    flags = {name: key in catalog for name, key in entries.items()}
+    if any(flags[name] != (key in primary.root) for name, key in entries.items()):
+        raise InspectionError("PARSER_DISAGREEMENT", "catalog features differ")
+    return CatalogFeatures(**flags)
 
 
 def _check_size(size: int, policy: InspectionPolicy) -> None:
@@ -126,18 +149,21 @@ def _inspect_stream(
                 "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
             )
         page_refs = _page_refs(independent, policy.max_pages)
-        _check_reachable_refs(independent, policy.max_reachable_objects)
+        reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
+        catalog_features = _catalog_features(primary, independent)
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
         return DocumentInventory(
-            schema_version=1,
+            schema_version=2,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,
             effective_version=version,
             page_count=page_count,
             page_refs=page_refs,
+            reachable_refs=reachable_refs,
+            catalog_features=catalog_features,
             revision_count=revisions,
             has_xref_stream=has_xref_stream,
             encrypted=encrypted,

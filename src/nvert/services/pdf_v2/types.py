@@ -47,6 +47,17 @@ class InspectionPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class CatalogFeatures:
+    """Record PDF catalog entries relevant to preservation planning."""
+
+    output_intents: bool
+    optional_content: bool
+    structure_tree: bool
+    acroform: bool
+    metadata: bool
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentInventory:
     """Summarize structural facts agreed by independent PDF parsers."""
 
@@ -57,6 +68,8 @@ class DocumentInventory:
     effective_version: str
     page_count: int
     page_refs: tuple[ObjectRef, ...]
+    reachable_refs: tuple[ObjectRef, ...]
+    catalog_features: CatalogFeatures
     revision_count: int
     has_xref_stream: bool
     encrypted: bool

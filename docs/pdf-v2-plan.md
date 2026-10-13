@@ -1183,6 +1183,15 @@ existing destination unchanged. The full `uv run poe check` passes with 291 test
 branch coverage. Byte-identical no-op publication still passes for all five ignored local PDFs.
 External mutation after the final source or temporary-file check remains a separate race.
 
+Further progress (2026-10-13): The inventory now records sorted reachable object references with
+their generations and independently cross-checks the presence of catalog entries for output
+intents, optional content, structure, AcroForm, and XMP metadata. The typed inventory schema is
+version 2. These flags report structural presence, not conformance validation or full paint-feature
+coverage. Synthetic fixtures cover all five entries and parser disagreement. `uv run poe check`
+passes with 294 tests and 95.16% branch coverage; the strict docs build passes. All five ignored
+local PDFs pass the expanded inventory, including the optional-content/AcroForm/tagged sample.
+Broader feature traversal remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
