@@ -1,0 +1,63 @@
+from collections.abc import Sequence
+from typing import Protocol
+
+from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+
+
+class LexicalSpan(Protocol):
+    """Expose the stream identity and position of a native lexical span."""
+
+    @property
+    def object_number(self) -> int:
+        """Return the content stream object number."""
+        ...
+
+    @property
+    def generation(self) -> int:
+        """Return the content stream generation."""
+        ...
+
+    @property
+    def offset(self) -> int:
+        """Return the offset in decoded stream bytes."""
+        ...
+
+    @property
+    def length(self) -> int:
+        """Return the lexical span length."""
+        ...
+
+
+def validate_page_spans(
+    inventory: DocumentInventory,
+    page_index: int,
+    input_sha256: str,
+    spans: Sequence[LexicalSpan],
+) -> None:
+    """Check native span ownership against an independent page inventory."""
+    if input_sha256 != inventory.input_sha256:
+        raise InspectionError("SOURCE_CHANGED", "native spans refer to another input snapshot")
+    if not 0 <= page_index < inventory.page_count:
+        raise ValueError("page index is out of range")
+
+    expected = inventory.page_contents[page_index].streams
+    expected_index = 0
+    current_ref: ObjectRef | None = None
+    next_offset = 0
+    for span in spans:
+        ref = ObjectRef(span.object_number, span.generation)
+        starts_stream = ref != current_ref or (span.offset == 0 and next_offset != 0)
+        if starts_stream:
+            while expected_index < len(expected) and expected[expected_index] != ref:
+                expected_index += 1
+            if expected_index == len(expected):
+                raise InspectionError(
+                    "PARSER_DISAGREEMENT", "native content stream is absent or out of order"
+                )
+            expected_index += 1
+            current_ref = ref
+            next_offset = 0
+        if span.length <= 0 or span.offset != next_offset:
+            raise InspectionError("PARSER_DISAGREEMENT", "native content span offsets differ")
+        next_offset += span.length

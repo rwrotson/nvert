@@ -1,4 +1,5 @@
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
+from nvert.services.pdf_v2.lexical import validate_page_spans
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
     AppearanceUse,
@@ -25,4 +26,5 @@ __all__ = [
     "ResourceBinding",
     "inspect_bytes",
     "inspect_document",
+    "validate_page_spans",
 ]

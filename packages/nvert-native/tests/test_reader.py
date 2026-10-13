@@ -27,6 +27,8 @@ from nvert_native.isolated import (
     scan_page_isolated,
 )
 
+from nvert.services.pdf_v2 import inspect_bytes, validate_page_spans
+
 
 def _make_pdf(
     path: Path,
@@ -154,6 +156,28 @@ def test_isolated_scan_accepts_repeated_content_stream_reference(tmp_path: Path)
 
     assert b"".join(span.raw for span in spans) == content * 2
     assert sum(span.offset == 0 for span in spans) == 2
+
+
+@pytest.mark.parametrize(
+    ("layout", "streams"),
+    [
+        ("single", (b"1 0 0 rg\n",)),
+        ("repeated", (b"1 0 0 rg\n",)),
+        ("single", (b"1 0 0 rg\n", b"", b"0 0 10 10 re f\n")),
+    ],
+)
+def test_isolated_spans_agree_with_independent_contents_inventory(
+    tmp_path: Path,
+    layout: Literal["single", "repeated", "two_pages"],
+    streams: tuple[bytes, ...],
+) -> None:
+    source = tmp_path / "contents.pdf"
+    _make_pdf(source, streams=streams, layout=layout)
+    snapshot = source.read_bytes()
+    inventory = inspect_bytes(snapshot)
+
+    with open_isolated_document(snapshot) as document:
+        validate_page_spans(inventory, 0, document.input_sha256, document.scan_page(0))
 
 
 def test_isolated_document_reuses_snapshot_and_clears_prior_result(

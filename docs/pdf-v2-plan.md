@@ -1492,6 +1492,14 @@ files; strict inventory rejects two as `UNSUPPORTED_ENCRYPTION` and 11 as `MALFO
 No document names or content are retained. The default token limit remains 250,000 pending
 broader evidence for a safe increase.
 
+Further progress (2026-10-13): The V2 service now checks isolated native lexical spans against
+the independent page-contents inventory and input snapshot hash before using them. It rejects
+unknown or out-of-order stream references and noncontiguous offsets, while preserving repeated
+references and allowing empty streams to produce no spans. Synthetic integration tests cover these
+cases. All five ignored local PDFs passed the cross-reader check on 1226 of 1226 pages. This check
+establishes ownership and observed order; it does not yet prove that a native scan emitted every
+token from every nonempty stream. Production integration and worker memory qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
