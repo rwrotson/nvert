@@ -4,6 +4,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import zipfile
 from importlib.metadata import version
 from pathlib import Path
 
@@ -36,9 +37,26 @@ def _library_record(module: str, library: str) -> dict[str, str]:
     return {"version": version, "path": str(path), "sha256": _sha256(path)}
 
 
+def _distribution_records(extension_hash: str) -> list[dict[str, str]]:
+    wheels = sorted(Path("dist").glob("nvert_native-*.whl"))
+    sdists = sorted(Path("dist").glob("nvert_native-*.tar.gz"))
+    if len(wheels) != 1 or len(sdists) != 1:
+        raise RuntimeError("exactly one native wheel and sdist are required in dist")
+    with zipfile.ZipFile(wheels[0]) as wheel:
+        modules = [name for name in wheel.namelist() if name.startswith("nvert_native/_core.")]
+        if (
+            len(modules) != 1
+            or hashlib.sha256(wheel.read(modules[0])).hexdigest() != extension_hash
+        ):
+            raise RuntimeError("wheel extension differs from the tested extension")
+    archives = wheels + sdists
+    return [{"name": path.name, "sha256": _sha256(path)} for path in archives]
+
+
 def main() -> None:
     """Print the native build's library and extension identities as JSON."""
     extension = Path(_core.__file__).resolve(strict=True)
+    extension_hash = _sha256(extension)
     record = {
         "schema_version": 1,
         "platform": platform.platform(),
@@ -48,7 +66,8 @@ def main() -> None:
             "libqpdf": _library_record("libqpdf", "qpdf"),
             "lcms2": _library_record("lcms2", "lcms2"),
         },
-        "extension": {"path": str(extension), "sha256": _sha256(extension)},
+        "extension": {"path": str(extension), "sha256": extension_hash},
+        "distributions": _distribution_records(extension_hash),
     }
     sys.stdout.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
 

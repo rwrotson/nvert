@@ -12,8 +12,8 @@ decoded content, 250,000 tokens, and 64 content streams per page through `scan_p
 currently rejected because their data requires a separate PDF-aware scanner. Color transformation
 is not implemented in this package yet.
 
-Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2 or newer,
-and Little CMS 2.19 or newer. The isolated Python build pins nanobind 2.15.0 and
+Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
+and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and
 scikit-build-core 1.1.1.
 
 From the repository root, build and test with:
@@ -25,8 +25,9 @@ uv run --locked --package nvert-native python packages/nvert-native/tools/qualif
 ```
 
 The qualification command prints the native package version and SHA-256 hashes for the installed
-extension and the libqpdf and Little CMS shared libraries selected by `pkg-config`. CI saves this
-JSON record as a run artifact.
+extension, the libqpdf and Little CMS shared libraries selected by `pkg-config`, and the sdist and
+wheel in `dist/`. It also verifies that the wheel contains the tested extension. CI saves the JSON
+record and distribution archives as a run artifact.
 
 To measure an optional local PDF corpus without committing documents or content, run:
 

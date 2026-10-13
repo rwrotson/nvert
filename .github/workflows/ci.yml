@@ -54,7 +54,10 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-qualification-macos
-          path: dist/native-qualification.json
+          path: |
+            dist/native-qualification.json
+            dist/nvert_native-*.whl
+            dist/nvert_native-*.tar.gz
           if-no-files-found: error
 
   # Verify direct-dependency lower bounds with current transitive dependencies.

@@ -1127,6 +1127,12 @@ extension, libqpdf, and Little CMS 2 shared libraries. The record is generated f
 local run records libqpdf 12.4.2 and Little CMS 2.19; profiles and renderers are not yet used.
 Homebrew formula revisions are still not pinned for release builds.
 
+Further progress (2026-10-13): The native CMake build now requires the exact `pkg-config`
+versions libqpdf 12.4.2 and Little CMS 2.19. The qualification record includes SHA-256 hashes
+for both the built sdist and wheel and requires the wheel extension to match the tested binary;
+CI uploads those archives with the record. Homebrew formula revisions, build-tool binaries,
+profiles, renderers, and cross-platform wheel qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
