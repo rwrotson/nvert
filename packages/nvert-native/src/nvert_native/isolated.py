@@ -53,12 +53,17 @@ class WorkerPolicy:
     max_cpu_seconds: int = 30
     max_input_bytes: int = 128 * 1024 * 1024
     max_result_bytes: int = 64 * 1024 * 1024
+    max_memory_bytes: int | None = None
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("worker timeout must be finite and positive")
         if type(self.max_cpu_seconds) is not int or self.max_cpu_seconds <= 0:
             raise ValueError("worker CPU limit must be a positive integer")
+        if self.max_memory_bytes is not None and (
+            type(self.max_memory_bytes) is not int or self.max_memory_bytes <= 0
+        ):
+            raise ValueError("worker memory limit must be a positive integer")
         if self.max_input_bytes <= 0:
             raise ValueError("worker input limit must be positive")
         if self.max_result_bytes < _MIN_RESULT_BYTES:
@@ -102,6 +107,7 @@ def _command(
         str(policy.scan.max_tokens),
         str(policy.scan.max_streams),
         str(policy.max_cpu_seconds),
+        str(policy.max_memory_bytes or 0),
         str(policy.max_result_bytes),
         expected_sha256,
         str(result),

@@ -417,6 +417,10 @@ def test_worker_policy_rejects_unbounded_time_or_result() -> None:
         WorkerPolicy(max_cpu_seconds=0)
     with pytest.raises(ValueError, match="CPU limit must be a positive integer"):
         WorkerPolicy(max_cpu_seconds=True)
+    with pytest.raises(ValueError, match="memory limit must be a positive integer"):
+        WorkerPolicy(max_memory_bytes=0)
+    with pytest.raises(ValueError, match="memory limit must be a positive integer"):
+        WorkerPolicy(max_memory_bytes=True)
 
 
 def test_worker_sets_cpu_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -439,6 +443,110 @@ def test_worker_rejects_unavailable_cpu_limit(monkeypatch: pytest.MonkeyPatch) -
 
     with pytest.raises(RuntimeError, match="WORKER_LIMIT_UNAVAILABLE"):
         _worker._apply_cpu_limit(7)
+
+
+def test_worker_sets_memory_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    resource = pytest.importorskip("resource")
+    calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: calls.append((kind, limits)))
+
+    _worker._apply_memory_limit(512 * 1024 * 1024)
+
+    assert calls == [(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))]
+
+
+def test_worker_rejects_unavailable_memory_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    resource = pytest.importorskip("resource")
+
+    def reject_limit(_kind: int, _limits: tuple[int, int]) -> None:
+        raise ValueError("limit unavailable")
+
+    monkeypatch.setattr(resource, "setrlimit", reject_limit)
+
+    with pytest.raises(RuntimeError, match="WORKER_LIMIT_UNAVAILABLE: cannot enforce memory"):
+        _worker._apply_memory_limit(512 * 1024 * 1024)
+
+
+def test_worker_reports_memory_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = tmp_path / "worker-input.pdf"
+    result = tmp_path / "worker-result.json"
+    source.write_bytes(b"test input")
+    monkeypatch.setattr(_worker, "_apply_cpu_limit", lambda _seconds: None)
+
+    def fail_scan(_path: str, _page: int, _policy: ScanPolicy) -> None:
+        raise MemoryError
+
+    monkeypatch.setattr(_worker, "scan_page", fail_scan)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "worker",
+            str(source),
+            "0",
+            "4096",
+            "100",
+            "4",
+            "30",
+            "0",
+            "4096",
+            hashlib.sha256(source.read_bytes()).hexdigest(),
+            str(result),
+        ],
+    )
+
+    _worker.main()
+
+    assert json.loads(result.read_text()) == {
+        "status": "rejected",
+        "message": "WORKER_MEMORY_LIMIT: worker ran out of memory",
+    }
+
+
+def test_worker_command_forwards_memory_limit(tmp_path: Path) -> None:
+    policy = WorkerPolicy(max_memory_bytes=512 * 1024 * 1024)
+
+    command = isolated._command(tmp_path / "input.pdf", 0, policy, tmp_path / "out.json", "abc")
+
+    assert command[9] == str(policy.max_memory_bytes)
+
+
+def test_worker_applies_requested_memory_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-input.pdf"
+    result = tmp_path / "worker-result.json"
+    source.write_bytes(b"test input")
+    calls: list[int] = []
+    monkeypatch.setattr(_worker, "_apply_cpu_limit", lambda _seconds: None)
+    monkeypatch.setattr(_worker, "_apply_memory_limit", calls.append)
+    monkeypatch.setattr(
+        _worker,
+        "_scan_response",
+        lambda _path, _page, _policy, _digest: {"status": "ok", "spans": []},
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "worker",
+            str(source),
+            "0",
+            "4096",
+            "100",
+            "4",
+            "30",
+            "536870912",
+            "4096",
+            hashlib.sha256(source.read_bytes()).hexdigest(),
+            str(result),
+        ],
+    )
+
+    _worker.main()
+
+    assert calls == [512 * 1024 * 1024]
+    assert json.loads(result.read_text())["status"] == "ok"
 
 
 def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:

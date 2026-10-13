@@ -25,6 +25,12 @@ yet. The parent also rejects unknown token kinds, empty spans, noncontiguous per
 and results exceeding the stream-count limit. Repeated references to one content stream remain
 valid and restart that stream's offsets at zero.
 
+Set `WorkerPolicy(max_memory_bytes=...)` to request a hard address-space limit in the worker.
+The default is `None` because macOS rejects finite `RLIMIT_AS` values on the tested host. A worker
+that cannot apply a requested limit returns `WORKER_LIMIT_UNAVAILABLE`; a caught allocation
+failure returns `WORKER_MEMORY_LIMIT`. The limit must be qualified separately on each supported
+platform before production use.
+
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
 pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`
 starts a fresh worker for each page. The parent validates the typed summary and clears the

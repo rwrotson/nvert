@@ -1467,6 +1467,15 @@ starts, token kinds, empty spans, and stream limits. All five ignored local PDFs
 worker check: 1226 of 1226 pages scanned without rejection. Production integration and worker
 memory limits remain open.
 
+Further progress (2026-10-13): `WorkerPolicy` now accepts an optional hard address-space limit.
+The child applies `RLIMIT_AS` before native parsing and reports an explicit rejection if the
+platform cannot enforce it; caught allocation failures receive a distinct code. Tests cover
+policy validation, argument forwarding, application, failure, and rejection. The tested macOS
+host rejects finite `RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_RSS` values, so the default remains
+unlimited on this platform. With the unchanged default, all five local PDFs still pass the new
+worker argument protocol: 1226 of 1226 pages scanned without rejection. A qualified
+cross-platform memory cap and production integration remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
