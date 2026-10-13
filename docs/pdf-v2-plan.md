@@ -1208,6 +1208,13 @@ arrays, repeated references, absent content, and malformed members. All five ign
 pass, including samples with 15 and four pages using `Contents` arrays. `uv run poe check` passes
 with 305 tests and 95.20% branch coverage. Cross-stream interpretation remains Stage 2 work.
 
+Further progress (2026-10-13): Path-based inspection now reads a byte-bounded immutable snapshot
+before invoking either parser. The recorded size and SHA-256 describe that snapshot, and growth
+past the configured byte limit after the initial stat check is rejected. Synthetic tests cover
+growth and replacement between stat and read. `uv run poe check` passes with 307 tests and 95.15%
+branch coverage; all five ignored local PDFs pass the revised path. This narrows the inspection
+race; publication's final source-check-to-link race remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

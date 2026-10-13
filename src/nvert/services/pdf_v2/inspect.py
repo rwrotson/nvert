@@ -1,6 +1,6 @@
 import hashlib
 import re
-from io import BufferedReader, BytesIO
+from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO
 
@@ -183,13 +183,12 @@ def _check_size(size: int, policy: InspectionPolicy) -> None:
         raise InspectionError("RESOURCE_LIMIT", "input exceeds byte limit")
 
 
-def _check_input(source: Path, policy: InspectionPolicy) -> int:
+def _check_input(source: Path, policy: InspectionPolicy) -> None:
     try:
         size = source.stat().st_size
     except OSError as error:
         raise InspectionError("INPUT_IO", f"cannot stat input: {error}") from error
     _check_size(size, policy)
-    return size
 
 
 def _header_version(stream: BinaryIO) -> str:
@@ -208,9 +207,7 @@ def _check_catalog_version(reader: PdfFileReader) -> None:
         raise InspectionError("MALFORMED_INPUT", "invalid catalog version")
 
 
-def _inspect_stream(
-    stream: BytesIO | BufferedReader, size: int, policy: InspectionPolicy
-) -> DocumentInventory:
+def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> DocumentInventory:
     try:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         stream.seek(0)
@@ -271,11 +268,12 @@ def inspect_bytes(source: bytes, policy: InspectionPolicy | None = None) -> Docu
 
 
 def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> DocumentInventory:
-    """Read a PDF with two parsers and reject inconsistent structural results."""
+    """Inventory a bounded byte snapshot read from a PDF path."""
     policy = policy or InspectionPolicy()
-    size = _check_input(source, policy)
+    _check_input(source, policy)
     try:
         with source.open("rb") as stream:
-            return _inspect_stream(stream, size, policy)
+            snapshot = stream.read(policy.max_input_bytes + 1)
     except OSError as error:
-        raise InspectionError("MALFORMED_INPUT", f"cannot inspect PDF: {error}") from error
+        raise InspectionError("INPUT_IO", f"cannot read input: {error}") from error
+    return inspect_bytes(snapshot, policy)

@@ -312,6 +312,43 @@ def test_inventory_rejects_byte_limit(make_pdf: Callable[..., Path]) -> None:
     assert snapshot_error.value.code == "RESOURCE_LIMIT"
 
 
+def test_inventory_rechecks_byte_limit_after_source_growth(
+    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    original = source.read_bytes()
+    policy = InspectionPolicy(max_input_bytes=len(original) + 1)
+
+    def grow_after_size_check(path: Path, checked_policy: InspectionPolicy) -> None:
+        assert path.stat().st_size <= checked_policy.max_input_bytes
+        path.write_bytes(original + b"extra")
+
+    monkeypatch.setattr("nvert.services.pdf_v2.inspect._check_input", grow_after_size_check)
+
+    with pytest.raises(InspectionError, match="byte limit") as error:
+        inspect_document(source, policy)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_inventory_hash_and_size_match_bytes_read_after_source_replacement(
+    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"% long original\n" * 100)
+    replacement = make_pdf(name="replacement.pdf").read_bytes()
+    assert len(replacement) < source.stat().st_size
+
+    def replace_after_size_check(path: Path, _policy: InspectionPolicy) -> None:
+        path.write_bytes(replacement)
+
+    monkeypatch.setattr("nvert.services.pdf_v2.inspect._check_input", replace_after_size_check)
+
+    inventory = inspect_document(source)
+
+    assert inventory.input_bytes == len(replacement)
+    assert inventory.input_sha256 == hashlib.sha256(replacement).hexdigest()
+
+
 def test_inventory_rejects_reachable_object_limit(make_pdf: Callable[..., Path]) -> None:
     source = make_pdf()
 
