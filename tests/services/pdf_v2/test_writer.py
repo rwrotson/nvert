@@ -362,7 +362,9 @@ def test_verifier_rejects_null_or_free_object_override(number: int, generation: 
     output_stream = BytesIO()
     writer.write(output_stream)  # type: ignore[no-untyped-call]
 
-    with pytest.raises(VerificationError, match=r"unexpected new object|object changed"):
+    with pytest.raises(
+        VerificationError, match=r"unexpected new object|unexpected revised object|object changed"
+    ):
         verify_comment_candidate(source, output_stream.getvalue(), ref)
 
 
@@ -411,6 +413,54 @@ def test_verifier_rejects_extra_revision_without_content_change(
 
     with pytest.raises(VerificationError, match="revision chain"):
         verify_comment_candidate(source, output_stream.getvalue(), ref)
+
+
+@pytest.mark.parametrize("organization", ["classic", "xref_stream"])
+def test_verifier_rejects_identical_protected_object_rewrite(
+    make_pdf: Callable[..., Path], tmp_path: Path, organization: str
+) -> None:
+    path = make_pdf(b"1 0 0 rg\n")
+    if organization == "xref_stream":
+        organized = tmp_path / "object-streams.pdf"
+        with pikepdf.open(path) as pdf:
+            pdf.save(
+                organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate
+            )
+        path = organized
+    source = path.read_bytes()
+    ref = _content_ref(source)
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    content = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        ref.number, ref.generation, reader
+    ).get_object()
+    assert isinstance(content, generic.StreamObject)
+    writer.objects[(ref.generation, ref.number)] = _replacement_stream(
+        content, content.data + b"\n% nvert preservation probe\n"
+    )
+    page_ref = PdfReader(BytesIO(source), strict=True).pages[0].indirect_reference
+    assert page_ref is not None
+    page = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        page_ref.idnum, page_ref.generation, reader
+    ).get_object()
+    writer.objects[(page_ref.generation, page_ref.idnum)] = page
+    output_stream = BytesIO()
+    writer.write(output_stream)  # type: ignore[no-untyped-call]
+    candidate = output_stream.getvalue()
+
+    assert candidate.startswith(source)
+    assert (
+        PdfFileReader(BytesIO(candidate), strict=True).total_revisions == reader.total_revisions + 1
+    )
+    with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
+        page_objgen = (page_ref.idnum, page_ref.generation)
+        assert original.pages[0].objgen == updated.pages[0].objgen == page_objgen
+        assert original.get_object(page_objgen).unparse(resolved=True) == updated.get_object(
+            page_objgen
+        ).unparse(resolved=True)
+    with pytest.raises(VerificationError, match="unexpected revised object"):
+        verify_comment_candidate(source, candidate, ref)
 
 
 def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Path]) -> None:

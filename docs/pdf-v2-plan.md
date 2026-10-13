@@ -1139,6 +1139,13 @@ published file hashes matched the input hashes, and no PDF content or filenames 
 report. This covers no-op publication on the available corpus; it does not qualify recoloring or
 the final source-publication race.
 
+Further progress (2026-10-13): The independent verifier now compares the objects physically
+written after the source prefix with the declared content streams and, for xref-stream output, its
+single bookkeeping object. Same-revision fixtures for classic and xref-stream PDFs rewrite an
+unchanged page object alongside the allowed content edit; both are rejected even though the
+page's parsed value is identical. Full accounting of free-entry changes and unreferenced bytes in
+the appended revision remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

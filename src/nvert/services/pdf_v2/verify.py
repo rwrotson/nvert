@@ -5,7 +5,7 @@ from io import BytesIO
 
 import pikepdf
 from pypdf import PdfReader
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject, StreamObject
 
 from nvert.services.pdf_v2.types import (
     ContentPatch,
@@ -170,8 +170,8 @@ def _check_trailer(
 def _check_xref_objects(
     original: PdfReader,
     candidate: PdfReader,
-    updated: pikepdf.Pdf,
     edited: set[ObjectRef],
+    source_bytes: bytes,
     candidate_bytes: bytes,
 ) -> None:
     prior = _live_refs(original)
@@ -183,9 +183,17 @@ def _check_xref_objects(
     allowed = {bookkeeping} if bookkeeping is not None else set()
     if added != allowed:
         raise VerificationError(f"unexpected new object: {added ^ allowed}")
+    revised = {
+        ObjectRef(number, generation)
+        for generation, entries in candidate.xref.items()
+        for number, offset in entries.items()
+        if number != 0 and offset >= len(source_bytes)
+    }
+    if revised != edited | allowed:
+        raise VerificationError(f"unexpected revised object: {revised ^ (edited | allowed)}")
     for ref in added:
-        item = updated.get_object((ref.number, ref.generation))
-        if not isinstance(item, pikepdf.Stream) or item.stream_dict.get("/Type") != "/XRef":
+        item = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
+        if not isinstance(item, StreamObject) or item.get("/Type") != "/XRef":
             raise VerificationError(f"unexpected new object: {ref}")
     for ref in prior - edited:
         old = original.get_object(IndirectObject(ref.number, ref.generation, original))
@@ -219,7 +227,7 @@ def _verify_candidate(
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(original, updated, expected_content)
         _check_xref_objects(
-            original_reader, candidate_reader, updated, set(expected_content), candidate
+            original_reader, candidate_reader, set(expected_content), source, candidate
         )
         _check_trailer(source, candidate, original, updated)
         _check_revision_link(source, candidate, candidate_reader, updated)
