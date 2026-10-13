@@ -15,6 +15,7 @@ from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    PageResources,
 )
 
 
@@ -93,6 +94,50 @@ def _catalog_features(primary: PdfFileReader, independent: PdfReader) -> Catalog
     return CatalogFeatures(**flags)
 
 
+def _resource_dictionary(
+    reader: PdfReader, node: DictionaryObject
+) -> tuple[DictionaryObject, ObjectRef | None]:
+    resources = node.raw_get("/Resources")
+    dictionary_ref = None
+    if isinstance(resources, IndirectObject):
+        dictionary_ref = ObjectRef(resources.idnum, resources.generation)
+        resources = _resolve_allocated(reader, resources, dictionary_ref)
+    if not isinstance(resources, DictionaryObject):
+        raise InspectionError("MALFORMED_INPUT", "page resources are not a dictionary")
+    return resources, dictionary_ref
+
+
+def _effective_page_resources(reader: PdfReader, page: ObjectRef) -> PageResources:
+    current = IndirectObject(page.number, page.generation, reader)
+    ancestors: set[ObjectRef] = set()
+    while True:
+        owner = ObjectRef(current.idnum, current.generation)
+        if owner in ancestors:
+            raise InspectionError("MALFORMED_INPUT", "cycle in page parent chain")
+        ancestors.add(owner)
+        node = _resolve_allocated(reader, current, owner)
+        if not isinstance(node, DictionaryObject):
+            raise InspectionError("MALFORMED_INPUT", "page tree node is not a dictionary")
+        if "/Resources" in node:
+            resources, dictionary_ref = _resource_dictionary(reader, node)
+            return PageResources(
+                page=page,
+                owner=owner,
+                dictionary=dictionary_ref,
+                categories=tuple(sorted(str(key) for key in resources)),
+            )
+        if "/Parent" not in node:
+            return PageResources(page=page, owner=None, dictionary=None, categories=())
+        parent = node.raw_get("/Parent")
+        if not isinstance(parent, IndirectObject):
+            raise InspectionError("MALFORMED_INPUT", "page parent is not indirect")
+        current = parent
+
+
+def _page_resources(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[PageResources, ...]:
+    return tuple(_effective_page_resources(reader, page) for page in pages)
+
+
 def _check_size(size: int, policy: InspectionPolicy) -> None:
     if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
         raise ValueError("inspection limits must be positive")
@@ -149,19 +194,21 @@ def _inspect_stream(
                 "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
             )
         page_refs = _page_refs(independent, policy.max_pages)
+        page_resources = _page_resources(independent, page_refs)
         reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
         catalog_features = _catalog_features(primary, independent)
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
         return DocumentInventory(
-            schema_version=2,
+            schema_version=3,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,
             effective_version=version,
             page_count=page_count,
             page_refs=page_refs,
+            page_resources=page_resources,
             reachable_refs=reachable_refs,
             catalog_features=catalog_features,
             revision_count=revisions,

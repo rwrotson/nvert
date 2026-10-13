@@ -58,6 +58,16 @@ class CatalogFeatures:
 
 
 @dataclass(frozen=True, slots=True)
+class PageResources:
+    """Identify the effective resource dictionary and its page-tree owner."""
+
+    page: ObjectRef
+    owner: ObjectRef | None
+    dictionary: ObjectRef | None
+    categories: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentInventory:
     """Summarize structural facts agreed by independent PDF parsers."""
 
@@ -68,6 +78,7 @@ class DocumentInventory:
     effective_version: str
     page_count: int
     page_refs: tuple[ObjectRef, ...]
+    page_resources: tuple[PageResources, ...]
     reachable_refs: tuple[ObjectRef, ...]
     catalog_features: CatalogFeatures
     revision_count: int

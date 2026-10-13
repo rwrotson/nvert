@@ -1192,6 +1192,14 @@ passes with 294 tests and 95.16% branch coverage; the strict docs build passes. 
 local PDFs pass the expanded inventory, including the optional-content/AcroForm/tagged sample.
 Broader feature traversal remains open.
 
+Further progress (2026-10-13): The inventory now resolves each page's effective `/Resources`
+through the original indirect page-tree chain, retaining the owning node, direct or indirect
+dictionary identity, and all category names. It rejects invalid resource types, direct parent
+links, and parent cycles. The typed inventory schema is version 3. Synthetic tests cover inherited,
+overridden, and absent resources; all five ignored local PDFs pass the expanded inspection.
+`uv run poe check` passes with 299 tests and 95.18% branch coverage. Nested resource uses and
+color-bearing feature traversal remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

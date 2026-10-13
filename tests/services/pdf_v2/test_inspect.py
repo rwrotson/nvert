@@ -2,17 +2,21 @@ import hashlib
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pikepdf
 import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
-from pypdf.generic import DictionaryObject
+from pypdf.generic import DictionaryObject, IndirectObject, NameObject
 
 from nvert.services.pdf_v2 import InspectionPolicy, inspect_bytes, inspect_document
-from nvert.services.pdf_v2.inspect import InspectionError, _catalog_features
-from nvert.services.pdf_v2.types import CatalogFeatures, ObjectRef
+from nvert.services.pdf_v2.inspect import (
+    InspectionError,
+    _catalog_features,
+    _effective_page_resources,
+)
+from nvert.services.pdf_v2.types import CatalogFeatures, ObjectRef, PageResources
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:
@@ -25,6 +29,9 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
     assert result.effective_version == "1.3"
     assert result.page_count == 1
     assert result.page_refs == (ObjectRef(3, 0),)
+    assert result.page_resources == (
+        PageResources(page=ObjectRef(3, 0), owner=ObjectRef(3, 0), dictionary=None, categories=()),
+    )
     assert set(result.page_refs) <= set(result.reachable_refs)
     assert result.catalog_features == CatalogFeatures(
         output_intents=False,
@@ -33,7 +40,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 2
+    assert result.schema_version == 3
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -86,6 +93,110 @@ def test_inventory_rejects_non_dictionary_catalog() -> None:
 
     with pytest.raises(InspectionError, match="catalog is not a dictionary") as error:
         _catalog_features(primary, independent)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_identifies_inherited_and_local_page_resources(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    inherited = tmp_path / "inherited.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.add_blank_page()
+        parent = pdf.Root.Pages
+        parent.Resources = pdf.make_indirect(
+            pikepdf.Dictionary(Font=pikepdf.Dictionary(), Properties=pikepdf.Dictionary())
+        )
+        del pdf.pages[0].obj["/Resources"]
+        pdf.pages[1].Resources = pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary())
+        pdf.save(inherited)
+    reader = PdfReader(inherited, strict=True)
+    page_ref = reader.pages[0].indirect_reference
+    assert page_ref is not None
+    page_node = page_ref.get_object()
+    assert isinstance(page_node, DictionaryObject)
+    parent = page_node.raw_get("/Parent")
+    assert isinstance(parent, IndirectObject)
+    parent_node = parent.get_object()
+    assert isinstance(parent_node, DictionaryObject)
+    resources = parent_node.raw_get("/Resources")
+    assert isinstance(resources, IndirectObject)
+    parent_ref = ObjectRef(parent.idnum, parent.generation)
+    dictionary_ref = ObjectRef(resources.idnum, resources.generation)
+
+    inventory = inspect_document(inherited)
+
+    assert inventory.page_resources == (
+        PageResources(
+            page=inventory.page_refs[0],
+            owner=parent_ref,
+            dictionary=dictionary_ref,
+            categories=("/Font", "/Properties"),
+        ),
+        PageResources(
+            page=inventory.page_refs[1],
+            owner=inventory.page_refs[1],
+            dictionary=None,
+            categories=("/ColorSpace",),
+        ),
+    )
+
+
+def test_inventory_identifies_missing_page_resources(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    missing = tmp_path / "missing-resources.pdf"
+    with pikepdf.open(source) as pdf:
+        del pdf.pages[0].obj["/Resources"]
+        pdf.save(missing)
+
+    inventory = inspect_document(missing)
+
+    assert inventory.page_resources == (
+        PageResources(page=inventory.page_refs[0], owner=None, dictionary=None, categories=()),
+    )
+
+
+def test_inventory_rejects_non_dictionary_page_resources(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "malformed-resources.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Resources = pikepdf.Name.DeviceRGB
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="page resources are not a dictionary") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_page_parent_cycle() -> None:
+    reader = cast(PdfReader, Mock())
+    page = ObjectRef(1, 0)
+    node = DictionaryObject({NameObject("/Parent"): IndirectObject(1, 0, reader)})
+
+    with (
+        patch("nvert.services.pdf_v2.inspect._resolve_allocated", return_value=node),
+        pytest.raises(InspectionError, match="cycle in page parent chain") as error,
+    ):
+        _effective_page_resources(reader, page)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_direct_page_parent() -> None:
+    reader = cast(PdfReader, Mock())
+    node = DictionaryObject({NameObject("/Parent"): DictionaryObject()})
+
+    with (
+        patch("nvert.services.pdf_v2.inspect._resolve_allocated", return_value=node),
+        pytest.raises(InspectionError, match="page parent is not indirect") as error,
+    ):
+        _effective_page_resources(reader, ObjectRef(1, 0))
 
     assert error.value.code == "MALFORMED_INPUT"
 
