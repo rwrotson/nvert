@@ -33,17 +33,21 @@ def _make_pdf(
     *,
     compress: bool = False,
     streams: tuple[bytes, ...] | None = None,
+    repeat_first: bool = False,
 ) -> None:
     parts = [b"%PDF-1.4\n"]
     offsets = [0]
     contents = (content,) if streams is None else streams
-    content_ref = (
-        b"4 0 R"
-        if streams is None
-        else b"["
-        + b" ".join(f"{index} 0 R".encode() for index in range(4, 4 + len(contents)))
-        + b"]"
-    )
+    if repeat_first:
+        content_ref = b"[4 0 R 4 0 R]"
+    elif streams is None:
+        content_ref = b"4 0 R"
+    else:
+        content_ref = (
+            b"["
+            + b" ".join(f"{index} 0 R".encode() for index in range(4, 4 + len(contents)))
+            + b"]"
+        )
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -132,6 +136,17 @@ def test_isolated_scan_matches_direct_native_spans(tmp_path: Path) -> None:
         for span in direct
     ]
     assert byte_spans == isolated_spans
+
+
+def test_isolated_scan_accepts_repeated_content_stream_reference(tmp_path: Path) -> None:
+    source = tmp_path / "repeated.pdf"
+    content = b"1 0 0 rg\n"
+    _make_pdf(source, content, repeat_first=True)
+
+    spans = scan_page_isolated(source, 0)
+
+    assert b"".join(span.raw for span in spans) == content * 2
+    assert sum(span.offset == 0 for span in spans) == 2
 
 
 def test_isolated_document_reuses_snapshot_and_clears_prior_result(
@@ -448,6 +463,88 @@ def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:
     )
 
     with pytest.raises(NativeWorkerError) as error:
+        isolated._read_result(result, WorkerPolicy(), hashlib.sha256(b"").hexdigest())
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+@pytest.mark.parametrize(
+    ("first_length", "second", "max_streams", "message"),
+    [
+        (1, (5, 1), 2, "gap or overlap"),
+        (1, (4, 3), 2, "gap or overlap"),
+        (2, (4, 1), 2, "gap or overlap"),
+        (1, (5, 0), 1, "stream limit"),
+        (1, (4, 0), 1, "stream limit"),
+    ],
+)
+def test_isolated_scan_rejects_invalid_span_sequence(
+    tmp_path: Path,
+    first_length: int,
+    second: tuple[int, int],
+    max_streams: int,
+    message: str,
+) -> None:
+    result = tmp_path / "invalid-sequence.json"
+    result.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "input_sha256": hashlib.sha256(b"").hexdigest(),
+                "spans": [
+                    {
+                        "object_number": number,
+                        "generation": 0,
+                        "offset": offset,
+                        "length": length,
+                        "kind": "word",
+                        "raw": base64.b64encode(b"q" * length).decode("ascii"),
+                    }
+                    for number, offset, length in (
+                        (4, 0, first_length),
+                        (*second, 1),
+                    )
+                ],
+            }
+        )
+    )
+
+    with pytest.raises(NativeWorkerError, match=message) as error:
+        isolated._read_result(
+            result,
+            WorkerPolicy(scan=ScanPolicy(max_streams=max_streams)),
+            hashlib.sha256(b"").hexdigest(),
+        )
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+@pytest.mark.parametrize(
+    ("kind", "raw"),
+    [("eof", b"q"), ("inline_image", b"q"), ("invented", b"q"), ([], b"q"), ("word", b"")],
+)
+def test_isolated_scan_rejects_invalid_span(tmp_path: Path, kind: object, raw: bytes) -> None:
+    result = tmp_path / "invalid-span.json"
+    result.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "input_sha256": hashlib.sha256(b"").hexdigest(),
+                "spans": [
+                    {
+                        "object_number": 4,
+                        "generation": 0,
+                        "offset": 0,
+                        "length": len(raw),
+                        "kind": kind,
+                        "raw": base64.b64encode(raw).decode("ascii"),
+                    }
+                ],
+            }
+        )
+    )
+
+    with pytest.raises(NativeWorkerError, match="invalid worker span") as error:
         isolated._read_result(result, WorkerPolicy(), hashlib.sha256(b"").hexdigest())
 
     assert error.value.code == "WORKER_PROTOCOL"

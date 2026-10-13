@@ -15,6 +15,25 @@ from pathlib import Path
 from nvert_native import ScanPolicy
 
 _MIN_RESULT_BYTES = 256
+_SPAN_KINDS = frozenset(
+    {
+        "array_close",
+        "array_open",
+        "bool",
+        "brace_close",
+        "brace_open",
+        "comment",
+        "dict_close",
+        "dict_open",
+        "integer",
+        "name",
+        "null",
+        "real",
+        "space",
+        "string",
+        "word",
+    }
+)
 
 
 class NativeWorkerError(Exception):
@@ -110,9 +129,11 @@ def _parse_span(value: object) -> IsolatedSpan:
         or type(span.offset) is not int
         or type(span.length) is not int
         or not isinstance(span.kind, str)
+        or span.kind not in _SPAN_KINDS
         or span.object_number <= 0
         or span.generation < 0
         or span.offset < 0
+        or span.length <= 0
         or span.length != len(span.raw)
     ):
         raise NativeWorkerError("WORKER_PROTOCOL", "invalid worker span")
@@ -154,7 +175,25 @@ def _read_result(
     spans = tuple(_parse_span(value) for value in values)
     if sum(span.length for span in spans) > policy.scan.max_decoded_bytes:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded decoded-byte limit")
+    _check_span_sequence(spans, policy)
     return spans
+
+
+def _check_span_sequence(spans: tuple[IsolatedSpan, ...], policy: WorkerPolicy) -> None:
+    current_ref: tuple[int, int] | None = None
+    expected_offset = 0
+    stream_count = 0
+    for span in spans:
+        ref = (span.object_number, span.generation)
+        if ref != current_ref or (span.offset == 0 and expected_offset != 0):
+            stream_count += 1
+            current_ref = ref
+            expected_offset = 0
+        if span.offset != expected_offset:
+            raise NativeWorkerError("WORKER_PROTOCOL", "worker spans have a gap or overlap")
+        expected_offset += span.length
+    if stream_count > policy.scan.max_streams:
+        raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded stream limit")
 
 
 def _read_summary(path: Path, policy: WorkerPolicy, expected_sha256: str) -> IsolatedSummary:

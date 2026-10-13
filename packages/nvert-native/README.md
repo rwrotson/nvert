@@ -21,7 +21,9 @@ and 64 MiB serialized-result limit to `ScanPolicy`. The worker checks the snapsh
 scanning, and the parent checks the hash returned with the spans. Worker crashes, CPU or wall-time
 limits, native rejections, and malformed responses raise `NativeWorkerError` with a code. A platform
 that cannot apply the CPU limit rejects the scan. Production transformation does not use this worker
-yet.
+yet. The parent also rejects unknown token kinds, empty spans, noncontiguous per-stream offsets,
+and results exceeding the stream-count limit. Repeated references to one content stream remain
+valid and restart that stream's offsets at zero.
 
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
 pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`

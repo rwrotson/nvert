@@ -1459,6 +1459,14 @@ page count, object count, encryption flag, and native library versions. Malforme
 runner uses this summary in `--isolated` mode, so its native parsing and tokenization both stay in
 bounded child processes. Production integration and memory limits remain open.
 
+Further progress (2026-10-13): The isolated scan parent now validates the lexical-span sequence
+as well as individual fields. It rejects unknown token kinds, empty spans, noncontiguous offsets
+within a content stream, and excess stream occurrences; a repeated reference to the same stream
+correctly restarts offsets at zero. Synthetic worker-result tests cover gaps, overlaps, invalid
+starts, token kinds, empty spans, and stream limits. All five ignored local PDFs pass this stricter
+worker check: 1226 of 1226 pages scanned without rejection. Production integration and worker
+memory limits remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
