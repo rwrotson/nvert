@@ -79,24 +79,22 @@ def main() -> None:
             if len(source) > policy.max_input_bytes:
                 parser.error("input exceeds isolated worker byte limit")
             with open_isolated_document(source, policy) as document:
-                summary = inspect_file(str(document.snapshot))
+                page_count = document.inspect().page_count
                 digest = document.input_sha256
-                max_decoded_bytes, max_tokens, rejections = _measure(
-                    summary.page_count, document.scan_page
-                )
+                max_decoded_bytes, max_tokens, rejections = _measure(page_count, document.scan_page)
         else:
             with path.open("rb") as stream:
                 digest = hashlib.file_digest(stream, "sha256").hexdigest()
-            summary = inspect_file(str(path))
+            page_count = inspect_file(str(path)).page_count
             max_decoded_bytes, max_tokens, rejections = _measure(
-                summary.page_count, partial(_direct_scan, path)
+                page_count, partial(_direct_scan, path)
             )
         record = {
             "index": index,
             "mode": "isolated" if arguments.isolated else "direct",
             "sha256": digest,
-            "pages": summary.page_count,
-            "pages_scanned": summary.page_count - sum(rejections.values()),
+            "pages": page_count,
+            "pages_scanned": page_count - sum(rejections.values()),
             "max_decoded_bytes": max_decoded_bytes,
             "max_tokens": max_tokens,
             "rejections": rejections,

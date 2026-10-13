@@ -58,6 +58,18 @@ class IsolatedSpan:
     raw: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class IsolatedSummary:
+    """Carry validated PDF structure from a worker inspection."""
+
+    pdf_version: str
+    page_count: int
+    approximate_object_count: int
+    encrypted: bool
+    qpdf_version: str
+    lcms_version: int
+
+
 def _command(
     path: Path, page_index: int, policy: WorkerPolicy, result: Path, expected_sha256: str
 ) -> list[str]:
@@ -116,9 +128,7 @@ def _load_payload(path: Path, policy: WorkerPolicy) -> object:
         raise NativeWorkerError("WORKER_PROTOCOL", "cannot read worker result") from error
 
 
-def _read_result(
-    path: Path, policy: WorkerPolicy, expected_sha256: str
-) -> tuple[IsolatedSpan, ...]:
+def _read_response(path: Path, policy: WorkerPolicy, expected_sha256: str) -> dict[str, object]:
     response = _load_payload(path, policy)
     if not isinstance(response, dict):
         raise NativeWorkerError("WORKER_PROTOCOL", "worker result is not an object")
@@ -127,17 +137,57 @@ def _read_result(
         if not isinstance(message, str):
             raise NativeWorkerError("WORKER_PROTOCOL", "worker rejection has no message")
         raise NativeWorkerError(message.split(":", maxsplit=1)[0], message)
+    if response.get("input_sha256") != expected_sha256:
+        raise NativeWorkerError("WORKER_PROTOCOL", "worker result has wrong input hash")
+    return response
+
+
+def _read_result(
+    path: Path, policy: WorkerPolicy, expected_sha256: str
+) -> tuple[IsolatedSpan, ...]:
+    response = _read_response(path, policy, expected_sha256)
     values = response.get("spans")
     if response.get("status") != "ok" or not isinstance(values, list):
         raise NativeWorkerError("WORKER_PROTOCOL", "worker result has no spans")
-    if response.get("input_sha256") != expected_sha256:
-        raise NativeWorkerError("WORKER_PROTOCOL", "worker result has wrong input hash")
     if len(values) > policy.scan.max_tokens:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded token limit")
     spans = tuple(_parse_span(value) for value in values)
     if sum(span.length for span in spans) > policy.scan.max_decoded_bytes:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded decoded-byte limit")
     return spans
+
+
+def _read_summary(path: Path, policy: WorkerPolicy, expected_sha256: str) -> IsolatedSummary:
+    response = _read_response(path, policy, expected_sha256)
+    value = response.get("summary")
+    if response.get("status") != "summary" or not isinstance(value, dict):
+        raise NativeWorkerError("WORKER_PROTOCOL", "worker result has no summary")
+    fields = (
+        "pdf_version",
+        "page_count",
+        "approximate_object_count",
+        "encrypted",
+        "qpdf_version",
+        "lcms_version",
+    )
+    if set(value) != set(fields):
+        raise NativeWorkerError("WORKER_PROTOCOL", "worker summary has invalid fields")
+    summary = IsolatedSummary(**value)
+    if (
+        not isinstance(summary.pdf_version, str)
+        or not isinstance(summary.qpdf_version, str)
+        or not summary.pdf_version
+        or not summary.qpdf_version
+        or type(summary.page_count) is not int
+        or type(summary.approximate_object_count) is not int
+        or type(summary.encrypted) is not bool
+        or type(summary.lcms_version) is not int
+        or summary.page_count < 0
+        or summary.approximate_object_count < 0
+        or summary.lcms_version < 0
+    ):
+        raise NativeWorkerError("WORKER_PROTOCOL", "worker summary has invalid values")
+    return summary
 
 
 def _exit_status(code: int) -> str:
@@ -149,9 +199,9 @@ def _exit_status(code: int) -> str:
     return "NATIVE_CRASH"
 
 
-def _run_worker(
+def _start_worker(
     snapshot: Path, result: Path, page_index: int, policy: WorkerPolicy, expected_sha256: str
-) -> tuple[IsolatedSpan, ...]:
+) -> None:
     try:
         process = subprocess.Popen(  # noqa: S603 - fixed module argv, no shell
             _command(snapshot, page_index, policy, result, expected_sha256),
@@ -173,27 +223,37 @@ def _run_worker(
         raise
     if code != 0:
         raise NativeWorkerError(_exit_status(code), "native worker exited without a result")
-    return _read_result(result, policy, expected_sha256)
 
 
 @dataclass(frozen=True, slots=True)
 class IsolatedDocument:
-    """Scan pages from one private PDF snapshot in separate workers."""
+    """Inspect and scan one private PDF snapshot in separate workers."""
 
     snapshot: Path
     result: Path
     policy: WorkerPolicy
     input_sha256: str
 
-    def scan_page(self, page_index: int) -> tuple[IsolatedSpan, ...]:
-        """Run one page scan without re-copying the PDF snapshot."""
+    def _execute(self, page_index: int) -> None:
         try:
             self.result.unlink(missing_ok=True)
         except OSError as error:
             raise NativeWorkerError(
                 "WORKER_PROTOCOL", "cannot clear prior worker result"
             ) from error
-        return _run_worker(self.snapshot, self.result, page_index, self.policy, self.input_sha256)
+        _start_worker(self.snapshot, self.result, page_index, self.policy, self.input_sha256)
+
+    def inspect(self) -> IsolatedSummary:
+        """Read bounded PDF structure without loading the native reader in the parent."""
+        self._execute(-1)
+        return _read_summary(self.result, self.policy, self.input_sha256)
+
+    def scan_page(self, page_index: int) -> tuple[IsolatedSpan, ...]:
+        """Run one page scan without re-copying the PDF snapshot."""
+        if page_index < 0:
+            raise ValueError("page index must be nonnegative")
+        self._execute(page_index)
+        return _read_result(self.result, self.policy, self.input_sha256)
 
 
 @contextmanager

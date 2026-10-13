@@ -24,8 +24,9 @@ that cannot apply the CPU limit rejects the scan. Production transformation does
 yet.
 
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
-pages, starting a new bounded worker for each page. It removes the previous result before every
-scan and deletes the snapshot when the context closes.
+pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`
+starts a fresh worker for each page. The parent validates the typed summary and clears the
+previous result before every call. The snapshot is deleted when the context closes.
 
 Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
 and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and

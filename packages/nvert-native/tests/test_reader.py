@@ -151,6 +151,43 @@ def test_isolated_document_reuses_snapshot_and_clears_prior_result(
     assert not document.snapshot.exists()
 
 
+def test_isolated_inspection_matches_direct_native_summary(tmp_path: Path) -> None:
+    source = tmp_path / "summary.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    direct = inspect_file(str(source))
+
+    with open_isolated_document(source.read_bytes()) as document:
+        summary = document.inspect()
+        spans = document.scan_page(0)
+
+    assert (
+        summary.pdf_version,
+        summary.page_count,
+        summary.approximate_object_count,
+        summary.encrypted,
+        summary.qpdf_version,
+        summary.lcms_version,
+    ) == (
+        direct.pdf_version,
+        direct.page_count,
+        direct.approximate_object_count,
+        direct.encrypted,
+        direct.qpdf_version,
+        direct.lcms_version,
+    )
+    assert b"".join(span.raw for span in spans) == b"1 0 0 rg\n"
+
+
+def test_isolated_inspection_rejects_invalid_pdf() -> None:
+    with (
+        open_isolated_document(b"not a PDF") as document,
+        pytest.raises(NativeWorkerError) as error,
+    ):
+        document.inspect()
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
 def test_isolated_document_detects_snapshot_change_between_pages(tmp_path: Path) -> None:
     source = tmp_path / "changing-snapshot.pdf"
     _make_pdf(source, b"1 0 0 rg\n")
@@ -162,6 +199,17 @@ def test_isolated_document_detects_snapshot_change_between_pages(tmp_path: Path)
             document.scan_page(0)
 
     assert error.value.code == "SOURCE_CHANGED"
+
+
+def test_isolated_scan_does_not_treat_negative_page_as_inspection(tmp_path: Path) -> None:
+    source = tmp_path / "negative-page.pdf"
+    _make_pdf(source)
+
+    with (
+        open_isolated_document(source.read_bytes()) as document,
+        pytest.raises(ValueError, match="nonnegative"),
+    ):
+        document.scan_page(-1)
 
 
 def test_isolated_path_scan_uses_snapshot_after_source_changes(
@@ -411,6 +459,31 @@ def test_isolated_scan_rejects_wrong_result_input_hash(tmp_path: Path) -> None:
 
     with pytest.raises(NativeWorkerError, match="wrong input hash") as error:
         isolated._read_result(result, WorkerPolicy(), hashlib.sha256(b"").hexdigest())
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+def test_isolated_inspection_rejects_invalid_summary(tmp_path: Path) -> None:
+    result = tmp_path / "invalid-summary.json"
+    result.write_text(
+        json.dumps(
+            {
+                "status": "summary",
+                "input_sha256": hashlib.sha256(b"").hexdigest(),
+                "summary": {
+                    "pdf_version": "1.4",
+                    "page_count": True,
+                    "approximate_object_count": 4,
+                    "encrypted": False,
+                    "qpdf_version": "12.4.2",
+                    "lcms_version": 2190,
+                },
+            }
+        )
+    )
+
+    with pytest.raises(NativeWorkerError, match="invalid values") as error:
+        isolated._read_summary(result, WorkerPolicy(), hashlib.sha256(b"").hexdigest())
 
     assert error.value.code == "WORKER_PROTOCOL"
 

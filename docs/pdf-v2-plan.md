@@ -1452,6 +1452,13 @@ decoded-page sizes, and maximum token counts match the direct native scan. The r
 native structural inspection in the parent process; production integration and worker memory
 limits remain open.
 
+Further progress (2026-10-13): The native structural summary now runs in an isolated worker as
+well. The parent validates the typed summary and source hash before accepting its PDF version,
+page count, object count, encryption flag, and native library versions. Malformed input receives
+`MALFORMED_INPUT`; malformed worker summaries are rejected as protocol failures. The local corpus
+runner uses this summary in `--isolated` mode, so its native parsing and tokenization both stay in
+bounded child processes. Production integration and memory limits remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
