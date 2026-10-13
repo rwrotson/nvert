@@ -1,6 +1,5 @@
 import hashlib
 import zlib
-from base64 import a85decode
 from io import BytesIO
 
 from pypdf import PdfReader, apply_configuration
@@ -15,6 +14,8 @@ _MAX_PREDICTOR_COLORS = 16
 _PDF_WHITESPACE = b"\x00\t\n\x0c\r "
 _RUN_LENGTH_END = 128
 _DOUBLE_FILTER_CHAIN = 2
+_ASCII85_GROUP_LENGTH = 5
+_ASCII85_MAX_VALUE = 0xFFFFFFFF
 
 
 def _strict_flate(data: bytes, remaining: int) -> bytes:
@@ -93,6 +94,53 @@ def _strict_run_length(data: bytes, limit: int) -> bytes:
             output.extend(bytes((data[index],)) * length)
         index += payload_length
     raise InspectionError("MALFORMED_INPUT", "missing RunLength end marker")
+
+
+def _append_ascii85_group(output: bytearray, digits: list[int], limit: int) -> None:
+    count = len(digits) - 1 if len(digits) < _ASCII85_GROUP_LENGTH else 4
+    if len(output) + count > limit:
+        raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+    value = 0
+    padded = digits + [ord("u")] * (_ASCII85_GROUP_LENGTH - len(digits))
+    for digit in padded:
+        value = value * 85 + digit - ord("!")
+    if value > _ASCII85_MAX_VALUE:
+        raise InspectionError("MALFORMED_INPUT", "ASCII85 tuple overflows")
+    output.extend(value.to_bytes(4, "big")[:count])
+
+
+def _consume_ascii85_byte(output: bytearray, digits: list[int], byte: int, limit: int) -> None:
+    if byte in _PDF_WHITESPACE:
+        return
+    if byte == ord("z"):
+        if digits:
+            raise InspectionError("MALFORMED_INPUT", "ASCII85 zero run splits a tuple")
+        if len(output) + 4 > limit:
+            raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+        output.extend(b"\x00" * 4)
+    elif ord("!") <= byte <= ord("u"):
+        digits.append(byte)
+        if len(digits) == _ASCII85_GROUP_LENGTH:
+            _append_ascii85_group(output, digits, limit)
+            digits.clear()
+    else:
+        raise InspectionError("MALFORMED_INPUT", "invalid ASCII85 content stream")
+
+
+def _strict_ascii85(data: bytes, limit: int) -> bytes:
+    framed = data.strip(_PDF_WHITESPACE)
+    if not framed.endswith(b"~>"):
+        raise InspectionError("MALFORMED_INPUT", "missing ASCII85 end marker")
+    body = framed[2:-2] if framed.startswith(b"<~") else framed[:-2]
+    output = bytearray()
+    digits: list[int] = []
+    for byte in body:
+        _consume_ascii85_byte(output, digits, byte, limit)
+    if len(digits) == 1:
+        raise InspectionError("MALFORMED_INPUT", "incomplete ASCII85 tuple")
+    if digits:
+        _append_ascii85_group(output, digits, limit)
+    return bytes(output)
 
 
 def _filter_parameters(stream: StreamObject, count: int) -> tuple[DictionaryObject, ...]:
@@ -218,15 +266,7 @@ def _decode_flate(
 def _decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
     match name:
         case "/ASCII85Decode" | "/A85":
-            try:
-                decoded = a85decode(data, adobe=True, ignorechars=_PDF_WHITESPACE)
-            except ValueError as error:
-                raise InspectionError(
-                    "MALFORMED_INPUT", "invalid ASCII85 content stream"
-                ) from error
-            if len(decoded) > limit:
-                raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
-            return decoded
+            return _strict_ascii85(data, limit)
         case "/ASCIIHexDecode" | "/AHx":
             return _strict_ascii_hex(data, limit)
         case "/RunLengthDecode" | "/RL":

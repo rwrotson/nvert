@@ -1605,6 +1605,15 @@ passed decoding; first-page checks on 99 user-authorized Books PDFs again accept
 the same 15 (12 malformed, one resource limit, two encrypted). LZW and other filter chains, broader
 writer qualification, and a hard process-memory boundary remain open.
 
+Further progress (2026-10-13): ASCII85 content streams now decode one tuple at a time with the
+intermediate byte limit enforced before each append. The decoder rejects missing end markers,
+invalid digits, split zero runs, incomplete tuples, and numeric overflow. Synthetic binary payloads
+and malformed encodings exercise the bounded path. The full quality suite passes with 422 tests and
+95.15% branch coverage. All 1226 pages in the five ignored local PDFs still pass; first-page checks
+on 99 user-authorized Books PDFs again accept 84 and reject the same 15. This removes the
+whole-output ASCII85 allocation, but a hard process-memory boundary and the source-publication race
+remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

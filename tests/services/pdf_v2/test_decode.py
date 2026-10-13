@@ -477,6 +477,11 @@ def test_decoder_accepts_odd_hex_digit_and_repeated_run(
         (b"123>", pikepdf.Name.ASCIIHexDecode, "RESOURCE_LIMIT"),
         (b"303030>", pikepdf.Name.ASCIIHexDecode, "RESOURCE_LIMIT"),
         (b"zz~>", pikepdf.Name.ASCII85Decode, "RESOURCE_LIMIT"),
+        (b"!~>", pikepdf.Name.ASCII85Decode, "MALFORMED_INPUT"),
+        (b"!z~>", pikepdf.Name.ASCII85Decode, "MALFORMED_INPUT"),
+        (b"uuuuu~>", pikepdf.Name.ASCII85Decode, "MALFORMED_INPUT"),
+        (b"!!!x~>", pikepdf.Name.ASCII85Decode, "MALFORMED_INPUT"),
+        (b"z~>junk", pikepdf.Name.ASCII85Decode, "MALFORMED_INPUT"),
         (b"\x05abc", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
         (b"\xff", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
         (b"\x00a", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
@@ -497,6 +502,15 @@ def test_decoder_rejects_malformed_ascii_hex_and_run_length(
         )
 
     assert error.value.code == code
+
+
+@pytest.mark.parametrize("length", [0, 1, 2, 3, 4, 5, 31, 128])
+def test_decoder_matches_ascii85_encoded_binary_content(length: int) -> None:
+    content = bytes((index * 37) % 256 for index in range(length))
+    raw = a85encode(content, adobe=True)[2:]
+    snapshot, ref = _filtered_pdf(raw, pikepdf.Name.ASCII85Decode)
+
+    assert decode_stream_bytes(snapshot, ref) == content
 
 
 @pytest.mark.parametrize(
