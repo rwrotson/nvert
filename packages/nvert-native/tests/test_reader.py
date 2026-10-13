@@ -5,6 +5,7 @@ import signal
 import subprocess
 import sys
 import zlib
+from io import BytesIO
 from pathlib import Path
 from typing import Literal
 
@@ -26,8 +27,14 @@ from nvert_native.isolated import (
     scan_bytes_isolated,
     scan_page_isolated,
 )
+from pypdf import PdfReader
+from pypdf.generic import IndirectObject, StreamObject
 
-from nvert.services.pdf_v2 import inspect_bytes, validate_page_spans
+from nvert.services.pdf_v2 import (
+    inspect_bytes,
+    validate_decoded_page_spans,
+    validate_page_spans,
+)
 
 
 def _make_pdf(
@@ -175,9 +182,17 @@ def test_isolated_spans_agree_with_independent_contents_inventory(
     _make_pdf(source, streams=streams, layout=layout)
     snapshot = source.read_bytes()
     inventory = inspect_bytes(snapshot)
+    independent = PdfReader(BytesIO(snapshot), strict=True)
+    decoded = []
+    for ref in inventory.page_contents[0].streams:
+        stream = IndirectObject(ref.number, ref.generation, independent).get_object()
+        assert isinstance(stream, StreamObject)
+        decoded.append(stream.get_data())
 
     with open_isolated_document(snapshot) as document:
-        validate_page_spans(inventory, 0, document.input_sha256, document.scan_page(0))
+        spans = document.scan_page(0)
+        validate_page_spans(inventory, 0, document.input_sha256, spans)
+        validate_decoded_page_spans(inventory, 0, document.input_sha256, spans, decoded)
 
 
 def test_isolated_document_reuses_snapshot_and_clears_prior_result(

@@ -1500,6 +1500,14 @@ cases. All five ignored local PDFs passed the cross-reader check on 1226 of 1226
 establishes ownership and observed order; it does not yet prove that a native scan emitted every
 token from every nonempty stream. Production integration and worker memory qualification remain open.
 
+Further progress (2026-10-13): A second cross-reader check now compares every native lexical
+span with independently decoded bytes for each ordered content-stream occurrence. It rejects
+missing streams, truncated output, extra spans, and changed bytes, including when a stream
+reference repeats. Synthetic tests exercise these mismatches, and all five ignored local PDFs
+passed the complete byte comparison on 1226 of 1226 pages. The independent decoding used for
+this qualification is not yet a bounded production path; native worker memory qualification and
+production integration remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

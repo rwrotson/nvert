@@ -28,6 +28,11 @@ class LexicalSpan(Protocol):
         """Return the lexical span length."""
         ...
 
+    @property
+    def raw(self) -> bytes:
+        """Return the original decoded bytes of the span."""
+        ...
+
 
 def validate_page_spans(
     inventory: DocumentInventory,
@@ -61,3 +66,36 @@ def validate_page_spans(
         if span.length <= 0 or span.offset != next_offset:
             raise InspectionError("PARSER_DISAGREEMENT", "native content span offsets differ")
         next_offset += span.length
+
+
+def validate_decoded_page_spans(
+    inventory: DocumentInventory,
+    page_index: int,
+    input_sha256: str,
+    spans: Sequence[LexicalSpan],
+    decoded_streams: Sequence[bytes],
+) -> None:
+    """Match every native span to independently decoded page-content bytes."""
+    validate_page_spans(inventory, page_index, input_sha256, spans)
+    expected = inventory.page_contents[page_index].streams
+    if len(decoded_streams) != len(expected):
+        raise InspectionError("PARSER_DISAGREEMENT", "decoded content stream count differs")
+
+    position = 0
+    for ref, decoded in zip(expected, decoded_streams, strict=True):
+        offset = 0
+        while offset < len(decoded):
+            if position == len(spans):
+                raise InspectionError("PARSER_DISAGREEMENT", "native content stream is incomplete")
+            span = spans[position]
+            if (
+                (span.object_number, span.generation) != (ref.number, ref.generation)
+                or span.offset != offset
+                or span.length > len(decoded) - offset
+                or span.raw != decoded[offset : offset + span.length]
+            ):
+                raise InspectionError("PARSER_DISAGREEMENT", "native content bytes differ")
+            offset += span.length
+            position += 1
+    if position != len(spans):
+        raise InspectionError("PARSER_DISAGREEMENT", "native content has extra spans")
