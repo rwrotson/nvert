@@ -1,11 +1,26 @@
 import hashlib
 from collections.abc import Sequence
 
-from nvert.services.pdf_v2.types import ContentPatch, ObjectRef
+from nvert.services.pdf_v2.types import MAX_QUALIFIED_CONTENT_BYTES, ContentPatch, ObjectRef
 
 
 class PatchError(Exception):
     """Report a rejected decoded-content patch set."""
+
+
+def _build_patched_bytes(original: bytes, ordered: list[ContentPatch], output_size: int) -> bytes:
+    if output_size > MAX_QUALIFIED_CONTENT_BYTES:
+        raise PatchError("RESOURCE_LIMIT: decoded content output exceeds byte limit")
+    result = bytearray()
+    previous_end = 0
+    for patch in ordered:
+        span = patch.source
+        end = span.offset + span.length
+        result.extend(original[previous_end : span.offset])
+        result.extend(patch.replacement)
+        previous_end = end
+    result.extend(original[previous_end:])
+    return bytes(result)
 
 
 def apply_content_patches(
@@ -18,7 +33,7 @@ def apply_content_patches(
     if hashlib.sha256(original).hexdigest() != expected_sha256:
         raise PatchError("decoded stream hash changed")
     ordered = sorted(patches, key=lambda patch: patch.source.offset)
-    result = bytearray()
+    output_size = len(original)
     previous_end = 0
     previous_offset: int | None = None
     for patch in ordered:
@@ -32,9 +47,7 @@ def apply_content_patches(
             raise PatchError("patch spans overlap")
         if hashlib.sha256(original[span.offset : end]).hexdigest() != span.sha256:
             raise PatchError("patch source bytes changed")
-        result.extend(original[previous_end : span.offset])
-        result.extend(patch.replacement)
+        output_size += len(patch.replacement) - span.length
         previous_end = end
         previous_offset = span.offset
-    result.extend(original[previous_end:])
-    return bytes(result)
+    return _build_patched_bytes(original, ordered, output_size)

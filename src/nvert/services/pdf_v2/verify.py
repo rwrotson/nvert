@@ -14,6 +14,7 @@ from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObj
 from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.types import (
+    MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
     ContentRevision,
     ObjectRef,
@@ -408,6 +409,13 @@ def _original_content(source: bytes, edited: ObjectRef) -> bytes:
         raise VerificationError(f"{error.code}: {error}") from error
 
 
+def _finish_expected_content(chunks: list[bytes], tail: bytes, output_size: int) -> bytes:
+    if output_size > MAX_QUALIFIED_CONTENT_BYTES:
+        raise VerificationError("RESOURCE_LIMIT: decoded content output exceeds byte limit")
+    chunks.append(tail)
+    return b"".join(chunks)
+
+
 def _expected_patched_content(
     original: bytes,
     edited: ObjectRef,
@@ -420,6 +428,7 @@ def _expected_patched_content(
         raise VerificationError("content revision requires at least one patch")
     cursor = 0
     last_offset: int | None = None
+    output_size = len(original)
     chunks: list[bytes] = []
     for patch in sorted(patches, key=lambda item: item.source.offset):
         span = patch.source
@@ -432,11 +441,11 @@ def _expected_patched_content(
             raise VerificationError("patch spans overlap")
         if hashlib.sha256(original[span.offset : end]).hexdigest() != span.sha256:
             raise VerificationError("patch source bytes changed")
+        output_size += len(patch.replacement) - span.length
         chunks.extend((original[cursor : span.offset], patch.replacement))
         cursor = end
         last_offset = span.offset
-    chunks.append(original[cursor:])
-    return b"".join(chunks)
+    return _finish_expected_content(chunks, original[cursor:], output_size)
 
 
 def verify_content_patch_candidate(

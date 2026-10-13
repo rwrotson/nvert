@@ -1667,6 +1667,16 @@ before verification (11 malformed, one resource limit, two encrypted, and three 
 The timed first-page corpus pass completed without a verifier rejection. Full-corpus runtime and
 hard process-memory qualification remain open.
 
+Further progress (2026-10-14): The content patch planner and independent verifier now calculate
+the final decoded-stream length before assembling replacement bytes. A shared 4 MiB qualification
+limit matches the default content decoder. Oversized patch output and a diagnostic comment on an
+already full stream are rejected before a revision or temporary output is written. Synthetic tests
+cover the exact boundary, an oversized patch, verifier refusal, and publication cleanup. The root
+quality suite passes with 450 tests and 95.10% branch coverage. In-memory comment revisions still
+verify on all five ignored local PDFs and 82 of 99 Books PDFs; the other 17 retain their prior
+inspection or writer rejection categories. Aggregate per-page output limits and a hard process-
+memory boundary remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

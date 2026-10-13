@@ -1,6 +1,8 @@
 from dataclasses import dataclass
 from typing import Literal
 
+MAX_QUALIFIED_CONTENT_BYTES = 4 * 1024 * 1024
+
 
 @dataclass(frozen=True, slots=True)
 class ObjectRef:

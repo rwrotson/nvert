@@ -19,6 +19,7 @@ from nvert.services.pdf_v2.publish import (
     publish_content_revision,
 )
 from nvert.services.pdf_v2.types import (
+    MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
     ContentRevision,
     DocumentInventory,
@@ -26,7 +27,7 @@ from nvert.services.pdf_v2.types import (
     ObjectRef,
     SourceSpan,
 )
-from nvert.services.pdf_v2.verify import VerificationError
+from nvert.services.pdf_v2.verify import VerificationError, verify_content_batch_candidate
 from nvert.services.pdf_v2.writer import WriterError
 
 
@@ -105,6 +106,40 @@ def test_excessive_lzw_resets_leave_no_published_output(tmp_path: Path) -> None:
             _hash(source),
             _stream_revision(_content_ref(source), content),
         )
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+def test_oversized_patch_leaves_no_published_output(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    content = b"1 0 0 rg\n"
+    source = make_pdf(content)
+    destination = tmp_path / "oversized.pdf"
+    revision = _revision(source, content)
+    oversized = replace(
+        revision,
+        patches=(replace(revision.patches[0], replacement=b"0" * MAX_QUALIFIED_CONTENT_BYTES),),
+    )
+
+    with pytest.raises(PatchError, match="RESOURCE_LIMIT"):
+        publish_content_revision(source, destination, _hash(source), oversized)
+    with pytest.raises(VerificationError, match="RESOURCE_LIMIT"):
+        verify_content_batch_candidate(source.read_bytes(), source.read_bytes(), (oversized,))
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+def test_comment_probe_rejects_content_at_output_limit(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b" " * MAX_QUALIFIED_CONTENT_BYTES)
+    destination = tmp_path / "comment.pdf"
+
+    with pytest.raises(PatchError, match="RESOURCE_LIMIT"):
+        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
 
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))

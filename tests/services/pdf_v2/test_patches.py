@@ -4,7 +4,12 @@ from dataclasses import replace
 import pytest
 
 from nvert.services.pdf_v2.patches import PatchError, apply_content_patches
-from nvert.services.pdf_v2.types import ContentPatch, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.types import (
+    MAX_QUALIFIED_CONTENT_BYTES,
+    ContentPatch,
+    ObjectRef,
+    SourceSpan,
+)
 
 STREAM = ObjectRef(7, 2)
 
@@ -53,6 +58,15 @@ def test_content_patch_inserts_at_stream_end() -> None:
     assert _apply(original, (_patch(original, len(original), 0, b"% note\n"),)) == (
         original + b"% note\n"
     )
+
+
+def test_content_patch_checks_final_size_before_building_output() -> None:
+    original = b"x"
+    replacement = b"y" * MAX_QUALIFIED_CONTENT_BYTES
+
+    assert len(_apply(original, (_patch(original, 0, 1, replacement),))) == len(replacement)
+    with pytest.raises(PatchError, match="RESOURCE_LIMIT"):
+        _apply(original, (_patch(original, 0, 1, replacement + b"y"),))
 
 
 def test_content_patches_reject_changed_stream() -> None:

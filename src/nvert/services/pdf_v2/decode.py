@@ -8,7 +8,7 @@ from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObj
 
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.lzw import decode_lzw
-from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+from nvert.services.pdf_v2.types import MAX_QUALIFIED_CONTENT_BYTES, DocumentInventory, ObjectRef
 
 _PREDICTOR_BITS = 8
 _MAX_PREDICTOR_COLORS = 16
@@ -358,7 +358,7 @@ def decode_stream_bytes(
     ref: ObjectRef,
     *,
     max_input_bytes: int = 128 * 1024 * 1024,
-    max_decoded_bytes: int = 4 * 1024 * 1024,
+    max_decoded_bytes: int = MAX_QUALIFIED_CONTENT_BYTES,
     _reader: PdfReader | None = None,
 ) -> bytes:
     """Decode one indirect stream within input and decoded-byte limits."""
@@ -379,7 +379,7 @@ class IndependentContentDecoder:
         inventory: DocumentInventory,
         *,
         max_input_bytes: int = 128 * 1024 * 1024,
-        max_decoded_bytes: int = 4 * 1024 * 1024,
+        max_decoded_bytes: int = MAX_QUALIFIED_CONTENT_BYTES,
         max_streams: int = 64,
     ) -> None:
         if min(max_input_bytes, max_decoded_bytes, max_streams) <= 0:
