@@ -470,3 +470,34 @@ def test_write_failure_cleans_temporary_output(
     assert error.value.code == "OUTPUT_IO"
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_corrupted_temporary_output_is_not_published(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overwrite: bool,
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    if overwrite:
+        destination.write_bytes(b"previous output")
+    original_fsync = os.fsync
+
+    def corrupt_after_fsync(descriptor: int) -> None:
+        original_fsync(descriptor)
+        with os.fdopen(os.dup(descriptor), "r+b", buffering=0) as temporary:
+            temporary.seek(0)
+            temporary.write(b"X")
+
+    monkeypatch.setattr(os, "fsync", corrupt_after_fsync)
+    with pytest.raises(PublicationError, match="temporary output differs") as error:
+        publish_comment_probe(source, destination, _hash(source), None, overwrite=overwrite)
+
+    assert error.value.code == "PRESERVATION_CHECK_FAILED"
+    if overwrite:
+        assert destination.read_bytes() == b"previous output"
+    else:
+        assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))

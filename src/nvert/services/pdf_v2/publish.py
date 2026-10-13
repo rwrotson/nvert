@@ -46,14 +46,20 @@ def _publish_bytes(
     before_publish: Callable[[], None],
 ) -> None:
     temporary: Path | None = None
+    expected_sha256 = hashlib.sha256(candidate).digest()
     try:
         with tempfile.NamedTemporaryFile(
-            mode="wb", prefix=".nvert-", suffix=".tmp", dir=destination.parent, delete=False
+            mode="w+b", prefix=".nvert-", suffix=".tmp", dir=destination.parent, delete=False
         ) as stream:
             temporary = Path(stream.name)
             stream.write(candidate)
             stream.flush()
             os.fsync(stream.fileno())
+            stream.seek(0)
+            if hashlib.file_digest(stream, "sha256").digest() != expected_sha256:
+                raise PublicationError(
+                    "PRESERVATION_CHECK_FAILED", "temporary output differs from verified candidate"
+                )
         before_publish()
         if overwrite:
             os.replace(temporary, destination)

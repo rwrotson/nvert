@@ -1175,6 +1175,14 @@ dictionary; strict readers accept both, while verification rejects them. The ful
 on all five ignored local PDFs pass. This qualifies the current writer's classic trailer layout;
 the source-publication race and broader PDF feature inventory remain open.
 
+Further progress (2026-10-13): Publication now reads back the flushed temporary output and
+compares its SHA-256 with the verified in-memory candidate before linking or replacing the
+destination. Tests corrupt the temporary file after `fsync` for both new-output and overwrite
+paths; publication reports `PRESERVATION_CHECK_FAILED`, removes the temporary file, and leaves an
+existing destination unchanged. The full `uv run poe check` passes with 291 tests and 95.11%
+branch coverage. Byte-identical no-op publication still passes for all five ignored local PDFs.
+External mutation after the final source or temporary-file check remains a separate race.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
