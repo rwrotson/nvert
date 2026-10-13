@@ -477,6 +477,47 @@ def test_verifier_rejects_redundant_free_xref_entry() -> None:
         verify_comment_candidate(source, altered, ref)
 
 
+def test_verifier_rejects_unreferenced_appended_object() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    marker = candidate.rfind(b"startxref\n")
+    assert marker >= 0
+    xref_offset = int(candidate[marker + len(b"startxref\n") :].splitlines()[0])
+    orphan = b"99 0 obj\ntrue\nendobj\n"
+    altered = (
+        candidate[:xref_offset]
+        + orphan
+        + candidate[xref_offset : marker + len(b"startxref\n")]
+        + str(xref_offset + len(orphan)).encode()
+        + candidate[marker + len(b"startxref\n") + len(str(xref_offset)) :]
+    )
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 3
+
+    with pytest.raises(VerificationError, match="unreferenced appended bytes"):
+        verify_comment_candidate(source, altered, ref)
+
+
+def test_verifier_rejects_unreferenced_bytes_after_xref_stream(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    organized = tmp_path / "object-streams.pdf"
+    with pikepdf.open(make_pdf(b"1 0 0 rg\n")) as pdf:
+        pdf.save(organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    source = organized.read_bytes()
+    ref = _content_ref(source)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    marker = candidate.rfind(b"startxref\n")
+    assert marker >= 0
+    altered = candidate[:marker] + b"99 0 obj\ntrue\nendobj\n" + candidate[marker:]
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 2
+
+    with pytest.raises(VerificationError, match="unreferenced appended bytes"):
+        verify_comment_candidate(source, altered, ref)
+
+
 def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Path]) -> None:
     original_content = b"% keep\r\n1.000 0 0 rg\n10 10 m\n"
     source = make_pdf(original_content).read_bytes()

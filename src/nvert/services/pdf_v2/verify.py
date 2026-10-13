@@ -7,7 +7,15 @@ import pikepdf
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject, StreamObject
+from pypdf.errors import PdfReadError as PyPdfReadError
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    IndirectObject,
+    PdfObject,
+    StreamObject,
+    read_object,
+)
 
 from nvert.services.pdf_v2.types import (
     ContentPatch,
@@ -17,6 +25,7 @@ from nvert.services.pdf_v2.types import (
 )
 
 _DOCUMENT_ID_PARTS = 2
+_PDF_WHITESPACE = b"\x00\t\n\x0c\r "
 
 
 class VerificationError(Exception):
@@ -217,6 +226,47 @@ def _check_new_xref_frees(candidate: bytes) -> None:
         raise VerificationError("unexpected free xref entry")
 
 
+def _appended_object_end(candidate: bytes, reader: PdfReader, ref: ObjectRef, offset: int) -> int:
+    stream = BytesIO(candidate)
+    stream.seek(offset)
+    try:
+        number, generation = reader.read_object_header(stream)
+        if (number, generation) != (ref.number, ref.generation):
+            raise VerificationError(f"xref points to the wrong object: {ref}")
+        read_object(stream, reader)
+    except (ValueError, TypeError, PyPdfReadError) as error:
+        raise VerificationError(f"cannot parse appended object: {ref}") from error
+    cursor = stream.tell()
+    while cursor < len(candidate) and candidate[cursor] in _PDF_WHITESPACE:
+        cursor += 1
+    if candidate[cursor : cursor + len(b"endobj")] != b"endobj":
+        raise VerificationError(f"appended object has no terminator: {ref}")
+    return cursor + len(b"endobj")
+
+
+def _check_appended_object_layout(source: bytes, candidate: bytes, reader: PdfReader) -> None:
+    objects = sorted(
+        (
+            (offset, ObjectRef(number, generation))
+            for generation, entries in reader.xref.items()
+            for number, offset in entries.items()
+            if number != 0 and offset >= len(source)
+        ),
+        key=lambda item: item[0],
+    )
+    cursor = len(source)
+    for offset, ref in objects:
+        if offset < cursor or candidate[cursor:offset].strip(_PDF_WHITESPACE):
+            raise VerificationError("unreferenced appended bytes")
+        cursor = _appended_object_end(candidate, reader, ref, offset)
+    xref_offset = _last_startxref(candidate)
+    if _latest_xref_stream_ref(candidate) is None:
+        if xref_offset < cursor or candidate[cursor:xref_offset].strip(_PDF_WHITESPACE):
+            raise VerificationError("unreferenced appended bytes")
+    elif re.fullmatch(rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*", candidate[cursor:]) is None:
+        raise VerificationError("unreferenced appended bytes")
+
+
 def _verify_candidate(
     source: bytes, candidate: bytes, expected_content: dict[ObjectRef, bytes]
 ) -> VerificationReport:
@@ -244,6 +294,7 @@ def _verify_candidate(
         _check_new_xref_frees(candidate)
         _check_trailer(source, candidate, original, updated)
         _check_revision_link(source, candidate, candidate_reader, updated)
+        _check_appended_object_layout(source, candidate, candidate_reader)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
         output_sha256=hashlib.sha256(candidate).hexdigest(),

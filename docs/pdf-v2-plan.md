@@ -1152,6 +1152,14 @@ in the same content-edit revision; both strict readers accept the PDF, but verif
 The root `uv run poe check` passes with 283 tests and 95.56% branch coverage. Xref entry zero
 bookkeeping and unreferenced bytes in the appended revision still need qualification.
 
+Further progress (2026-10-13): The verifier now parses every object recorded at a new xref
+offset, checks its object header and terminator, and rejects non-whitespace gaps before the final
+classic xref table or after a final xref-stream object. Mutation fixtures insert an unreferenced
+object in each location; strict PDF readers accept both, while verification rejects them. The
+root `uv run poe check` passes with 285 tests and 95.20% branch coverage. In-memory comment
+revisions on all five ignored local PDFs also pass the new verifier. Classic trailer text and
+xref-entry-zero bookkeeping still need byte-level qualification.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
