@@ -1,3 +1,6 @@
+import base64
+import json
+import sys
 import zlib
 from pathlib import Path
 
@@ -5,11 +8,13 @@ import pytest
 from nvert_native import (
     ScanPolicy,
     inspect_file,
+    isolated,
     scan_object_stream,
     scan_page,
     scan_page_contents,
     scan_stream,
 )
+from nvert_native.isolated import NativeWorkerError, WorkerPolicy, scan_page_isolated
 
 
 def _make_pdf(
@@ -97,6 +102,133 @@ def test_typed_scan_policy_bounds_page_and_object_scans(tmp_path: Path) -> None:
         scan_object_stream(str(source), 4, 0, ScanPolicy(max_tokens=1))
     with pytest.raises(ValueError, match="positive"):
         ScanPolicy(max_streams=0)
+
+
+def test_isolated_scan_matches_direct_native_spans(tmp_path: Path) -> None:
+    source = tmp_path / "isolated.pdf"
+    _make_pdf(source, streams=(b"1 0 0 rg\n", b"0 0 10 10 re f\n"))
+
+    direct = scan_page(str(source), 0)
+    isolated_spans = scan_page_isolated(source, 0)
+
+    assert [
+        (span.object_number, span.generation, span.offset, span.length, span.kind, span.raw)
+        for span in isolated_spans
+    ] == [
+        (span.object_number, span.generation, span.offset, span.length, span.kind, span.raw)
+        for span in direct
+    ]
+
+
+def test_isolated_scan_reports_native_and_result_limits(tmp_path: Path) -> None:
+    source = tmp_path / "worker-limits.pdf"
+    _make_pdf(source, b"0 0 m 10 10 l S\n")
+
+    with pytest.raises(NativeWorkerError) as native_error:
+        scan_page_isolated(source, 0, WorkerPolicy(scan=ScanPolicy(max_decoded_bytes=1)))
+    assert native_error.value.code == "RESOURCE_LIMIT"
+
+    with pytest.raises(NativeWorkerError) as result_error:
+        scan_page_isolated(source, 0, WorkerPolicy(max_result_bytes=256))
+    assert result_error.value.code == "RESULT_LIMIT"
+
+
+def test_isolated_scan_contains_worker_crash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-crash.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [
+            sys.executable,
+            "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
+        ],
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0)
+
+    assert error.value.code == "NATIVE_CRASH"
+
+
+def test_isolated_scan_kills_timed_out_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-timeout.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [sys.executable, "-c", "import time; time.sleep(5)"],
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0, WorkerPolicy(timeout_seconds=0.05))
+
+    assert error.value.code == "WORKER_TIMEOUT"
+
+
+def test_isolated_scan_rejects_missing_worker_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-protocol.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [sys.executable, "-c", "pass"],
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0)
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+def test_worker_policy_rejects_unbounded_time_or_result() -> None:
+    with pytest.raises(ValueError, match="finite and positive"):
+        WorkerPolicy(timeout_seconds=float("inf"))
+    with pytest.raises(ValueError, match="at least 256"):
+        WorkerPolicy(max_result_bytes=1)
+
+
+def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:
+    result = tmp_path / "corrupt-result.json"
+    result.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "spans": [
+                    {
+                        "object_number": 4,
+                        "generation": 0,
+                        "offset": 0,
+                        "length": 2,
+                        "kind": "integer",
+                        "raw": base64.b64encode(b"1").decode("ascii"),
+                    }
+                ],
+            }
+        )
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        isolated._read_result(result, WorkerPolicy())
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+def test_isolated_scan_rejects_oversized_result_file(tmp_path: Path) -> None:
+    result = tmp_path / "oversized-result.json"
+    result.write_bytes(b" " * 257)
+
+    with pytest.raises(NativeWorkerError) as error:
+        isolated._read_result(result, WorkerPolicy(max_result_bytes=256))
+
+    assert error.value.code == "RESULT_LIMIT"
 
 
 def test_native_scan_preserves_every_decoded_byte(tmp_path: Path) -> None:

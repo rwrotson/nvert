@@ -1235,6 +1235,17 @@ are rejected. The typed inventory schema is version 7. `uv run poe check` passes
 the annotation-heavy sample. Nested Form/Pattern resource traversal and native failure isolation
 remain open.
 
+Further progress (2026-10-13): The native package now provides a diagnostic isolated page-scan
+API. It runs qpdf tokenization in a child process, enforces the existing decoded-byte/token/stream
+limits plus a 30-second wall-time and 64 MiB result limit, validates the returned spans, and
+reports native rejection, crash, timeout, or protocol failure with distinct codes. Eight worker
+tests cover normal output, limits, an abrupt child kill, timeout cleanup, missing or corrupted
+output, and policy validation; all 20 native tests pass after rebuilding the package. Production
+planning is not yet wired to this worker, and the path-based diagnostic call still needs a caller-owned
+immutable input snapshot. Worker memory/CPU limits, sanitizer qualification, and cross-platform
+builds remain open. The isolated scanner also passed a first-page probe on each of the five
+ignored local PDFs; this is not a full-corpus worker qualification.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
