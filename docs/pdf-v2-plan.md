@@ -1595,6 +1595,16 @@ on 99 user-authorized Books PDFs accepted 84 and rejected the same 15 as before 
 one resource limit, two encrypted). Other filter chains, predictor bit depths, and a hard
 process-memory boundary remain open.
 
+Further progress (2026-10-13): The independent content decoder now qualifies bounded ASCIIHex,
+ASCII85, and RunLength streams alone or before Flate. ASCIIHex and RunLength require complete end
+markers and reject malformed runs, stray bytes, and excess expansion before pypdf comparison. The
+writer can patch these qualified streams. The patch verifier now reads original stream bytes through
+the independent decoder, since pikepdf did not decode a valid RunLength fixture. Synthetic tests
+cover both accepted encodings and malformed input. All 1226 pages in the five ignored local PDFs
+passed decoding; first-page checks on 99 user-authorized Books PDFs again accepted 84 and rejected
+the same 15 (12 malformed, one resource limit, two encrypted). LZW and other filter chains, broader
+writer qualification, and a hard process-memory boundary remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

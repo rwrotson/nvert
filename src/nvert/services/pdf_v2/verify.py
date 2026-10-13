@@ -10,6 +10,8 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
 
+from nvert.services.pdf_v2.decode import decode_stream_bytes
+from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.types import (
     ContentPatch,
     ContentRevision,
@@ -353,11 +355,10 @@ def _verify_candidate(
 
 
 def _original_content(source: bytes, edited: ObjectRef) -> bytes:
-    with pikepdf.open(BytesIO(source)) as pdf:
-        obj = pdf.get_object((edited.number, edited.generation))
-        if not isinstance(obj, pikepdf.Stream):
-            raise VerificationError("edited object is not a stream")
-        return obj.read_bytes()
+    try:
+        return decode_stream_bytes(source, edited)
+    except InspectionError as error:
+        raise VerificationError(f"{error.code}: {error}") from error
 
 
 def _expected_patched_content(

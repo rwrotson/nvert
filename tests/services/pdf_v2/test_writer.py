@@ -780,6 +780,39 @@ def test_patch_revision_accepts_qualified_predictor_stream() -> None:
         assert "/DecodeParms" not in updated.pages[0].Contents
 
 
+@pytest.mark.parametrize(
+    ("encoded", "filter_name"),
+    [
+        (b"31 20 30 20 30 20 72 67 0a>", pikepdf.Name.ASCIIHexDecode),
+        (b"\x08" + b"1 0 0 rg\n" + b"\x80", pikepdf.Name.RunLengthDecode),
+    ],
+)
+def test_patch_revision_accepts_qualified_plain_filters(
+    encoded: bytes, filter_name: pikepdf.Name
+) -> None:
+    content = b"1 0 0 rg\n"
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(encoded, filter=filter_name)
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    source = output.getvalue()
+    ref = _content_ref(source)
+    patch = _content_patch(content, ref, b"1", b"0")
+    expected_hash = hashlib.sha256(content).hexdigest()
+
+    candidate = append_content_patch_revision(
+        source, ref, hashlib.sha256(source).hexdigest(), expected_hash, (patch,)
+    )
+    report = verify_content_patch_candidate(source, candidate, ref, expected_hash, (patch,))
+
+    assert report.changed_objects == (ref,)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        assert updated.pages[0].Contents.read_bytes() == b"0 0 0 rg\n"
+
+
 def test_batch_revision_updates_two_content_streams_once(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:

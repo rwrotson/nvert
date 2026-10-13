@@ -12,6 +12,9 @@ from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
 _PREDICTOR_BITS = 8
 _MAX_PREDICTOR_COLORS = 16
+_PDF_WHITESPACE = b"\x00\t\n\x0c\r "
+_RUN_LENGTH_END = 128
+_DOUBLE_FILTER_CHAIN = 2
 
 
 def _strict_flate(data: bytes, remaining: int) -> bytes:
@@ -27,6 +30,69 @@ def _strict_flate(data: bytes, remaining: int) -> bytes:
     if not decoder.eof or decoder.unused_data:
         raise InspectionError("MALFORMED_INPUT", "incomplete or trailing Flate data")
     return decoded
+
+
+def _hex_nibble(byte: int) -> int:
+    if ord("0") <= byte <= ord("9"):
+        return byte - ord("0")
+    if ord("A") <= byte <= ord("F"):
+        return byte - ord("A") + 10
+    if ord("a") <= byte <= ord("f"):
+        return byte - ord("a") + 10
+    raise InspectionError("MALFORMED_INPUT", "invalid ASCIIHex content stream")
+
+
+def _append_hex_nibble(
+    output: bytearray, high_nibble: int | None, nibble: int, limit: int
+) -> int | None:
+    if high_nibble is None:
+        return nibble
+    if len(output) >= limit:
+        raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+    output.append(high_nibble << 4 | nibble)
+    return None
+
+
+def _strict_ascii_hex(data: bytes, limit: int) -> bytes:
+    output = bytearray()
+    high_nibble: int | None = None
+    for index, byte in enumerate(data):
+        if byte in _PDF_WHITESPACE:
+            continue
+        if byte == ord(">"):
+            if any(tail not in _PDF_WHITESPACE for tail in data[index + 1 :]):
+                raise InspectionError("MALFORMED_INPUT", "trailing ASCIIHex data")
+            if high_nibble is not None:
+                if len(output) >= limit:
+                    raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+                output.append(high_nibble << 4)
+            return bytes(output)
+        high_nibble = _append_hex_nibble(output, high_nibble, _hex_nibble(byte), limit)
+    raise InspectionError("MALFORMED_INPUT", "missing ASCIIHex end marker")
+
+
+def _strict_run_length(data: bytes, limit: int) -> bytes:
+    output = bytearray()
+    index = 0
+    while index < len(data):
+        control = data[index]
+        index += 1
+        if control == _RUN_LENGTH_END:
+            if any(tail not in _PDF_WHITESPACE for tail in data[index:]):
+                raise InspectionError("MALFORMED_INPUT", "trailing RunLength data")
+            return bytes(output)
+        length = control + 1 if control < _RUN_LENGTH_END else 257 - control
+        payload_length = length if control < _RUN_LENGTH_END else 1
+        if index + payload_length > len(data):
+            raise InspectionError("MALFORMED_INPUT", "incomplete RunLength data")
+        if len(output) + length > limit:
+            raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+        if control < _RUN_LENGTH_END:
+            output.extend(data[index : index + length])
+        else:
+            output.extend(bytes((data[index],)) * length)
+        index += payload_length
+    raise InspectionError("MALFORMED_INPUT", "missing RunLength end marker")
 
 
 def _filter_parameters(stream: StreamObject, count: int) -> tuple[DictionaryObject, ...]:
@@ -141,6 +207,55 @@ def _apply_predictor(data: bytes, parameters: DictionaryObject, remaining: int) 
             raise InspectionError("UNSUPPORTED_FILTER", "content predictor is not qualified")
 
 
+def _decode_flate(
+    data: bytes, parameters: DictionaryObject, remaining: int, work_limit: int
+) -> bytes:
+    predictor = _parameter(parameters, "/Predictor", 1)
+    limit = work_limit if predictor != 1 else remaining
+    return _apply_predictor(_strict_flate(data, limit), parameters, remaining)
+
+
+def _decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
+    match name:
+        case "/ASCII85Decode" | "/A85":
+            try:
+                decoded = a85decode(data, adobe=True, ignorechars=_PDF_WHITESPACE)
+            except ValueError as error:
+                raise InspectionError(
+                    "MALFORMED_INPUT", "invalid ASCII85 content stream"
+                ) from error
+            if len(decoded) > limit:
+                raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+            return decoded
+        case "/ASCIIHexDecode" | "/AHx":
+            return _strict_ascii_hex(data, limit)
+        case "/RunLengthDecode" | "/RL":
+            return _strict_run_length(data, limit)
+        case _:
+            raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
+
+
+def _decode_filter_chain(
+    names: tuple[str, ...],
+    parameters: tuple[DictionaryObject, ...],
+    raw: bytes,
+    remaining: int,
+    work_limit: int,
+) -> bytes:
+    if len(names) == _DOUBLE_FILTER_CHAIN:
+        if names[1] not in ("/FlateDecode", "/Fl") or parameters[0]:
+            raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
+        intermediate = _decode_plain_filter(names[0], raw, work_limit)
+        return _decode_flate(intermediate, parameters[1], remaining, work_limit)
+    if len(names) != 1:
+        raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
+    if names[0] in ("/FlateDecode", "/Fl"):
+        return _decode_flate(raw, parameters[0], remaining, work_limit)
+    if parameters[0]:
+        raise InspectionError("UNSUPPORTED_FILTER", "content filter parameters are not qualified")
+    return _decode_plain_filter(names[0], raw, remaining)
+
+
 def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int) -> bytes | None:
     filters = stream.get("/Filter")
     if filters is None:
@@ -156,23 +271,7 @@ def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int)
     if len(raw) > work_limit:
         raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
     parameters = _filter_parameters(stream, len(names))
-    match names:
-        case ("/ASCII85Decode" | "/A85", "/FlateDecode" | "/Fl"):
-            if parameters[0]:
-                raise InspectionError("UNSUPPORTED_FILTER", "ASCII85 parameters are not qualified")
-            try:
-                raw = a85decode(raw, adobe=True, ignorechars=b"\x00\t\n\x0c\r ")
-            except ValueError as error:
-                raise InspectionError(
-                    "MALFORMED_INPUT", "invalid ASCII85 content stream"
-                ) from error
-        case ("/FlateDecode" | "/Fl",):
-            pass
-        case _:
-            raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
-    predictor = _parameter(parameters[-1], "/Predictor", 1)
-    limit = work_limit if predictor != 1 else remaining
-    return _apply_predictor(_strict_flate(raw, limit), parameters[-1], remaining)
+    return _decode_filter_chain(names, parameters, raw, remaining, work_limit)
 
 
 def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: int) -> bytes:

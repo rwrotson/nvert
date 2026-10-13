@@ -389,7 +389,7 @@ def test_decoder_rejects_unqualified_content_filter() -> None:
     pdf = pikepdf.Pdf.new()
     page = pdf.add_blank_page()
     stream = pikepdf.Stream(pdf, b"")
-    stream.write(b"\x05" + b"0 0 m\n" + b"\x80", filter=pikepdf.Name.RunLengthDecode)
+    stream.write(b"unqualified", filter=pikepdf.Name.LZWDecode)
     page.Contents = stream
     output = BytesIO()
     pdf.save(output)
@@ -400,3 +400,133 @@ def test_decoder_rejects_unqualified_content_filter() -> None:
         decode_stream_bytes(snapshot, ref)
 
     assert error.value.code == "UNSUPPORTED_FILTER"
+
+
+def _filtered_pdf(
+    raw: bytes, filters: pikepdf.Name | pikepdf.Array, parameters: pikepdf.Object | None = None
+) -> tuple[bytes, ObjectRef]:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(raw, filter=filters)
+    if parameters is not None:
+        stream["/DecodeParms"] = parameters
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+    return snapshot, inspect_bytes(snapshot).page_contents[0].streams[0]
+
+
+def _run_length_literal(data: bytes) -> bytes:
+    return (
+        b"".join(
+            bytes((len(data[index : index + 128]) - 1,)) + data[index : index + 128]
+            for index in range(0, len(data), 128)
+        )
+        + b"\x80"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "filters"),
+    [
+        (b"30 20 30 20 6d 0a>", pikepdf.Name.ASCIIHexDecode),
+        (a85encode(b"0 0 m\n", adobe=True)[2:], pikepdf.Name.ASCII85Decode),
+        (_run_length_literal(b"0 0 m\n"), pikepdf.Name.RunLengthDecode),
+        (
+            zlib.compress(b"0 0 m\n").hex().encode() + b">",
+            pikepdf.Array([pikepdf.Name.ASCIIHexDecode, pikepdf.Name.FlateDecode]),
+        ),
+        (
+            _run_length_literal(zlib.compress(b"0 0 m\n")),
+            pikepdf.Array([pikepdf.Name.RunLengthDecode, pikepdf.Name.FlateDecode]),
+        ),
+    ],
+)
+def test_decoder_qualifies_ascii_hex_and_run_length(
+    raw: bytes, filters: pikepdf.Name | pikepdf.Array
+) -> None:
+    snapshot, ref = _filtered_pdf(raw, filters)
+
+    assert decode_stream_bytes(snapshot, ref) == b"0 0 m\n"
+
+
+@pytest.mark.parametrize(
+    ("raw", "filters", "expected"),
+    [
+        (b"3>", pikepdf.Name.ASCIIHexDecode, b"0"),
+        (b"4A>", pikepdf.Name.ASCIIHexDecode, b"J"),
+        (b"\xff0\x80", pikepdf.Name.RunLengthDecode, b"00"),
+    ],
+)
+def test_decoder_accepts_odd_hex_digit_and_repeated_run(
+    raw: bytes, filters: pikepdf.Name, expected: bytes
+) -> None:
+    snapshot, ref = _filtered_pdf(raw, filters)
+
+    assert decode_stream_bytes(snapshot, ref) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "filters", "code"),
+    [
+        (b"30 20", pikepdf.Name.ASCIIHexDecode, "MALFORMED_INPUT"),
+        (b"30x>", pikepdf.Name.ASCIIHexDecode, "MALFORMED_INPUT"),
+        (b"30>junk", pikepdf.Name.ASCIIHexDecode, "MALFORMED_INPUT"),
+        (b"123>", pikepdf.Name.ASCIIHexDecode, "RESOURCE_LIMIT"),
+        (b"303030>", pikepdf.Name.ASCIIHexDecode, "RESOURCE_LIMIT"),
+        (b"zz~>", pikepdf.Name.ASCII85Decode, "RESOURCE_LIMIT"),
+        (b"\x05abc", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
+        (b"\xff", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
+        (b"\x00a", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
+        (b"\x80junk", pikepdf.Name.RunLengthDecode, "MALFORMED_INPUT"),
+        (b"\x01ab\x80", pikepdf.Name.RunLengthDecode, "RESOURCE_LIMIT"),
+    ],
+)
+def test_decoder_rejects_malformed_ascii_hex_and_run_length(
+    raw: bytes, filters: pikepdf.Name | pikepdf.Array, code: str
+) -> None:
+    snapshot, ref = _filtered_pdf(raw, filters)
+
+    with pytest.raises(InspectionError) as error:
+        decode_stream_bytes(
+            snapshot,
+            ref,
+            max_decoded_bytes=(2 if raw == b"303030>" else 1) if code == "RESOURCE_LIMIT" else 100,
+        )
+
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("filters", "parameters"),
+    [
+        (pikepdf.Name.ASCIIHexDecode, pikepdf.Dictionary(Unsupported=1)),
+        (
+            pikepdf.Array([pikepdf.Name.ASCIIHexDecode, pikepdf.Name.FlateDecode]),
+            pikepdf.Array([pikepdf.Dictionary(Unsupported=1), None]),
+        ),
+    ],
+)
+def test_decoder_rejects_parameters_on_plain_filter(
+    filters: pikepdf.Name | pikepdf.Array, parameters: pikepdf.Object
+) -> None:
+    snapshot, ref = _filtered_pdf(b"30>", filters, parameters)
+
+    with pytest.raises(InspectionError, match="not qualified") as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "UNSUPPORTED_FILTER"
+
+
+def test_decoder_limits_run_length_expansion_before_flate() -> None:
+    snapshot, ref = _filtered_pdf(
+        b"\x81x\x80",
+        pikepdf.Array([pikepdf.Name.RunLengthDecode, pikepdf.Name.FlateDecode]),
+    )
+
+    with pytest.raises(InspectionError, match="decoder work limit") as error:
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=16)
+
+    assert error.value.code == "RESOURCE_LIMIT"
