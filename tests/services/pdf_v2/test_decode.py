@@ -1,5 +1,8 @@
+import zlib
+from base64 import a85encode
 from collections.abc import Callable
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 
 import pikepdf
@@ -78,7 +81,7 @@ def test_decoder_enforces_aggregate_limit_on_repeated_stream(
     snapshot = repeated.read_bytes()
     inventory = inspect_bytes(snapshot)
 
-    with pytest.raises(InspectionError, match="decoder byte limit") as error:
+    with pytest.raises(InspectionError, match=r"decoder .* limit") as error:
         IndependentContentDecoder(snapshot, inventory, max_decoded_bytes=11).decode_page(0)
 
     assert error.value.code == "RESOURCE_LIMIT"
@@ -88,7 +91,7 @@ def test_decoder_limits_flate_expansion(make_pdf: Callable[..., Path]) -> None:
     snapshot = make_pdf(b" " * 100_000).read_bytes()
     inventory = inspect_bytes(snapshot)
 
-    with pytest.raises(InspectionError, match="decoder work limit") as error:
+    with pytest.raises(InspectionError, match=r"decoder .* limit") as error:
         IndependentContentDecoder(snapshot, inventory, max_decoded_bytes=1_024).decode_page(0)
 
     assert error.value.code == "RESOURCE_LIMIT"
@@ -126,10 +129,167 @@ def test_single_stream_decoder_enforces_input_and_flate_limits(
     ref = inspect_bytes(snapshot).page_contents[0].streams[0]
 
     assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=100_000) == b" " * 100_000
-    with pytest.raises(InspectionError, match="decoder work limit") as error:
+    with pytest.raises(InspectionError, match=r"decoder .* limit") as error:
         decode_stream_bytes(snapshot, ref, max_decoded_bytes=1_024)
     assert error.value.code == "RESOURCE_LIMIT"
     with pytest.raises(InspectionError, match="input exceeds decoder byte limit"):
         decode_stream_bytes(snapshot, ref, max_input_bytes=len(snapshot) - 1)
     with pytest.raises(ValueError, match="limits must be positive"):
         decode_stream_bytes(snapshot, ref, max_decoded_bytes=0)
+
+
+def test_decoder_rejects_corrupt_flate_that_pypdf_recovers(
+    make_pdf: Callable[..., Path],
+) -> None:
+    snapshot = make_pdf(b"0 0 m\n").read_bytes()
+    with pikepdf.open(BytesIO(snapshot)) as pdf:
+        stream = pdf.pages[0].Contents
+        ref = ObjectRef(*stream.objgen)
+        raw = stream.read_raw_bytes()
+    assert snapshot.count(raw) == 1
+    corrupt = snapshot.replace(raw, b"\xff" + raw[1:], 1)
+
+    with pytest.raises(InspectionError, match="invalid Flate") as error:
+        decode_stream_bytes(corrupt, ref)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_decoder_rejects_trailing_flate_data() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    content = b"0 0 m\n"
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(zlib.compress(content) + b"junk", filter=pikepdf.Name.FlateDecode)
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="trailing Flate") as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_decoder_rejects_incomplete_flate_data() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(zlib.compress(b"0 0 m\n")[:-1], filter=pikepdf.Name.FlateDecode)
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="incomplete or trailing Flate") as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_decoder_accepts_ascii85_flate_chain() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    content = b"0 0 m\n"
+    stream = pikepdf.Stream(pdf, b"")
+    encoded = a85encode(zlib.compress(content), adobe=True)[2:]
+    stream.write(
+        encoded,
+        filter=pikepdf.Array([pikepdf.Name.ASCII85Decode, pikepdf.Name.FlateDecode]),
+    )
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+
+    assert (
+        decode_stream_bytes(snapshot, inspect_bytes(snapshot).page_contents[0].streams[0])
+        == content
+    )
+
+
+def test_decoder_rejects_invalid_ascii85_in_filter_chain() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(
+        a85encode(zlib.compress(b"0 0 m\n"), adobe=True)[2:],
+        filter=pikepdf.Array([pikepdf.Name.ASCII85Decode, pikepdf.Name.FlateDecode]),
+    )
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+    with pikepdf.open(BytesIO(snapshot)) as parsed:
+        raw = parsed.pages[0].Contents.read_raw_bytes()
+    assert snapshot.count(raw) == 1
+    corrupt = snapshot.replace(raw, b"\xff" + raw[1:], 1)
+
+    with pytest.raises(InspectionError, match="invalid ASCII85") as error:
+        decode_stream_bytes(corrupt, ref)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_decoder_limits_compressed_work(make_pdf: Callable[..., Path]) -> None:
+    snapshot = make_pdf(b"0 0 m\n").read_bytes()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="decoder work limit") as error:
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=1)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_decoder_rejects_invalid_flate_predictor() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(zlib.compress(b"0 0 m\n"), filter=pikepdf.Name.FlateDecode)
+    stream["/DecodeParms"] = pikepdf.Dictionary(Predictor=99)
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="cannot decode page content") as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_decoder_limits_unfiltered_content_bytes() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    page.Contents = pikepdf.Stream(pdf, b"0 0 m\n")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="decoder byte limit") as error:
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=5)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_decoder_rejects_unqualified_content_filter() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(b"\x05" + b"0 0 m\n" + b"\x80", filter=pikepdf.Name.RunLengthDecode)
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="not qualified") as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "UNSUPPORTED_FILTER"

@@ -1571,6 +1571,20 @@ During malformed-filter probing, pypdf was observed to recover a corrupted Flate
 bytes without an exception. Strict compressed-stream validation is therefore still required before
 this decoder can qualify as a fail-closed production path.
 
+Further progress (2026-10-13): The independent content decoder now validates Flate input with
+bounded zlib decompression before using pypdf's decoded result. It rejects damaged, incomplete,
+or trailing compressed data and compares the two decoded byte strings when no predictor is
+configured. Unfiltered, single Flate, and ASCII85-then-Flate content streams are qualified by
+this path; other filter chains receive `UNSUPPORTED_FILTER`. A zero-length Flate stream decodes
+to empty, matching the local fixture generator and reader behavior. Synthetic tests cover damaged
+Flate that pypdf silently recovers, trailing compressed data, ASCII85-then-Flate, unsupported
+filters, and publication without output on malformed content. All five ignored local PDFs passed
+strict decoding on all 1226 pages. Of 99 user-authorized Books PDFs, first-page checks accepted
+84; inspection rejected 11 as `MALFORMED_INPUT`, one as `RESOURCE_LIMIT`, and two as
+`UNSUPPORTED_ENCRYPTION`, while the strict decoder rejected one additional malformed Flate stream.
+This validates the qualified filter forms, not arbitrary filter chains or a hard process-memory
+boundary.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

@@ -153,6 +153,28 @@ def test_writer_rejects_oversized_decoded_content_before_publication(
     assert not destination.exists()
 
 
+def test_writer_rejects_corrupt_flate_before_publication(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    snapshot = source.read_bytes()
+    with pikepdf.open(BytesIO(snapshot)) as pdf:
+        raw = pdf.pages[0].Contents.read_raw_bytes()
+    assert snapshot.count(raw) == 1
+    source.write_bytes(snapshot.replace(raw, b"\xff" + raw[1:], 1))
+    corrupt = source.read_bytes()
+    digest = hashlib.sha256(corrupt).hexdigest()
+    ref = _content_ref(corrupt)
+    destination = tmp_path / "corrupt-output.pdf"
+
+    with pytest.raises(WriterError, match="MALFORMED_INPUT"):
+        append_comment_revision(corrupt, ref, digest)
+    with pytest.raises(WriterError, match="MALFORMED_INPUT"):
+        publish_comment_probe(source, destination, digest, ref)
+
+    assert not destination.exists()
+
+
 def test_writer_rejects_xref_object_id_collision() -> None:
     source = _sparse_pdf(b"1 0 0 rg\n").replace(
         b"/Size 11 /Root 1 0 R /Prev", b"/Size 8 /Root 1 0 R /Prev"
