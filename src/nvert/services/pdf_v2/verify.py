@@ -121,6 +121,16 @@ def _live_refs(reader: PdfReader) -> set[ObjectRef]:
     return refs
 
 
+def _xref_binding(reader: PdfReader, ref: ObjectRef) -> tuple[str, int, int]:
+    if ref.generation == 0 and ref.number in reader.xref_objStm:
+        stream, index = reader.xref_objStm[ref.number]
+        return "compressed", stream, index
+    offset = reader.xref.get(ref.generation, {}).get(ref.number)
+    if offset is None:
+        raise VerificationError(f"original object disappeared: {ref}")
+    return "direct", offset, 0
+
+
 def _serialized_object(value: PdfObject | None) -> bytes:
     if value is None:
         raise VerificationError("unresolved indirect object")
@@ -203,6 +213,16 @@ def _check_trailer(
         raise VerificationError("trailer size changed")
 
 
+def _check_unexpected_revisions(
+    original: PdfReader, candidate: PdfReader, refs: set[ObjectRef]
+) -> None:
+    for ref in refs:
+        old = original.get_object(IndirectObject(ref.number, ref.generation, original))
+        new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
+        if type(old) is not type(new) or _serialized_object(old) != _serialized_object(new):
+            raise VerificationError(f"object changed: {ref}")
+
+
 def _check_xref_objects(
     original: PdfReader,
     candidate: PdfReader,
@@ -223,19 +243,20 @@ def _check_xref_objects(
         item = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
         if not isinstance(item, StreamObject) or item.get("/Type") != "/XRef":
             raise VerificationError(f"unexpected new object: {ref}")
-    for ref in prior - edited:
-        old = original.get_object(IndirectObject(ref.number, ref.generation, original))
-        new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
-        if type(old) is not type(new) or _serialized_object(old) != _serialized_object(new):
-            raise VerificationError(f"object changed: {ref}")
     revised = {
         ObjectRef(number, generation)
         for generation, entries in candidate.xref.items()
         for number, offset in entries.items()
         if number != 0 and offset >= len(source_bytes)
     }
+    unexpected = revised - edited - allowed
+    _check_unexpected_revisions(original, candidate, unexpected & prior)
     if revised != edited | allowed:
         raise VerificationError(f"unexpected revised object: {revised ^ (edited | allowed)}")
+    for ref in prior - edited:
+        # Exact source prefix and unchanged xref binding preserve the original object bytes.
+        if _xref_binding(original, ref) != _xref_binding(candidate, ref):
+            raise VerificationError(f"object changed: {ref}")
 
 
 def _check_new_xref_frees(candidate: bytes) -> None:

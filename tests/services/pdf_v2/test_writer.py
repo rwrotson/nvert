@@ -20,6 +20,7 @@ from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 from nvert.services.pdf_v2.verify import (
     VerificationError,
+    _check_xref_objects,
     verify_comment_candidate,
     verify_content_batch_candidate,
     verify_content_patch_candidate,
@@ -597,6 +598,22 @@ def test_verifier_rejects_identical_protected_object_rewrite(
         ).unparse(resolved=True)
     with pytest.raises(VerificationError, match="unexpected revised object"):
         verify_comment_candidate(source, candidate, ref)
+
+
+def test_verifier_rejects_xref_remap_to_old_source_bytes() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    edited = ObjectRef(8, 2)
+    source_reader = PdfReader(BytesIO(source), strict=True)
+    catalog_offset = source_reader.xref[0][1]
+    candidate = append_comment_revision(source, edited, hashlib.sha256(source).hexdigest())
+    suffix = candidate[len(source) :]
+    remap = f"3 1\n{catalog_offset:010} 00000 n \ntrailer\n".encode()
+    candidate = source + suffix.replace(b"trailer\n", remap, 1)
+    candidate_reader = PdfReader(BytesIO(candidate), strict=True)
+
+    assert candidate_reader.xref[0][3] == catalog_offset
+    with pytest.raises(VerificationError, match="object changed"):
+        _check_xref_objects(source_reader, candidate_reader, {edited}, source, candidate)
 
 
 def test_verifier_rejects_redundant_free_xref_entry() -> None:

@@ -1654,6 +1654,19 @@ one oversized, and two encrypted inputs, while the writer rejected three more. N
 reached a verifier rejection. A separate first-page diagnostic pass was stopped during slow pypdf
 comparison of unchanged objects; full-corpus runtime qualification remains open.
 
+Further progress (2026-10-14): The independent verifier now compares the original and candidate
+xref bindings for unchanged objects instead of re-parsing and serializing every one with pypdf.
+The exact source prefix and matching direct offsets or object-stream locations establish that the
+original object bytes remain selected; qpdf still compares their effective values. An unexpected
+new revision is parsed with pypdf only when needed to distinguish a changed object from an
+identical but unauthorized rewrite. Synthetic classic and xref-stream mutation tests retain their
+diagnostics, and a new test rejects a reference redirected to a different old source offset.
+The root quality suite passes with 447 tests and 95.06% branch coverage. In-memory comment
+revisions verify on all five ignored local PDFs and 82 of 99 Books PDFs; the other 17 are rejected
+before verification (11 malformed, one resource limit, two encrypted, and three writer refusals).
+The timed first-page corpus pass completed without a verifier rejection. Full-corpus runtime and
+hard process-memory qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
