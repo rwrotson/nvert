@@ -2,7 +2,7 @@ import hashlib
 import re
 from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -28,6 +28,7 @@ from nvert.services.pdf_v2.types import (
     PageContents,
     PageResources,
     ResourceBinding,
+    ResourceStream,
 )
 
 
@@ -116,7 +117,7 @@ def _catalog_features(primary: PdfFileReader, independent: PdfReader) -> Catalog
 
 
 def _resource_dictionary(
-    reader: PdfReader, node: DictionaryObject
+    reader: PdfReader, node: DictionaryObject, kind: str = "page"
 ) -> tuple[DictionaryObject, ObjectRef | None]:
     resources = node.raw_get("/Resources")
     dictionary_ref = None
@@ -124,14 +125,14 @@ def _resource_dictionary(
         dictionary_ref = ObjectRef(resources.idnum, resources.generation)
         resources = _resolve_allocated(reader, resources, dictionary_ref)
     if not isinstance(resources, DictionaryObject):
-        raise InspectionError("MALFORMED_INPUT", "page resources are not a dictionary")
+        raise InspectionError("MALFORMED_INPUT", f"{kind} resources are not a dictionary")
     return resources, dictionary_ref
 
 
 def _resource_bindings(
-    reader: PdfReader, resources: DictionaryObject
+    reader: PdfReader, resources: DictionaryObject, limit: int
 ) -> tuple[ResourceBinding, ...]:
-    bindings = []
+    bindings: list[ResourceBinding] = []
     for category in _RESOURCE_CATEGORIES:
         if category not in resources:
             continue
@@ -144,6 +145,8 @@ def _resource_bindings(
             raise InspectionError(
                 "MALFORMED_INPUT", f"resource category is not a dictionary: {category}"
             )
+        if len(bindings) + len(entries) > limit:
+            raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
         for name in sorted(entries):
             value = entries.raw_get(name)
             target = None
@@ -154,7 +157,9 @@ def _resource_bindings(
     return tuple(bindings)
 
 
-def _effective_page_resources(reader: PdfReader, page: ObjectRef) -> PageResources:
+def _effective_page_resources(
+    reader: PdfReader, page: ObjectRef, limit: int = 100_000
+) -> PageResources:
     current = IndirectObject(page.number, page.generation, reader)
     ancestors: set[ObjectRef] = set()
     while True:
@@ -172,7 +177,7 @@ def _effective_page_resources(reader: PdfReader, page: ObjectRef) -> PageResourc
                 owner=owner,
                 dictionary=dictionary_ref,
                 categories=tuple(sorted(str(key) for key in resources)),
-                bindings=_resource_bindings(reader, resources),
+                bindings=_resource_bindings(reader, resources, limit),
             )
         if "/Parent" not in node:
             return PageResources(page=page, owner=None, dictionary=None, categories=(), bindings=())
@@ -188,12 +193,54 @@ def _page_resources(
     result = []
     binding_count = 0
     for page in pages:
-        resources = _effective_page_resources(reader, page)
+        resources = _effective_page_resources(reader, page, limit - binding_count)
         binding_count += len(resources.bindings)
         if binding_count > limit:
             raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
         result.append(resources)
     return tuple(result)
+
+
+def _resource_streams(
+    reader: PdfReader,
+    refs: tuple[ObjectRef, ...],
+    limit: int,
+    binding_count: int,
+) -> tuple[ResourceStream, ...]:
+    streams = []
+    for ref in refs:
+        value = _resolve_allocated(reader, IndirectObject(ref.number, ref.generation, reader), ref)
+        if not isinstance(value, StreamObject):
+            continue
+        kind: Literal["form", "tiling_pattern"]
+        if value.get("/Subtype") == "/Form":
+            kind = "form"
+        elif value.get("/PatternType") == 1:
+            kind = "tiling_pattern"
+        else:
+            continue
+        if "/Resources" in value:
+            resources, dictionary_ref = _resource_dictionary(reader, value, "stream")
+            categories = tuple(sorted(str(key) for key in resources))
+            bindings = _resource_bindings(reader, resources, limit - binding_count)
+        else:
+            dictionary_ref = None
+            categories = ()
+            bindings = ()
+        binding_count += len(bindings)
+        if binding_count > limit:
+            raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
+        streams.append(
+            ResourceStream(
+                stream=ref,
+                kind=kind,
+                resources_present="/Resources" in value,
+                dictionary=dictionary_ref,
+                categories=categories,
+                bindings=bindings,
+            )
+        )
+    return tuple(streams)
 
 
 def _content_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
@@ -399,12 +446,18 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         page_contents = _page_contents(independent, page_refs)
         page_annotations = _page_annotations(independent, page_refs, policy.max_reachable_objects)
         reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
+        resource_streams = _resource_streams(
+            independent,
+            reachable_refs,
+            policy.max_reachable_objects,
+            sum(len(resources.bindings) for resources in page_resources),
+        )
         catalog_features = _catalog_features(primary, independent)
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
         return DocumentInventory(
-            schema_version=7,
+            schema_version=8,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,
@@ -412,6 +465,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             page_count=page_count,
             page_refs=page_refs,
             page_resources=page_resources,
+            resource_streams=resource_streams,
             page_contents=page_contents,
             page_annotations=page_annotations,
             reachable_refs=reachable_refs,

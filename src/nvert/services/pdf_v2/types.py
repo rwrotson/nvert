@@ -79,6 +79,18 @@ class PageResources:
 
 
 @dataclass(frozen=True, slots=True)
+class ResourceStream:
+    """Record resources owned by a reachable Form or tiling pattern stream."""
+
+    stream: ObjectRef
+    kind: Literal["form", "tiling_pattern"]
+    resources_present: bool
+    dictionary: ObjectRef | None
+    categories: tuple[str, ...]
+    bindings: tuple[ResourceBinding, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class PageContents:
     """Preserve the form and ordered stream references of page contents."""
 
@@ -130,6 +142,7 @@ class DocumentInventory:
     page_count: int
     page_refs: tuple[ObjectRef, ...]
     page_resources: tuple[PageResources, ...]
+    resource_streams: tuple[ResourceStream, ...]
     page_contents: tuple[PageContents, ...]
     page_annotations: tuple[PageAnnotations, ...]
     reachable_refs: tuple[ObjectRef, ...]

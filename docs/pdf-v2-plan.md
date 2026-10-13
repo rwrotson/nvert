@@ -1253,6 +1253,15 @@ that the scan still returns spans from the snapshot. The 128 MiB input limit app
 points. Production wiring, worker memory/CPU limits, sanitizer qualification, and cross-platform
 builds remain open.
 
+Further progress (2026-10-13): The typed inventory schema is version 8. It records the resource
+dictionary presence, indirect identity, categories, and named bindings of every reachable Form
+XObject and tiling pattern stream. Shared streams appear once; nested stream resources count
+against the resource-binding limit. Synthetic tests cover a Form containing another Form and a
+tiling pattern, a shared Form, absent and malformed stream resources, and the aggregate limit.
+Inventory succeeds on all five ignored local PDFs, including 8716 reachable Form streams in the
+annotation-heavy sample. This inventories stream-owned dictionaries but does not yet resolve
+resource inheritance or invocation contexts for each use.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

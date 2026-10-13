@@ -16,6 +16,7 @@ from nvert.services.pdf_v2.inspect import (
     _appearance_uses,
     _catalog_features,
     _effective_page_resources,
+    _resource_streams,
 )
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
@@ -26,6 +27,7 @@ from nvert.services.pdf_v2.types import (
     PageContents,
     PageResources,
     ResourceBinding,
+    ResourceStream,
 )
 
 
@@ -51,6 +53,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
             bindings=(),
         ),
     )
+    assert result.resource_streams == ()
     assert result.page_annotations == (
         PageAnnotations(page=ObjectRef(3, 0), array=None, annotations=()),
     )
@@ -62,7 +65,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 7
+    assert result.schema_version == 8
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -224,13 +227,126 @@ def test_inventory_records_named_resource_bindings(
     with pikepdf.open(featured) as pdf:
         form_ref = ObjectRef(*pdf.pages[0].Resources.XObject.Fm1.objgen)
 
-    resources = inspect_document(featured).page_resources[0]
+    inventory = inspect_document(featured)
+    resources = inventory.page_resources[0]
 
     assert resources.categories == ("/ColorSpace", "/NVertExtra", "/ProcSet", "/XObject")
     assert resources.bindings == (
         ResourceBinding(category="/ColorSpace", name="/CS1", target=None),
         ResourceBinding(category="/XObject", name="/Fm1", target=form_ref),
     )
+    assert inventory.resource_streams == (
+        ResourceStream(
+            stream=form_ref,
+            kind="form",
+            resources_present=False,
+            dictionary=None,
+            categories=(),
+            bindings=(),
+        ),
+    )
+
+
+def test_inventory_records_nested_form_and_tiling_pattern_resources(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    nested = tmp_path / "nested-resources.pdf"
+    with pikepdf.open(source) as pdf:
+        inner = pikepdf.Stream(pdf, b"1 0 0 rg\n")
+        inner.Type = pikepdf.Name.XObject
+        inner.Subtype = pikepdf.Name.Form
+        inner.BBox = pikepdf.Array([0, 0, 10, 10])
+        inner.Resources = pdf.make_indirect(
+            pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(CS1=pikepdf.Name.DeviceRGB))
+        )
+        pattern = pikepdf.Stream(pdf, b"0 0 10 10 re f\n")
+        pattern.Type = pikepdf.Name.Pattern
+        pattern.PatternType = 1
+        pattern.PaintType = 1
+        pattern.TilingType = 1
+        pattern.BBox = pikepdf.Array([0, 0, 10, 10])
+        pattern.XStep = 10
+        pattern.YStep = 10
+        pattern.Resources = pikepdf.Dictionary(ExtGState=pikepdf.Dictionary(GS1=inner))
+        outer = pikepdf.Stream(pdf, b"/Inner Do\n")
+        outer.Type = pikepdf.Name.XObject
+        outer.Subtype = pikepdf.Name.Form
+        outer.BBox = pikepdf.Array([0, 0, 10, 10])
+        outer.Resources = pikepdf.Dictionary(
+            XObject=pikepdf.Dictionary(Inner=inner), Pattern=pikepdf.Dictionary(P1=pattern)
+        )
+        pdf.pages[0].Resources = pikepdf.Dictionary(
+            XObject=pikepdf.Dictionary(Outer=outer, Alias=outer)
+        )
+        pdf.save(nested)
+    with pikepdf.open(nested) as pdf:
+        saved_outer = pdf.pages[0].Resources.XObject.Outer
+        saved_inner = saved_outer.Resources.XObject.Inner
+        saved_pattern = saved_outer.Resources.Pattern.P1
+        outer_ref = ObjectRef(*saved_outer.objgen)
+        inner_ref = ObjectRef(*saved_inner.objgen)
+        pattern_ref = ObjectRef(*saved_pattern.objgen)
+        inner_resources_ref = ObjectRef(*saved_inner.Resources.objgen)
+
+    inventory = inspect_document(nested)
+
+    assert inventory.page_resources[0].bindings == (
+        ResourceBinding(category="/XObject", name="/Alias", target=outer_ref),
+        ResourceBinding(category="/XObject", name="/Outer", target=outer_ref),
+    )
+    assert set(inventory.resource_streams) == {
+        ResourceStream(
+            stream=outer_ref,
+            kind="form",
+            resources_present=True,
+            dictionary=None,
+            categories=("/Pattern", "/XObject"),
+            bindings=(
+                ResourceBinding(category="/Pattern", name="/P1", target=pattern_ref),
+                ResourceBinding(category="/XObject", name="/Inner", target=inner_ref),
+            ),
+        ),
+        ResourceStream(
+            stream=inner_ref,
+            kind="form",
+            resources_present=True,
+            dictionary=inner_resources_ref,
+            categories=("/ColorSpace",),
+            bindings=(ResourceBinding(category="/ColorSpace", name="/CS1", target=None),),
+        ),
+        ResourceStream(
+            stream=pattern_ref,
+            kind="tiling_pattern",
+            resources_present=True,
+            dictionary=None,
+            categories=("/ExtGState",),
+            bindings=(ResourceBinding(category="/ExtGState", name="/GS1", target=inner_ref),),
+        ),
+    }
+    with pytest.raises(InspectionError, match="resource-binding limit") as error:
+        _resource_streams(PdfReader(nested, strict=True), inventory.reachable_refs, 5, 2)
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_inventory_rejects_invalid_form_resources(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "invalid-form-resources.pdf"
+    with pikepdf.open(source) as pdf:
+        form = pikepdf.Stream(pdf, b"")
+        form.Type = pikepdf.Name.XObject
+        form.Subtype = pikepdf.Name.Form
+        form.BBox = pikepdf.Array([0, 0, 10, 10])
+        form.Resources = pikepdf.Name.Bad
+        pdf.pages[0].Resources.XObject = pikepdf.Dictionary(Fm=form)
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="stream resources are not a dictionary") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
 
 
 def test_inventory_rejects_invalid_resource_category(
