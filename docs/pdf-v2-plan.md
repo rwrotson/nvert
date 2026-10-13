@@ -1224,6 +1224,17 @@ pass, including the sample with 8717 annotations and 8716 appearance dictionarie
 `uv run poe check` passes with 314 tests and 95.12% branch coverage. Appearance-stream traversal
 and dynamic-content qualification remain open.
 
+Further progress (2026-10-13): The inventory now resolves normal, rollover, and down annotation
+appearances to exact stream references, including every named state, and records the selected
+`/AS` state. It also records named bindings in page resource categories for color spaces,
+graphics states, fonts, patterns, properties, shadings, and XObjects, retaining indirect target
+identities and inherited scope. Unknown resource categories remain visible without being treated
+as unsupported paint features. Malformed appearance/resource shapes and excessive binding counts
+are rejected. The typed inventory schema is version 7. `uv run poe check` passes with 322 tests and
+95.15% branch coverage. All five ignored local PDFs pass, including 8716 appearance streams in
+the annotation-heavy sample. Nested Form/Pattern resource traversal and native failure isolation
+remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

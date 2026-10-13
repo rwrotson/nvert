@@ -19,6 +19,7 @@ from pypdf.generic import (
 
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
+    AppearanceUse,
     CatalogFeatures,
     DocumentInventory,
     InspectionPolicy,
@@ -26,6 +27,7 @@ from nvert.services.pdf_v2.types import (
     PageAnnotations,
     PageContents,
     PageResources,
+    ResourceBinding,
 )
 
 
@@ -39,6 +41,15 @@ class InspectionError(Exception):
 
 _VERSION = re.compile(r"(?:1\.[0-7]|2\.0)\Z")
 _CATALOG_VERSION = re.compile(r"/(?:1\.[0-7]|2\.0)\Z")
+_RESOURCE_CATEGORIES = (
+    "/ColorSpace",
+    "/ExtGState",
+    "/Font",
+    "/Pattern",
+    "/Properties",
+    "/Shading",
+    "/XObject",
+)
 
 
 def _page_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
@@ -117,6 +128,32 @@ def _resource_dictionary(
     return resources, dictionary_ref
 
 
+def _resource_bindings(
+    reader: PdfReader, resources: DictionaryObject
+) -> tuple[ResourceBinding, ...]:
+    bindings = []
+    for category in _RESOURCE_CATEGORIES:
+        if category not in resources:
+            continue
+        entries = resources.raw_get(category)
+        if isinstance(entries, IndirectObject):
+            entries = _resolve_allocated(
+                reader, entries, ObjectRef(entries.idnum, entries.generation)
+            )
+        if not isinstance(entries, DictionaryObject):
+            raise InspectionError(
+                "MALFORMED_INPUT", f"resource category is not a dictionary: {category}"
+            )
+        for name in sorted(entries):
+            value = entries.raw_get(name)
+            target = None
+            if isinstance(value, IndirectObject):
+                target = ObjectRef(value.idnum, value.generation)
+                _resolve_allocated(reader, value, target)
+            bindings.append(ResourceBinding(category=category, name=str(name), target=target))
+    return tuple(bindings)
+
+
 def _effective_page_resources(reader: PdfReader, page: ObjectRef) -> PageResources:
     current = IndirectObject(page.number, page.generation, reader)
     ancestors: set[ObjectRef] = set()
@@ -135,17 +172,28 @@ def _effective_page_resources(reader: PdfReader, page: ObjectRef) -> PageResourc
                 owner=owner,
                 dictionary=dictionary_ref,
                 categories=tuple(sorted(str(key) for key in resources)),
+                bindings=_resource_bindings(reader, resources),
             )
         if "/Parent" not in node:
-            return PageResources(page=page, owner=None, dictionary=None, categories=())
+            return PageResources(page=page, owner=None, dictionary=None, categories=(), bindings=())
         parent = node.raw_get("/Parent")
         if not isinstance(parent, IndirectObject):
             raise InspectionError("MALFORMED_INPUT", "page parent is not indirect")
         current = parent
 
 
-def _page_resources(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[PageResources, ...]:
-    return tuple(_effective_page_resources(reader, page) for page in pages)
+def _page_resources(
+    reader: PdfReader, pages: tuple[ObjectRef, ...], limit: int
+) -> tuple[PageResources, ...]:
+    result = []
+    binding_count = 0
+    for page in pages:
+        resources = _effective_page_resources(reader, page)
+        binding_count += len(resources.bindings)
+        if binding_count > limit:
+            raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
+        result.append(resources)
+    return tuple(result)
 
 
 def _content_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
@@ -185,6 +233,45 @@ def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[Pag
     return tuple(result)
 
 
+def _appearance_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
+    if not isinstance(value, IndirectObject):
+        raise InspectionError("MALFORMED_INPUT", "appearance stream is not indirect")
+    ref = ObjectRef(value.idnum, value.generation)
+    if not isinstance(_resolve_allocated(reader, value, ref), StreamObject):
+        raise InspectionError("MALFORMED_INPUT", "appearance value is not a stream")
+    return ref
+
+
+def _appearance_uses(reader: PdfReader, appearance: DictionaryObject) -> tuple[AppearanceUse, ...]:
+    uses = []
+    for kind in ("/N", "/R", "/D"):
+        if kind not in appearance:
+            continue
+        value = appearance.raw_get(kind)
+        if isinstance(value, IndirectObject):
+            ref = ObjectRef(value.idnum, value.generation)
+            resolved = _resolve_allocated(reader, value, ref)
+            if isinstance(resolved, StreamObject):
+                uses.append(AppearanceUse(kind=kind, state=None, stream=ref))
+                continue
+            value = resolved
+        if isinstance(value, StreamObject):
+            raise InspectionError("MALFORMED_INPUT", "appearance stream is not indirect")
+        if not isinstance(value, DictionaryObject):
+            raise InspectionError(
+                "MALFORMED_INPUT", "appearance entry is not a stream or state map"
+            )
+        uses.extend(
+            AppearanceUse(
+                kind=kind,
+                state=str(state),
+                stream=_appearance_stream_ref(reader, value.raw_get(state)),
+            )
+            for state in sorted(value)
+        )
+    return tuple(uses)
+
+
 def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInventory:
     if not isinstance(value, IndirectObject):
         raise InspectionError("MALFORMED_INPUT", "annotation is not indirect")
@@ -195,7 +282,11 @@ def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInve
     subtype = annotation.raw_get("/Subtype") if "/Subtype" in annotation else None
     if subtype is not None and not isinstance(subtype, NameObject):
         raise InspectionError("MALFORMED_INPUT", "annotation subtype is not a name")
+    selected_state = annotation.raw_get("/AS") if "/AS" in annotation else None
+    if selected_state is not None and not isinstance(selected_state, NameObject):
+        raise InspectionError("MALFORMED_INPUT", "annotation appearance state is not a name")
     appearance_entries: tuple[str, ...] = ()
+    appearances: tuple[AppearanceUse, ...] = ()
     if "/AP" in annotation:
         appearance = annotation.raw_get("/AP")
         if isinstance(appearance, IndirectObject):
@@ -205,11 +296,14 @@ def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInve
         if not isinstance(appearance, DictionaryObject):
             raise InspectionError("MALFORMED_INPUT", "annotation appearance is not a dictionary")
         appearance_entries = tuple(sorted(str(key) for key in appearance))
+        appearances = _appearance_uses(reader, appearance)
     color_entries = tuple(key for key in ("/C", "/DA", "/IC", "/MK") if key in annotation)
     return AnnotationInventory(
         ref=ref,
         subtype=str(subtype) if subtype is not None else None,
         appearance_entries=appearance_entries,
+        appearance_state=str(selected_state) if selected_state is not None else None,
+        appearances=appearances,
         color_entries=color_entries,
     )
 
@@ -301,7 +395,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
                 "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
             )
         page_refs = _page_refs(independent, policy.max_pages)
-        page_resources = _page_resources(independent, page_refs)
+        page_resources = _page_resources(independent, page_refs, policy.max_reachable_objects)
         page_contents = _page_contents(independent, page_refs)
         page_annotations = _page_annotations(independent, page_refs, policy.max_reachable_objects)
         reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
@@ -310,7 +404,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
         return DocumentInventory(
-            schema_version=5,
+            schema_version=7,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,

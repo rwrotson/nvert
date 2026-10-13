@@ -59,6 +59,15 @@ class CatalogFeatures:
 
 
 @dataclass(frozen=True, slots=True)
+class ResourceBinding:
+    """Identify a named resource and its indirect target when present."""
+
+    category: str
+    name: str
+    target: ObjectRef | None
+
+
+@dataclass(frozen=True, slots=True)
 class PageResources:
     """Identify the effective resource dictionary and its page-tree owner."""
 
@@ -66,6 +75,7 @@ class PageResources:
     owner: ObjectRef | None
     dictionary: ObjectRef | None
     categories: tuple[str, ...]
+    bindings: tuple[ResourceBinding, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,12 +89,23 @@ class PageContents:
 
 
 @dataclass(frozen=True, slots=True)
+class AppearanceUse:
+    """Identify one annotation appearance stream and its named state."""
+
+    kind: str
+    state: str | None
+    stream: ObjectRef
+
+
+@dataclass(frozen=True, slots=True)
 class AnnotationInventory:
     """Record an annotation's identity and color-related entry names."""
 
     ref: ObjectRef
     subtype: str | None
     appearance_entries: tuple[str, ...]
+    appearance_state: str | None
+    appearances: tuple[AppearanceUse, ...]
     color_entries: tuple[str, ...]
 
 

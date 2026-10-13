@@ -1,6 +1,7 @@
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
+    AppearanceUse,
     CatalogFeatures,
     DocumentInventory,
     InspectionPolicy,
@@ -8,10 +9,12 @@ from nvert.services.pdf_v2.types import (
     PageAnnotations,
     PageContents,
     PageResources,
+    ResourceBinding,
 )
 
 __all__ = [
     "AnnotationInventory",
+    "AppearanceUse",
     "CatalogFeatures",
     "DocumentInventory",
     "InspectionPolicy",
@@ -19,6 +22,7 @@ __all__ = [
     "PageAnnotations",
     "PageContents",
     "PageResources",
+    "ResourceBinding",
     "inspect_bytes",
     "inspect_document",
 ]

@@ -8,21 +8,24 @@ import pikepdf
 import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
-from pypdf.generic import DictionaryObject, IndirectObject, NameObject
+from pypdf.generic import DictionaryObject, IndirectObject, NameObject, StreamObject
 
 from nvert.services.pdf_v2 import InspectionPolicy, inspect_bytes, inspect_document
 from nvert.services.pdf_v2.inspect import (
     InspectionError,
+    _appearance_uses,
     _catalog_features,
     _effective_page_resources,
 )
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
+    AppearanceUse,
     CatalogFeatures,
     ObjectRef,
     PageAnnotations,
     PageContents,
     PageResources,
+    ResourceBinding,
 )
 
 
@@ -40,7 +43,13 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         PageContents(page=ObjectRef(3, 0), form="stream", array=None, streams=(ObjectRef(4, 0),)),
     )
     assert result.page_resources == (
-        PageResources(page=ObjectRef(3, 0), owner=ObjectRef(3, 0), dictionary=None, categories=()),
+        PageResources(
+            page=ObjectRef(3, 0),
+            owner=ObjectRef(3, 0),
+            dictionary=None,
+            categories=(),
+            bindings=(),
+        ),
     )
     assert result.page_annotations == (
         PageAnnotations(page=ObjectRef(3, 0), array=None, annotations=()),
@@ -53,7 +62,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 5
+    assert result.schema_version == 7
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -146,12 +155,14 @@ def test_inventory_identifies_inherited_and_local_page_resources(
             owner=parent_ref,
             dictionary=dictionary_ref,
             categories=("/Font", "/Properties"),
+            bindings=(),
         ),
         PageResources(
             page=inventory.page_refs[1],
             owner=inventory.page_refs[1],
             dictionary=None,
             categories=("/ColorSpace",),
+            bindings=(),
         ),
     )
 
@@ -168,7 +179,13 @@ def test_inventory_identifies_missing_page_resources(
     inventory = inspect_document(missing)
 
     assert inventory.page_resources == (
-        PageResources(page=inventory.page_refs[0], owner=None, dictionary=None, categories=()),
+        PageResources(
+            page=inventory.page_refs[0],
+            owner=None,
+            dictionary=None,
+            categories=(),
+            bindings=(),
+        ),
     )
 
 
@@ -185,6 +202,67 @@ def test_inventory_rejects_non_dictionary_page_resources(
         inspect_document(malformed)
 
     assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_records_named_resource_bindings(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    featured = tmp_path / "resource-bindings.pdf"
+    with pikepdf.open(source) as pdf:
+        form = pikepdf.Stream(pdf, b"")
+        form.Type = pikepdf.Name.XObject
+        form.Subtype = pikepdf.Name.Form
+        form.BBox = pikepdf.Array([0, 0, 10, 10])
+        pdf.pages[0].Resources = pikepdf.Dictionary(
+            ColorSpace=pdf.make_indirect(pikepdf.Dictionary(CS1=pikepdf.Name.DeviceRGB)),
+            XObject=pikepdf.Dictionary(Fm1=form),
+            ProcSet=pikepdf.Array([pikepdf.Name.PDF]),
+            NVertExtra=pikepdf.Dictionary(Keep=pikepdf.Name.Yes),
+        )
+        pdf.save(featured)
+    with pikepdf.open(featured) as pdf:
+        form_ref = ObjectRef(*pdf.pages[0].Resources.XObject.Fm1.objgen)
+
+    resources = inspect_document(featured).page_resources[0]
+
+    assert resources.categories == ("/ColorSpace", "/NVertExtra", "/ProcSet", "/XObject")
+    assert resources.bindings == (
+        ResourceBinding(category="/ColorSpace", name="/CS1", target=None),
+        ResourceBinding(category="/XObject", name="/Fm1", target=form_ref),
+    )
+
+
+def test_inventory_rejects_invalid_resource_category(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-resource-category.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Resources.XObject = pikepdf.Name.Bad
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="resource category is not a dictionary") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_resource_binding_limit(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    featured = tmp_path / "many-resource-bindings.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Resources.ColorSpace = pikepdf.Dictionary(
+            CS1=pikepdf.Name.DeviceRGB, CS2=pikepdf.Name.DeviceGray
+        )
+        pdf.save(featured)
+
+    with pytest.raises(InspectionError, match="resource-binding limit") as error:
+        inspect_document(featured, InspectionPolicy(max_reachable_objects=1))
+
+    assert error.value.code == "RESOURCE_LIMIT"
 
 
 def test_inventory_rejects_page_parent_cycle() -> None:
@@ -336,14 +414,35 @@ def test_inventory_records_annotation_order_and_appearance_entries(
         pdf.save(annotated)
     with pikepdf.open(annotated) as pdf:
         refs = tuple(ObjectRef(*item.objgen) for item in pdf.pages[0].Annots)
+        appearance_ref = ObjectRef(*pdf.pages[0].Annots[0].AP.N.objgen)
 
     annotations = inspect_document(annotated).page_annotations[0]
 
     assert annotations.array is not None
     assert annotations.annotations == (
-        AnnotationInventory(refs[0], "/Link", ("/D", "/N"), ("/C",)),
-        AnnotationInventory(refs[1], "/Square", (), ("/IC",)),
-        AnnotationInventory(refs[0], "/Link", ("/D", "/N"), ("/C",)),
+        AnnotationInventory(
+            refs[0],
+            "/Link",
+            ("/D", "/N"),
+            None,
+            (
+                AppearanceUse("/N", None, appearance_ref),
+                AppearanceUse("/D", None, appearance_ref),
+            ),
+            ("/C",),
+        ),
+        AnnotationInventory(refs[1], "/Square", (), None, (), ("/IC",)),
+        AnnotationInventory(
+            refs[0],
+            "/Link",
+            ("/D", "/N"),
+            None,
+            (
+                AppearanceUse("/N", None, appearance_ref),
+                AppearanceUse("/D", None, appearance_ref),
+            ),
+            ("/C",),
+        ),
     )
 
 
@@ -400,7 +499,112 @@ def test_inventory_records_direct_annotation_array_and_indirect_appearance(
     assert len(annotations.annotations) == 1
     assert annotations.annotations[0].subtype is None
     assert annotations.annotations[0].appearance_entries == ("/N",)
+    assert len(annotations.annotations[0].appearances) == 1
+    assert annotations.annotations[0].appearances[0].kind == "/N"
     assert annotations.annotations[0].color_entries == ("/DA", "/MK")
+
+
+def test_inventory_records_all_named_appearance_states(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    annotated = tmp_path / "appearance-states.pdf"
+    with pikepdf.open(source) as pdf:
+        off = pikepdf.Stream(pdf, b"0 g\n")
+        on = pikepdf.Stream(pdf, b"1 g\n")
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot,
+                Subtype=pikepdf.Name.Stamp,
+                Rect=pikepdf.Array([0, 0, 10, 10]),
+                AP=pikepdf.Dictionary(
+                    N=pikepdf.Dictionary(Off=off, On=on),
+                    R=on,
+                    D=pikepdf.Dictionary(Down=off),
+                ),
+                AS=pikepdf.Name.On,
+            )
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(annotated)
+    with pikepdf.open(annotated) as pdf:
+        appearance = pdf.pages[0].Annots[0].AP
+        off_ref = ObjectRef(*appearance.N.Off.objgen)
+        on_ref = ObjectRef(*appearance.N.On.objgen)
+
+    inventory = inspect_document(annotated).page_annotations[0].annotations[0]
+
+    assert inventory.appearance_state == "/On"
+    assert inventory.appearances == (
+        AppearanceUse("/N", "/Off", off_ref),
+        AppearanceUse("/N", "/On", on_ref),
+        AppearanceUse("/R", None, on_ref),
+        AppearanceUse("/D", "/Down", off_ref),
+    )
+
+
+def test_inventory_rejects_non_stream_appearance_state(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-appearance-state.pdf"
+    with pikepdf.open(source) as pdf:
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Subtype=pikepdf.Name.Stamp,
+                AP=pikepdf.Dictionary(N=pikepdf.Dictionary(On=pikepdf.Name.Bad)),
+            )
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="appearance stream is not indirect") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_direct_appearance_stream() -> None:
+    appearance = DictionaryObject({NameObject("/N"): StreamObject()})
+
+    with pytest.raises(InspectionError, match="appearance stream is not indirect") as error:
+        _appearance_uses(cast(PdfReader, Mock()), appearance)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_invalid_appearance_entry(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-appearance-entry.pdf"
+    with pikepdf.open(source) as pdf:
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(Subtype=pikepdf.Name.Stamp, AP=pikepdf.Dictionary(N=42))
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="appearance entry is not a stream") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_invalid_selected_appearance_state(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-selected-state.pdf"
+    with pikepdf.open(source) as pdf:
+        annotation = pdf.make_indirect(pikepdf.Dictionary(Subtype=pikepdf.Name.Stamp, AS=42))
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="appearance state is not a name") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
 
 
 def test_inventory_rejects_invalid_annotation_subtype(
