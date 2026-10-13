@@ -435,6 +435,62 @@ def test_isolated_scan_kills_timed_out_worker(
     assert error.value.code == "WORKER_TIMEOUT"
 
 
+def test_isolated_scan_stops_worker_above_rss_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-rss.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [
+            sys.executable,
+            "-c",
+            "import time; payload = bytearray(128 * 1024 * 1024); time.sleep(5)",
+        ],
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(
+            source, 0, WorkerPolicy(timeout_seconds=3, max_rss_bytes=64 * 1024 * 1024)
+        )
+
+    assert error.value.code == "WORKER_RSS_LIMIT"
+
+
+def test_isolated_scan_rejects_unavailable_rss_monitor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-rss-unavailable.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [sys.executable, "-c", "import time; time.sleep(5)"],
+    )
+
+    def unavailable(_pid: int) -> int:
+        raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+
+    monkeypatch.setattr(isolated, "_worker_rss_bytes", unavailable)
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(
+            source, 0, WorkerPolicy(timeout_seconds=3, max_rss_bytes=64 * 1024 * 1024)
+        )
+
+    assert error.value.code == "WORKER_LIMIT_UNAVAILABLE"
+
+
+def test_rss_monitor_rejects_missing_system_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(isolated.shutil, "which", lambda _name: None)
+
+    with pytest.raises(NativeWorkerError) as error:
+        isolated._worker_rss_bytes(123)
+
+    assert error.value.code == "WORKER_LIMIT_UNAVAILABLE"
+
+
 def test_isolated_scan_rejects_missing_worker_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -467,6 +523,10 @@ def test_worker_policy_rejects_unbounded_time_or_result() -> None:
         WorkerPolicy(max_memory_bytes=0)
     with pytest.raises(ValueError, match="memory limit must be a positive integer"):
         WorkerPolicy(max_memory_bytes=True)
+    with pytest.raises(ValueError, match="RSS limit must be a positive integer"):
+        WorkerPolicy(max_rss_bytes=0)
+    with pytest.raises(ValueError, match="RSS limit must be a positive integer"):
+        WorkerPolicy(max_rss_bytes=True)
 
 
 def test_worker_sets_cpu_limit(monkeypatch: pytest.MonkeyPatch) -> None:

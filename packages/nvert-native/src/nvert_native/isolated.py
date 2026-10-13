@@ -3,10 +3,12 @@ import binascii
 import hashlib
 import json
 import math
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -54,6 +56,7 @@ class WorkerPolicy:
     max_input_bytes: int = 128 * 1024 * 1024
     max_result_bytes: int = 64 * 1024 * 1024
     max_memory_bytes: int | None = None
+    max_rss_bytes: int | None = 512 * 1024 * 1024
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
@@ -64,6 +67,10 @@ class WorkerPolicy:
             type(self.max_memory_bytes) is not int or self.max_memory_bytes <= 0
         ):
             raise ValueError("worker memory limit must be a positive integer")
+        if self.max_rss_bytes is not None and (
+            type(self.max_rss_bytes) is not int or self.max_rss_bytes <= 0
+        ):
+            raise ValueError("worker RSS limit must be a positive integer")
         if self.max_input_bytes <= 0:
             raise ValueError("worker input limit must be positive")
         if self.max_result_bytes < _MIN_RESULT_BYTES:
@@ -244,6 +251,45 @@ def _exit_status(code: int) -> str:
     return "NATIVE_CRASH"
 
 
+def _worker_rss_bytes(pid: int) -> int:
+    executable = shutil.which("ps")
+    if executable is None:
+        raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+    try:
+        result = subprocess.run(  # noqa: S603 - resolved executable and fixed arguments
+            [executable, "-o", "rss=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            timeout=1,
+            check=True,
+        )
+        return int(result.stdout.strip()) * 1024
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
+
+
+def _wait_worker(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:
+    deadline = time.monotonic() + policy.timeout_seconds
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NativeWorkerError("WORKER_TIMEOUT", "native worker timed out")
+        try:
+            return process.wait(timeout=min(remaining, 0.05 if policy.max_rss_bytes else remaining))
+        except subprocess.TimeoutExpired:
+            if policy.max_rss_bytes is not None:
+                try:
+                    rss = _worker_rss_bytes(process.pid)
+                except NativeWorkerError:
+                    if process.poll() is not None:
+                        return process.returncode or 0
+                    raise
+                if rss > policy.max_rss_bytes:
+                    raise NativeWorkerError(
+                        "WORKER_RSS_LIMIT", "native worker exceeded RSS limit"
+                    ) from None
+
+
 def _start_worker(
     snapshot: Path, result: Path, page_index: int, policy: WorkerPolicy, expected_sha256: str
 ) -> None:
@@ -257,11 +303,7 @@ def _start_worker(
     except OSError as error:
         raise NativeWorkerError("WORKER_START_FAILED", "cannot start native worker") from error
     try:
-        code = process.wait(timeout=policy.timeout_seconds)
-    except subprocess.TimeoutExpired as error:
-        process.kill()
-        process.wait()
-        raise NativeWorkerError("WORKER_TIMEOUT", "native worker timed out") from error
+        code = _wait_worker(process, policy)
     except BaseException:
         process.kill()
         process.wait()

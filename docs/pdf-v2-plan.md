@@ -1519,6 +1519,16 @@ accepted 82; 11 were rejected as `MALFORMED_INPUT`, four as `RESOURCE_LIMIT`, an
 a hard process-memory cap. A qualified process-memory boundary remains required before production
 use.
 
+Further progress (2026-10-13): The isolated native parent now samples child RSS while waiting and
+kills a scan that exceeds the typed 512 MiB default. If RSS cannot be measured, it rejects the scan
+instead of continuing without the requested monitor. Separate tests exercise over-limit termination,
+measurement failure, and policy validation. All five ignored local PDFs pass with the default on
+1226 of 1226 pages; first-page scans accept 94 of 99 Books PDFs, with one input-size and four token
+limit rejections and no RSS rejection. Disposable-process probes on this macOS host rejected finite
+`RLIMIT_AS`, `RLIMIT_DATA`, and `RLIMIT_RSS` values even at 64 GiB. RSS sampling is a soft guard:
+a short memory spike can occur between samples. The optional kernel `RLIMIT_AS` path still rejects
+when unavailable; a hard cross-platform memory boundary is not yet qualified.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
