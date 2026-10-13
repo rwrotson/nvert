@@ -1614,6 +1614,15 @@ on 99 user-authorized Books PDFs again accept 84 and reject the same 15. This re
 whole-output ASCII85 allocation, but a hard process-memory boundary and the source-publication race
 remain open.
 
+Further progress (2026-10-14): The isolated native parent now reads at most one byte beyond its
+64 MiB worker-result limit instead of trusting a separate file-size check, and it checks each
+span's declared size and encoded base64 length before allocating decoded bytes. Regression tests
+cover a stale file-size observation and an aggregate span limit reached after a prior span. The
+native suite passes with 64 tests; the root quality suite passes with 422 tests and 95.15% branch
+coverage. Isolated scans accepted all 1226 pages in the five ignored local PDFs. First-page scans
+on 99 user-authorized Books PDFs accepted 94, with one input-size and four token-limit rejections.
+The parent result path is bounded, while a hard cross-platform worker memory cap remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

@@ -7,6 +7,7 @@ import sys
 import zlib
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 import pytest
@@ -809,6 +810,76 @@ def test_isolated_scan_rejects_oversized_result_file(tmp_path: Path) -> None:
         )
 
     assert error.value.code == "RESULT_LIMIT"
+
+
+def test_isolated_scan_bounds_result_read_when_stat_is_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = tmp_path / "grown-result.json"
+    result.write_bytes(
+        b" " * 300
+        + json.dumps(
+            {"status": "ok", "input_sha256": hashlib.sha256(b"").hexdigest(), "spans": []}
+        ).encode()
+    )
+    original_stat = Path.stat
+
+    def stale_stat(path: Path) -> object:
+        return SimpleNamespace(st_size=1) if path == result else original_stat(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "stat", stale_stat)
+        with pytest.raises(NativeWorkerError) as error:
+            isolated._read_result(
+                result, WorkerPolicy(max_result_bytes=256), hashlib.sha256(b"").hexdigest()
+            )
+
+    assert error.value.code == "RESULT_LIMIT"
+
+
+def test_isolated_scan_checks_remaining_bytes_before_base64_decode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = tmp_path / "excess-spans.json"
+    result.write_text(
+        json.dumps(
+            {
+                "status": "ok",
+                "input_sha256": hashlib.sha256(b"").hexdigest(),
+                "spans": [
+                    {
+                        "object_number": 4,
+                        "generation": 0,
+                        "offset": index,
+                        "length": 1,
+                        "kind": "word",
+                        "raw": base64.b64encode(b"q").decode("ascii"),
+                    }
+                    for index in range(2)
+                ],
+            }
+        )
+    )
+    original_decode = base64.b64decode
+    calls = 0
+
+    def counted_decode(
+        s: str | bytes, altchars: bytes | None = None, validate: bool = False
+    ) -> bytes:
+        nonlocal calls
+        calls += 1
+        return original_decode(s, altchars=altchars, validate=validate)
+
+    monkeypatch.setattr(base64, "b64decode", counted_decode)
+    with pytest.raises(NativeWorkerError, match="decoded-byte limit") as error:
+        isolated._read_result(
+            result,
+            WorkerPolicy(scan=ScanPolicy(max_decoded_bytes=1)),
+            hashlib.sha256(b"").hexdigest(),
+        )
+
+    assert error.value.code == "WORKER_PROTOCOL"
+    assert calls == 1
 
 
 @pytest.mark.parametrize(

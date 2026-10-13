@@ -121,16 +121,24 @@ def _command(
     ]
 
 
-def _parse_span(value: object) -> IsolatedSpan:
+def _parse_span(value: object, remaining: int) -> IsolatedSpan:
     if not isinstance(value, dict):
         raise NativeWorkerError("WORKER_PROTOCOL", "worker span is not an object")
     try:
-        raw = base64.b64decode(value["raw"], validate=True)
+        length = value["length"]
+        encoded = value["raw"]
+        if type(length) is not int or length <= 0:
+            raise NativeWorkerError("WORKER_PROTOCOL", "invalid worker span")
+        if length > remaining:
+            raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded decoded-byte limit")
+        if not isinstance(encoded, str) or len(encoded) > 4 * ((length + 2) // 3):
+            raise NativeWorkerError("WORKER_PROTOCOL", "invalid worker span")
+        raw = base64.b64decode(encoded, validate=True)
         span = IsolatedSpan(
             object_number=value["object_number"],
             generation=value["generation"],
             offset=value["offset"],
-            length=value["length"],
+            length=length,
             kind=value["kind"],
             raw=raw,
         )
@@ -155,9 +163,11 @@ def _parse_span(value: object) -> IsolatedSpan:
 
 def _load_payload(path: Path, policy: WorkerPolicy) -> object:
     try:
-        if path.stat().st_size > policy.max_result_bytes:
+        with path.open("rb") as stream:
+            payload = stream.read(policy.max_result_bytes + 1)
+        if len(payload) > policy.max_result_bytes:
             raise NativeWorkerError("RESULT_LIMIT", "worker result exceeds byte limit")
-        return json.loads(path.read_bytes())
+        return json.loads(payload)
     except (OSError, ValueError) as error:
         raise NativeWorkerError("WORKER_PROTOCOL", "cannot read worker result") from error
 
@@ -185,9 +195,13 @@ def _read_result(
         raise NativeWorkerError("WORKER_PROTOCOL", "worker result has no spans")
     if len(values) > policy.scan.max_tokens:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded token limit")
-    spans = tuple(_parse_span(value) for value in values)
-    if sum(span.length for span in spans) > policy.scan.max_decoded_bytes:
-        raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded decoded-byte limit")
+    remaining = policy.scan.max_decoded_bytes
+    spans_list = []
+    for value in values:
+        span = _parse_span(value, remaining)
+        remaining -= span.length
+        spans_list.append(span)
+    spans = tuple(spans_list)
     _check_span_sequence(spans, policy)
     return spans
 

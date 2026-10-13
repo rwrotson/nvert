@@ -72,3 +72,7 @@ Use `--max-pages-per-file N` for a bounded sample of each document. The record k
 The probe prints one JSON record per input with its position, SHA-256, page count, scanned-page
 count, maximum decoded page bytes and token count, and rejection-code counts. Maxima exclude
 rejected pages.
+
+The parent reads at most `max_result_bytes + 1` bytes from each worker result and rejects an
+oversized file before JSON parsing. It checks each span's declared decoded length and base64 size
+against the remaining page budget before decoding that span.
