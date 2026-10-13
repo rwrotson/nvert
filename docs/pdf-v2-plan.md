@@ -1262,6 +1262,14 @@ Inventory succeeds on all five ignored local PDFs, including 8716 reachable Form
 annotation-heavy sample. This inventories stream-owned dictionaries but does not yet resolve
 resource inheritance or invocation contexts for each use.
 
+Further progress (2026-10-13): The isolated native page scanner now applies a 30-second POSIX
+CPU limit inside the worker in addition to the existing parent wall-time limit. It rejects a
+platform that cannot apply the CPU limit and reports a CPU-limit signal separately from a native
+crash. The worker checks the private input snapshot against the parent SHA-256 before scanning;
+the parent verifies the hash in every successful response. Tests cover modified snapshots,
+forged response hashes, CPU-limit setup, and signal reporting. Memory limits, sanitizer
+qualification, full-corpus worker scans, and production integration remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

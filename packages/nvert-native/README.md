@@ -16,9 +16,12 @@ is not implemented in this package yet.
 bytes in a separate process and returns validated immutable span records. The path variant,
 `scan_page_isolated(path, page_index, policy)`, first reads a bounded snapshot; the worker opens
 only a private copy, so changes to the original path after that read cannot affect the scan.
-`WorkerPolicy` adds a 128 MiB input limit, 30-second wall-time limit, and 64 MiB serialized-result
-limit to `ScanPolicy`. Worker crashes, timeouts, native rejections, and malformed responses raise
-`NativeWorkerError` with a code. Production transformation does not use this worker yet.
+`WorkerPolicy` adds a 128 MiB input limit, 30-second wall-time limit, 30-second POSIX CPU limit,
+and 64 MiB serialized-result limit to `ScanPolicy`. The worker checks the snapshot SHA-256 before
+scanning, and the parent checks the hash returned with the spans. Worker crashes, CPU or wall-time
+limits, native rejections, and malformed responses raise `NativeWorkerError` with a code. A platform
+that cannot apply the CPU limit rejects the scan. Production transformation does not use this worker
+yet.
 
 Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
 and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and

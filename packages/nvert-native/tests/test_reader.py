@@ -1,5 +1,7 @@
 import base64
+import hashlib
 import json
+import signal
 import sys
 import zlib
 from pathlib import Path
@@ -7,6 +9,7 @@ from pathlib import Path
 import pytest
 from nvert_native import (
     ScanPolicy,
+    _worker,
     inspect_file,
     isolated,
     scan_object_stream,
@@ -137,12 +140,12 @@ def test_isolated_path_scan_uses_snapshot_after_source_changes(
     original_command = isolated._command
 
     def change_source(
-        snapshot: Path, page_index: int, policy: WorkerPolicy, result: Path
+        snapshot: Path, page_index: int, policy: WorkerPolicy, result: Path, digest: str
     ) -> list[str]:
         assert snapshot != source
         assert snapshot.read_bytes() == original
         _make_pdf(source, b"0 1 0 rg\n")
-        return original_command(snapshot, page_index, policy, result)
+        return original_command(snapshot, page_index, policy, result, digest)
 
     original = source.read_bytes()
     monkeypatch.setattr(isolated, "_command", change_source)
@@ -172,6 +175,27 @@ def test_isolated_path_scan_reports_input_error(tmp_path: Path) -> None:
         scan_page_isolated(tmp_path / "missing.pdf", 0)
 
     assert error.value.code == "INPUT_IO"
+
+
+def test_isolated_scan_rejects_modified_worker_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "snapshot.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    original_command = isolated._command
+
+    def modify_snapshot(
+        snapshot: Path, page_index: int, policy: WorkerPolicy, result: Path, digest: str
+    ) -> list[str]:
+        snapshot.write_bytes(b"changed")
+        return original_command(snapshot, page_index, policy, result, digest)
+
+    monkeypatch.setattr(isolated, "_command", modify_snapshot)
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0)
+
+    assert error.value.code == "SOURCE_CHANGED"
 
 
 def test_isolated_scan_reports_native_and_result_limits(tmp_path: Path) -> None:
@@ -206,6 +230,51 @@ def test_isolated_scan_contains_worker_crash(
         scan_page_isolated(source, 0)
 
     assert error.value.code == "NATIVE_CRASH"
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGXCPU"), reason="CPU signal is unavailable")
+def test_isolated_scan_reports_cpu_limit_signal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-cpu.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [
+            sys.executable,
+            "-c",
+            "import os, signal; os.kill(os.getpid(), signal.SIGXCPU)",
+        ],
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0)
+
+    assert error.value.code == "WORKER_CPU_LIMIT"
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGXCPU"), reason="CPU signal is unavailable")
+def test_isolated_scan_enforces_kernel_cpu_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "worker-cpu-loop.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [
+            sys.executable,
+            "-c",
+            "from nvert_native._worker import _apply_cpu_limit; "
+            "_apply_cpu_limit(1); exec('while True: pass')",
+        ],
+    )
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0, WorkerPolicy(timeout_seconds=10))
+
+    assert error.value.code == "WORKER_CPU_LIMIT"
 
 
 def test_isolated_scan_kills_timed_out_worker(
@@ -249,6 +318,32 @@ def test_worker_policy_rejects_unbounded_time_or_result() -> None:
         WorkerPolicy(max_result_bytes=1)
     with pytest.raises(ValueError, match="input limit must be positive"):
         WorkerPolicy(max_input_bytes=0)
+    with pytest.raises(ValueError, match="CPU limit must be a positive integer"):
+        WorkerPolicy(max_cpu_seconds=0)
+    with pytest.raises(ValueError, match="CPU limit must be a positive integer"):
+        WorkerPolicy(max_cpu_seconds=True)
+
+
+def test_worker_sets_cpu_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    resource = pytest.importorskip("resource")
+    calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: calls.append((kind, limits)))
+
+    _worker._apply_cpu_limit(7)
+
+    assert calls == [(resource.RLIMIT_CPU, (7, 8))]
+
+
+def test_worker_rejects_unavailable_cpu_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    resource = pytest.importorskip("resource")
+
+    def reject_limit(_kind: int, _limits: tuple[int, int]) -> None:
+        raise ValueError("limit unavailable")
+
+    monkeypatch.setattr(resource, "setrlimit", reject_limit)
+
+    with pytest.raises(RuntimeError, match="WORKER_LIMIT_UNAVAILABLE"):
+        _worker._apply_cpu_limit(7)
 
 
 def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:
@@ -257,6 +352,7 @@ def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:
         json.dumps(
             {
                 "status": "ok",
+                "input_sha256": hashlib.sha256(b"").hexdigest(),
                 "spans": [
                     {
                         "object_number": 4,
@@ -272,7 +368,17 @@ def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:
     )
 
     with pytest.raises(NativeWorkerError) as error:
-        isolated._read_result(result, WorkerPolicy())
+        isolated._read_result(result, WorkerPolicy(), hashlib.sha256(b"").hexdigest())
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+def test_isolated_scan_rejects_wrong_result_input_hash(tmp_path: Path) -> None:
+    result = tmp_path / "wrong-hash.json"
+    result.write_text(json.dumps({"status": "ok", "input_sha256": "0" * 64, "spans": []}))
+
+    with pytest.raises(NativeWorkerError, match="wrong input hash") as error:
+        isolated._read_result(result, WorkerPolicy(), hashlib.sha256(b"").hexdigest())
 
     assert error.value.code == "WORKER_PROTOCOL"
 
@@ -282,7 +388,9 @@ def test_isolated_scan_rejects_oversized_result_file(tmp_path: Path) -> None:
     result.write_bytes(b" " * 257)
 
     with pytest.raises(NativeWorkerError) as error:
-        isolated._read_result(result, WorkerPolicy(max_result_bytes=256))
+        isolated._read_result(
+            result, WorkerPolicy(max_result_bytes=256), hashlib.sha256(b"").hexdigest()
+        )
 
     assert error.value.code == "RESULT_LIMIT"
 

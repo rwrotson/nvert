@@ -1,7 +1,9 @@
 import base64
 import binascii
+import hashlib
 import json
 import math
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,12 +29,15 @@ class WorkerPolicy:
 
     scan: ScanPolicy = field(default_factory=ScanPolicy)
     timeout_seconds: float = 30.0
+    max_cpu_seconds: int = 30
     max_input_bytes: int = 128 * 1024 * 1024
     max_result_bytes: int = 64 * 1024 * 1024
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("worker timeout must be finite and positive")
+        if type(self.max_cpu_seconds) is not int or self.max_cpu_seconds <= 0:
+            raise ValueError("worker CPU limit must be a positive integer")
         if self.max_input_bytes <= 0:
             raise ValueError("worker input limit must be positive")
         if self.max_result_bytes < _MIN_RESULT_BYTES:
@@ -51,7 +56,9 @@ class IsolatedSpan:
     raw: bytes
 
 
-def _command(path: Path, page_index: int, policy: WorkerPolicy, result: Path) -> list[str]:
+def _command(
+    path: Path, page_index: int, policy: WorkerPolicy, result: Path, expected_sha256: str
+) -> list[str]:
     return [
         sys.executable,
         "-m",
@@ -61,7 +68,9 @@ def _command(path: Path, page_index: int, policy: WorkerPolicy, result: Path) ->
         str(policy.scan.max_decoded_bytes),
         str(policy.scan.max_tokens),
         str(policy.scan.max_streams),
+        str(policy.max_cpu_seconds),
         str(policy.max_result_bytes),
+        expected_sha256,
         str(result),
     ]
 
@@ -105,7 +114,9 @@ def _load_payload(path: Path, policy: WorkerPolicy) -> object:
         raise NativeWorkerError("WORKER_PROTOCOL", "cannot read worker result") from error
 
 
-def _read_result(path: Path, policy: WorkerPolicy) -> tuple[IsolatedSpan, ...]:
+def _read_result(
+    path: Path, policy: WorkerPolicy, expected_sha256: str
+) -> tuple[IsolatedSpan, ...]:
     response = _load_payload(path, policy)
     if not isinstance(response, dict):
         raise NativeWorkerError("WORKER_PROTOCOL", "worker result is not an object")
@@ -117,6 +128,8 @@ def _read_result(path: Path, policy: WorkerPolicy) -> tuple[IsolatedSpan, ...]:
     values = response.get("spans")
     if response.get("status") != "ok" or not isinstance(values, list):
         raise NativeWorkerError("WORKER_PROTOCOL", "worker result has no spans")
+    if response.get("input_sha256") != expected_sha256:
+        raise NativeWorkerError("WORKER_PROTOCOL", "worker result has wrong input hash")
     if len(values) > policy.scan.max_tokens:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded token limit")
     spans = tuple(_parse_span(value) for value in values)
@@ -125,12 +138,21 @@ def _read_result(path: Path, policy: WorkerPolicy) -> tuple[IsolatedSpan, ...]:
     return spans
 
 
+def _exit_status(code: int) -> str:
+    if code >= 0:
+        return "WORKER_FAILED"
+    cpu_signal = getattr(signal, "SIGXCPU", None)
+    if cpu_signal is not None and code == -cpu_signal:
+        return "WORKER_CPU_LIMIT"
+    return "NATIVE_CRASH"
+
+
 def _run_worker(
-    snapshot: Path, result: Path, page_index: int, policy: WorkerPolicy
+    snapshot: Path, result: Path, page_index: int, policy: WorkerPolicy, expected_sha256: str
 ) -> tuple[IsolatedSpan, ...]:
     try:
         process = subprocess.Popen(  # noqa: S603 - fixed module argv, no shell
-            _command(snapshot, page_index, policy, result),
+            _command(snapshot, page_index, policy, result, expected_sha256),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -148,9 +170,8 @@ def _run_worker(
         process.wait()
         raise
     if code != 0:
-        status = "NATIVE_CRASH" if code < 0 else "WORKER_FAILED"
-        raise NativeWorkerError(status, "native worker exited without a result")
-    return _read_result(result, policy)
+        raise NativeWorkerError(_exit_status(code), "native worker exited without a result")
+    return _read_result(result, policy, expected_sha256)
 
 
 def scan_bytes_isolated(
@@ -167,7 +188,7 @@ def scan_bytes_isolated(
             snapshot.write_bytes(source)
         except OSError as error:
             raise NativeWorkerError("INPUT_IO", "cannot write input snapshot") from error
-        return _run_worker(snapshot, result, page_index, limits)
+        return _run_worker(snapshot, result, page_index, limits, hashlib.sha256(source).hexdigest())
 
 
 def scan_page_isolated(
