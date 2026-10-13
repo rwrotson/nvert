@@ -33,6 +33,10 @@ These decisions were explicitly agreed during planning. They do not need to be a
 | Unsupported content | Reject the complete requested operation by default. An explicit partial-processing option may produce a partial result with a report. |
 | Inversion and canvas | Inversion makes an implicit white canvas black by default. Provide an option to preserve the canvas. |
 | PDF version | Automatically raise the effective PDF version by the minimum needed for introduced features and the mechanism used to declare that version. |
+| External corpus | Build a large local corpus from engine test suites (PDF.js, PDFium, qpdf, Poppler), Common Crawl PDF, GovDocs1, arXiv, veraPDF, and the PDF/UA Reference Suite. Corpus files, its lock file, renders, reports, and minimized pages are never committed or pushed. |
+| Heavy checks | Render comparison and corpus runs, including the synthetic render suite and harness self-tests, run only locally, never in CI/CD. |
+| Render engines | PDFium (pypdfium2) and MuPDF (PyMuPDF) in a local-only `qa` dependency group that CI does not install. Renderers are never runtime or wheel dependencies. |
+| Render oracle | Layered: exact identity, geometry/coverage/text identity, per-pixel color prediction only on independently classified simple pages, and cross-engine drift (Section 9.7). Failures produce a local report and an automatic one-page minimization; synthetic fixtures are written by hand. |
 
 ### 1.2 Preservation contract
 
@@ -717,6 +721,9 @@ Sources: [MuPDF rendering tool](https://mupdf.readthedocs.io/en/latest/tools/mut
 [pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html), and
 [PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs).
 
+Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler and PDF.js plug into the
+same engine adapter later. All renderer runs are local (Section 9.6).
+
 ### 9.4 Standards and conformance
 
 Use the [Arlington PDF model](https://github.com/pdf-association/arlington-pdf-model) as a source of
@@ -757,12 +764,16 @@ Regular local runs render a fixed representative subset chosen by feature invent
 qualification renders all pages when the local corpus is available. Do not require copyrighted
 books on public CI or upload screenshots/text from them as public artifacts.
 
+External corpus files, its lock file, render outputs, reports, and minimized pages are never
+committed or pushed. Render and corpus checks are heavy and run only on a developer machine; CI
+runs structural checks only.
+
 | Lane | Work |
 | --- | --- |
-| Every change | Existing Python checks; native unit tests; writer regression suite; small synthetic preservation and two-engine render suite. |
-| Native changes | ASan/UBSan jobs, compiler warnings, native coverage, binding lifetime/error tests. |
-| Nightly | Broader PDF feature corpus, four-engine rendering, bounded fuzzing, repeated-update and resource-limit tests. |
-| Release | Full supported-feature matrix; macOS/Linux/Windows wheels; Python 3.14; lowest supported dependencies; PDFKit and Acrobat/manual viewer checks; optional local book corpus. |
+| Every change (CI) | Existing Python checks; native unit tests; writer regression suite; small synthetic structural preservation suite. No renderers. |
+| Native changes (CI) | ASan/UBSan jobs, compiler warnings, native coverage, binding lifetime/error tests. |
+| Local render qualification | Synthetic render suite and harness self-tests (Section 9.7); smoke external corpus (Section 9.8); four-engine rendering; bounded fuzzing; repeated-update and resource-limit tests. Run before each stage boundary that changes output. |
+| Release | Full supported-feature matrix; macOS/Linux/Windows wheels; Python 3.14; lowest supported dependencies; PDFKit and Acrobat/manual viewer checks. Before tagging, run local render qualification on the full external corpus and the local books; record only counts and engine identities in this document. |
 
 Keep the existing 95% Python branch-coverage gate. Track native coverage separately; Python
 coverage must not be represented as coverage of the C++ engine. Do not reduce existing checks or
@@ -776,6 +787,162 @@ appropriate stage. Add dependencies through uv; do not install packages manually
 
 Debug artifacts are opt-in: operator traces, resource-use graphs, patch manifests, profile details,
 and render differences. Treat decoded content dumps as document data and keep them local by default.
+
+### 9.7 Render-diff harness
+
+Render comparison is secondary to Section 9.1, but it must be deterministic, self-tested, and
+independent of the planner under test.
+
+**Layout.** An unpublished package `qa/nvert_qa/` contains `engines.py`, `render.py`, `oracle.py`,
+`classify.py`, `report.py`, `minimize.py`, and `corpus/`; its tests live in `tests/qa/`. Changes to
+`pyproject.toml` keep CI unaffected:
+
+- A `qa` dependency group (`uv add --group qa`): `pypdfium2`, `pymupdf`, `numpy`, `pillow`. The CI
+  sync step and the `AGENTS.md` install command use `uv sync --locked --all-groups --no-group qa`.
+- The main mypy `files` and pytest run exclude `qa/` and `tests/qa/` (`--ignore=tests/qa`), because
+  they cannot import without the `qa` group. Ruff still lints `qa/` in `poe lint`.
+- Local poe tasks: `qa-typecheck` (strict mypy over `qa` and `tests/qa`), `qa-test` (pytest over
+  `tests/qa` with its own longer timeout), and `qa-check` (both plus the smoke corpus run).
+- An import-linter forbidden contract prevents `nvert` from importing `pypdfium2`, `fitz`, `pymupdf`,
+  `numpy`, and `nvert_qa`. `nvert_qa` calls only public `nvert.services` use cases.
+
+**Engine adapter.** An `EngineAdapter` protocol provides `render(pdf_bytes, page, dpi)` returning an
+RGBA array, `text_chars(page)`, `vector_bboxes(page)`, and `identity()`:
+
+- `PdfiumEngine`: pypdfium2 with `may_draw_forms=True`, transparent background
+  `fill_color=(0, 0, 0, 0)`, and no LCD text.
+- `MupdfEngine`: `get_pixmap(alpha=True, colorspace=csRGB, annots=True)`, text from
+  `get_text("rawdict")`, vector operations from `page.get_bboxlog()`. Antialiasing and ICC
+  (`fitz.TOOLS.set_aa_level`, `set_icc`) are set explicitly.
+
+**Reliability rules.**
+
+1. *Fixed, recorded configuration.* `EngineIdentity` records the engine version, the SHA-256 of the
+   native library, DPI, antialiasing, ICC, annotation/form flags, and a hash of the system font
+   list. Renders with different identities are never compared; the result is `ENGINE_MISMATCH`.
+2. *Isolation.* Each page render runs in a separate process with a timeout, CPU and memory limits,
+   and a 50-megapixel limit. Exceeding the pixel limit lowers DPI and is recorded. An engine failure
+   on the original page yields `RENDER_UNAVAILABLE`; a failure only on the output yields `FAIL`.
+3. *Stability control.* The original page is rendered twice. If the renders differ, the page is
+   `UNSTABLE` and is excluded from T0 and T2 with a report entry. Pages with nonembedded fonts are
+   marked `FONT_SUBSTITUTION` and compared only within one identity.
+4. *Absolute metrics only.* Use failing pixel counts, maximum channel delta, and connected
+   components with bounding boxes. SSIM and PSNR are never pass criteria. Tolerances live in the
+   versioned `qa/tolerances.toml` with a rationale per value; changing one requires updating this
+   section.
+5. *Resolution.* The synthetic suite and the smoke corpus render at 72 and 144 DPI; the full corpus
+   at 144 DPI; selected pages with fine detail at 300 DPI.
+
+**Oracle tiers.** All comparisons except T3 are within one engine.
+
+| Tier | Applies to | Invariant |
+| --- | --- | --- |
+| T0 identity | No-op, comment probe, unselected pages | RGBA buffers are byte-identical. |
+| T1 geometry | Every transformation | (a) The alpha channel of a transparent-background render is byte-identical: coverage does not depend on paint color and masks are protected. The only exception is an authorized background fill, where alpha must be 255 across the page box. (b) `get_bboxlog` yields the same operation types and boxes (±0.01 pt) apart from authorized background insertions. (c) Text characters, order, and boxes (±0.01 pt) match in both engines. |
+| T2 color | Simple pages per the independent classifier | For an affine map `f` such as inversion `255 − x`: `output == f(original composited over white)`. This holds on antialiased edges and over the canvas because `255 − (a·c + (1 − a)·255) = a·(255 − c)`, which equals inverted content over a black background. Interiors of image boxes not overlapped by vector content must be unchanged while images are preserved. For non-affine replacement, exclude a 2-pixel band around edges. Tolerance: ±2 levels per channel. |
+| T3 engine drift | Every transformation | Per-pixel `abs(pdfium(output) − mupdf(output))` must not exceed `abs(pdfium(original) − mupdf(original))` by more than the tolerance. This catches output that one engine interprets differently without an expected image. |
+
+**Independent simple-page classifier.** `classify.py` uses pikepdf and never the planner or the
+transformer. A page is simple when its resources, recursively through Forms and Patterns, contain
+none of the following:
+
+- ExtGState entries with `BM` other than `Normal`, `SMask`, `CA`/`ca` below 1, `OP`/`op`, or `TR`.
+- Shadings or patterns.
+- Color spaces other than DeviceGray and DeviceRGB, or ICC equivalents when the engine CMS is off.
+- Type 3 fonts, optional content, or annotations whose appearance exceeds their rectangle.
+
+The map `f` is implemented in `oracle.py` without importing `nvert.services`, consistent with
+Section 9.2. Pages with ICC, CMYK, or other spaces run T2 in `observe` mode, which reports but does
+not fail, until Stage 5 qualifies them.
+
+**Harness self-tests.** `tests/qa/` runs locally through `poe qa-test`, not in CI:
+
+- Handcrafted mutants must each fail their assigned tier: a glyph shifted by 0.5 pt, a color off by
+  1/255 on a simple page, a removed path, a changed image sample, a changed alpha, a missing
+  background, and a moved annotation.
+- Comparing each synthetic original with itself must produce zero failures.
+- Handcrafted inverted fixtures with independently known pixels must pass T2.
+
+**Reports.** `report.py` writes one JSONL record per page with the file hash, page, tier, status,
+metrics, and failure boxes, plus a local HTML report with original, output, expected image, and a
+difference heatmap. Reports are written outside the working tree or to the ignored `qa-reports/`
+and are never uploaded.
+
+**Minimization.** `minimize.py` extracts the failing page into a separate PDF with pikepdf. This
+rewrite is acceptable only for reproduction. It confirms the failure persists, then runs time-boxed
+delta debugging over top-level operators and `q`/`Q` blocks of the content stream while the failure
+reproduces. The output is the minimal page, its V2 feature inventory, and the failing tier, all kept
+local. A developer then writes an equivalent synthetic fixture under `tests/`.
+
+### 9.8 External corpus
+
+**Files.**
+
+- `qa/corpus/sources.toml` (committed): source definitions with URL, kind, pinned commit, license,
+  and policy. This is tool configuration, not corpus content.
+- `lock.json` (selected entries: ID, source, URL or archive member, SHA-256, size, license, tier,
+  feature vector), downloaded PDFs, staging, renders, reports, and minimized pages live only under
+  `--corpus-dir`, by default `~/.cache/nvert-corpus`, outside the working tree.
+- `.gitignore` also ignores `qa-reports/` and `.corpus/` in case the cache is placed in the
+  repository.
+- The five books in `test_files/` are the `local` source, identified by the hashes in Section 4.1.
+
+Deterministic selection (seed plus pinned sources) makes the lock reproducible without committing
+it. `corpus-run` records the lock-file hash so local runs can be compared.
+
+**Sources.**
+
+| Source | Acquisition | License and policy |
+| --- | --- | --- |
+| `pdfjs` | `mozilla/pdf.js` at a pinned commit, `test/pdfs/*.pdf`; `*.link` files are downloaded from their URLs and unreachable ones marked `unavailable`. | Apache-2.0 repository; linked files have unknown licenses. |
+| `pdfium` | `pdfium` `testing/resources/*.pdf`; `.in` templates are skipped. | BSD. |
+| `qpdf` | `qpdf/qpdf` `qpdf/qtest/qpdf/*.pdf`. | Apache-2.0. |
+| `poppler` | `poppler/test` (freedesktop GitLab). | Mixed. |
+| `verapdf` | `veraPDF/veraPDF-corpus` and the PDF/UA Reference Suite. | CC BY 4.0 or per source. |
+| `commoncrawl` | Digital Corpora `CC-MAIN-2021-31-PDF-UNTRUNCATED`: a seeded sample of zip archives of about 1000 PDFs each, extracted to staging, selected, and staging removed. | Third-party rights. |
+| `govdocs1` | Digital Corpora GovDocs1 threads: a seeded zip sample filtered to PDFs. | Mostly public domain. |
+| `arxiv` | A seeded ID list across years and categories from `export.arxiv.org`, at least 3 seconds between requests. | arXiv license. |
+
+All sources are local-only regardless of license.
+
+**Downloader safety.** HTTPS only; per-file and per-run size limits; SHA-256 verified after download
+and on every use; each source extracted into its own empty directory; nothing downloaded is
+executed; files are parsed only through the isolated worker (`nvert_native.isolated`,
+`WorkerPolicy`). Files above the 128 MiB input limit go into a small `expected-reject` bucket.
+
+**Feature-based selection.** `corpus/select.py` builds a feature vector per candidate from the V2
+inspection and native scan plus a light pikepdf extractor:
+
+- PDF version and Producer family (pdfTeX, Word, InDesign, Skia/Chrome, LibreOffice, Quartz,
+  Ghostscript, scanners, and others).
+- Xref kind, object streams, incremental updates, linearization, encryption, signatures, tagging,
+  and PDF/A or PDF/UA claims.
+- Optional content, AcroForm and XFA, and annotation types.
+- Font types, including Type 3 and nonembedded fonts.
+- Color spaces (ICC, CMYK, Separation, DeviceN, Lab, Indexed), shading and pattern types, and
+  transparency (SMask, BM, CA).
+- Image filters (DCT, JPX, JBIG2, CCITT) and inline images.
+- Page-count and size buckets, and whether qpdf reported repairs.
+
+Selection is greedy set cover with a quota `k` per feature value (smoke `k = 3`, full `k = 30`),
+then stratified random fill by Producer family. Selection is deterministic for a seed and the
+candidate-pool hashes; reselecting from the same pool produces an identical lock. Updating the lock
+is always an explicit command.
+
+| Tier | Target |
+| --- | --- |
+| Smoke | About 300 files, about 2 GB; regular local runs. |
+| Full | About 5,000–10,000 files, about 30–50 GB; release qualification. |
+
+**Commands** (local poe tasks): `corpus-fetch --tier smoke|full`, `corpus-select --seed N`,
+`corpus-run --tier … --checks structure,render`, `corpus-report`, and
+`corpus-minimize <id> <page>`.
+
+The runner parallelizes by file in processes, is resumable, and stores JSONL results keyed by file
+hash, git revision, and `EngineIdentity`. Statuses are `PASS`; `REJECTED(code)`, an acceptable
+outcome for unsupported features whose per-feature counts are a product metric; and
+`FAIL(tier)`, `CRASH`, `TIMEOUT`, or `UNSTABLE`. The report highlights failures new since the
+previous local run.
 
 ## 10. Initial capability and rejection policy
 
@@ -820,6 +987,11 @@ These are implementation gates, not unanswered product preferences:
    broad PDF 2.0 coverage.
 8. **Viewer compatibility:** record tested engines and limitations. The current research contains
    no rendering validation and must not be presented as completed cross-viewer qualification.
+9. **Renderer determinism:** engine versions, antialiasing, color management, and system font
+   substitution change pixels. Compare only within a recorded `EngineIdentity` and report unstable
+   pages instead of widening tolerances.
+10. **Corpus provenance:** external files carry third-party rights and may be malformed or hostile.
+    Keep them local, hash-verified, parsed only in isolated workers, and out of Git and CI.
 
 ## 12. Implementation stages and acceptance criteria
 
@@ -831,6 +1003,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | --- | --- | --- |
 | 0 | Complete | Research, accepted contract, and this handoff document. |
 | 1 | In progress | Reader inventory, preservation verifier foundation, qualified incremental writer. |
+| 1b | Not started | Local external corpus tooling and render-diff harness. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
@@ -1289,6 +1462,30 @@ Acceptance:
 
 Suggested handoff: `feat(pdf): add V2 preservation infrastructure and incremental writer`.
 
+### Stage 1b: external corpus and render-diff harness
+
+Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
+classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
+`corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.
+Everything runs locally. CI and workflows change only to exclude the `qa` group from sync.
+
+Acceptance:
+
+- `corpus-fetch` and `corpus-select` are reproducible: the same seed and pool produce the same
+  lock, and every file hash is verified.
+- Comparing each smoke-tier original with itself in both engines at 72 and 144 DPI produces zero
+  failures. `UNSTABLE` and `FONT_SUBSTITUTION` pages are listed in the report.
+- No-op and comment-probe (`publish_comment_probe`) output passes T0 and T1(c) for every smoke file
+  that passes inventory.
+- Every self-test mutant fails its assigned tier, and handcrafted inverted fixtures pass T2.
+- The minimizer reduces a seeded synthetic failure to one page with a feature inventory.
+- import-linter forbids renderers in `nvert`. `uv run poe check` passes without the `qa` group, as in
+  CI, with at least 95% `nvert` branch coverage. `uv run --group qa poe qa-check` passes locally,
+  and `uv run --group docs properdocs build --strict` passes.
+- `git status` is clean after a full run: no corpus files or reports appear in the working tree.
+
+Suggested handoff: `feat(qa): add external PDF corpus tooling and render-diff harness`.
+
 ### Stage 2: lexical interpretation and solid paints
 
 Implement state tracking, raw-span patching, initial/default colors, RGB/Gray solid paints,
@@ -1302,6 +1499,10 @@ Acceptance:
 - Exact matching, quantization boundaries, no-match, and unsupported-profile cases are tested.
 - Two independent renderers agree with handcrafted expected-color fixtures within documented
   rendering tolerances, and structural checks show unchanged geometry and text.
+- Local render qualification on the smoke corpus has no `FAIL` or `CRASH`: every page either
+  passes T0, T1, and T3 (plus T2 on simple pages) or is explicitly `REJECTED`.
+- Each later stage adds self-test mutants for its features and moves the corresponding T2 class out
+  of `observe` mode once qualified.
 
 Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
 
@@ -1367,7 +1568,7 @@ Suggested handoff: `feat(pdf): recolor supported images and appearance streams s
 ### Stage 7: CLI and release qualification
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
-platform wheels, renderer CI, and the published feature/viewer matrix. Keep unsupported features
+platform wheels, local renderer qualification, and the published feature/viewer matrix. Keep unsupported features
 honest and visible; the release need not falsely claim every PDF feature is transformable.
 
 Acceptance:
@@ -1378,6 +1579,8 @@ Acceptance:
   jobs pass; license/profile provenance is recorded.
 - Release viewer matrix is executed and results are attached to qualification artifacts.
 - Available local corpus passes full structural checks and selected/full render lanes as specified.
+- Local render qualification passes on the full external corpus tier, with Poppler and PDF.js added
+  through the same engine adapter; only counts and engine identities are recorded here.
 - V1 is never invoked as a hidden fallback. Migration and known limitations are documented.
 
 Suggested handoff: `feat(cli): expose and qualify the V2 PDF color engine`.
