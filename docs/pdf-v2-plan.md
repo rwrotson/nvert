@@ -1443,6 +1443,15 @@ the parent verifies the hash in every successful response. Tests cover modified 
 forged response hashes, CPU-limit setup, and signal reporting. Memory limits, sanitizer
 qualification, full-corpus worker scans, and production integration remain open.
 
+Further progress (2026-10-13): The native corpus runner has an opt-in `--isolated` mode. It reads
+each input into one bounded private snapshot and starts a fresh worker per page, clearing the
+previous result between scans. Its JSON record includes scan mode, scanned-page count, and
+rejection counts; any rejected page makes the run fail. All five ignored local PDFs passed the
+isolated mode: 1226 of 1226 pages scanned without rejection. Their SHA-256 hashes, maximum
+decoded-page sizes, and maximum token counts match the direct native scan. The runner still uses
+native structural inspection in the parent process; production integration and worker memory
+limits remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

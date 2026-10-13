@@ -7,6 +7,8 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -174,10 +176,31 @@ def _run_worker(
     return _read_result(result, policy, expected_sha256)
 
 
-def scan_bytes_isolated(
-    source: bytes, page_index: int, policy: WorkerPolicy | None = None
-) -> tuple[IsolatedSpan, ...]:
-    """Scan immutable PDF bytes in a bounded worker and validate the spans."""
+@dataclass(frozen=True, slots=True)
+class IsolatedDocument:
+    """Scan pages from one private PDF snapshot in separate workers."""
+
+    snapshot: Path
+    result: Path
+    policy: WorkerPolicy
+    input_sha256: str
+
+    def scan_page(self, page_index: int) -> tuple[IsolatedSpan, ...]:
+        """Run one page scan without re-copying the PDF snapshot."""
+        try:
+            self.result.unlink(missing_ok=True)
+        except OSError as error:
+            raise NativeWorkerError(
+                "WORKER_PROTOCOL", "cannot clear prior worker result"
+            ) from error
+        return _run_worker(self.snapshot, self.result, page_index, self.policy, self.input_sha256)
+
+
+@contextmanager
+def open_isolated_document(
+    source: bytes, policy: WorkerPolicy | None = None
+) -> Iterator[IsolatedDocument]:
+    """Keep one bounded private snapshot for sequential isolated page scans."""
     limits = policy or WorkerPolicy()
     if len(source) > limits.max_input_bytes:
         raise NativeWorkerError("RESOURCE_LIMIT", "input exceeds byte limit")
@@ -188,7 +211,15 @@ def scan_bytes_isolated(
             snapshot.write_bytes(source)
         except OSError as error:
             raise NativeWorkerError("INPUT_IO", "cannot write input snapshot") from error
-        return _run_worker(snapshot, result, page_index, limits, hashlib.sha256(source).hexdigest())
+        yield IsolatedDocument(snapshot, result, limits, hashlib.sha256(source).hexdigest())
+
+
+def scan_bytes_isolated(
+    source: bytes, page_index: int, policy: WorkerPolicy | None = None
+) -> tuple[IsolatedSpan, ...]:
+    """Scan immutable PDF bytes in a bounded worker and validate the spans."""
+    with open_isolated_document(source, policy) as document:
+        return document.scan_page(page_index)
 
 
 def scan_page_isolated(

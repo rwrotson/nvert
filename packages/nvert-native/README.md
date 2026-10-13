@@ -23,6 +23,10 @@ limits, native rejections, and malformed responses raise `NativeWorkerError` wit
 that cannot apply the CPU limit rejects the scan. Production transformation does not use this worker
 yet.
 
+`open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
+pages, starting a new bounded worker for each page. It removes the previous result before every
+scan and deletes the snapshot when the context closes.
+
 Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
 and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and
 scikit-build-core 1.1.1.
@@ -44,10 +48,13 @@ To measure an optional local PDF corpus without committing documents or content,
 
 ```bash
 uv run --package nvert-native python packages/nvert-native/tools/corpus_probe.py test_files/*.pdf
+uv run --package nvert-native python packages/nvert-native/tools/corpus_probe.py --isolated test_files/*.pdf
 ```
 
-The corpus runner requires the root `nvert` package. Add `--verify-noop` to publish each input as
-a temporary byte-identical copy and include `noop_verified` in each JSON record.
+`--isolated` reads each PDF once, scans every page in a separate worker, and fails if any page is
+rejected. Add `--verify-noop` to publish each input as a temporary byte-identical copy and include
+`noop_verified` in each JSON record; this optional check requires the root `nvert` package.
 
-The probe prints one JSON record per input with its position, SHA-256, page count, maximum decoded
-page bytes and token count, and rejection-code counts. Maxima exclude rejected pages.
+The probe prints one JSON record per input with its position, SHA-256, page count, scanned-page
+count, maximum decoded page bytes and token count, and rejection-code counts. Maxima exclude
+rejected pages.

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import signal
+import subprocess
 import sys
 import zlib
 from pathlib import Path
@@ -20,6 +21,7 @@ from nvert_native import (
 from nvert_native.isolated import (
     NativeWorkerError,
     WorkerPolicy,
+    open_isolated_document,
     scan_bytes_isolated,
     scan_page_isolated,
 )
@@ -130,6 +132,36 @@ def test_isolated_scan_matches_direct_native_spans(tmp_path: Path) -> None:
         for span in direct
     ]
     assert byte_spans == isolated_spans
+
+
+def test_isolated_document_reuses_snapshot_and_clears_prior_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "reused.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    with open_isolated_document(source.read_bytes()) as document:
+        first = document.scan_page(0)
+        assert b"".join(span.raw for span in first) == b"1 0 0 rg\n"
+        assert document.snapshot.exists()
+        assert document.result.exists()
+        monkeypatch.setattr(isolated, "_command", lambda *_: [sys.executable, "-c", "pass"])
+        with pytest.raises(NativeWorkerError) as error:
+            document.scan_page(0)
+    assert error.value.code == "WORKER_PROTOCOL"
+    assert not document.snapshot.exists()
+
+
+def test_isolated_document_detects_snapshot_change_between_pages(tmp_path: Path) -> None:
+    source = tmp_path / "changing-snapshot.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+
+    with open_isolated_document(source.read_bytes()) as document:
+        assert document.scan_page(0)
+        document.snapshot.write_bytes(b"changed")
+        with pytest.raises(NativeWorkerError) as error:
+            document.scan_page(0)
+
+    assert error.value.code == "SOURCE_CHANGED"
 
 
 def test_isolated_path_scan_uses_snapshot_after_source_changes(
@@ -393,6 +425,35 @@ def test_isolated_scan_rejects_oversized_result_file(tmp_path: Path) -> None:
         )
 
     assert error.value.code == "RESULT_LIMIT"
+
+
+@pytest.mark.parametrize(
+    ("content", "exit_code", "rejections"),
+    [
+        (b"1 0 0 rg\n", 0, {}),
+        (b"BI /W 1 /H 1 ID \x00 EI\n", 1, {"UNSUPPORTED_INLINE_IMAGE": 1}),
+    ],
+)
+def test_corpus_probe_isolated_mode_reports_page_outcome(
+    tmp_path: Path, content: bytes, exit_code: int, rejections: dict[str, int]
+) -> None:
+    source = tmp_path / "corpus.pdf"
+    _make_pdf(source, content)
+    script = Path(__file__).parents[1] / "tools" / "corpus_probe.py"
+
+    process = subprocess.run(  # noqa: S603 - fixed local script argv, no shell
+        [sys.executable, str(script), "--isolated", str(source)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert process.returncode == exit_code
+    record = json.loads(process.stdout)
+    assert record["mode"] == "isolated"
+    assert record["pages"] == 1
+    assert record["pages_scanned"] == 1 - sum(rejections.values())
+    assert record["rejections"] == rejections
 
 
 def test_native_scan_preserves_every_decoded_byte(tmp_path: Path) -> None:
