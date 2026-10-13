@@ -11,6 +11,8 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import ArrayObject, IndirectObject
 
+from nvert.services.pdf_v2.decode import decode_stream_bytes
+from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 
@@ -161,8 +163,10 @@ def _read_content(
         raise WriterError("unsupported negative-zero serialization in stream dictionary")
     if "/DecodeParms" in original:
         raise WriterError("filtered stream parameters are not qualified")
-    # qpdf accepts an empty encoded stream with /FlateDecode; pyHanko's decoder does not.
-    decoded = b"" if not original.encoded_data else original.data
+    try:
+        decoded = decode_stream_bytes(source, ref)
+    except InspectionError as error:
+        raise WriterError(f"{error.code}: {error}") from error
     return original, decoded
 
 

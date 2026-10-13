@@ -6,6 +6,7 @@ import pikepdf
 import pytest
 
 from nvert.services.pdf_v2 import IndependentContentDecoder, inspect_bytes
+from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.types import PageContents
 
@@ -107,3 +108,19 @@ def test_decoder_rejects_nonstream_inventory_reference(make_pdf: Callable[..., P
         IndependentContentDecoder(snapshot, malformed).decode_page(0)
 
     assert error.value.code == "PARSER_DISAGREEMENT"
+
+
+def test_single_stream_decoder_enforces_input_and_flate_limits(
+    make_pdf: Callable[..., Path],
+) -> None:
+    snapshot = make_pdf(b" " * 100_000).read_bytes()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=100_000) == b" " * 100_000
+    with pytest.raises(InspectionError, match="decoder work limit") as error:
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=1_024)
+    assert error.value.code == "RESOURCE_LIMIT"
+    with pytest.raises(InspectionError, match="input exceeds decoder byte limit"):
+        decode_stream_bytes(snapshot, ref, max_input_bytes=len(snapshot) - 1)
+    with pytest.raises(ValueError, match="limits must be positive"):
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=0)

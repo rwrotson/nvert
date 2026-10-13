@@ -1540,6 +1540,18 @@ publication APIs pass on all five ignored local PDFs and on 85 of 99 user-author
 The other Books inputs produce one `RESOURCE_LIMIT`, two `UNSUPPORTED_ENCRYPTION`, and 11
 `MALFORMED_INPUT` rejections. Temporary outputs were removed after each check.
 
+Further progress (2026-10-13): The preservation writer now decodes target content through the
+independent decoder's 128 MiB input, 4 MiB decoded-stream, and bounded-work limits before it
+constructs a revision. A highly compressible stream exceeding the decoded limit is rejected by
+both the direct writer and publication path without an output file. The verifier now converts a
+secondary reader's page-tree parse failure into `VerificationError`; a synthetic appended revision
+with a dangling page child exercises that rejection. An in-memory first-content-stream comment
+probe across 99 user-authorized Books PDFs passed writing and independent verification for 81.
+Inspection rejected 11 as `MALFORMED_INPUT`, one as `RESOURCE_LIMIT`, and two as
+`UNSUPPORTED_ENCRYPTION`; verification rejected four writer candidates (one unreadable page tree,
+one missing final `startxref`, and two changed-object comparisons). No Books PDF or candidate was
+saved by this check. These four writer/verifier disagreements remain open for Stage 1 qualification.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

@@ -329,9 +329,14 @@ def _verify_candidate(
         )
     if not candidate.startswith(source):
         raise VerificationError("original bytes are not an exact prefix")
-    original_reader = PdfReader(BytesIO(source), strict=True)
-    candidate_reader = PdfReader(BytesIO(candidate), strict=True)
-    if len(original_reader.pages) != len(candidate_reader.pages):
+    try:
+        original_reader = PdfReader(BytesIO(source), strict=True)
+        candidate_reader = PdfReader(BytesIO(candidate), strict=True)
+        original_page_count = len(original_reader.pages)
+        candidate_page_count = len(candidate_reader.pages)
+    except (ValueError, KeyError, TypeError, PyPdfReadError) as error:
+        raise VerificationError("cannot read revision page tree") from error
+    if original_page_count != candidate_page_count:
         raise VerificationError("page count changed")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(original, updated, expected_content)

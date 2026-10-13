@@ -136,6 +136,51 @@ def test_sparse_xref_preserves_generation_null_and_free_entries() -> None:
         assert pdf.pages[0].Contents.read_bytes() == b"1.000 0 0 rg\n\n% nvert preservation probe\n"
 
 
+def test_writer_rejects_oversized_decoded_content_before_publication(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b" " * (4 * 1024 * 1024 + 1))
+    snapshot = source.read_bytes()
+    digest = hashlib.sha256(snapshot).hexdigest()
+    ref = _content_ref(snapshot)
+    destination = tmp_path / "oversized-output.pdf"
+
+    with pytest.raises(WriterError, match="RESOURCE_LIMIT"):
+        append_comment_revision(snapshot, ref, digest)
+    with pytest.raises(WriterError, match="RESOURCE_LIMIT"):
+        publish_comment_probe(source, destination, digest, ref)
+
+    assert not destination.exists()
+
+
+def test_verifier_rejects_unreadable_candidate_page_tree(
+    make_pdf: Callable[..., Path],
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n").read_bytes()
+    ref = _content_ref(source)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pages_ref = ObjectRef(*pdf.Root.Pages.objgen)
+        root_ref = ObjectRef(*pdf.Root.objgen)
+        size = int(pdf.trailer.Size)
+    previous_xref = int(candidate.rsplit(b"startxref\n", 1)[1].splitlines()[0])
+    object_offset = len(candidate)
+    bad_pages = (
+        f"{pages_ref.number} {pages_ref.generation} obj\n"
+        "<< /Type /Pages /Kids [999999 0 R] /Count 1 >>\nendobj\n"
+    ).encode()
+    xref_offset = object_offset + len(bad_pages)
+    bad_revision = (
+        bad_pages
+        + f"xref\n{pages_ref.number} 1\n{object_offset:010} {pages_ref.generation:05} n \n".encode()
+        + f"trailer\n<< /Size {size} /Root {root_ref.number} {root_ref.generation} R "
+        f"/Prev {previous_xref} >>\nstartxref\n{xref_offset}\n%%EOF\n".encode()
+    )
+
+    with pytest.raises(VerificationError, match="cannot read revision page tree"):
+        verify_comment_candidate(source, candidate + bad_revision, ref)
+
+
 @pytest.mark.parametrize("organization", ["sparse", "xref_stream"])
 def test_noop_preserves_organized_input_bytes(
     make_pdf: Callable[..., Path], tmp_path: Path, organization: str
