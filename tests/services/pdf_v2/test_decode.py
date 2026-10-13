@@ -257,10 +257,117 @@ def test_decoder_rejects_invalid_flate_predictor() -> None:
     snapshot = output.getvalue()
     ref = inspect_bytes(snapshot).page_contents[0].streams[0]
 
-    with pytest.raises(InspectionError, match="cannot decode page content") as error:
+    with pytest.raises(InspectionError, match="predictor is not qualified") as error:
         decode_stream_bytes(snapshot, ref)
 
-    assert error.value.code == "MALFORMED_INPUT"
+    assert error.value.code == "UNSUPPORTED_FILTER"
+
+
+def _predictor_pdf(encoded: bytes, parameters: pikepdf.Object) -> tuple[bytes, ObjectRef]:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(zlib.compress(encoded), filter=pikepdf.Name.FlateDecode)
+    stream["/DecodeParms"] = parameters
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+    return snapshot, inspect_bytes(snapshot).page_contents[0].streams[0]
+
+
+@pytest.mark.parametrize(
+    ("encoded", "expected"),
+    [
+        (b"\x00abcdef", b"abcdef"),
+        (b"\x01a\x01\x01\x01\x01\x01", b"abcdef"),
+        (b"\x00abcdef\x02\x00\x00\x00\x00\x00\x00", b"abcdefabcdef"),
+        (b"\x03\x02\x01\x01\x01\x01\x01", b"\x02\x02\x02\x02\x02\x02"),
+        (b"\x04\x02\x00\x00\x00\x00\x00", b"\x02\x02\x02\x02\x02\x02"),
+    ],
+)
+def test_decoder_qualifies_png_predictors(encoded: bytes, expected: bytes) -> None:
+    snapshot, ref = _predictor_pdf(encoded, pikepdf.Dictionary(Predictor=15, Columns=6))
+
+    assert decode_stream_bytes(snapshot, ref) == expected
+    assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=len(expected)) == expected
+
+
+def test_decoder_qualifies_tiff_predictor() -> None:
+    snapshot, ref = _predictor_pdf(
+        b"a1\x01\x01\x01\x01", pikepdf.Dictionary(Predictor=2, Columns=3, Colors=2)
+    )
+
+    assert decode_stream_bytes(snapshot, ref) == b"a1b2c3"
+
+
+def test_decoder_qualifies_identity_predictor() -> None:
+    snapshot, ref = _predictor_pdf(b"0 0 m\n", pikepdf.Dictionary(Predictor=1))
+
+    assert decode_stream_bytes(snapshot, ref) == b"0 0 m\n"
+
+
+def test_decoder_rejects_predictor_output_over_limit() -> None:
+    snapshot, ref = _predictor_pdf(
+        b"\x00abcdef\x00abcdef", pikepdf.Dictionary(Predictor=15, Columns=6)
+    )
+
+    with pytest.raises(InspectionError, match="decoder byte limit") as error:
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=11)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        pikepdf.Dictionary(Predictor=15, Columns=0),
+        pikepdf.Dictionary(Predictor=15, Columns=6, Colors=17),
+        pikepdf.Dictionary(Predictor=15, Columns=6, Unsupported=1),
+        pikepdf.Array([pikepdf.Dictionary(Predictor=15), None]),
+        pikepdf.Array([pikepdf.String("invalid")]),
+    ],
+)
+def test_decoder_rejects_unqualified_predictor_parameters(parameters: pikepdf.Object) -> None:
+    snapshot, ref = _predictor_pdf(b"\x00abcdef", parameters)
+
+    with pytest.raises(InspectionError) as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code in {"RESOURCE_LIMIT", "UNSUPPORTED_FILTER"}
+
+
+def test_decoder_rejects_predictor_row_wider_than_limit() -> None:
+    snapshot, ref = _predictor_pdf(b"\x00abcdef", pikepdf.Dictionary(Predictor=15, Columns=6))
+
+    with pytest.raises(InspectionError, match="decoder byte limit") as error:
+        decode_stream_bytes(snapshot, ref, max_decoded_bytes=5)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+@pytest.mark.parametrize(
+    ("encoded", "parameters", "code"),
+    [
+        (b"\x00abc", pikepdf.Dictionary(Predictor=15, Columns=6), "MALFORMED_INPUT"),
+        (b"\x05abcdef", pikepdf.Dictionary(Predictor=15, Columns=6), "MALFORMED_INPUT"),
+        (b"abcdef", pikepdf.Dictionary(Predictor=2, Columns=4), "MALFORMED_INPUT"),
+        (
+            b"abcdef",
+            pikepdf.Dictionary(Predictor=2, Columns=6, BitsPerComponent=4),
+            "UNSUPPORTED_FILTER",
+        ),
+    ],
+)
+def test_decoder_rejects_unqualified_predictor_data(
+    encoded: bytes, parameters: pikepdf.Dictionary, code: str
+) -> None:
+    snapshot, ref = _predictor_pdf(encoded, parameters)
+
+    with pytest.raises(InspectionError) as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == code
 
 
 def test_decoder_limits_unfiltered_content_bytes() -> None:

@@ -5,10 +5,13 @@ from io import BytesIO
 
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError, PdfReadError
-from pypdf.generic import ArrayObject, IndirectObject, StreamObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
 
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+
+_PREDICTOR_BITS = 8
+_MAX_PREDICTOR_COLORS = 16
 
 
 def _strict_flate(data: bytes, remaining: int) -> bytes:
@@ -26,9 +29,123 @@ def _strict_flate(data: bytes, remaining: int) -> bytes:
     return decoded
 
 
+def _filter_parameters(stream: StreamObject, count: int) -> tuple[DictionaryObject, ...]:
+    raw = stream.get("/DecodeParms")
+    if isinstance(raw, IndirectObject):
+        raw = raw.get_object()
+    if count > 1 and raw is not None and not isinstance(raw, ArrayObject):
+        raise InspectionError("UNSUPPORTED_FILTER", "content filter parameters do not match")
+    values = raw if isinstance(raw, ArrayObject) else [raw] * count
+    if len(values) != count:
+        raise InspectionError("UNSUPPORTED_FILTER", "content filter parameters do not match")
+    result = []
+    for value in values:
+        resolved = value.get_object() if isinstance(value, IndirectObject) else value
+        if resolved is None or isinstance(resolved, NullObject):
+            resolved = DictionaryObject()
+        if not isinstance(resolved, DictionaryObject):
+            raise InspectionError("UNSUPPORTED_FILTER", "content filter parameters are invalid")
+        result.append(resolved)
+    return tuple(result)
+
+
+def _parameter(parameters: DictionaryObject, name: str, default: int) -> int:
+    value = parameters.get(name, default)
+    if isinstance(value, IndirectObject):
+        value = value.get_object()
+    if not isinstance(value, int) or value < 1:
+        raise InspectionError("UNSUPPORTED_FILTER", "content predictor parameters are invalid")
+    return value
+
+
+def _decode_tiff(data: bytes, row_width: int, colors: int) -> bytes:
+    if len(data) % row_width:
+        raise InspectionError("MALFORMED_INPUT", "incomplete TIFF predictor row")
+    output = bytearray(data)
+    for row in range(0, len(output), row_width):
+        for offset in range(colors, row_width):
+            index = row + offset
+            output[index] = (output[index] + output[index - colors]) & 255
+    return bytes(output)
+
+
+def _png_prediction(filter_byte: int, left: int, above: int, upper_left: int) -> int:
+    match filter_byte:
+        case 1:
+            return left
+        case 2:
+            return above
+        case 3:
+            return (left + above) // 2
+        case 4:
+            estimate = left + above - upper_left
+            distances = (
+                abs(estimate - left),
+                abs(estimate - above),
+                abs(estimate - upper_left),
+            )
+            return (left, above, upper_left)[distances.index(min(distances))]
+        case _:
+            return 0
+
+
+def _decode_png(data: bytes, row_width: int, colors: int, remaining: int) -> bytes:
+    encoded_width = row_width + 1
+    if len(data) % encoded_width:
+        raise InspectionError("MALFORMED_INPUT", "incomplete PNG predictor row")
+    if len(data) // encoded_width * row_width > remaining:
+        raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder byte limit")
+    output = bytearray()
+    previous = bytes(row_width)
+    for row in range(0, len(data), encoded_width):
+        filter_byte = data[row]
+        if filter_byte not in (0, 1, 2, 3, 4):
+            raise InspectionError("MALFORMED_INPUT", "invalid PNG predictor filter")
+        current = bytearray(data[row + 1 : row + encoded_width])
+        for offset in range(row_width):
+            left = current[offset - colors] if offset >= colors else 0
+            above = previous[offset]
+            upper_left = previous[offset - colors] if offset >= colors else 0
+            prediction = _png_prediction(filter_byte, left, above, upper_left)
+            current[offset] = (current[offset] + prediction) & 255
+        output.extend(current)
+        previous = bytes(current)
+    return bytes(output)
+
+
+def _apply_predictor(data: bytes, parameters: DictionaryObject, remaining: int) -> bytes:
+    if any(
+        str(key) not in {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
+        for key in parameters
+    ):
+        raise InspectionError(
+            "UNSUPPORTED_FILTER", "content predictor parameters are not qualified"
+        )
+    predictor = _parameter(parameters, "/Predictor", 1)
+    if predictor == 1:
+        return data
+    columns = _parameter(parameters, "/Columns", 1)
+    colors = _parameter(parameters, "/Colors", 1)
+    bits = _parameter(parameters, "/BitsPerComponent", _PREDICTOR_BITS)
+    if bits != _PREDICTOR_BITS or colors > _MAX_PREDICTOR_COLORS:
+        raise InspectionError("UNSUPPORTED_FILTER", "content predictor format is not qualified")
+    row_width = columns * colors
+    if row_width > remaining:
+        raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder byte limit")
+    match predictor:
+        case 2:
+            return _decode_tiff(data, row_width, colors)
+        case 10 | 11 | 12 | 13 | 14 | 15:
+            return _decode_png(data, row_width, colors, remaining)
+        case _:
+            raise InspectionError("UNSUPPORTED_FILTER", "content predictor is not qualified")
+
+
 def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int) -> bytes | None:
     filters = stream.get("/Filter")
     if filters is None:
+        if stream.get("/DecodeParms") is not None:
+            raise InspectionError("UNSUPPORTED_FILTER", "parameters require a content filter")
         return None
     names = (
         tuple(str(item) for item in filters)
@@ -38,8 +155,11 @@ def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int)
     raw = stream._data
     if len(raw) > work_limit:
         raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder work limit")
+    parameters = _filter_parameters(stream, len(names))
     match names:
         case ("/ASCII85Decode" | "/A85", "/FlateDecode" | "/Fl"):
+            if parameters[0]:
+                raise InspectionError("UNSUPPORTED_FILTER", "ASCII85 parameters are not qualified")
             try:
                 raw = a85decode(raw, adobe=True, ignorechars=b"\x00\t\n\x0c\r ")
             except ValueError as error:
@@ -50,7 +170,9 @@ def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int)
             pass
         case _:
             raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
-    return _strict_flate(raw, remaining)
+    predictor = _parameter(parameters[-1], "/Predictor", 1)
+    limit = work_limit if predictor != 1 else remaining
+    return _apply_predictor(_strict_flate(raw, limit), parameters[-1], remaining)
 
 
 def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: int) -> bytes:
@@ -60,7 +182,7 @@ def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: i
             raise InspectionError("PARSER_DISAGREEMENT", "page content is not a stream")
         checked = _validate_filter_data(stream, remaining, work_limit)
         with apply_configuration(
-            zlib_maximum_output_length=remaining + 1,
+            zlib_maximum_output_length=work_limit + 1,
             stream_decoding_work_maximum_length=work_limit,
         ):
             decoded = stream.get_data()
@@ -70,7 +192,7 @@ def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: i
         raise InspectionError("MALFORMED_INPUT", "cannot decode page content") from error
     if len(decoded) > remaining:
         raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder byte limit")
-    if checked is not None and stream.get("/DecodeParms") is None and decoded != checked:
+    if checked is not None and decoded != checked:
         raise InspectionError("PARSER_DISAGREEMENT", "content decoders disagree")
     return decoded
 

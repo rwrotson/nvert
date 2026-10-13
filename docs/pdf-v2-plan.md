@@ -1585,6 +1585,16 @@ strict decoding on all 1226 pages. Of 99 user-authorized Books PDFs, first-page 
 This validates the qualified filter forms, not arbitrary filter chains or a hard process-memory
 boundary.
 
+Further progress (2026-10-13): The independent decoder now validates `/DecodeParms` for qualified
+Flate streams and compares the final bytes after 8-bit TIFF or PNG prediction with pypdf. It rejects
+incomplete predictor rows, invalid PNG filter bytes, unsupported bit depths and parameter forms.
+The preservation writer accepts these qualified streams and replaces their filter parameters with
+plain Flate encoding. Synthetic decoder and writer tests cover the supported predictors and
+rejection paths. All 1226 pages in the five ignored local PDFs passed decoding; first-page checks
+on 99 user-authorized Books PDFs accepted 84 and rejected the same 15 as before (12 malformed,
+one resource limit, two encrypted). Other filter chains, predictor bit depths, and a hard
+process-memory boundary remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

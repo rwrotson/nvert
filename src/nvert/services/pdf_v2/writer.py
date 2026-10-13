@@ -173,8 +173,6 @@ def _read_content(
     xref_offset = PdfReader(BytesIO(source), strict=True).xref[ref.generation][ref.number]
     if _has_negative_zero_in_dictionary(source[xref_offset:]):
         raise WriterError("unsupported negative-zero serialization in stream dictionary")
-    if "/DecodeParms" in original:
-        raise WriterError("filtered stream parameters are not qualified")
     try:
         decoded = decode_stream_bytes(source, ref)
     except InspectionError as error:

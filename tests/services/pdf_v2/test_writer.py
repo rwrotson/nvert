@@ -749,6 +749,37 @@ def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Pa
         assert pdf.pages[0].Contents.read_bytes() == b"% keep\r\n0.5 0 0 rg\n20 20 m\n"
 
 
+def test_patch_revision_accepts_qualified_predictor_stream() -> None:
+    content = b"1 0 0 rg\n"
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(zlib.compress(b"\x00" + content), filter=pikepdf.Name.FlateDecode)
+    stream["/DecodeParms"] = pikepdf.Dictionary(Predictor=15, Columns=len(content))
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    source = output.getvalue()
+    ref = _content_ref(source)
+    patch = _content_patch(content, ref, b"1", b"0")
+
+    candidate = append_content_patch_revision(
+        source,
+        ref,
+        hashlib.sha256(source).hexdigest(),
+        hashlib.sha256(content).hexdigest(),
+        (patch,),
+    )
+    report = verify_content_patch_candidate(
+        source, candidate, ref, hashlib.sha256(content).hexdigest(), (patch,)
+    )
+
+    assert report.changed_objects == (ref,)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        assert updated.pages[0].Contents.read_bytes() == b"0 0 0 rg\n"
+        assert "/DecodeParms" not in updated.pages[0].Contents
+
+
 def test_batch_revision_updates_two_content_streams_once(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
