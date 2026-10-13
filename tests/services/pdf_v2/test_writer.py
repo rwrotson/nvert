@@ -1094,6 +1094,58 @@ def test_verifier_rejects_unmodified_content(make_pdf: Callable[..., Path]) -> N
         verify_comment_candidate(source, source, _content_ref(source))
 
 
+@pytest.mark.parametrize("mutation", ["trailing_flate", "unsupported_filter"])
+def test_verifier_rejects_unqualified_edited_stream(
+    make_pdf: Callable[..., Path], mutation: str
+) -> None:
+    original_content = b"1 0 0 rg\n"
+    updated_content = b"0 0 0 rg\n"
+    source = make_pdf(original_content).read_bytes()
+    ref = _content_ref(source)
+    input_stream = BytesIO(source)
+    reader = PdfFileReader(input_stream, strict=True)
+    writer = _PreservationWriter(input_stream, reader)
+    original = generic.IndirectObject(  # type: ignore[no-untyped-call]
+        ref.number, ref.generation, reader
+    ).get_object()
+    filter_name = "/FlateDecode" if mutation == "trailing_flate" else "/DCTDecode"
+    encoded = (
+        zlib.compress(updated_content) + b"junk"
+        if mutation == "trailing_flate"
+        else updated_content
+    )
+    replacement = generic.StreamObject(
+        dict_data=generic.DictionaryObject(  # type: ignore[no-untyped-call]
+            {
+                **{
+                    key: original.raw_get(key)
+                    for key in original
+                    if key not in ("/Length", "/Filter", "/DecodeParms")
+                },
+                generic.pdf_name("/Filter"): generic.pdf_name(filter_name),
+            }
+        ),
+        encoded_data=encoded,
+    )
+    writer.objects[(ref.generation, ref.number)] = replacement
+    output = BytesIO()
+    writer.write(output)  # type: ignore[no-untyped-call]
+    candidate = output.getvalue()
+
+    if mutation == "trailing_flate":
+        with pikepdf.open(BytesIO(candidate)) as pdf:
+            assert pdf.pages[0].Contents.read_bytes() == updated_content
+    expected_error = "trailing Flate" if mutation == "trailing_flate" else "UNSUPPORTED_FILTER"
+    with pytest.raises(VerificationError, match=expected_error):
+        verify_content_patch_candidate(
+            source,
+            candidate,
+            ref,
+            hashlib.sha256(original_content).hexdigest(),
+            (_content_patch(original_content, ref, b"1", b"0"),),
+        )
+
+
 def test_verifier_rejects_catalog_change(make_pdf: Callable[..., Path]) -> None:
     source = make_pdf(b"0 0 10 10 re f\n").read_bytes()
     ref = _content_ref(source)

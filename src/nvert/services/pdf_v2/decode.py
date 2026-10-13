@@ -359,13 +359,14 @@ def decode_stream_bytes(
     *,
     max_input_bytes: int = 128 * 1024 * 1024,
     max_decoded_bytes: int = 4 * 1024 * 1024,
+    _reader: PdfReader | None = None,
 ) -> bytes:
     """Decode one indirect stream within input and decoded-byte limits."""
     if min(max_input_bytes, max_decoded_bytes) <= 0:
         raise ValueError("decoder limits must be positive")
     if len(source) > max_input_bytes:
         raise InspectionError("RESOURCE_LIMIT", "input exceeds decoder byte limit")
-    reader = PdfReader(BytesIO(source), strict=True)
+    reader = _reader if _reader is not None else PdfReader(BytesIO(source), strict=True)
     return _decode_ref(reader, ref, max_decoded_bytes, max_decoded_bytes * 4)
 
 

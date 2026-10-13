@@ -1,6 +1,7 @@
 import hashlib
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass
 from io import BytesIO
 
 import pikepdf
@@ -30,6 +31,12 @@ class VerificationError(Exception):
     """Report an unauthorized change in a probe revision."""
 
 
+@dataclass(frozen=True, slots=True)
+class _DecoderSnapshot:
+    source: bytes
+    reader: PdfReader
+
+
 def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
     protected = pikepdf.Dictionary(
         {
@@ -42,14 +49,28 @@ def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
 
 
 def _check_edited_stream(
-    original: pikepdf.Object, updated: pikepdf.Object, expected_content: bytes
+    original: pikepdf.Object,
+    updated: pikepdf.Object,
+    expected_content: bytes,
+    snapshot: _DecoderSnapshot,
+    ref: ObjectRef,
 ) -> None:
     if not isinstance(original, pikepdf.Stream) or not isinstance(updated, pikepdf.Stream):
         raise VerificationError("edited object is not a stream")
     if _protected_stream_dictionary(original) != _protected_stream_dictionary(updated):
         raise VerificationError("edited stream dictionary changed")
-    if updated.read_bytes() != expected_content:
+    try:
+        independently_decoded = decode_stream_bytes(snapshot.source, ref, _reader=snapshot.reader)
+    except InspectionError as error:
+        raise VerificationError(f"{error.code}: {error}") from error
+    if independently_decoded != expected_content:
         raise VerificationError("edited stream has unexpected content")
+    try:
+        qpdf_decoded = updated.read_bytes()
+    except pikepdf.PdfError as error:
+        raise VerificationError("cannot decode edited stream with qpdf") from error
+    if qpdf_decoded != independently_decoded:
+        raise VerificationError("edited stream decoders disagree")
 
 
 def _check_untouched_object(
@@ -67,7 +88,10 @@ def _check_untouched_object(
 
 
 def _check_existing_objects(
-    original: pikepdf.Pdf, candidate: pikepdf.Pdf, expected_content: dict[ObjectRef, bytes]
+    original: pikepdf.Pdf,
+    candidate: pikepdf.Pdf,
+    snapshot: _DecoderSnapshot,
+    expected_content: dict[ObjectRef, bytes],
 ) -> None:
     source_xref = original.get_xref_table()
     for item in original.objects:
@@ -81,7 +105,7 @@ def _check_existing_objects(
         except (KeyError, RuntimeError) as error:
             raise VerificationError(f"original object disappeared: {ref}") from error
         if ref in expected_content:
-            _check_edited_stream(item, updated, expected_content[ref])
+            _check_edited_stream(item, updated, expected_content[ref], snapshot, ref)
         else:
             _check_untouched_object(item, updated, ref)
 
@@ -334,7 +358,9 @@ def _verify_candidate(
     if original_page_count != candidate_page_count:
         raise VerificationError("page count changed")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
-        _check_existing_objects(original, updated, expected_content)
+        _check_existing_objects(
+            original, updated, _DecoderSnapshot(candidate, candidate_reader), expected_content
+        )
         _check_xref_objects(
             original_reader, candidate_reader, set(expected_content), source, candidate
         )

@@ -1642,6 +1642,18 @@ branch coverage. Independent decoding still accepts all 1226 pages in five ignor
 first-page checks on 99 Books PDFs accept 84 and reject the same 15 (12 malformed, one resource
 limit, two encrypted). The hard process-memory boundary remains open.
 
+Further progress (2026-10-14): The preservation verifier now decodes every edited candidate
+content stream with its strict independent reader before comparing qpdf's decoded bytes. It
+rejects unsupported filters and malformed compressed data even when qpdf recovers the expected
+content. A synthetic incremental revision with trailing Flate bytes demonstrates that qpdf accepts
+the decoded paint instructions while the verifier rejects the candidate. The candidate's pypdf
+reader is reused across edited streams. The root quality suite passes with 446 tests and 95.09%
+branch coverage. In-memory comment revisions verified on all five ignored local PDFs and 82 of
+99 Books PDFs when selecting the first available content stream; inspection rejected 11 malformed,
+one oversized, and two encrypted inputs, while the writer rejected three more. No candidate
+reached a verifier rejection. A separate first-page diagnostic pass was stopped during slow pypdf
+comparison of unchanged objects; full-corpus runtime qualification remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
