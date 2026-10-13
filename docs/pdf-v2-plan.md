@@ -1167,6 +1167,14 @@ but verification rejects them. The full `uv run poe check` passes with 287 tests
 coverage. In-memory comment revisions on all five ignored local PDFs pass the new check. Classic
 trailer text and the source-publication race remain open.
 
+Further progress (2026-10-13): The verifier now requires the appended classic xref table to use
+the pinned writer's entry syntax, parses its trailer dictionary, and permits only whitespace
+before the final `startxref`. Mutation fixtures insert comments before and after the trailer
+dictionary; strict readers accept both, while verification rejects them. The full
+`uv run poe check` passes with 289 tests and 95.09% branch coverage. In-memory comment revisions
+on all five ignored local PDFs pass. This qualifies the current writer's classic trailer layout;
+the source-publication race and broader PDF feature inventory remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

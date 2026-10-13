@@ -524,6 +524,34 @@ def test_verifier_rejects_changed_object_zero_xref_stream_entry(
         verify_comment_candidate(source, altered, ref)
 
 
+def test_verifier_rejects_unreferenced_classic_trailer_text() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    marker = candidate.rfind(b"startxref\n")
+    assert marker >= 0
+    altered = candidate[:marker] + b"% unexpected trailer note\n" + candidate[marker:]
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 3
+
+    with pytest.raises(VerificationError, match="unexpected classic trailer bytes"):
+        verify_comment_candidate(source, altered, ref)
+
+
+def test_verifier_rejects_comment_before_classic_trailer() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    marker = candidate.rfind(b"trailer\n")
+    assert marker >= len(source)
+    altered = candidate[:marker] + b"% unexpected xref note\n" + candidate[marker:]
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 3
+
+    with pytest.raises(VerificationError, match="unexpected classic trailer bytes"):
+        verify_comment_candidate(source, altered, ref)
+
+
 def test_verifier_rejects_unreferenced_appended_object() -> None:
     source = _sparse_pdf(b"1 0 0 rg\n")
     ref = ObjectRef(8, 2)

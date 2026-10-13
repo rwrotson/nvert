@@ -26,6 +26,9 @@ from nvert.services.pdf_v2.types import (
 
 _DOCUMENT_ID_PARTS = 2
 _PDF_WHITESPACE = b"\x00\t\n\x0c\r "
+_CLASSIC_XREF_TABLE = re.compile(
+    rb"xref\n(?:[0-9]+ [1-9][0-9]*\n(?:[0-9]{10} [0-9]{5} [nf] \n)+)+\Z"
+)
 
 
 class VerificationError(Exception):
@@ -289,6 +292,28 @@ def _check_appended_object_layout(source: bytes, candidate: bytes, reader: PdfRe
         raise VerificationError("unreferenced appended bytes")
 
 
+def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
+    if _latest_xref_stream_ref(candidate) is not None:
+        return
+    marker = candidate.find(b"trailer\n", _last_startxref(candidate))
+    if _CLASSIC_XREF_TABLE.fullmatch(candidate[_last_startxref(candidate) : marker]) is None:
+        raise VerificationError("unexpected classic trailer bytes")
+    stream = BytesIO(candidate)
+    stream.seek(marker + len(b"trailer\n"))
+    try:
+        trailer = read_object(stream, reader)
+    except (ValueError, TypeError, PyPdfReadError) as error:
+        raise VerificationError("cannot parse classic trailer") from error
+    if (
+        not isinstance(trailer, DictionaryObject)
+        or re.fullmatch(
+            rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*", candidate[stream.tell() :]
+        )
+        is None
+    ):
+        raise VerificationError("unexpected classic trailer bytes")
+
+
 def _verify_candidate(
     source: bytes, candidate: bytes, expected_content: dict[ObjectRef, bytes]
 ) -> VerificationReport:
@@ -318,6 +343,7 @@ def _verify_candidate(
         _check_trailer(source, candidate, original, updated)
         _check_revision_link(source, candidate, candidate_reader, updated)
         _check_appended_object_layout(source, candidate, candidate_reader)
+        _check_classic_trailer_tail(candidate, candidate_reader)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
         output_sha256=hashlib.sha256(candidate).hexdigest(),
