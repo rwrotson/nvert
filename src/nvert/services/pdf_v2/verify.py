@@ -4,6 +4,8 @@ from collections.abc import Sequence
 from io import BytesIO
 
 import pikepdf
+from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
+from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject, StreamObject
 
@@ -205,6 +207,16 @@ def _check_xref_objects(
             raise VerificationError(f"object changed: {ref}")
 
 
+def _check_new_xref_frees(candidate: bytes) -> None:
+    try:
+        reader = PdfFileReader(BytesIO(candidate), strict=True)
+        freed = reader.xrefs.refs_freed_in_revision(reader.total_revisions - 1)
+    except (ValueError, KeyError, TypeError, PyHankoReadError) as error:
+        raise VerificationError("cannot inspect candidate xref") from error
+    if freed:
+        raise VerificationError("unexpected free xref entry")
+
+
 def _verify_candidate(
     source: bytes, candidate: bytes, expected_content: dict[ObjectRef, bytes]
 ) -> VerificationReport:
@@ -229,6 +241,7 @@ def _verify_candidate(
         _check_xref_objects(
             original_reader, candidate_reader, set(expected_content), source, candidate
         )
+        _check_new_xref_frees(candidate)
         _check_trailer(source, candidate, original, updated)
         _check_revision_link(source, candidate, candidate_reader, updated)
     return VerificationReport(

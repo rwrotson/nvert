@@ -463,6 +463,20 @@ def test_verifier_rejects_identical_protected_object_rewrite(
         verify_comment_candidate(source, candidate, ref)
 
 
+def test_verifier_rejects_redundant_free_xref_entry() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    suffix = candidate[len(source) :]
+    assert suffix.count(b"trailer\n") == 1
+    altered = source + suffix.replace(b"trailer\n", b"5 1\n0000000000 00001 f \ntrailer\n", 1)
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 3
+
+    with pytest.raises(VerificationError, match="unexpected free xref entry"):
+        verify_comment_candidate(source, altered, ref)
+
+
 def test_patch_revision_changes_only_declared_content(make_pdf: Callable[..., Path]) -> None:
     original_content = b"% keep\r\n1.000 0 0 rg\n10 10 m\n"
     source = make_pdf(original_content).read_bytes()

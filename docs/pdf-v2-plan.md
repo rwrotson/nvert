@@ -1146,6 +1146,12 @@ unchanged page object alongside the allowed content edit; both are rejected even
 page's parsed value is identical. Full accounting of free-entry changes and unreferenced bytes in
 the appended revision remains open.
 
+Further progress (2026-10-13): The verifier now rejects any object freed in the candidate's
+latest xref section. A mutation fixture adds a redundant free entry for an already-free sparse ID
+in the same content-edit revision; both strict readers accept the PDF, but verification rejects it.
+The root `uv run poe check` passes with 283 tests and 95.56% branch coverage. Xref entry zero
+bookkeeping and unreferenced bytes in the appended revision still need qualification.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
