@@ -1552,6 +1552,25 @@ Inspection rejected 11 as `MALFORMED_INPUT`, one as `RESOURCE_LIMIT`, and two as
 one missing final `startxref`, and two changed-object comparisons). No Books PDF or candidate was
 saved by this check. These four writer/verifier disagreements remain open for Stage 1 qualification.
 
+Further progress (2026-10-13): The writer now rejects non-whitespace after the final `%%EOF`,
+object numbers beyond the declared `/Size` in the source xref, and a latest xref-stream object
+whose number reaches `/Size`. The last case would otherwise cause the incremental writer to reuse
+the source xref-stream number and hide earlier entries. The verifier compares unchanged objects
+using source xref membership, because qpdf can expose temporary in-memory objects that are not
+part of the file; pypdf now compares the serialized values of unchanged dictionaries and arrays
+as well as scalars. It does not recursively expand indirect references when comparing a single
+unchanged object. Synthetic tests cover the malformed xref sizes, trailing data, and indirect
+scalar objects. A repeated in-memory probe over all 99 Books PDFs passed writing and verification
+for 83; inspection rejected 11 as `MALFORMED_INPUT`, one as `RESOURCE_LIMIT`, and two as
+`UNSUPPORTED_ENCRYPTION`. The writer explicitly rejected two more malformed sources (trailing
+data and an xref-stream number outside `/Size`). No candidate reached verifier rejection, and no
+Books input or candidate was saved by this check. Full-corpus writer qualification and a hard
+cross-platform memory boundary remain open.
+The independent decoder now reports a missing indirect content object as `MALFORMED_INPUT`.
+During malformed-filter probing, pypdf was observed to recover a corrupted Flate stream as empty
+bytes without an exception. Strict compressed-stream validation is therefore still required before
+this decoder can qualify as a fail-closed production path.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

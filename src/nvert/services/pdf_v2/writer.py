@@ -123,6 +123,17 @@ def _is_page_content(source: bytes, ref: ObjectRef) -> bool:
     return False
 
 
+def _validate_source_layout(source: bytes, declared_size: int) -> None:
+    tail = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*\Z", source)
+    if tail is None:
+        raise WriterError("malformed input: final startxref is missing")
+    xref_offset = int(tail.group(1))
+    if not source.startswith(b"xref", xref_offset):
+        header = re.match(rb"(\d+)\s+\d+\s+obj\b", source[xref_offset:])
+        if header is None or int(header.group(1)) >= declared_size:
+            raise WriterError("malformed input: xref stream exceeds trailer size")
+
+
 def _open_source(source: bytes, expected_sha256: str) -> tuple[BytesIO, PdfFileReader]:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError("source hash changed")
@@ -139,6 +150,7 @@ def _open_source(source: bytes, expected_sha256: str) -> tuple[BytesIO, PdfFileR
         raise WriterError(f"malformed input: {error}") from error
     if signed:
         raise WriterError("signed input is inspect-only")
+    _validate_source_layout(source, int(reader.trailer["/Size"]))
     return input_stream, reader
 
 

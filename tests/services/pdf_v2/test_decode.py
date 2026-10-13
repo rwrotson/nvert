@@ -8,7 +8,7 @@ import pytest
 from nvert.services.pdf_v2 import IndependentContentDecoder, inspect_bytes
 from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
-from nvert.services.pdf_v2.types import PageContents
+from nvert.services.pdf_v2.types import ObjectRef, PageContents
 
 
 def test_decoder_preserves_order_empty_streams_and_repeated_references(
@@ -108,6 +108,15 @@ def test_decoder_rejects_nonstream_inventory_reference(make_pdf: Callable[..., P
         IndependentContentDecoder(snapshot, malformed).decode_page(0)
 
     assert error.value.code == "PARSER_DISAGREEMENT"
+
+
+def test_single_stream_decoder_rejects_missing_object(make_pdf: Callable[..., Path]) -> None:
+    snapshot = make_pdf(b"0 0 m\n").read_bytes()
+
+    with pytest.raises(InspectionError, match="cannot decode page content") as error:
+        decode_stream_bytes(snapshot, ObjectRef(999999, 0))
+
+    assert error.value.code == "MALFORMED_INPUT"
 
 
 def test_single_stream_decoder_enforces_input_and_flate_limits(

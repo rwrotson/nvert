@@ -153,6 +153,73 @@ def test_writer_rejects_oversized_decoded_content_before_publication(
     assert not destination.exists()
 
 
+def test_writer_rejects_xref_object_id_collision() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n").replace(
+        b"/Size 11 /Root 1 0 R /Prev", b"/Size 8 /Root 1 0 R /Prev"
+    )
+
+    with pytest.raises(WriterError, match="malformed input"):
+        append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
+
+
+def test_writer_rejects_xref_stream_id_outside_declared_size(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    organized = tmp_path / "xref-stream.pdf"
+    with pikepdf.open(make_pdf(b"1 0 0 rg\n")) as pdf:
+        pdf.save(organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    source = organized.read_bytes()
+    tail = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", source)
+    assert tail is not None
+    offset = int(tail.group(1))
+    header = re.match(rb"(\d+)\s+\d+\s+obj\b", source[offset:])
+    size = re.search(rb"/Size\s+(\d+)", source[offset:])
+    assert header is not None
+    assert size is not None
+    assert len(header.group(1)) == len(size.group(1))
+    size_offset = offset + size.start(1)
+    source = source[:size_offset] + header.group(1) + source[size_offset + len(size.group(1)) :]
+
+    with pytest.raises(WriterError, match="malformed input"):
+        append_comment_revision(source, _content_ref(source), hashlib.sha256(source).hexdigest())
+
+
+def test_writer_accepts_indirect_scalar_objects(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source_path = make_pdf(b"1 0 0 rg\n")
+    organized = tmp_path / "scalar.pdf"
+    with pikepdf.open(source_path) as pdf:
+        pdf.Root["/Scalar"] = pdf.make_indirect(pikepdf.Integer(42))
+        pdf.save(organized)
+    source = organized.read_bytes()
+    ref = _content_ref(source)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+
+
+def test_writer_rejects_trailing_nonwhitespace_without_publication(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    source.write_bytes(source.read_bytes() + b"trailing data")
+    snapshot = source.read_bytes()
+    destination = tmp_path / "trailing-output.pdf"
+
+    with pytest.raises(WriterError, match="final startxref is missing"):
+        append_comment_revision(
+            snapshot, _content_ref(snapshot), hashlib.sha256(snapshot).hexdigest()
+        )
+    with pytest.raises(WriterError, match="final startxref is missing"):
+        publish_comment_probe(
+            source, destination, hashlib.sha256(snapshot).hexdigest(), _content_ref(snapshot)
+        )
+
+    assert not destination.exists()
+
+
 def test_verifier_rejects_unreadable_candidate_page_tree(
     make_pdf: Callable[..., Path],
 ) -> None:

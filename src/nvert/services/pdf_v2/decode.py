@@ -10,10 +10,10 @@ from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
 
 def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: int) -> bytes:
-    stream = IndirectObject(ref.number, ref.generation, reader).get_object()
-    if not isinstance(stream, StreamObject):
-        raise InspectionError("PARSER_DISAGREEMENT", "page content is not a stream")
     try:
+        stream = IndirectObject(ref.number, ref.generation, reader).get_object()
+        if not isinstance(stream, StreamObject):
+            raise InspectionError("PARSER_DISAGREEMENT", "page content is not a stream")
         with apply_configuration(
             zlib_maximum_output_length=remaining + 1,
             stream_decoding_work_maximum_length=work_limit,

@@ -8,14 +8,7 @@ from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
-from pypdf.generic import (
-    ArrayObject,
-    DictionaryObject,
-    IndirectObject,
-    PdfObject,
-    StreamObject,
-    read_object,
-)
+from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
 
 from nvert.services.pdf_v2.types import (
     ContentPatch,
@@ -67,17 +60,20 @@ def _check_untouched_object(
             raise VerificationError(f"stream dictionary changed: {ref}")
         if original.read_raw_bytes() != updated.read_raw_bytes():
             raise VerificationError(f"stream bytes changed: {ref}")
-    elif original.unparse(resolved=True) != updated.unparse(resolved=True):
+    elif original.unparse() != updated.unparse():
         raise VerificationError(f"object changed: {ref}")
 
 
 def _check_existing_objects(
     original: pikepdf.Pdf, candidate: pikepdf.Pdf, expected_content: dict[ObjectRef, bytes]
 ) -> None:
+    source_xref = original.get_xref_table()
     for item in original.objects:
         if item is None or not isinstance(item, pikepdf.Object):
             continue
         ref = ObjectRef(*item.objgen)
+        if item.objgen not in source_xref:
+            continue
         try:
             updated = candidate.get_object(item.objgen)
         except (KeyError, RuntimeError) as error:
@@ -197,6 +193,15 @@ def _check_xref_objects(
     allowed = {bookkeeping} if bookkeeping is not None else set()
     if added != allowed:
         raise VerificationError(f"unexpected new object: {added ^ allowed}")
+    for ref in added:
+        item = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
+        if not isinstance(item, StreamObject) or item.get("/Type") != "/XRef":
+            raise VerificationError(f"unexpected new object: {ref}")
+    for ref in prior - edited:
+        old = original.get_object(IndirectObject(ref.number, ref.generation, original))
+        new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
+        if type(old) is not type(new) or _serialized_object(old) != _serialized_object(new):
+            raise VerificationError(f"object changed: {ref}")
     revised = {
         ObjectRef(number, generation)
         for generation, entries in candidate.xref.items()
@@ -205,18 +210,6 @@ def _check_xref_objects(
     }
     if revised != edited | allowed:
         raise VerificationError(f"unexpected revised object: {revised ^ (edited | allowed)}")
-    for ref in added:
-        item = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
-        if not isinstance(item, StreamObject) or item.get("/Type") != "/XRef":
-            raise VerificationError(f"unexpected new object: {ref}")
-    for ref in prior - edited:
-        old = original.get_object(IndirectObject(ref.number, ref.generation, original))
-        new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
-        if (
-            not isinstance(old, (DictionaryObject, ArrayObject))
-            or not isinstance(new, (DictionaryObject, ArrayObject))
-        ) and (type(old) is not type(new) or _serialized_object(old) != _serialized_object(new)):
-            raise VerificationError(f"object changed: {ref}")
 
 
 def _check_new_xref_frees(candidate: bytes) -> None:
