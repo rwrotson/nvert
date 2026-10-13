@@ -226,6 +226,28 @@ def _check_new_xref_frees(candidate: bytes) -> None:
         raise VerificationError("unexpected free xref entry")
 
 
+def _check_object_zero_xref(candidate: bytes, reader: PdfReader) -> None:
+    latest = _latest_xref_stream_ref(candidate)
+    if latest is None:
+        xref = candidate[_last_startxref(candidate) :]
+        if re.match(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n", xref) is None:
+            raise VerificationError("object-zero xref entry changed")
+        return
+    stream = reader.get_object(IndirectObject(latest.number, latest.generation, reader))
+    if not isinstance(stream, StreamObject):
+        raise VerificationError("object-zero xref entry changed")
+    widths = stream.get("/W")
+    index = stream.get("/Index")
+    if (
+        widths is None
+        or index is None
+        or [int(value) for value in widths] != [1, 8, 2]
+        or [int(value) for value in index[:2]] != [0, 1]
+        or stream.get_data()[:11] != b"\x00" * 9 + b"\xff\xff"
+    ):
+        raise VerificationError("object-zero xref entry changed")
+
+
 def _appended_object_end(candidate: bytes, reader: PdfReader, ref: ObjectRef, offset: int) -> int:
     stream = BytesIO(candidate)
     stream.seek(offset)
@@ -292,6 +314,7 @@ def _verify_candidate(
             original_reader, candidate_reader, set(expected_content), source, candidate
         )
         _check_new_xref_frees(candidate)
+        _check_object_zero_xref(candidate, candidate_reader)
         _check_trailer(source, candidate, original, updated)
         _check_revision_link(source, candidate, candidate_reader, updated)
         _check_appended_object_layout(source, candidate, candidate_reader)

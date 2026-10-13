@@ -1,5 +1,6 @@
 import hashlib
 import re
+import zlib
 from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
@@ -474,6 +475,52 @@ def test_verifier_rejects_redundant_free_xref_entry() -> None:
     assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 3
 
     with pytest.raises(VerificationError, match="unexpected free xref entry"):
+        verify_comment_candidate(source, altered, ref)
+
+
+def test_verifier_rejects_changed_object_zero_free_link() -> None:
+    source = _sparse_pdf(b"1 0 0 rg\n")
+    ref = ObjectRef(8, 2)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    suffix = candidate[len(source) :]
+    assert suffix.count(b"0000000000 65535 f") == 1
+    altered = source + suffix.replace(b"0000000000 65535 f", b"0000000005 65535 f", 1)
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 3
+
+    with pytest.raises(VerificationError, match="object-zero xref entry changed"):
+        verify_comment_candidate(source, altered, ref)
+
+
+def test_verifier_rejects_changed_object_zero_xref_stream_entry(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    organized = tmp_path / "object-streams.pdf"
+    with pikepdf.open(make_pdf(b"1 0 0 rg\n")) as pdf:
+        pdf.save(organized, min_version="1.5", object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    source = organized.read_bytes()
+    ref = _content_ref(source)
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+    marker = candidate.rfind(b"startxref\n")
+    assert marker >= 0
+    xref_offset = int(candidate[marker + len(b"startxref\n") :].splitlines()[0])
+    data_offset = candidate.index(b"stream\n", xref_offset) + len(b"stream\n")
+    header = candidate[xref_offset:data_offset]
+    length_match = re.search(rb"/Length\s+(\d+)", header)
+    assert length_match is not None
+    length = int(length_match.group(1))
+    raw = candidate[data_offset : data_offset + length]
+    decoded = zlib.decompress(raw)
+    assert decoded[:11] == b"\x00" * 9 + b"\xff\xff"
+    mutated = zlib.compress(decoded[:8] + b"\x01" + decoded[9:])
+    new_header = (
+        header[: length_match.start(1)] + str(len(mutated)).encode() + header[length_match.end(1) :]
+    )
+    altered = candidate[:xref_offset] + new_header + mutated + candidate[data_offset + length :]
+    assert PdfReader(BytesIO(altered), strict=True).pages
+    assert PdfFileReader(BytesIO(altered), strict=True).total_revisions == 2
+
+    with pytest.raises(VerificationError, match="object-zero xref entry changed"):
         verify_comment_candidate(source, altered, ref)
 
 

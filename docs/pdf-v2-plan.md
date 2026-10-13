@@ -1160,6 +1160,13 @@ root `uv run poe check` passes with 285 tests and 95.20% branch coverage. In-mem
 revisions on all five ignored local PDFs also pass the new verifier. Classic trailer text and
 xref-entry-zero bookkeeping still need byte-level qualification.
 
+Further progress (2026-10-13): The verifier now checks the object-zero free entry in the latest
+classic xref table and the decoded object-zero entry in a new xref stream. Mutation fixtures
+change its free-list link without changing any live object; strict readers accept both variants,
+but verification rejects them. The full `uv run poe check` passes with 287 tests and 95.15% branch
+coverage. In-memory comment revisions on all five ignored local PDFs pass the new check. Classic
+trailer text and the source-publication race remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
