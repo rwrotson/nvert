@@ -437,6 +437,59 @@ def test_change_during_temporary_write_is_rejected(
         assert os.path.samefile(source, destination)
 
 
+def test_output_directory_swap_during_temporary_write_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    original_directory = tmp_path / "original"
+    replacement_directory = tmp_path / "replacement"
+    original_directory.mkdir()
+    replacement_directory.mkdir()
+    selected_directory = tmp_path / "selected"
+    selected_directory.symlink_to(original_directory, target_is_directory=True)
+    destination = selected_directory / "output.pdf"
+    original_fsync = os.fsync
+
+    def swap_directory(descriptor: int) -> None:
+        original_fsync(descriptor)
+        selected_directory.unlink()
+        selected_directory.symlink_to(replacement_directory, target_is_directory=True)
+
+    monkeypatch.setattr(os, "fsync", swap_directory)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == "OUTPUT_CHANGED"
+    assert not list(original_directory.iterdir())
+    assert not list(replacement_directory.iterdir())
+
+
+def test_output_directory_swap_before_temporary_write_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    original_directory = tmp_path / "original"
+    replacement_directory = tmp_path / "replacement"
+    original_directory.mkdir()
+    replacement_directory.mkdir()
+    selected_directory = tmp_path / "selected"
+    selected_directory.symlink_to(original_directory, target_is_directory=True)
+    destination = selected_directory / "output.pdf"
+
+    def swap_during_inspection(snapshot: bytes, policy: InspectionPolicy) -> DocumentInventory:
+        selected_directory.unlink()
+        selected_directory.symlink_to(replacement_directory, target_is_directory=True)
+        return inspect_bytes(snapshot, policy)
+
+    monkeypatch.setattr(publish, "inspect_bytes", swap_during_inspection)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == "OUTPUT_CHANGED"
+    assert not list(original_directory.iterdir())
+    assert not list(replacement_directory.iterdir())
+
+
 def test_output_created_during_verification_is_not_overwritten(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -460,7 +513,7 @@ def test_write_failure_cleans_temporary_output(
     source = make_pdf()
     destination = tmp_path / "output.pdf"
 
-    def fail_link(source_path: Path, destination_path: Path) -> None:
+    def fail_link(source_path: str, destination_path: str, **_kwargs: int) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(os, "link", fail_link)

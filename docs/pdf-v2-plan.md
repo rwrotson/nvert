@@ -1529,6 +1529,17 @@ limit rejections and no RSS rejection. Disposable-process probes on this macOS h
 a short memory spike can occur between samples. The optional kernel `RLIMIT_AS` path still rejects
 when unavailable; a hard cross-platform memory boundary is not yet qualified.
 
+Further progress (2026-10-13): Publication now creates, links, replaces, and removes its temporary
+output relative to an open destination-directory descriptor. It compares that directory's identity
+with the originally selected path before the atomic publication operation. Synthetic races that
+replace a symlinked destination directory during inventory or temporary-file writing now reject
+with `OUTPUT_CHANGED` and leave no temporary or published output in either directory. This prevents
+a path switch during preparation from redirecting the final write. A directory or source change
+after the final identity check remains a separate interprocess race. Both byte-identical no-op
+publication APIs pass on all five ignored local PDFs and on 85 of 99 user-authorized Books PDFs.
+The other Books inputs produce one `RESOURCE_LIMIT`, two `UNSUPPORTED_ENCRYPTION`, and 11
+`MALFORMED_INPUT` rejections. Temporary outputs were removed after each check.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

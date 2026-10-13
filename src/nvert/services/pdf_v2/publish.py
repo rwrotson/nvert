@@ -1,7 +1,8 @@
 import hashlib
 import os
-import tempfile
+import secrets
 from collections.abc import Callable, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
@@ -43,15 +44,25 @@ def _publish_bytes(
     destination: Path,
     candidate: bytes,
     overwrite: bool,
-    before_publish: Callable[[], None],
+    before_publish: Callable[[int], None],
 ) -> None:
-    temporary: Path | None = None
+    directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
+    temporary: str | None = None
     expected_sha256 = hashlib.sha256(candidate).digest()
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w+b", prefix=".nvert-", suffix=".tmp", dir=destination.parent, delete=False
-        ) as stream:
-            temporary = Path(stream.name)
+        for _ in range(10):
+            name = f".nvert-{secrets.token_hex(16)}.tmp"
+            try:
+                descriptor = os.open(
+                    name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd
+                )
+            except FileExistsError:
+                continue
+            temporary = name
+            break
+        else:
+            raise PublicationError("OUTPUT_IO", "cannot allocate temporary output")
+        with os.fdopen(descriptor, "w+b") as stream:
             stream.write(candidate)
             stream.flush()
             os.fsync(stream.fileno())
@@ -60,14 +71,41 @@ def _publish_bytes(
                 raise PublicationError(
                     "PRESERVATION_CHECK_FAILED", "temporary output differs from verified candidate"
                 )
-        before_publish()
+        before_publish(directory_fd)
         if overwrite:
-            os.replace(temporary, destination)
+            os.replace(
+                temporary,
+                destination.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
         else:
-            os.link(temporary, destination)
+            os.link(
+                temporary,
+                destination.name,
+                src_dir_fd=directory_fd,
+                dst_dir_fd=directory_fd,
+            )
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        try:
+            if temporary is not None:
+                with suppress(FileNotFoundError):
+                    os.unlink(temporary, dir_fd=directory_fd)
+        finally:
+            os.close(directory_fd)
+
+
+def _check_destination_parent(
+    destination: Path, directory_fd: int, initial: os.stat_result
+) -> None:
+    try:
+        original = os.fstat(directory_fd)
+        current = destination.parent.stat()
+    except OSError as error:
+        raise PublicationError("OUTPUT_CHANGED", "output directory changed") from error
+    identities = {(state.st_dev, state.st_ino) for state in (initial, original, current)}
+    if len(identities) != 1:
+        raise PublicationError("OUTPUT_CHANGED", "output directory changed")
 
 
 def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -116,6 +154,7 @@ def _publish_verified(
 ) -> PublicationResult:
     _check_destination(source, destination, overwrite)
     try:
+        initial_destination_parent = destination.parent.stat()
         with source.open("rb") as stream:
             initial = os.fstat(stream.fileno())
             policy = InspectionPolicy()
@@ -136,8 +175,9 @@ def _publish_verified(
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)
 
-            def before_publish() -> None:
+            def before_publish(directory_fd: int) -> None:
                 _check_snapshot(source, stream, initial, digest)
+                _check_destination_parent(destination, directory_fd, initial_destination_parent)
                 _check_destination(source, destination, overwrite)
 
             _publish_bytes(destination, candidate, overwrite, before_publish)
