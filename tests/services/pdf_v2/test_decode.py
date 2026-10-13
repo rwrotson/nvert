@@ -7,10 +7,12 @@ from pathlib import Path
 
 import pikepdf
 import pytest
+from pypdf._codecs._codecs import LzwCodec
 
 from nvert.services.pdf_v2 import IndependentContentDecoder, inspect_bytes
 from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.lzw import decode_lzw
 from nvert.services.pdf_v2.types import ObjectRef, PageContents
 
 
@@ -389,7 +391,7 @@ def test_decoder_rejects_unqualified_content_filter() -> None:
     pdf = pikepdf.Pdf.new()
     page = pdf.add_blank_page()
     stream = pikepdf.Stream(pdf, b"")
-    stream.write(b"unqualified", filter=pikepdf.Name.LZWDecode)
+    stream.write(b"unqualified", filter=pikepdf.Name.DCTDecode)
     page.Contents = stream
     output = BytesIO()
     pdf.save(output)
@@ -544,3 +546,88 @@ def test_decoder_limits_run_length_expansion_before_flate() -> None:
         decode_stream_bytes(snapshot, ref, max_decoded_bytes=16)
 
     assert error.value.code == "RESOURCE_LIMIT"
+
+
+@pytest.mark.parametrize("length", [0, 6, 1_024, 4_096])
+def test_decoder_qualifies_lzw_content(length: int) -> None:
+    content = bytes((index * 37 + index // 13) % 256 for index in range(length))
+    snapshot, ref = _filtered_pdf(LzwCodec().encode(content), pikepdf.Name.LZWDecode)
+
+    assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=max(length, 1)) == content
+
+
+@pytest.mark.parametrize(
+    "outer",
+    [pikepdf.Name.ASCIIHexDecode, pikepdf.Name.ASCII85Decode, pikepdf.Name.RunLengthDecode],
+)
+def test_decoder_accepts_plain_lzw_chain(outer: pikepdf.Name) -> None:
+    content = b"0 0 m\n"
+    compressed = LzwCodec().encode(content)
+    if outer == pikepdf.Name.ASCIIHexDecode:
+        encoded = compressed.hex().encode("ascii") + b">"
+    elif outer == pikepdf.Name.ASCII85Decode:
+        encoded = a85encode(compressed, adobe=True)[2:]
+    else:
+        encoded = bytes((len(compressed) - 1,)) + compressed + b"\x80"
+    snapshot, ref = _filtered_pdf(
+        encoded,
+        pikepdf.Array([outer, pikepdf.Name.LZWDecode]),
+    )
+
+    assert decode_stream_bytes(snapshot, ref) == content
+
+
+def _pack_nine_bit_codes(*codes: int) -> bytes:
+    bits = "".join(f"{code:09b}" for code in codes)
+    return int(bits.ljust((len(bits) + 7) // 8 * 8, "0"), 2).to_bytes((len(bits) + 7) // 8, "big")
+
+
+def test_lzw_decoder_handles_reset_and_next_code_phrase() -> None:
+    assert decode_lzw(_pack_nine_bit_codes(256, 65, 258, 256, 66, 257), 4) == b"AAAB"
+
+
+@pytest.mark.parametrize(
+    ("raw", "code"),
+    [
+        (_pack_nine_bit_codes(256, 65, 257)[:-1], "MALFORMED_INPUT"),
+        (_pack_nine_bit_codes(256, *([65] * 7)), "MALFORMED_INPUT"),
+        (_pack_nine_bit_codes(256, 65, 257)[:-1] + b"\x01", "MALFORMED_INPUT"),
+        (_pack_nine_bit_codes(256, 65, 257), "RESOURCE_LIMIT"),
+    ],
+)
+def test_lzw_decoder_enforces_termination_and_output_limit(raw: bytes, code: str) -> None:
+    with pytest.raises(InspectionError) as error:
+        decode_lzw(raw, 0 if code == "RESOURCE_LIMIT" else 10)
+
+    assert error.value.code == code
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (_pack_nine_bit_codes(65, 257), "clear code"),
+        (_pack_nine_bit_codes(256, 300, 257), "invalid LZW"),
+        (_pack_nine_bit_codes(256, 65), "incomplete LZW"),
+        (_pack_nine_bit_codes(256, 65, 257) + b"junk", "trailing LZW"),
+    ],
+)
+def test_decoder_rejects_malformed_lzw(raw: bytes, message: str) -> None:
+    snapshot, ref = _filtered_pdf(raw, pikepdf.Name.LZWDecode)
+
+    with pytest.raises(InspectionError, match=message) as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_decoder_rejects_unqualified_lzw_parameters() -> None:
+    snapshot, ref = _filtered_pdf(
+        LzwCodec().encode(b"0 0 m\n"),
+        pikepdf.Name.LZWDecode,
+        pikepdf.Dictionary(EarlyChange=0),
+    )
+
+    with pytest.raises(InspectionError) as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "UNSUPPORTED_FILTER"

@@ -11,6 +11,7 @@ import pytest
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
+from pypdf._codecs._codecs import LzwCodec
 from pypdf.generic import IndirectObject, NullObject
 
 from nvert.services.pdf_v2 import inspect_document
@@ -785,6 +786,7 @@ def test_patch_revision_accepts_qualified_predictor_stream() -> None:
     [
         (b"31 20 30 20 30 20 72 67 0a>", pikepdf.Name.ASCIIHexDecode),
         (b"\x08" + b"1 0 0 rg\n" + b"\x80", pikepdf.Name.RunLengthDecode),
+        (LzwCodec().encode(b"1 0 0 rg\n"), pikepdf.Name.LZWDecode),
     ],
 )
 def test_patch_revision_accepts_qualified_plain_filters(

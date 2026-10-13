@@ -7,6 +7,7 @@ from pypdf.errors import LimitReachedError, PdfReadError
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
 
 from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.lzw import decode_lzw
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
 _PREDICTOR_BITS = 8
@@ -263,6 +264,17 @@ def _decode_flate(
     return _apply_predictor(_strict_flate(data, limit), parameters, remaining)
 
 
+def _decode_lzw(data: bytes, parameters: DictionaryObject, remaining: int) -> bytes:
+    if any(str(key) not in {"/EarlyChange", "/Predictor"} for key in parameters):
+        raise InspectionError("UNSUPPORTED_FILTER", "LZW parameters are not qualified")
+    if (
+        _parameter(parameters, "/EarlyChange", 1) != 1
+        or _parameter(parameters, "/Predictor", 1) != 1
+    ):
+        raise InspectionError("UNSUPPORTED_FILTER", "LZW parameters are not qualified")
+    return decode_lzw(data, remaining)
+
+
 def _decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
     match name:
         case "/ASCII85Decode" | "/A85":
@@ -283,14 +295,18 @@ def _decode_filter_chain(
     work_limit: int,
 ) -> bytes:
     if len(names) == _DOUBLE_FILTER_CHAIN:
-        if names[1] not in ("/FlateDecode", "/Fl") or parameters[0]:
+        if names[1] not in ("/FlateDecode", "/Fl", "/LZWDecode", "/LZW") or parameters[0]:
             raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
         intermediate = _decode_plain_filter(names[0], raw, work_limit)
+        if names[1] in ("/LZWDecode", "/LZW"):
+            return _decode_lzw(intermediate, parameters[1], remaining)
         return _decode_flate(intermediate, parameters[1], remaining, work_limit)
     if len(names) != 1:
         raise InspectionError("UNSUPPORTED_FILTER", "content filter chain is not qualified")
     if names[0] in ("/FlateDecode", "/Fl"):
         return _decode_flate(raw, parameters[0], remaining, work_limit)
+    if names[0] in ("/LZWDecode", "/LZW"):
+        return _decode_lzw(raw, parameters[0], remaining)
     if parameters[0]:
         raise InspectionError("UNSUPPORTED_FILTER", "content filter parameters are not qualified")
     return _decode_plain_filter(names[0], raw, remaining)
@@ -322,6 +338,7 @@ def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: i
         checked = _validate_filter_data(stream, remaining, work_limit)
         with apply_configuration(
             zlib_maximum_output_length=work_limit + 1,
+            lzw_maximum_output_length=remaining,
             stream_decoding_work_maximum_length=work_limit,
         ):
             decoded = stream.get_data()

@@ -1623,6 +1623,16 @@ coverage. Isolated scans accepted all 1226 pages in the five ignored local PDFs.
 on 99 user-authorized Books PDFs accepted 94, with one input-size and four token-limit rejections.
 The parent result path is bounded, while a hard cross-platform worker memory cap remains open.
 
+Further progress (2026-10-14): The independent content decoder now qualifies LZW with the
+default early-change setting and no predictor, including ASCIIHex, ASCII85, or RunLength outer
+filters. It validates clear/end codes, dictionary references, trailing padding, and output limits
+before comparing with pypdf. The incremental writer and verifier accept qualified LZW content
+streams; synthetic tests cover malformed input, code-width growth, filter chains, and a content
+patch. The root quality suite passes with 440 tests and 95.18% branch coverage. All 1226 pages
+in five ignored local PDFs pass independent decoding; first-page checks on 99 Books PDFs accept
+84 and reject 15 (12 malformed, one resource limit, two encrypted). Nondefault LZW parameters,
+other unqualified filter chains, and a hard process-memory boundary remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
