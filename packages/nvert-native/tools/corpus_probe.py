@@ -16,22 +16,29 @@ from nvert_native.isolated import (
 )
 
 
-def _verify_noop(path: Path, digest: str) -> bool:
+def _verify_noop(path: Path, digest: str) -> dict[str, bool]:
     from nvert.services.pdf_v2.publish import (  # noqa: PLC0415 - optional root check
         publish_comment_probe,
+        publish_content_revision,
     )
 
     with tempfile.TemporaryDirectory() as directory:
-        destination = Path(directory) / "copy.pdf"
-        result = publish_comment_probe(path, destination, digest, None)
-        with destination.open("rb") as stream:
-            copy_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    return (
-        result.unchanged
-        and result.input_sha256 == digest
-        and result.output_sha256 == digest
-        and copy_digest == digest
-    )
+        outcomes: dict[str, bool] = {}
+        for name, publish in (
+            ("comment", publish_comment_probe),
+            ("content", publish_content_revision),
+        ):
+            destination = Path(directory) / f"{name}-copy.pdf"
+            result = publish(path, destination, digest, None)
+            with destination.open("rb") as stream:
+                copy_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            outcomes[name] = (
+                result.unchanged
+                and result.input_sha256 == digest
+                and result.output_sha256 == digest
+                and copy_digest == digest
+            )
+    return outcomes
 
 
 def _measure(
@@ -89,7 +96,7 @@ def main() -> None:
             max_decoded_bytes, max_tokens, rejections = _measure(
                 page_count, partial(_direct_scan, path)
             )
-        record = {
+        record: dict[str, object] = {
             "index": index,
             "mode": "isolated" if arguments.isolated else "direct",
             "sha256": digest,
@@ -101,9 +108,10 @@ def main() -> None:
         }
         failed |= bool(rejections)
         if arguments.verify_noop:
-            verified = _verify_noop(path, digest)
-            record["noop_verified"] = verified
-            failed |= not verified
+            outcomes = _verify_noop(path, digest)
+            record["noop_checks"] = outcomes
+            record["noop_verified"] = all(outcomes.values())
+            failed |= not all(outcomes.values())
         sys.stdout.write(json.dumps(record, sort_keys=True) + "\n")
         sys.stdout.flush()
     if failed:

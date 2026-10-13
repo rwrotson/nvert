@@ -1476,6 +1476,12 @@ unlimited on this platform. With the unchanged default, all five local PDFs stil
 worker argument protocol: 1226 of 1226 pages scanned without rejection. A qualified
 cross-platform memory cap and production integration remain open.
 
+Further progress (2026-10-13): The local corpus runner now verifies byte-identical no-op
+publication through both the comment-probe and content-revision APIs, reporting their outcomes
+separately. Its synthetic runner test exercises both paths. All five ignored local PDFs passed
+the expanded check, and the direct native scan accepted all 1226 pages without rejection. The
+isolated scan with the original comment-probe no-op check also accepted all 1226 pages.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

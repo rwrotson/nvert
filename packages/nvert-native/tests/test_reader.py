@@ -734,6 +734,25 @@ def test_corpus_probe_isolated_mode_reports_page_outcome(
     assert record["rejections"] == rejections
 
 
+def test_corpus_probe_verifies_both_noop_publication_paths(tmp_path: Path) -> None:
+    source = tmp_path / "corpus.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    script = Path(__file__).parents[1] / "tools" / "corpus_probe.py"
+
+    process = subprocess.run(  # noqa: S603 - fixed local script argv, no shell
+        [sys.executable, str(script), "--isolated", "--verify-noop", str(source)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert process.returncode == 0, process.stderr
+    record = json.loads(process.stdout)
+    assert record["pages_scanned"] == 1
+    assert record["noop_checks"] == {"comment": True, "content": True}
+    assert record["noop_verified"]
+
+
 def test_native_scan_preserves_every_decoded_byte(tmp_path: Path) -> None:
     source = tmp_path / "lexical.pdf"
     content = b"% comment\r\n/Col#6fr 1.000 -0.0 (hello\\) world) Tj\n"
