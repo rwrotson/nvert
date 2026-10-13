@@ -8,13 +8,22 @@ from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject, StreamObject
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    IndirectObject,
+    NameObject,
+    PdfObject,
+    StreamObject,
+)
 
 from nvert.services.pdf_v2.types import (
+    AnnotationInventory,
     CatalogFeatures,
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    PageAnnotations,
     PageContents,
     PageResources,
 )
@@ -176,6 +185,69 @@ def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[Pag
     return tuple(result)
 
 
+def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInventory:
+    if not isinstance(value, IndirectObject):
+        raise InspectionError("MALFORMED_INPUT", "annotation is not indirect")
+    ref = ObjectRef(value.idnum, value.generation)
+    annotation = _resolve_allocated(reader, value, ref)
+    if not isinstance(annotation, DictionaryObject):
+        raise InspectionError("MALFORMED_INPUT", "annotation is not a dictionary")
+    subtype = annotation.raw_get("/Subtype") if "/Subtype" in annotation else None
+    if subtype is not None and not isinstance(subtype, NameObject):
+        raise InspectionError("MALFORMED_INPUT", "annotation subtype is not a name")
+    appearance_entries: tuple[str, ...] = ()
+    if "/AP" in annotation:
+        appearance = annotation.raw_get("/AP")
+        if isinstance(appearance, IndirectObject):
+            appearance = _resolve_allocated(
+                reader, appearance, ObjectRef(appearance.idnum, appearance.generation)
+            )
+        if not isinstance(appearance, DictionaryObject):
+            raise InspectionError("MALFORMED_INPUT", "annotation appearance is not a dictionary")
+        appearance_entries = tuple(sorted(str(key) for key in appearance))
+    color_entries = tuple(key for key in ("/C", "/DA", "/IC", "/MK") if key in annotation)
+    return AnnotationInventory(
+        ref=ref,
+        subtype=str(subtype) if subtype is not None else None,
+        appearance_entries=appearance_entries,
+        color_entries=color_entries,
+    )
+
+
+def _page_annotations(
+    reader: PdfReader, pages: tuple[ObjectRef, ...], limit: int
+) -> tuple[PageAnnotations, ...]:
+    result = []
+    total = 0
+    for page in pages:
+        node = _resolve_allocated(
+            reader, IndirectObject(page.number, page.generation, reader), page
+        )
+        if not isinstance(node, DictionaryObject):
+            raise InspectionError("MALFORMED_INPUT", "page is not a dictionary")
+        if "/Annots" not in node:
+            result.append(PageAnnotations(page=page, array=None, annotations=()))
+            continue
+        annotations = node.raw_get("/Annots")
+        array_ref = None
+        if isinstance(annotations, IndirectObject):
+            array_ref = ObjectRef(annotations.idnum, annotations.generation)
+            annotations = _resolve_allocated(reader, annotations, array_ref)
+        if not isinstance(annotations, ArrayObject):
+            raise InspectionError("MALFORMED_INPUT", "page annotations are not an array")
+        total += len(annotations)
+        if total > limit:
+            raise InspectionError("RESOURCE_LIMIT", "input exceeds annotation limit")
+        result.append(
+            PageAnnotations(
+                page=page,
+                array=array_ref,
+                annotations=tuple(_annotation_inventory(reader, item) for item in annotations),
+            )
+        )
+    return tuple(result)
+
+
 def _check_size(size: int, policy: InspectionPolicy) -> None:
     if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
         raise ValueError("inspection limits must be positive")
@@ -231,13 +303,14 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         page_refs = _page_refs(independent, policy.max_pages)
         page_resources = _page_resources(independent, page_refs)
         page_contents = _page_contents(independent, page_refs)
+        page_annotations = _page_annotations(independent, page_refs, policy.max_reachable_objects)
         reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
         catalog_features = _catalog_features(primary, independent)
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
         return DocumentInventory(
-            schema_version=4,
+            schema_version=5,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,
@@ -246,6 +319,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             page_refs=page_refs,
             page_resources=page_resources,
             page_contents=page_contents,
+            page_annotations=page_annotations,
             reachable_refs=reachable_refs,
             catalog_features=catalog_features,
             revision_count=revisions,

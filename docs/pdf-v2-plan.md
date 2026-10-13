@@ -1215,6 +1215,15 @@ growth and replacement between stat and read. `uv run poe check` passes with 307
 branch coverage; all five ignored local PDFs pass the revised path. This narrows the inspection
 race; publication's final source-check-to-link race remains open.
 
+Further progress (2026-10-13): The inventory now preserves each page's ordered annotation
+references and indirect array identity, plus annotation subtype, appearance-dictionary entry
+names, and the presence of color-related entries (`/C`, `/IC`, `/DA`, `/MK`). Invalid array,
+annotation, subtype, and appearance shapes are rejected, with annotation counts bounded by the
+reachable-object limit. The typed inventory schema is version 5. All five ignored local PDFs
+pass, including the sample with 8717 annotations and 8716 appearance dictionaries. The full
+`uv run poe check` passes with 314 tests and 95.12% branch coverage. Appearance-stream traversal
+and dynamic-content qualification remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

@@ -79,6 +79,25 @@ class PageContents:
 
 
 @dataclass(frozen=True, slots=True)
+class AnnotationInventory:
+    """Record an annotation's identity and color-related entry names."""
+
+    ref: ObjectRef
+    subtype: str | None
+    appearance_entries: tuple[str, ...]
+    color_entries: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PageAnnotations:
+    """Preserve a page's annotation array identity and order."""
+
+    page: ObjectRef
+    array: ObjectRef | None
+    annotations: tuple[AnnotationInventory, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentInventory:
     """Summarize structural facts agreed by independent PDF parsers."""
 
@@ -91,6 +110,7 @@ class DocumentInventory:
     page_refs: tuple[ObjectRef, ...]
     page_resources: tuple[PageResources, ...]
     page_contents: tuple[PageContents, ...]
+    page_annotations: tuple[PageAnnotations, ...]
     reachable_refs: tuple[ObjectRef, ...]
     catalog_features: CatalogFeatures
     revision_count: int

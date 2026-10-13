@@ -16,7 +16,14 @@ from nvert.services.pdf_v2.inspect import (
     _catalog_features,
     _effective_page_resources,
 )
-from nvert.services.pdf_v2.types import CatalogFeatures, ObjectRef, PageContents, PageResources
+from nvert.services.pdf_v2.types import (
+    AnnotationInventory,
+    CatalogFeatures,
+    ObjectRef,
+    PageAnnotations,
+    PageContents,
+    PageResources,
+)
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:
@@ -35,6 +42,9 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
     assert result.page_resources == (
         PageResources(page=ObjectRef(3, 0), owner=ObjectRef(3, 0), dictionary=None, categories=()),
     )
+    assert result.page_annotations == (
+        PageAnnotations(page=ObjectRef(3, 0), array=None, annotations=()),
+    )
     assert set(result.page_refs) <= set(result.reachable_refs)
     assert result.catalog_features == CatalogFeatures(
         output_intents=False,
@@ -43,7 +53,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 4
+    assert result.schema_version == 5
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -296,6 +306,150 @@ def test_inventory_rejects_non_array_contents_value(
         inspect_document(malformed)
 
     assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_records_annotation_order_and_appearance_entries(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    annotated = tmp_path / "annotated.pdf"
+    with pikepdf.open(source) as pdf:
+        appearance = pikepdf.Stream(pdf, b"")
+        first = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot,
+                Subtype=pikepdf.Name.Link,
+                Rect=pikepdf.Array([0, 0, 10, 10]),
+                AP=pikepdf.Dictionary(N=appearance, D=appearance),
+                C=pikepdf.Array([1, 0, 0]),
+            )
+        )
+        second = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot,
+                Subtype=pikepdf.Name.Square,
+                Rect=pikepdf.Array([0, 0, 10, 10]),
+                IC=pikepdf.Array([1, 1, 1]),
+            )
+        )
+        pdf.pages[0].Annots = pdf.make_indirect(pikepdf.Array([first, second, first]))
+        pdf.save(annotated)
+    with pikepdf.open(annotated) as pdf:
+        refs = tuple(ObjectRef(*item.objgen) for item in pdf.pages[0].Annots)
+
+    annotations = inspect_document(annotated).page_annotations[0]
+
+    assert annotations.array is not None
+    assert annotations.annotations == (
+        AnnotationInventory(refs[0], "/Link", ("/D", "/N"), ("/C",)),
+        AnnotationInventory(refs[1], "/Square", (), ("/IC",)),
+        AnnotationInventory(refs[0], "/Link", ("/D", "/N"), ("/C",)),
+    )
+
+
+def test_inventory_rejects_non_array_annotations(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-annots.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Annots = pikepdf.Name.Bad
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="page annotations are not an array") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_direct_annotation(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "direct-annot.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Annots = pikepdf.Array([pikepdf.Dictionary(Subtype=pikepdf.Name.Link)])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="annotation is not indirect") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_records_direct_annotation_array_and_indirect_appearance(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    annotated = tmp_path / "direct-annots-array.pdf"
+    with pikepdf.open(source) as pdf:
+        appearance = pdf.make_indirect(pikepdf.Dictionary(N=pikepdf.Stream(pdf, b"")))
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot,
+                Rect=pikepdf.Array([0, 0, 10, 10]),
+                AP=appearance,
+                DA=pikepdf.String("0 g"),
+                MK=pikepdf.Dictionary(BG=pikepdf.Array([1, 1, 1])),
+            )
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(annotated)
+
+    annotations = inspect_document(annotated).page_annotations[0]
+
+    assert annotations.array is None
+    assert len(annotations.annotations) == 1
+    assert annotations.annotations[0].subtype is None
+    assert annotations.annotations[0].appearance_entries == ("/N",)
+    assert annotations.annotations[0].color_entries == ("/DA", "/MK")
+
+
+def test_inventory_rejects_invalid_annotation_subtype(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-annot-subtype.pdf"
+    with pikepdf.open(source) as pdf:
+        annotation = pdf.make_indirect(pikepdf.Dictionary(Type=pikepdf.Name.Annot, Subtype=42))
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="annotation subtype is not a name") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_invalid_annotation_appearance(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-annot-appearance.pdf"
+    with pikepdf.open(source) as pdf:
+        annotation = pdf.make_indirect(
+            pikepdf.Dictionary(Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Stamp, AP=42)
+        )
+        pdf.pages[0].Annots = pikepdf.Array([annotation])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="annotation appearance is not a dictionary") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_annotation_limit(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+    source = make_pdf()
+    annotated = tmp_path / "many-annots.pdf"
+    with pikepdf.open(source) as pdf:
+        first = pdf.make_indirect(pikepdf.Dictionary(Subtype=pikepdf.Name.Link))
+        second = pdf.make_indirect(pikepdf.Dictionary(Subtype=pikepdf.Name.Link))
+        pdf.pages[0].Annots = pikepdf.Array([first, second])
+        pdf.save(annotated)
+
+    with pytest.raises(InspectionError, match="annotation limit") as error:
+        inspect_document(annotated, InspectionPolicy(max_reachable_objects=1))
+
+    assert error.value.code == "RESOURCE_LIMIT"
 
 
 def test_inventory_rejects_byte_limit(make_pdf: Callable[..., Path]) -> None:
