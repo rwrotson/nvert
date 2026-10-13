@@ -35,5 +35,8 @@ To measure an optional local PDF corpus without committing documents or content,
 uv run --package nvert-native python packages/nvert-native/tools/corpus_probe.py test_files/*.pdf
 ```
 
+The corpus runner requires the root `nvert` package. Add `--verify-noop` to publish each input as
+a temporary byte-identical copy and include `noop_verified` in each JSON record.
+
 The probe prints one JSON record per input with its position, SHA-256, page count, maximum decoded
 page bytes and token count, and rejection-code counts. Maxima exclude rejected pages.

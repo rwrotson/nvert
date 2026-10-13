@@ -1133,6 +1133,12 @@ for both the built sdist and wheel and requires the wheel extension to match the
 CI uploads those archives with the record. Homebrew formula revisions, build-tool binaries,
 profiles, renderers, and cross-platform wheel qualification remain open.
 
+Further progress (2026-10-13): The opt-in corpus runner can verify byte-identical no-op
+publication through the diagnostic preservation path. All five ignored local PDFs passed: the
+published file hashes matched the input hashes, and no PDF content or filenames entered the
+report. This covers no-op publication on the available corpus; it does not qualify recoloring or
+the final source-publication race.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
