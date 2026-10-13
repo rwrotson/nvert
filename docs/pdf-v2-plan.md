@@ -1246,6 +1246,13 @@ immutable input snapshot. Worker memory/CPU limits, sanitizer qualification, and
 builds remain open. The isolated scanner also passed a first-page probe on each of the five
 ignored local PDFs; this is not a full-corpus worker qualification.
 
+Further progress (2026-10-13): The diagnostic worker now accepts immutable PDF bytes directly.
+Its path entry point reads a bounded snapshot before starting the child, and the child opens only
+the private copy. A regression test changes the original path before worker launch and verifies
+that the scan still returns spans from the snapshot. The 128 MiB input limit applies to both entry
+points. Production wiring, worker memory/CPU limits, sanitizer qualification, and cross-platform
+builds remain open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

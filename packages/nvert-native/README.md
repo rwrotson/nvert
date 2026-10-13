@@ -12,12 +12,13 @@ decoded content, 250,000 tokens, and 64 content streams per page through `scan_p
 currently rejected because their data requires a separate PDF-aware scanner. Color transformation
 is not implemented in this package yet.
 
-`nvert_native.isolated.scan_page_isolated(path, page_index, policy)` runs a page scan in a separate
-process and returns validated immutable span records. `WorkerPolicy` adds a 30-second wall-time
-limit and a 64 MiB serialized-result limit to `ScanPolicy`; worker crashes, timeouts, native
-rejections, and malformed responses raise `NativeWorkerError` with a code. This diagnostic API
-reads the supplied path in the worker. A caller that needs a stable input must supply its own
-immutable snapshot before invoking it. Production transformation does not use this worker yet.
+`nvert_native.isolated.scan_bytes_isolated(source, page_index, policy)` runs a page scan from PDF
+bytes in a separate process and returns validated immutable span records. The path variant,
+`scan_page_isolated(path, page_index, policy)`, first reads a bounded snapshot; the worker opens
+only a private copy, so changes to the original path after that read cannot affect the scan.
+`WorkerPolicy` adds a 128 MiB input limit, 30-second wall-time limit, and 64 MiB serialized-result
+limit to `ScanPolicy`. Worker crashes, timeouts, native rejections, and malformed responses raise
+`NativeWorkerError` with a code. Production transformation does not use this worker yet.
 
 Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
 and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and

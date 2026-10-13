@@ -14,7 +14,12 @@ from nvert_native import (
     scan_page_contents,
     scan_stream,
 )
-from nvert_native.isolated import NativeWorkerError, WorkerPolicy, scan_page_isolated
+from nvert_native.isolated import (
+    NativeWorkerError,
+    WorkerPolicy,
+    scan_bytes_isolated,
+    scan_page_isolated,
+)
 
 
 def _make_pdf(
@@ -110,6 +115,9 @@ def test_isolated_scan_matches_direct_native_spans(tmp_path: Path) -> None:
 
     direct = scan_page(str(source), 0)
     isolated_spans = scan_page_isolated(source, 0)
+    snapshot = source.read_bytes()
+    source.unlink()
+    byte_spans = scan_bytes_isolated(snapshot, 0)
 
     assert [
         (span.object_number, span.generation, span.offset, span.length, span.kind, span.raw)
@@ -118,6 +126,52 @@ def test_isolated_scan_matches_direct_native_spans(tmp_path: Path) -> None:
         (span.object_number, span.generation, span.offset, span.length, span.kind, span.raw)
         for span in direct
     ]
+    assert byte_spans == isolated_spans
+
+
+def test_isolated_path_scan_uses_snapshot_after_source_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "changing.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    original_command = isolated._command
+
+    def change_source(
+        snapshot: Path, page_index: int, policy: WorkerPolicy, result: Path
+    ) -> list[str]:
+        assert snapshot != source
+        assert snapshot.read_bytes() == original
+        _make_pdf(source, b"0 1 0 rg\n")
+        return original_command(snapshot, page_index, policy, result)
+
+    original = source.read_bytes()
+    monkeypatch.setattr(isolated, "_command", change_source)
+
+    spans = scan_page_isolated(source, 0)
+
+    assert b"".join(span.raw for span in spans) == b"1 0 0 rg\n"
+    assert source.read_bytes() != original
+
+
+def test_isolated_scan_bounds_input_snapshot(tmp_path: Path) -> None:
+    source = tmp_path / "large.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    limits = WorkerPolicy(max_input_bytes=len(source.read_bytes()) - 1)
+
+    with pytest.raises(NativeWorkerError) as byte_error:
+        scan_bytes_isolated(source.read_bytes(), 0, limits)
+    with pytest.raises(NativeWorkerError) as path_error:
+        scan_page_isolated(source, 0, limits)
+
+    assert byte_error.value.code == "RESOURCE_LIMIT"
+    assert path_error.value.code == "RESOURCE_LIMIT"
+
+
+def test_isolated_path_scan_reports_input_error(tmp_path: Path) -> None:
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(tmp_path / "missing.pdf", 0)
+
+    assert error.value.code == "INPUT_IO"
 
 
 def test_isolated_scan_reports_native_and_result_limits(tmp_path: Path) -> None:
@@ -193,6 +247,8 @@ def test_worker_policy_rejects_unbounded_time_or_result() -> None:
         WorkerPolicy(timeout_seconds=float("inf"))
     with pytest.raises(ValueError, match="at least 256"):
         WorkerPolicy(max_result_bytes=1)
+    with pytest.raises(ValueError, match="input limit must be positive"):
+        WorkerPolicy(max_input_bytes=0)
 
 
 def test_isolated_scan_rejects_corrupt_span_payload(tmp_path: Path) -> None:
