@@ -6,6 +6,8 @@ _FIRST_DYNAMIC = 258
 _MAX_CODE = 4095
 _MAX_WIDTH = 12
 _BITS_PER_BYTE = 8
+_MAX_CLEAR_CODES = 1024
+_LITERALS = tuple(bytes((value,)) for value in range(_CLEAR))
 
 
 def _read_code(data: bytes, bit_offset: int, width: int) -> tuple[int, int]:
@@ -19,6 +21,8 @@ def _read_code(data: bytes, bit_offset: int, width: int) -> tuple[int, int]:
 
 
 def _entry(code: int, table: dict[int, bytes], next_code: int, previous: bytes) -> bytes:
+    if code < _CLEAR:
+        return _LITERALS[code]
     if code in table:
         return table[code]
     if code == next_code and previous:
@@ -33,6 +37,14 @@ def _finish(data: bytes, bit_offset: int, output: bytearray) -> bytes:
     return bytes(output)
 
 
+def _clear(table: dict[int, bytes], clear_count: int) -> int:
+    clear_count += 1
+    if clear_count > _MAX_CLEAR_CODES:
+        raise InspectionError("RESOURCE_LIMIT", "LZW clear-code limit exceeded")
+    table.clear()
+    return clear_count
+
+
 def decode_lzw(data: bytes, limit: int) -> bytes:
     """Decode a default-early-change LZW stream within a byte limit."""
     table: dict[int, bytes] = {}
@@ -40,12 +52,13 @@ def decode_lzw(data: bytes, limit: int) -> bytes:
     width = 9
     previous = b""
     saw_clear = False
+    clear_count = 0
     output = bytearray()
     bit_offset = 0
     while bit_offset < len(data) * _BITS_PER_BYTE:
         code, bit_offset = _read_code(data, bit_offset, width)
         if code == _CLEAR:
-            table = {value: bytes((value,)) for value in range(_CLEAR)}
+            clear_count = _clear(table, clear_count)
             next_code = _FIRST_DYNAMIC
             width = 9
             previous = b""

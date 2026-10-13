@@ -586,6 +586,27 @@ def test_lzw_decoder_handles_reset_and_next_code_phrase() -> None:
     assert decode_lzw(_pack_nine_bit_codes(256, 65, 258, 256, 66, 257), 4) == b"AAAB"
 
 
+def test_decoder_rejects_excessive_lzw_resets_before_secondary_decode() -> None:
+    raw = _pack_nine_bit_codes(*([256] * 1025), 257)
+    snapshot, ref = _filtered_pdf(raw, pikepdf.Name.LZWDecode)
+
+    with pytest.raises(InspectionError, match="clear-code limit") as error:
+        decode_stream_bytes(snapshot, ref)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_lzw_decoder_accepts_clear_code_limit() -> None:
+    assert decode_lzw(_pack_nine_bit_codes(*([256] * 1024), 257), 1) == b""
+
+
+def test_lzw_reset_invalidates_dynamic_codes() -> None:
+    with pytest.raises(InspectionError, match="invalid LZW") as error:
+        decode_lzw(_pack_nine_bit_codes(256, 65, 66, 256, 258, 257), 10)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
 @pytest.mark.parametrize(
     ("raw", "code"),
     [

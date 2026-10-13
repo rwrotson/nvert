@@ -27,6 +27,7 @@ from nvert.services.pdf_v2.types import (
     SourceSpan,
 )
 from nvert.services.pdf_v2.verify import VerificationError
+from nvert.services.pdf_v2.writer import WriterError
 
 
 def _hash(path: Path) -> str:
@@ -79,6 +80,34 @@ def test_content_revision_noop_is_byte_identical(
     assert result.unchanged
     assert result.input_sha256 == result.output_sha256
     assert destination.read_bytes() == source.read_bytes()
+
+
+def test_excessive_lzw_resets_leave_no_published_output(tmp_path: Path) -> None:
+    content = b"1 0 0 rg\n"
+    codes = [*([256] * 1025), *content, 257]
+    bits = "".join(f"{code:09b}" for code in codes)
+    encoded = int(bits.ljust((len(bits) + 7) // 8 * 8, "0"), 2).to_bytes(
+        (len(bits) + 7) // 8, "big"
+    )
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(encoded, filter=pikepdf.Name.LZWDecode)
+    page.Contents = stream
+    source = tmp_path / "excessive-lzw.pdf"
+    destination = tmp_path / "output.pdf"
+    pdf.save(source, compress_streams=False)
+
+    with pytest.raises(WriterError, match="RESOURCE_LIMIT: LZW clear-code limit exceeded"):
+        publish_content_revision(
+            source,
+            destination,
+            _hash(source),
+            _stream_revision(_content_ref(source), content),
+        )
+
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
 def test_identity_patch_publishes_byte_identical_copy(

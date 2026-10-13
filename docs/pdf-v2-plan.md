@@ -1633,6 +1633,15 @@ in five ignored local PDFs pass independent decoding; first-page checks on 99 Bo
 84 and reject 15 (12 malformed, one resource limit, two encrypted). Nondefault LZW parameters,
 other unqualified filter chains, and a hard process-memory boundary remain open.
 
+Further progress (2026-10-14): The strict LZW decoder now reuses immutable literal entries
+instead of rebuilding 256 dictionary entries for every clear code, and rejects streams with more
+than 1024 clears before invoking pypdf's secondary decoder. Boundary and reset tests cover the
+limit and dictionary invalidation; a publication test confirms that an excessive-reset stream
+leaves no output or temporary file. The root quality suite passes with 444 tests and 95.21%
+branch coverage. Independent decoding still accepts all 1226 pages in five ignored local PDFs;
+first-page checks on 99 Books PDFs accept 84 and reject the same 15 (12 malformed, one resource
+limit, two encrypted). The hard process-memory boundary remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
