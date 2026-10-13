@@ -8,13 +8,14 @@ from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, PdfObject, StreamObject
 
 from nvert.services.pdf_v2.types import (
     CatalogFeatures,
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    PageContents,
     PageResources,
 )
 
@@ -138,6 +139,43 @@ def _page_resources(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[Pa
     return tuple(_effective_page_resources(reader, page) for page in pages)
 
 
+def _content_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
+    if not isinstance(value, IndirectObject):
+        raise InspectionError("MALFORMED_INPUT", "page content is not indirect")
+    ref = ObjectRef(value.idnum, value.generation)
+    if not isinstance(_resolve_allocated(reader, value, ref), StreamObject):
+        raise InspectionError("MALFORMED_INPUT", "page content is not a stream")
+    return ref
+
+
+def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[PageContents, ...]:
+    result = []
+    for page in pages:
+        node = _resolve_allocated(
+            reader, IndirectObject(page.number, page.generation, reader), page
+        )
+        if not isinstance(node, DictionaryObject):
+            raise InspectionError("MALFORMED_INPUT", "page is not a dictionary")
+        if "/Contents" not in node:
+            result.append(PageContents(page=page, form="absent", array=None, streams=()))
+            continue
+        value = node.raw_get("/Contents")
+        array_ref = None
+        if isinstance(value, IndirectObject):
+            ref = ObjectRef(value.idnum, value.generation)
+            resolved = _resolve_allocated(reader, value, ref)
+            if isinstance(resolved, StreamObject):
+                result.append(PageContents(page=page, form="stream", array=None, streams=(ref,)))
+                continue
+            array_ref = ref
+            value = resolved
+        if not isinstance(value, ArrayObject):
+            raise InspectionError("MALFORMED_INPUT", "page contents are not a stream or array")
+        streams = tuple(_content_stream_ref(reader, item) for item in value)
+        result.append(PageContents(page=page, form="array", array=array_ref, streams=streams))
+    return tuple(result)
+
+
 def _check_size(size: int, policy: InspectionPolicy) -> None:
     if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
         raise ValueError("inspection limits must be positive")
@@ -195,13 +233,14 @@ def _inspect_stream(
             )
         page_refs = _page_refs(independent, policy.max_pages)
         page_resources = _page_resources(independent, page_refs)
+        page_contents = _page_contents(independent, page_refs)
         reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
         catalog_features = _catalog_features(primary, independent)
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
         return DocumentInventory(
-            schema_version=3,
+            schema_version=4,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,
@@ -209,6 +248,7 @@ def _inspect_stream(
             page_count=page_count,
             page_refs=page_refs,
             page_resources=page_resources,
+            page_contents=page_contents,
             reachable_refs=reachable_refs,
             catalog_features=catalog_features,
             revision_count=revisions,

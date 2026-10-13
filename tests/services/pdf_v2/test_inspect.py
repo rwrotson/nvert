@@ -16,7 +16,7 @@ from nvert.services.pdf_v2.inspect import (
     _catalog_features,
     _effective_page_resources,
 )
-from nvert.services.pdf_v2.types import CatalogFeatures, ObjectRef, PageResources
+from nvert.services.pdf_v2.types import CatalogFeatures, ObjectRef, PageContents, PageResources
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:
@@ -29,6 +29,9 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
     assert result.effective_version == "1.3"
     assert result.page_count == 1
     assert result.page_refs == (ObjectRef(3, 0),)
+    assert result.page_contents == (
+        PageContents(page=ObjectRef(3, 0), form="stream", array=None, streams=(ObjectRef(4, 0),)),
+    )
     assert result.page_resources == (
         PageResources(page=ObjectRef(3, 0), owner=ObjectRef(3, 0), dictionary=None, categories=()),
     )
@@ -40,7 +43,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 3
+    assert result.schema_version == 4
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -197,6 +200,100 @@ def test_inventory_rejects_direct_page_parent() -> None:
         pytest.raises(InspectionError, match="page parent is not indirect") as error,
     ):
         _effective_page_resources(reader, ObjectRef(1, 0))
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_preserves_contents_array_order_and_repeated_refs(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    array_pdf = tmp_path / "contents-array.pdf"
+    with pikepdf.open(source) as pdf:
+        first = pdf.pages[0].Contents
+        second = pikepdf.Stream(pdf, b"0 0 10 10 re f\n")
+        pdf.pages[0].Contents = pikepdf.Array([first, second, first])
+        pdf.save(array_pdf)
+    with pikepdf.open(array_pdf) as pdf:
+        expected = tuple(ObjectRef(*item.objgen) for item in pdf.pages[0].Contents)
+
+    contents = inspect_document(array_pdf).page_contents[0]
+
+    assert contents.form == "array"
+    assert contents.array is None
+    assert contents.streams == expected
+
+
+def test_inventory_records_indirect_contents_array(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    array_pdf = tmp_path / "indirect-contents-array.pdf"
+    with pikepdf.open(source) as pdf:
+        first = pdf.pages[0].Contents
+        pdf.pages[0].Contents = pdf.make_indirect(pikepdf.Array([first]))
+        pdf.save(array_pdf)
+
+    contents = inspect_document(array_pdf).page_contents[0]
+
+    assert contents.form == "array"
+    assert contents.array is not None
+    assert len(contents.streams) == 1
+
+
+def test_inventory_records_absent_contents(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+    source = make_pdf()
+    empty = tmp_path / "no-contents.pdf"
+    with pikepdf.open(source) as pdf:
+        del pdf.pages[0].obj["/Contents"]
+        pdf.save(empty)
+
+    contents = inspect_document(empty).page_contents[0]
+
+    assert contents == PageContents(page=contents.page, form="absent", array=None, streams=())
+
+
+def test_inventory_rejects_non_stream_contents_member(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-contents.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Contents = pikepdf.Array([pikepdf.Name.Bad])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="page content is not indirect") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_non_stream_indirect_contents_member(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-indirect-contents.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Contents = pikepdf.Array([pdf.make_indirect(pikepdf.Dictionary())])
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="page content is not a stream") as error:
+        inspect_document(malformed)
+
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_rejects_non_array_contents_value(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    malformed = tmp_path / "bad-contents-value.pdf"
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Contents = pikepdf.Name.Bad
+        pdf.save(malformed)
+
+    with pytest.raises(InspectionError, match="page contents are not a stream or array") as error:
+        inspect_document(malformed)
 
     assert error.value.code == "MALFORMED_INPUT"
 

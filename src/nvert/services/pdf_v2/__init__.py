@@ -4,6 +4,7 @@ from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    PageContents,
     PageResources,
 )
 
@@ -12,6 +13,7 @@ __all__ = [
     "DocumentInventory",
     "InspectionPolicy",
     "ObjectRef",
+    "PageContents",
     "PageResources",
     "inspect_bytes",
     "inspect_document",

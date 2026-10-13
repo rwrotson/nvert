@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +69,16 @@ class PageResources:
 
 
 @dataclass(frozen=True, slots=True)
+class PageContents:
+    """Preserve the form and ordered stream references of page contents."""
+
+    page: ObjectRef
+    form: Literal["absent", "stream", "array"]
+    array: ObjectRef | None
+    streams: tuple[ObjectRef, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentInventory:
     """Summarize structural facts agreed by independent PDF parsers."""
 
@@ -79,6 +90,7 @@ class DocumentInventory:
     page_count: int
     page_refs: tuple[ObjectRef, ...]
     page_resources: tuple[PageResources, ...]
+    page_contents: tuple[PageContents, ...]
     reachable_refs: tuple[ObjectRef, ...]
     catalog_features: CatalogFeatures
     revision_count: int

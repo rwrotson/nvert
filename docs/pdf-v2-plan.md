@@ -1200,6 +1200,14 @@ overridden, and absent resources; all five ignored local PDFs pass the expanded 
 `uv run poe check` passes with 299 tests and 95.18% branch coverage. Nested resource uses and
 color-bearing feature traversal remain open.
 
+Further progress (2026-10-13): The inventory now records each page's original `/Contents` form
+(absent, single stream, or array), the indirect array identity when present, and ordered stream
+references with generations. It rejects non-stream members and invalid content values before
+planning. The typed inventory schema is version 4. Synthetic tests cover direct and indirect
+arrays, repeated references, absent content, and malformed members. All five ignored local PDFs
+pass, including samples with 15 and four pages using `Contents` arrays. `uv run poe check` passes
+with 305 tests and 95.20% branch coverage. Cross-stream interpretation remains Stage 2 work.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
