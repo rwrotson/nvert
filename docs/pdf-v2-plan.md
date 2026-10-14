@@ -1695,6 +1695,13 @@ publication leaves no output on rejection. The root quality suite passes with 45
 and 82 of 99 user-authorized Books PDFs; the other 17 reject before candidate verification.
 A hard process-memory boundary remains open.
 
+Further progress (2026-10-14): The incremental writer now caps its serialized PDF output at
+the default 128 MiB inspection limit while writing, before allocating the final candidate bytes
+or publishing a temporary file. A boundary test rejects an oversized comment revision without
+output and accepts the exact candidate size. The root quality suite passes with 452 tests and
+95.05% branch coverage. This caps one writer buffer; it does not establish a hard process-memory
+limit, which remains open on the tested macOS host.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

@@ -1,6 +1,6 @@
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Buffer, Sequence
 from io import BytesIO
 
 from pyhanko.pdf_utils import generic
@@ -14,11 +14,28 @@ from pypdf.generic import ArrayObject, IndirectObject
 from nvert.services.pdf_v2.decode import check_page_content_output, decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.patches import apply_content_patches
-from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.types import (
+    ContentPatch,
+    ContentRevision,
+    InspectionPolicy,
+    ObjectRef,
+    SourceSpan,
+)
 
 
 class WriterError(Exception):
     """Describe a rejected preservation writer request."""
+
+
+class _BoundedRevisionOutput(BytesIO):
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self._limit = limit
+
+    def write(self, data: Buffer) -> int:
+        if self.tell() + memoryview(data).nbytes > self._limit:
+            raise WriterError("RESOURCE_LIMIT: revision output exceeds byte limit")
+        return super().write(data)
 
 
 _NEGATIVE_ZERO = re.compile(rb"-(?:0+(?:\.0*)?|\.0+)")
@@ -201,7 +218,7 @@ def _write_revision(
     writer = _PreservationWriter(input_stream, reader)
     for ref, original, updated in edits:
         writer.objects[(ref.generation, ref.number)] = _replacement_stream(original, updated)
-    output_stream = BytesIO()
+    output_stream = _BoundedRevisionOutput(InspectionPolicy().max_input_bytes)
     writer.write(output_stream)  # type: ignore[no-untyped-call]
     return output_stream.getvalue()
 

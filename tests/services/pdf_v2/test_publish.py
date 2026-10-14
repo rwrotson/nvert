@@ -145,6 +145,32 @@ def test_comment_probe_rejects_content_at_output_limit(
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
+def test_revision_output_limit_rejects_before_publication(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    ref = _content_ref(source)
+    digest = _hash(source)
+    candidate = writer.append_comment_revision(source.read_bytes(), ref, digest)
+    destination = tmp_path / "bounded.pdf"
+    monkeypatch.setattr(
+        writer, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(candidate) - 1)
+    )
+
+    with pytest.raises(WriterError, match="RESOURCE_LIMIT: revision output"):
+        publish_comment_probe(source, destination, digest, ref)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+    monkeypatch.setattr(
+        writer, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(candidate))
+    )
+    result = publish_comment_probe(source, destination, digest, ref)
+    assert not result.unchanged
+    assert len(destination.read_bytes()) == len(candidate)
+    assert destination.read_bytes().startswith(source.read_bytes())
+
+
 def test_identity_patch_publishes_byte_identical_copy(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
