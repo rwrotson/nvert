@@ -1004,6 +1004,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 0 | Complete | Research, accepted contract, and this handoff document. |
 | 1 | Complete | Reader inventory, preservation verifier foundation, qualified incremental writer. |
 | 1b | Not started | Local external corpus tooling and render-diff harness. |
+| 1c | Not started | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
@@ -1762,6 +1763,46 @@ Acceptance:
 - `git status` is clean after a full run: no corpus files or reports appear in the working tree.
 
 Suggested handoff: `feat(qa): add external PDF corpus tooling and render-diff harness`.
+
+### Stage 1c: qualified PDF compatibility expansion
+
+Use the Stage 1b corpus and render harness to increase the preservation path's accepted input
+set before adding color transformations. The 2026-10-14 Books baseline is 82 verified comment
+revisions among 99 PDFs: 11 strict-inventory rejections, three writer refusals, one 128 MiB input
+limit, and two encrypted inputs. Group failures by cause rather than treating each file as a
+separate feature. Investigate repeated object-ID mismatches first, then writer refusals involving
+the final `startxref`, xref-stream size, and Flate termination. Reduce each candidate failure to a
+synthetic regression fixture; keep the Books files, paths, contents, and passwords out of Git and
+CI. Record only aggregate outcomes and failure families in this document.
+
+Only admit an input form when the original bytes remain a prefix of the incremental output, the
+independent verifier proves the intended revision and protected-object equality, and Stage 1b T0
+and T1(c) render checks pass. If an independent reader must repair an input to understand it,
+record the repair and qualify its exact effect on the preservation contract; do not silently
+normalize, rewrite, or accept conflicting object graphs. Retain explicit rejection for unresolved
+parser disagreement, unsafe filter data, and signed documents. Measure memory, runtime, and output
+growth before raising the 128 MiB input limit. Password-protected input and preserving encryption
+are a separate feature decision, not a target of this stage.
+
+Acceptance:
+
+- The local Books baseline is reproducible from a hash-verified selection; reports show counts by
+  inventory, writer, verifier, and render outcome without committing third-party files or paths.
+- At least one previously rejected failure family gains a synthetic regression fixture and passes
+  no-op and comment-revision structural verification plus T0 and T1(c) render checks. The same
+  unchanged Books selection verifies more than 82 of 99 files, with no regression among the
+  original 82. If a family cannot satisfy these checks, it remains explicitly rejected.
+- Every newly accepted form has independent parser and verifier mutation tests for the condition
+  that caused its previous rejection. Unsupported or malformed variants still reject with a
+  specific code and leave no published output.
+- Any revised byte or process limit has measured worst-case memory, runtime, and output growth on
+  synthetic adversarial inputs. The hard process-memory production gate remains open until an
+  enforceable boundary is qualified on each supported platform.
+- `uv run poe check`, native tests, `uv run --group qa poe qa-check`, and the strict documentation
+  build pass. Local compatibility and render reports contain no `FAIL` or `CRASH` for newly
+  accepted files; a rejection remains an explicit reported outcome.
+
+Suggested handoff: `feat(pdf): expand qualified PDF input compatibility`.
 
 ### Stage 2: lexical interpretation and solid paints
 
