@@ -1677,6 +1677,15 @@ verify on all five ignored local PDFs and 82 of 99 Books PDFs; the other 17 reta
 inspection or writer rejection categories. Aggregate per-page output limits and a hard process-
 memory boundary remain open.
 
+Further progress (2026-10-14): The native qualification artifact now records the pinned Python
+build requirements and the effective `ScanPolicy` and `WorkerPolicy` defaults alongside library,
+extension, wheel, and sdist hashes. Stage 1 inspection defaults are 128 MiB input, 2,000 pages,
+and 100,000 reachable objects; the independent content decoder and final patched stream each
+allow 4 MiB. Native scan defaults are 4 MiB decoded bytes, 250,000 tokens, and 64 streams per
+page. The worker additionally allows 128 MiB input, 30 seconds wall and CPU time, 64 MiB result,
+and 512 MiB sampled RSS; its hard address-space limit is unset by default. These are current
+qualification limits, not evidence of a hard process-memory boundary.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

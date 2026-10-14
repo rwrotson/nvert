@@ -48,7 +48,8 @@ uv run --package nvert-native --reinstall-package nvert-native --with pytest pyt
 uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py
 ```
 
-The qualification command prints the native package version and SHA-256 hashes for the installed
+The qualification command prints the native package version, pinned Python build requirements,
+default `ScanPolicy` and `WorkerPolicy` resource limits, and SHA-256 hashes for the installed
 extension, the libqpdf and Little CMS shared libraries selected by `pkg-config`, and the sdist and
 wheel in `dist/`. It also verifies that the wheel contains the tested extension. CI saves the JSON
 record and distribution archives as a run artifact.

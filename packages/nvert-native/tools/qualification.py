@@ -4,11 +4,14 @@ import platform
 import shutil
 import subprocess
 import sys
+import tomllib
 import zipfile
+from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
 
-from nvert_native import _core
+from nvert_native import ScanPolicy, _core
+from nvert_native.isolated import WorkerPolicy
 
 
 def _sha256(path: Path) -> str:
@@ -53,21 +56,32 @@ def _distribution_records(extension_hash: str) -> list[dict[str, str]]:
     return [{"name": path.name, "sha256": _sha256(path)} for path in archives]
 
 
+def _build_requirements() -> list[str]:
+    project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    with project.open("rb") as stream:
+        return tomllib.load(stream)["build-system"]["requires"]
+
+
 def main() -> None:
-    """Print the native build's library and extension identities as JSON."""
+    """Print native build identities and default resource limits as JSON."""
     extension = Path(_core.__file__).resolve(strict=True)
     extension_hash = _sha256(extension)
     record = {
-        "schema_version": 1,
+        "schema_version": 2,
         "platform": platform.platform(),
         "python": platform.python_version(),
         "package_version": version("nvert-native"),
+        "build_requirements": _build_requirements(),
         "libraries": {
             "libqpdf": _library_record("libqpdf", "qpdf"),
             "lcms2": _library_record("lcms2", "lcms2"),
         },
         "extension": {"path": str(extension), "sha256": extension_hash},
         "distributions": _distribution_records(extension_hash),
+        "resource_limits": {
+            "scan": asdict(ScanPolicy()),
+            "worker": asdict(WorkerPolicy()),
+        },
     }
     sys.stdout.write(json.dumps(record, indent=2, sort_keys=True) + "\n")
 
