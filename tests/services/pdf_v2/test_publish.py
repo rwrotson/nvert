@@ -9,7 +9,7 @@ import pikepdf
 import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 
-from nvert.services.pdf_v2 import publish
+from nvert.services.pdf_v2 import publish, writer
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.patches import PatchError
 from nvert.services.pdf_v2.publish import (
@@ -28,7 +28,7 @@ from nvert.services.pdf_v2.types import (
     SourceSpan,
 )
 from nvert.services.pdf_v2.verify import VerificationError, verify_content_batch_candidate
-from nvert.services.pdf_v2.writer import WriterError
+from nvert.services.pdf_v2.writer import WriterError, append_content_batch_revision
 
 
 def _hash(path: Path) -> str:
@@ -234,6 +234,49 @@ def test_multi_stream_publication_is_atomic(make_pdf: Callable[..., Path], tmp_p
         )
     assert not rejected.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+def test_page_output_limit_rejects_multi_stream_growth(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first_content = b" " * (MAX_QUALIFIED_CONTENT_BYTES - 64)
+    second_content = b" " * 64
+    source = tmp_path / "full-page.pdf"
+    with pikepdf.open(make_pdf(first_content)) as pdf:
+        first = pdf.pages[0].Contents
+        pdf.pages[0].Contents = pikepdf.Array([first, pikepdf.Stream(pdf, second_content)])
+        pdf.save(source)
+    with pikepdf.open(source) as pdf:
+        first_ref = ObjectRef(*pdf.pages[0].Contents[0].objgen)
+    insertion = ContentPatch(
+        SourceSpan(first_ref, 0, 0, "test_insertion", hashlib.sha256(b"").hexdigest()), b" "
+    )
+    revision = ContentRevision(first_ref, hashlib.sha256(first_content).hexdigest(), (insertion,))
+    destination = tmp_path / "oversized-page.pdf"
+
+    with pytest.raises(WriterError, match="RESOURCE_LIMIT: page content output"):
+        publish_content_batch_revision(source, destination, _hash(source), (revision,))
+    with pytest.raises(WriterError, match="RESOURCE_LIMIT: page content output"):
+        publish_comment_probe(source, destination, _hash(source), first_ref)
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+    replacement = ContentPatch(
+        SourceSpan(first_ref, 0, 1, "test_replacement", hashlib.sha256(b" ").hexdigest()),
+        b"\n",
+    )
+    at_limit = replace(revision, patches=(replacement,))
+    exact_destination = tmp_path / "exact-page.pdf"
+    result = publish_content_batch_revision(source, exact_destination, _hash(source), (at_limit,))
+    assert not result.unchanged
+
+    monkeypatch.setattr(writer, "check_page_content_output", lambda *args: None)
+    original = source.read_bytes()
+    candidate = append_content_batch_revision(
+        original, hashlib.sha256(original).hexdigest(), (revision,)
+    )
+    with pytest.raises(VerificationError, match="RESOURCE_LIMIT"):
+        verify_content_batch_candidate(original, candidate, (revision,))
 
 
 def test_noop_publication_is_byte_identical(make_pdf: Callable[..., Path], tmp_path: Path) -> None:

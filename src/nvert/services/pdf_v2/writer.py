@@ -11,7 +11,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import ArrayObject, IndirectObject
 
-from nvert.services.pdf_v2.decode import decode_stream_bytes
+from nvert.services.pdf_v2.decode import check_page_content_output, decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
@@ -240,6 +240,12 @@ def append_content_batch_revision(
             edits.append((revision.stream, original, updated))
     if not edits:
         return source
+    try:
+        check_page_content_output(
+            source, {ref for ref, _, _ in edits}, {ref: updated for ref, _, updated in edits}
+        )
+    except InspectionError as error:
+        raise WriterError(f"{error.code}: {error}") from error
     return _write_revision(input_stream, reader, edits)
 
 
@@ -258,4 +264,8 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
         replacement=b"\n% nvert preservation probe\n",
     )
     updated = apply_content_patches(decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,))
+    try:
+        check_page_content_output(source, {ref}, {ref: updated})
+    except InspectionError as error:
+        raise WriterError(f"{error.code}: {error}") from error
     return _write_revision(input_stream, reader, ((ref, original, updated),))

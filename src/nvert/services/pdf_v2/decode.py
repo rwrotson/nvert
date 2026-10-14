@@ -1,12 +1,13 @@
 import hashlib
 import zlib
+from collections.abc import Mapping
 from io import BytesIO
 
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError, PdfReadError
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
 
-from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.inspect import InspectionError, inspect_bytes
 from nvert.services.pdf_v2.lzw import decode_lzw
 from nvert.services.pdf_v2.types import MAX_QUALIFIED_CONTENT_BYTES, DocumentInventory, ObjectRef
 
@@ -407,3 +408,20 @@ class IndependentContentDecoder:
             remaining -= len(decoded)
             result.append(decoded)
         return tuple(result)
+
+
+def check_page_content_output(
+    source: bytes, edited: set[ObjectRef], replacements: Mapping[ObjectRef, bytes] | None = None
+) -> None:
+    """Reject edited pages whose aggregate decoded output exceeds the qualified limit."""
+    inventory = inspect_bytes(source)
+    decoder = IndependentContentDecoder(source, inventory)
+    updates = replacements or {}
+    for page_index, contents in enumerate(inventory.page_contents):
+        if not edited.intersection(contents.streams):
+            continue
+        total = 0
+        for ref, decoded in zip(contents.streams, decoder.decode_page(page_index), strict=True):
+            total += len(updates.get(ref, decoded))
+            if total > MAX_QUALIFIED_CONTENT_BYTES:
+                raise InspectionError("RESOURCE_LIMIT", "page content output exceeds byte limit")

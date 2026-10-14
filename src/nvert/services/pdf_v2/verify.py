@@ -11,7 +11,7 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
 
-from nvert.services.pdf_v2.decode import decode_stream_bytes
+from nvert.services.pdf_v2.decode import check_page_content_output, decode_stream_bytes
 from nvert.services.pdf_v2.inspect import InspectionError
 from nvert.services.pdf_v2.types import (
     MAX_QUALIFIED_CONTENT_BYTES,
@@ -479,7 +479,13 @@ def verify_content_batch_candidate(
         )
         if patched != original:
             expected[ref] = patched
-    return _verify_candidate(source, candidate, expected)
+    report = _verify_candidate(source, candidate, expected)
+    if expected:
+        try:
+            check_page_content_output(candidate, set(expected))
+        except InspectionError as error:
+            raise VerificationError(f"{error.code}: {error}") from error
+    return report
 
 
 def verify_comment_candidate(
@@ -487,4 +493,9 @@ def verify_comment_candidate(
 ) -> VerificationReport:
     """Check that a candidate only adds a comment and revision bookkeeping."""
     expected = _original_content(source, edited) + b"\n% nvert preservation probe\n"
-    return _verify_candidate(source, candidate, {edited: expected})
+    report = _verify_candidate(source, candidate, {edited: expected})
+    try:
+        check_page_content_output(candidate, {edited})
+    except InspectionError as error:
+        raise VerificationError(f"{error.code}: {error}") from error
+    return report

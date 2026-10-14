@@ -1686,6 +1686,15 @@ page. The worker additionally allows 128 MiB input, 30 seconds wall and CPU time
 and 512 MiB sampled RSS; its hard address-space limit is unset by default. These are current
 qualification limits, not evidence of a hard process-memory boundary.
 
+Further progress (2026-10-14): The Stage 1 writer now checks the aggregate decoded output of
+every page touched by a content revision or diagnostic comment before serializing a new revision.
+The independent verifier decodes the candidate's touched pages under the same 4 MiB page limit.
+A two-stream synthetic page accepts an exact-boundary update and rejects a one-byte increase;
+publication leaves no output on rejection. The root quality suite passes with 451 tests and
+95.03% branch coverage. In-memory comment revisions still verify on all five ignored local PDFs
+and 82 of 99 user-authorized Books PDFs; the other 17 reject before candidate verification.
+A hard process-memory boundary remains open.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.
