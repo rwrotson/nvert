@@ -3,6 +3,7 @@ import binascii
 import hashlib
 import json
 import math
+import os
 import shutil
 import signal
 import subprocess
@@ -282,7 +283,43 @@ def _worker_rss_bytes(pid: int) -> int:
         raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
 
 
-def _wait_worker(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:
+def _completed_worker_with_peak(process: subprocess.Popen[bytes], limit: int) -> int | None:
+    pid, status, usage = os.wait4(process.pid, os.WNOHANG)
+    if pid == 0:
+        return None
+    code = os.waitstatus_to_exitcode(status)
+    process.returncode = code
+    # Linux reports KiB; the tested macOS wait4 result is in bytes.
+    peak_bytes = usage.ru_maxrss * (1024 if sys.platform.startswith("linux") else 1)
+    if peak_bytes > limit:
+        raise NativeWorkerError("WORKER_RSS_LIMIT", "native worker exceeded RSS limit")
+    return code
+
+
+def _wait_worker_with_peak(
+    process: subprocess.Popen[bytes], limit: int, timeout_seconds: float
+) -> int:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        code = _completed_worker_with_peak(process, limit)
+        if code is not None:
+            return code
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise NativeWorkerError("WORKER_TIMEOUT", "native worker timed out")
+        try:
+            rss = _worker_rss_bytes(process.pid)
+        except NativeWorkerError:
+            code = _completed_worker_with_peak(process, limit)
+            if code is not None:
+                return code
+            raise
+        if rss > limit:
+            raise NativeWorkerError("WORKER_RSS_LIMIT", "native worker exceeded RSS limit")
+        time.sleep(min(remaining, 0.05))
+
+
+def _wait_worker_polling(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:
     deadline = time.monotonic() + policy.timeout_seconds
     while True:
         remaining = deadline - time.monotonic()
@@ -302,6 +339,16 @@ def _wait_worker(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:
                     raise NativeWorkerError(
                         "WORKER_RSS_LIMIT", "native worker exceeded RSS limit"
                     ) from None
+
+
+def _wait_worker(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:
+    if (
+        policy.max_rss_bytes is not None
+        and sys.platform in ("darwin", "linux")
+        and hasattr(os, "wait4")
+    ):
+        return _wait_worker_with_peak(process, policy.max_rss_bytes, policy.timeout_seconds)
+    return _wait_worker_polling(process, policy)
 
 
 def _start_worker(

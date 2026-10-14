@@ -1702,6 +1702,13 @@ output and accepts the exact candidate size. The root quality suite passes with 
 95.05% branch coverage. This caps one writer buffer; it does not establish a hard process-memory
 limit, which remains open on the tested macOS host.
 
+Further progress (2026-10-14): On macOS and Linux, isolated native scans now check each completed
+worker's per-process peak RSS from `wait4` in addition to sampling live RSS. A short-lived child
+allocation above the configured limit is rejected even when live samples miss it. This remains a
+post-exit check and does not impose a hard memory limit before the allocation occurs. The native
+suite passes with 65 tests; the root quality suite passes with 452 tests and 95.05% branch
+coverage.
+
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
 committed synthetic regression tests. Add local corpus inventory support without bundling the books.

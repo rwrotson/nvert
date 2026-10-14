@@ -30,6 +30,9 @@ The default is `None` because macOS rejects finite `RLIMIT_AS` values on the tes
 that cannot apply a requested limit returns `WORKER_LIMIT_UNAVAILABLE`; a caught allocation
 failure returns `WORKER_MEMORY_LIMIT`. The limit must be qualified separately on each supported
 platform before production use.
+On macOS and Linux, the parent also checks each completed worker's peak RSS from `wait4`, catching
+short-lived peaks missed by live RSS sampling. This is a post-exit rejection, not a hard allocation
+limit.
 
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
 pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`

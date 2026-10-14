@@ -459,6 +459,26 @@ def test_isolated_scan_stops_worker_above_rss_limit(
     assert error.value.code == "WORKER_RSS_LIMIT"
 
 
+def test_isolated_scan_rejects_completed_worker_peak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if not hasattr(isolated.os, "wait4") or sys.platform not in ("darwin", "linux"):
+        pytest.skip("per-child peak RSS is unavailable")
+    source = tmp_path / "worker-peak.pdf"
+    _make_pdf(source)
+    monkeypatch.setattr(
+        isolated,
+        "_command",
+        lambda *_: [sys.executable, "-c", "payload = bytearray(128 * 1024 * 1024)"],
+    )
+    monkeypatch.setattr(isolated, "_worker_rss_bytes", lambda _pid: 0)
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0, WorkerPolicy(max_rss_bytes=64 * 1024 * 1024))
+
+    assert error.value.code == "WORKER_RSS_LIMIT"
+
+
 def test_isolated_scan_rejects_unavailable_rss_monitor(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
