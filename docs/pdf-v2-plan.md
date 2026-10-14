@@ -1002,7 +1002,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | Stage | Status | Deliverable |
 | --- | --- | --- |
 | 0 | Complete | Research, accepted contract, and this handoff document. |
-| 1 | In progress | Reader inventory, preservation verifier foundation, qualified incremental writer. |
+| 1 | Complete | Reader inventory, preservation verifier foundation, qualified incremental writer. |
 | 1b | Not started | Local external corpus tooling and render-diff harness. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
@@ -1708,6 +1708,17 @@ allocation above the configured limit is rejected even when live samples miss it
 post-exit check and does not impose a hard memory limit before the allocation occurs. The native
 suite passes with 65 tests; the root quality suite passes with 452 tests and 95.05% branch
 coverage.
+
+Stage 1 acceptance review (2026-10-14): The synthetic tests cover no-op byte identity, intended
+content-only changes, protected objects and revision bookkeeping, classic/xref-stream/hybrid
+organizations, rejection paths, and independent verifier mutations. The native wheel and sdist
+build, qualification artifact, native tests, root quality gates, and strict documentation build
+pass. A final isolated scan accepted all 1226 pages of the five ignored local PDFs, and both
+publication no-op paths preserved all five files byte-for-byte. In-memory comment revisions
+verified on all five and on 82 of 99 user-authorized Books PDFs; the remaining 17 have explicit
+inspection or writer rejections. Stage 1 is complete for its qualified preservation subset.
+Hard process-memory enforcement remains a production integration gate; external render
+qualification begins in Stage 1b and is not claimed here.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
