@@ -1,6 +1,10 @@
 from dataclasses import dataclass, fields
 from typing import Literal
 
+INVENTORY_SCHEMA_VERSION = 8
+# The diagnostic probe appends a PDF comment line, which cannot change page rendering.
+DIAGNOSTIC_COMMENT = b"\n% nvert preservation probe\n"
+
 
 @dataclass(frozen=True, slots=True)
 class ObjectRef:

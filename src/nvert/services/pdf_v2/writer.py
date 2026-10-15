@@ -1,29 +1,33 @@
 import hashlib
 import re
 from collections.abc import Buffer, Sequence
+from dataclasses import dataclass
 from io import BytesIO
 
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
-from pypdf.generic import ArrayObject, IndirectObject
 
-from nvert.services.pdf_v2.decode import check_page_content_output, decode_stream_bytes
+from nvert.services.pdf_v2.decode import IndependentContentDecoder, check_decoded_page_output
 from nvert.services.pdf_v2.errors import (
     InspectionError,
     RejectionCode,
     WriterError,
     parser_errors_as,
 )
+from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.patches import apply_content_patches
-from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
+    DIAGNOSTIC_COMMENT,
     ContentPatch,
     ContentRevision,
+    DocumentInventory,
     InspectionPolicy,
     ObjectRef,
     SourceSpan,
 )
+
+type _Edit = tuple[ObjectRef, generic.StreamObject, bytes]
 
 
 class _BoundedRevisionOutput(BytesIO):
@@ -121,24 +125,6 @@ class _PreservationWriter(IncrementalPdfFileWriter):
         pass
 
 
-def _is_page_content(source: bytes, ref: ObjectRef) -> bool:
-    reader = strict_pypdf_reader(source)
-    for page in reader.pages:
-        contents = page.raw_get("/Contents") if "/Contents" in page else None
-        if isinstance(contents, IndirectObject):
-            if (contents.idnum, contents.generation) == (ref.number, ref.generation):
-                return True
-            contents = contents.get_object()
-        if isinstance(contents, ArrayObject):
-            for item in contents:
-                if isinstance(item, IndirectObject) and (
-                    item.idnum,
-                    item.generation,
-                ) == (ref.number, ref.generation):
-                    return True
-    return False
-
-
 def _validate_source_layout(source: bytes, declared_size: int) -> None:
     tail = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*\Z", source)
     if tail is None:
@@ -154,7 +140,18 @@ def _malformed(message: str) -> WriterError:
     return WriterError(RejectionCode.MALFORMED_INPUT, message)
 
 
-def _open_source(source: bytes, expected_sha256: str) -> tuple[BytesIO, PdfFileReader]:
+@dataclass(frozen=True, slots=True)
+class _SourceSnapshot:
+    data: bytes
+    stream: BytesIO
+    reader: PdfFileReader
+    decoder: IndependentContentDecoder
+    inventory: DocumentInventory
+    page_streams: frozenset[ObjectRef]
+    policy: InspectionPolicy
+
+
+def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) -> _SourceSnapshot:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError(RejectionCode.SOURCE_CHANGED, "source hash changed")
     input_stream = BytesIO(source)
@@ -166,32 +163,58 @@ def _open_source(source: bytes, expected_sha256: str) -> tuple[BytesIO, PdfFileR
     if reader.embedded_signatures:
         raise WriterError(RejectionCode.SIGNED_INPUT, "signed input is inspect-only")
     _validate_source_layout(source, int(reader.trailer["/Size"]))
-    return input_stream, reader
+    try:
+        inventory = inspect_bytes(source, policy)
+        decoder = IndependentContentDecoder(source, inventory, policy=policy)
+    except InspectionError as error:
+        raise WriterError(error.code, str(error)) from error
+    return _SourceSnapshot(
+        data=source,
+        stream=input_stream,
+        reader=reader,
+        decoder=decoder,
+        inventory=inventory,
+        page_streams=frozenset(
+            ref for contents in inventory.page_contents for ref in contents.streams
+        ),
+        policy=policy,
+    )
 
 
-def _read_content(
-    source: bytes, reader: PdfFileReader, ref: ObjectRef, policy: InspectionPolicy
-) -> tuple[generic.StreamObject, bytes]:
-    if not _is_page_content(source, ref):
+def _read_content(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[generic.StreamObject, bytes]:
+    if ref not in snapshot.page_streams:
         raise WriterError(RejectionCode.INVALID_PLAN, "target is not a page content stream")
     # pyHanko leaves these PDF object and writer methods untyped.
     obj_ref = generic.IndirectObject(  # type: ignore[no-untyped-call]
-        ref.number, ref.generation, reader
+        ref.number, ref.generation, snapshot.reader
     )
     original = obj_ref.get_object()  # type: ignore[no-untyped-call]
     if not isinstance(original, generic.StreamObject):
         raise WriterError(RejectionCode.INVALID_PLAN, "target is not a stream")
-    xref_offset = strict_pypdf_reader(source).xref[ref.generation][ref.number]
-    if _has_negative_zero_in_dictionary(source[xref_offset:]):
+    xref_offset = snapshot.decoder.reader.xref[ref.generation][ref.number]
+    if _has_negative_zero_in_dictionary(snapshot.data[xref_offset:]):
         raise WriterError(
             RejectionCode.UNSUPPORTED_SERIALIZATION,
             "unsupported negative-zero serialization in stream dictionary",
         )
     try:
-        decoded = decode_stream_bytes(source, ref, policy=policy)
+        decoded = snapshot.decoder.decode_stream(ref)
     except InspectionError as error:
         raise WriterError(error.code, str(error)) from error
     return original, decoded
+
+
+def _check_page_output(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> None:
+    try:
+        check_decoded_page_output(
+            snapshot.inventory,
+            snapshot.decoder,
+            {ref for ref, _, _ in edits},
+            {ref: updated for ref, _, updated in edits},
+            snapshot.policy,
+        )
+    except InspectionError as error:
+        raise WriterError(error.code, str(error)) from error
 
 
 def _replacement_stream(original: generic.StreamObject, updated: bytes) -> generic.StreamObject:
@@ -207,16 +230,11 @@ def _replacement_stream(original: generic.StreamObject, updated: bytes) -> gener
     return replacement
 
 
-def _write_revision(
-    input_stream: BytesIO,
-    reader: PdfFileReader,
-    edits: Sequence[tuple[ObjectRef, generic.StreamObject, bytes]],
-    policy: InspectionPolicy,
-) -> bytes:
-    writer = _PreservationWriter(input_stream, reader)
+def _write_revision(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> bytes:
+    writer = _PreservationWriter(snapshot.stream, snapshot.reader)
     for ref, original, updated in edits:
         writer.objects[(ref.generation, ref.number)] = _replacement_stream(original, updated)
-    output_stream = _BoundedRevisionOutput(policy.max_output_bytes)
+    output_stream = _BoundedRevisionOutput(snapshot.policy.max_output_bytes)
     writer.write(output_stream)  # type: ignore[no-untyped-call]
     return output_stream.getvalue()
 
@@ -241,7 +259,6 @@ def append_content_batch_revision(
     policy: InspectionPolicy | None = None,
 ) -> bytes:
     """Replace changed page-content streams in one revision, or keep source bytes."""
-    policy = policy or InspectionPolicy()
     with parser_errors_as(_malformed):
         if not revisions:
             raise WriterError(
@@ -250,35 +267,27 @@ def append_content_batch_revision(
         refs = [revision.stream for revision in revisions]
         if len(set(refs)) != len(refs):
             raise WriterError(RejectionCode.INVALID_PLAN, "content revision repeats a stream")
-        input_stream, reader = _open_source(source, expected_sha256)
+        if any(not revision.patches for revision in revisions):
+            raise WriterError(
+                RejectionCode.INVALID_PLAN, "content revision requires at least one patch"
+            )
+        snapshot = _open_source(source, expected_sha256, policy or InspectionPolicy())
         edits = []
         for revision in revisions:
-            if not revision.patches:
-                raise WriterError(
-                    RejectionCode.INVALID_PLAN, "content revision requires at least one patch"
-                )
-            original, decoded = _read_content(source, reader, revision.stream, policy)
+            original, decoded = _read_content(snapshot, revision.stream)
             updated = apply_content_patches(
                 decoded,
                 revision.stream,
                 revision.decoded_sha256,
                 revision.patches,
-                policy=policy,
+                policy=snapshot.policy,
             )
             if updated != decoded:
                 edits.append((revision.stream, original, updated))
         if not edits:
             return source
-        try:
-            check_page_content_output(
-                source,
-                {ref for ref, _, _ in edits},
-                {ref: updated for ref, _, updated in edits},
-                policy=policy,
-            )
-        except InspectionError as error:
-            raise WriterError(error.code, str(error)) from error
-        return _write_revision(input_stream, reader, edits, policy)
+        _check_page_output(snapshot, edits)
+        return _write_revision(snapshot, edits)
 
 
 def append_comment_revision(
@@ -289,10 +298,9 @@ def append_comment_revision(
     policy: InspectionPolicy | None = None,
 ) -> bytes:
     """Append a diagnostic content comment in a new PDF revision."""
-    policy = policy or InspectionPolicy()
     with parser_errors_as(_malformed):
-        input_stream, reader = _open_source(source, expected_sha256)
-        original, decoded = _read_content(source, reader, ref, policy)
+        snapshot = _open_source(source, expected_sha256, policy or InspectionPolicy())
+        original, decoded = _read_content(snapshot, ref)
         insertion = ContentPatch(
             source=SourceSpan(
                 stream=ref,
@@ -301,13 +309,11 @@ def append_comment_revision(
                 role="diagnostic_comment",
                 sha256=hashlib.sha256(b"").hexdigest(),
             ),
-            replacement=b"\n% nvert preservation probe\n",
+            replacement=DIAGNOSTIC_COMMENT,
         )
         updated = apply_content_patches(
-            decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,), policy=policy
+            decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,), policy=snapshot.policy
         )
-        try:
-            check_page_content_output(source, {ref}, {ref: updated}, policy=policy)
-        except InspectionError as error:
-            raise WriterError(error.code, str(error)) from error
-        return _write_revision(input_stream, reader, ((ref, original, updated),), policy)
+        edits = ((ref, original, updated),)
+        _check_page_output(snapshot, edits)
+        return _write_revision(snapshot, edits)

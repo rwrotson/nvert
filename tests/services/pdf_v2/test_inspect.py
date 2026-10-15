@@ -390,7 +390,7 @@ def test_inventory_rejects_page_parent_cycle() -> None:
         patch("nvert.services.pdf_v2.inspect._resolve_allocated", return_value=node),
         pytest.raises(InspectionError, match="cycle in page parent chain") as error,
     ):
-        _effective_page_resources(reader, page)
+        _effective_page_resources(reader, page, InspectionPolicy().max_reachable_objects)
 
     assert error.value.code == "MALFORMED_INPUT"
 
@@ -403,7 +403,7 @@ def test_inventory_rejects_direct_page_parent() -> None:
         patch("nvert.services.pdf_v2.inspect._resolve_allocated", return_value=node),
         pytest.raises(InspectionError, match="page parent is not indirect") as error,
     ):
-        _effective_page_resources(reader, ObjectRef(1, 0))
+        _effective_page_resources(reader, ObjectRef(1, 0), InspectionPolicy().max_reachable_objects)
 
     assert error.value.code == "MALFORMED_INPUT"
 

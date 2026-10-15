@@ -310,7 +310,7 @@ def test_page_output_limit_rejects_multi_stream_growth(
     result = publish_content_batch_revision(source, exact_destination, _hash(source), (at_limit,))
     assert not result.unchanged
 
-    monkeypatch.setattr(writer, "check_page_content_output", lambda *_args, **_options: None)
+    monkeypatch.setattr(writer, "check_decoded_page_output", lambda *_args, **_options: None)
     original = source.read_bytes()
     candidate = append_content_batch_revision(
         original, hashlib.sha256(original).hexdigest(), (revision,)

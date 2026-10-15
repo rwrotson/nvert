@@ -446,6 +446,15 @@ class IndependentContentDecoder:
         self._reader = _open_reader(source)
         self._inventory = inventory
 
+    @property
+    def reader(self) -> PdfReader:
+        """Return the independent reader opened on the decoder's snapshot."""
+        return self._reader
+
+    def decode_stream(self, ref: ObjectRef) -> bytes:
+        """Decode one indirect stream within the policy's page-content limit."""
+        return decode_with_reader(self._reader, ref, self._policy)
+
     def decode_page(self, page_index: int) -> tuple[bytes, ...]:
         """Return ordered decoded streams within the aggregate page limit."""
         if not 0 <= page_index < self._inventory.page_count:
@@ -473,7 +482,17 @@ def check_page_content_output(
     policy = policy or InspectionPolicy()
     inventory = inspect_bytes(source, policy)
     decoder = IndependentContentDecoder(source, inventory, policy=policy)
-    updates = replacements or {}
+    check_decoded_page_output(inventory, decoder, edited, replacements or {}, policy)
+
+
+def check_decoded_page_output(
+    inventory: DocumentInventory,
+    decoder: IndependentContentDecoder,
+    edited: set[ObjectRef],
+    updates: Mapping[ObjectRef, bytes],
+    policy: InspectionPolicy,
+) -> None:
+    """Reject edited inventoried pages whose decoded output exceeds the policy limit."""
     for page_index, contents in enumerate(inventory.page_contents):
         if not edited.intersection(contents.streams):
             continue

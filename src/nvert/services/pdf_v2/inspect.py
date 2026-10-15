@@ -19,6 +19,7 @@ from pypdf.generic import (
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
+    INVENTORY_SCHEMA_VERSION,
     AnnotationInventory,
     AppearanceUse,
     CatalogFeatures,
@@ -158,9 +159,7 @@ def _resource_bindings(
     return tuple(bindings)
 
 
-def _effective_page_resources(
-    reader: PdfReader, page: ObjectRef, limit: int = 100_000
-) -> PageResources:
+def _effective_page_resources(reader: PdfReader, page: ObjectRef, limit: int) -> PageResources:
     current = IndirectObject(page.number, page.generation, reader)
     ancestors: set[ObjectRef] = set()
     while True:
@@ -259,14 +258,17 @@ def _content_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
     return ref
 
 
+def _page_node(reader: PdfReader, page: ObjectRef) -> DictionaryObject:
+    node = _resolve_allocated(reader, IndirectObject(page.number, page.generation, reader), page)
+    if not isinstance(node, DictionaryObject):
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "page is not a dictionary")
+    return node
+
+
 def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[PageContents, ...]:
     result = []
     for page in pages:
-        node = _resolve_allocated(
-            reader, IndirectObject(page.number, page.generation, reader), page
-        )
-        if not isinstance(node, DictionaryObject):
-            raise InspectionError(RejectionCode.MALFORMED_INPUT, "page is not a dictionary")
+        node = _page_node(reader, page)
         if "/Contents" not in node:
             result.append(PageContents(page=page, form="absent", array=None, streams=()))
             continue
@@ -376,11 +378,7 @@ def _page_annotations(
     result = []
     total = 0
     for page in pages:
-        node = _resolve_allocated(
-            reader, IndirectObject(page.number, page.generation, reader), page
-        )
-        if not isinstance(node, DictionaryObject):
-            raise InspectionError(RejectionCode.MALFORMED_INPUT, "page is not a dictionary")
+        node = _page_node(reader, page)
         if "/Annots" not in node:
             result.append(PageAnnotations(page=page, array=None, annotations=()))
             continue
@@ -472,7 +470,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page count differs")
         return DocumentInventory(
-            schema_version=8,
+            schema_version=INVENTORY_SCHEMA_VERSION,
             input_sha256=digest,
             input_bytes=size,
             header_version=header_version,

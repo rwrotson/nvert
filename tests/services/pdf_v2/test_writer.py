@@ -5,6 +5,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from typing import BinaryIO
 
 import pikepdf
 import pytest
@@ -14,7 +15,7 @@ from pypdf import PdfReader
 from pypdf._codecs._codecs import LzwCodec
 from pypdf.generic import IndirectObject, NullObject
 
-from nvert.services.pdf_v2 import inspect_document
+from nvert.services.pdf_v2 import inspect_document, readers
 from nvert.services.pdf_v2.errors import (
     PatchError,
     RejectionCode,
@@ -25,6 +26,7 @@ from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 from nvert.services.pdf_v2.verify import (
     _check_xref_objects,
+    _revision_layout,
     verify_comment_candidate,
     verify_content_batch_candidate,
     verify_content_patch_candidate,
@@ -622,7 +624,9 @@ def test_verifier_rejects_xref_remap_to_old_source_bytes() -> None:
 
     assert candidate_reader.xref[0][3] == catalog_offset
     with pytest.raises(VerificationError, match="object changed") as caught:
-        _check_xref_objects(source_reader, candidate_reader, {edited}, source, candidate)
+        _check_xref_objects(
+            source_reader, candidate_reader, {edited}, len(source), _revision_layout(candidate)
+        )
     assert caught.value.check == "xref_objects"
 
 
@@ -1546,3 +1550,44 @@ def test_comment_revision_rejects_non_content_stream(make_pdf: Callable[..., Pat
 
     with pytest.raises(WriterError, match="not a page content stream"):
         append_comment_revision(source, ObjectRef(1, 0), hashlib.sha256(source).hexdigest())
+
+
+def _pages_pdf(count: int) -> tuple[bytes, tuple[ObjectRef, ...]]:
+    pdf = pikepdf.new()
+    for _ in range(count):
+        pdf.add_blank_page()
+        pdf.pages[-1].Contents = pdf.make_stream(b"1 0 0 rg\n")
+    output = BytesIO()
+    pdf.save(output)
+    with pikepdf.open(BytesIO(output.getvalue())) as reopened:
+        refs = tuple(ObjectRef(*page.Contents.objgen) for page in reopened.pages)
+    return output.getvalue(), refs
+
+
+def _parser_openings(monkeypatch: pytest.MonkeyPatch, count: int) -> int:
+    source, refs = _pages_pdf(count)
+    revisions = tuple(
+        ContentRevision(
+            ref,
+            hashlib.sha256(b"1 0 0 rg\n").hexdigest(),
+            (_content_patch(b"1 0 0 rg\n", ref, b"1", b"0"),),
+        )
+        for ref in refs
+    )
+    openings = 0
+
+    def counting_reader(stream: BinaryIO, *, strict: bool) -> PdfReader:
+        nonlocal openings
+        openings += 1
+        return PdfReader(stream, strict=strict)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(readers, "PdfReader", counting_reader)
+        append_content_batch_revision(source, hashlib.sha256(source).hexdigest(), revisions)
+    return openings
+
+
+def test_batch_revision_parses_source_a_bounded_number_of_times(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _parser_openings(monkeypatch, 6) == _parser_openings(monkeypatch, 1)

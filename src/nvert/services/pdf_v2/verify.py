@@ -24,6 +24,7 @@ from nvert.services.pdf_v2.errors import (
 )
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
+    DIAGNOSTIC_COMMENT,
     ContentPatch,
     ContentRevision,
     InspectionPolicy,
@@ -35,6 +36,10 @@ _DOCUMENT_ID_PARTS = 2
 # pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
 _QPDF_ERRORS: tuple[type[Exception], ...] = (RuntimeError,)
 _PDF_WHITESPACE = b"\x00\t\n\x0c\r "
+_STARTXREF_TAIL = re.compile(rb"startxref\s+(\d+)\s+%%EOF\s*")
+_FINAL_STARTXREF = re.compile(rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*")
+_OBJECT_HEADER = re.compile(rb"(\d+)\s+(\d+)\s+obj\b")
+_OBJECT_ZERO_ENTRY = re.compile(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n")
 _CLASSIC_XREF_TABLE = re.compile(
     rb"xref\n(?:[0-9]+ [1-9][0-9]*\n(?:[0-9]{10} [0-9]{5} [nf] \n)+)+\Z"
 )
@@ -162,34 +167,37 @@ def _serialized_object(value: PdfObject | None) -> bytes:
     return output.getvalue()
 
 
-def _last_startxref(candidate: bytes) -> int:
-    pointer = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", candidate)
+@dataclass(frozen=True, slots=True)
+class _RevisionLayout:
+    startxref: int
+    xref_stream: ObjectRef | None
+
+
+def _revision_layout(data: bytes) -> _RevisionLayout:
+    # Only the final startxref can be followed by nothing but its offset and %%EOF.
+    pointer = _STARTXREF_TAIL.fullmatch(data, max(data.rfind(b"startxref"), 0))
     if pointer is None:
         raise VerificationError("last startxref is missing", check="revision_layout")
-    return int(pointer.group(1))
-
-
-def _latest_xref_stream_ref(candidate: bytes) -> ObjectRef | None:
-    offset = _last_startxref(candidate)
-    if candidate.startswith(b"xref", offset):
-        return None
-    header = re.match(rb"(\d+)\s+(\d+)\s+obj\b", candidate[offset:])
+    offset = int(pointer.group(1))
+    if data.startswith(b"xref", offset):
+        return _RevisionLayout(offset, None)
+    header = _OBJECT_HEADER.match(data, offset)
     if header is None:
         raise VerificationError(
             "last startxref does not identify an xref stream", check="revision_layout"
         )
-    return ObjectRef(int(header.group(1)), int(header.group(2)))
+    return _RevisionLayout(offset, ObjectRef(int(header.group(1)), int(header.group(2))))
 
 
 def _check_revision_link(
-    source: bytes, candidate: bytes, reader: PdfReader, updated: pikepdf.Pdf
+    source: _RevisionLayout, candidate: _RevisionLayout, reader: PdfReader, updated: pikepdf.Pdf
 ) -> None:
-    latest = _latest_xref_stream_ref(candidate)
+    latest = candidate.xref_stream
     if latest is None:
         previous = reader.trailer.get("/Prev")
     else:
         previous = updated.get_object((latest.number, latest.generation)).get("/Prev")
-    if previous is None or int(previous) != _last_startxref(source):
+    if previous is None or int(previous) != source.startxref:
         raise VerificationError(
             "revision chain does not point to the source", check="revision_bookkeeping"
         )
@@ -213,10 +221,13 @@ def _protected_trailer(pdf: pikepdf.Pdf, has_xref_stream: bool) -> dict[str, byt
 
 
 def _check_trailer(
-    source: bytes, candidate: bytes, original: pikepdf.Pdf, updated: pikepdf.Pdf
+    source: _RevisionLayout,
+    candidate: _RevisionLayout,
+    original: pikepdf.Pdf,
+    updated: pikepdf.Pdf,
 ) -> None:
-    before = _protected_trailer(original, _latest_xref_stream_ref(source) is not None)
-    after = _protected_trailer(updated, _latest_xref_stream_ref(candidate) is not None)
+    before = _protected_trailer(original, source.xref_stream is not None)
+    after = _protected_trailer(updated, candidate.xref_stream is not None)
     if before != after:
         raise VerificationError("protected trailer entry changed", check="revision_bookkeeping")
     original_id = original.trailer.get("/ID")
@@ -234,7 +245,7 @@ def _check_trailer(
         raise VerificationError("first trailer ID changed", check="revision_bookkeeping")
     expected_size = max(
         int(original.trailer["/Size"]),
-        (_latest_xref_stream_ref(candidate) or ObjectRef(0, 0)).number + 1,
+        (candidate.xref_stream or ObjectRef(0, 0)).number + 1,
     )
     if int(updated.trailer["/Size"]) != expected_size:
         raise VerificationError("trailer size changed", check="revision_bookkeeping")
@@ -254,15 +265,15 @@ def _check_xref_objects(
     original: PdfReader,
     candidate: PdfReader,
     edited: set[ObjectRef],
-    source_bytes: bytes,
-    candidate_bytes: bytes,
+    source_size: int,
+    layout: _RevisionLayout,
 ) -> None:
     prior = _live_refs(original)
     current = _live_refs(candidate)
     for ref in prior - current:
         raise VerificationError(f"original object disappeared: {ref}", check="xref_objects")
     added = current - prior
-    bookkeeping = _latest_xref_stream_ref(candidate_bytes)
+    bookkeeping = layout.xref_stream
     allowed = {bookkeeping} if bookkeeping is not None else set()
     if added != allowed:
         raise VerificationError(f"unexpected new object: {added ^ allowed}", check="xref_objects")
@@ -274,7 +285,7 @@ def _check_xref_objects(
         ObjectRef(number, generation)
         for generation, entries in candidate.xref.items()
         for number, offset in entries.items()
-        if number != 0 and offset >= len(source_bytes)
+        if number != 0 and offset >= source_size
     }
     unexpected = revised - edited - allowed
     _check_unexpected_revisions(original, candidate, unexpected & prior)
@@ -300,11 +311,10 @@ def _check_new_xref_frees(candidate: bytes) -> None:
         raise VerificationError("unexpected free xref entry", check="revision_bookkeeping")
 
 
-def _check_object_zero_xref(candidate: bytes, reader: PdfReader) -> None:
-    latest = _latest_xref_stream_ref(candidate)
+def _check_object_zero_xref(candidate: bytes, layout: _RevisionLayout, reader: PdfReader) -> None:
+    latest = layout.xref_stream
     if latest is None:
-        xref = candidate[_last_startxref(candidate) :]
-        if re.match(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n", xref) is None:
+        if _OBJECT_ZERO_ENTRY.match(candidate, layout.startxref) is None:
             raise VerificationError("object-zero xref entry changed", check="revision_bookkeeping")
         return
     stream = reader.get_object(IndirectObject(latest.number, latest.generation, reader))
@@ -346,34 +356,38 @@ def _appended_object_end(candidate: bytes, reader: PdfReader, ref: ObjectRef, of
     return cursor + len(b"endobj")
 
 
-def _check_appended_object_layout(source: bytes, candidate: bytes, reader: PdfReader) -> None:
+def _check_appended_object_layout(
+    source_size: int, candidate: bytes, layout: _RevisionLayout, reader: PdfReader
+) -> None:
     objects = sorted(
         (
             (offset, ObjectRef(number, generation))
             for generation, entries in reader.xref.items()
             for number, offset in entries.items()
-            if number != 0 and offset >= len(source)
+            if number != 0 and offset >= source_size
         ),
         key=lambda item: item[0],
     )
-    cursor = len(source)
+    cursor = source_size
     for offset, ref in objects:
         if offset < cursor or candidate[cursor:offset].strip(_PDF_WHITESPACE):
             raise VerificationError("unreferenced appended bytes", check="revision_layout")
         cursor = _appended_object_end(candidate, reader, ref, offset)
-    xref_offset = _last_startxref(candidate)
-    if _latest_xref_stream_ref(candidate) is None:
+    xref_offset = layout.startxref
+    if layout.xref_stream is None:
         if xref_offset < cursor or candidate[cursor:xref_offset].strip(_PDF_WHITESPACE):
             raise VerificationError("unreferenced appended bytes", check="revision_layout")
-    elif re.fullmatch(rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*", candidate[cursor:]) is None:
+    elif _FINAL_STARTXREF.fullmatch(candidate, cursor) is None:
         raise VerificationError("unreferenced appended bytes", check="revision_layout")
 
 
-def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
-    if _latest_xref_stream_ref(candidate) is not None:
+def _check_classic_trailer_tail(
+    candidate: bytes, layout: _RevisionLayout, reader: PdfReader
+) -> None:
+    if layout.xref_stream is not None:
         return
-    marker = candidate.find(b"trailer\n", _last_startxref(candidate))
-    if _CLASSIC_XREF_TABLE.fullmatch(candidate[_last_startxref(candidate) : marker]) is None:
+    marker = candidate.find(b"trailer\n", layout.startxref)
+    if _CLASSIC_XREF_TABLE.fullmatch(candidate, layout.startxref, max(marker, 0)) is None:
         raise VerificationError("unexpected classic trailer bytes", check="revision_layout")
     stream = BytesIO(candidate)
     stream.seek(marker + len(b"trailer\n"))
@@ -383,10 +397,7 @@ def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
         raise VerificationError("cannot parse classic trailer", check="revision_layout") from error
     if (
         not isinstance(trailer, DictionaryObject)
-        or re.fullmatch(
-            rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*", candidate[stream.tell() :]
-        )
-        is None
+        or _FINAL_STARTXREF.fullmatch(candidate, stream.tell()) is None
     ):
         raise VerificationError("unexpected classic trailer bytes", check="revision_layout")
 
@@ -418,19 +429,25 @@ def _verify_candidate(
         raise VerificationError("cannot read revision page tree", check="document") from error
     if original_page_count != candidate_page_count:
         raise VerificationError("page count changed", check="document")
+    source_layout = _revision_layout(source)
+    candidate_layout = _revision_layout(candidate)
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(
             original, updated, _DecoderSnapshot(candidate_reader, policy), expected_content
         )
         _check_xref_objects(
-            original_reader, candidate_reader, set(expected_content), source, candidate
+            original_reader,
+            candidate_reader,
+            set(expected_content),
+            len(source),
+            candidate_layout,
         )
         _check_new_xref_frees(candidate)
-        _check_object_zero_xref(candidate, candidate_reader)
-        _check_trailer(source, candidate, original, updated)
-        _check_revision_link(source, candidate, candidate_reader, updated)
-        _check_appended_object_layout(source, candidate, candidate_reader)
-        _check_classic_trailer_tail(candidate, candidate_reader)
+        _check_object_zero_xref(candidate, candidate_layout, candidate_reader)
+        _check_trailer(source_layout, candidate_layout, original, updated)
+        _check_revision_link(source_layout, candidate_layout, candidate_reader, updated)
+        _check_appended_object_layout(len(source), candidate, candidate_layout, candidate_reader)
+        _check_classic_trailer_tail(candidate, candidate_layout, candidate_reader)
     return VerificationReport(
         input_sha256=hashlib.sha256(source).hexdigest(),
         output_sha256=hashlib.sha256(candidate).hexdigest(),
@@ -461,6 +478,8 @@ def _finish_expected_content(
     return b"".join(chunks)
 
 
+# Deliberately independent of patches.apply_content_patches so a writer defect cannot
+# certify itself.
 def _expected_patched_content(
     original: bytes,
     edited: ObjectRef,
@@ -553,7 +572,7 @@ def verify_comment_candidate(
 ) -> VerificationReport:
     """Check that a candidate only adds a comment and revision bookkeeping."""
     policy = policy or InspectionPolicy()
-    expected = _original_content(source, edited, policy) + b"\n% nvert preservation probe\n"
+    expected = _original_content(source, edited, policy) + DIAGNOSTIC_COMMENT
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
         report = _verify_candidate(source, candidate, {edited: expected}, policy)
     try:
