@@ -1792,6 +1792,16 @@ premultiplied alpha; its adapter now converts to straight alpha so T2 compositin
 compare the same encoding. T2 composites the output over the white viewer canvas. The QA suite
 passes with 36 tests.
 
+Further progress (2026-10-15): Added `corpus-minimize`. It extracts the failing page into a
+one-page PDF (a rewrite used only for reproduction), confirms that the failure persists, and
+applies delta debugging to top-level `q…Q`/`BT…ET` blocks and single operators under a deadline.
+The predicate repeats the corpus check through the same publication helpers as `corpus-run`.
+Results stay under the corpus directory as `minimized/<sha>-p<page>/page.pdf` with a report of
+the tier, unit counts, and features from the corpus extractor and the V2 inventory; an
+unreproduced failure is reported as `NOT_REPRODUCED`. A seeded synthetic failure on page 2 of a
+three-page PDF reduces to one page and one unit, and a rendered T0 failure reduces to its single
+`q…Q` block. The QA suite passes with 42 tests.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.

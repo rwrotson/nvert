@@ -312,6 +312,7 @@ corpus-fetch = { cmd = "python -m nvert_qa.corpus.fetch", env = { PYTHONPATH = "
 corpus-select = { cmd = "python -m nvert_qa.corpus.select", env = { PYTHONPATH = "qa:src" } }
 corpus-run = { cmd = "python -m nvert_qa.corpus.run", env = { PYTHONPATH = "qa:src" } }
 corpus-report = { cmd = "python -m nvert_qa.report", env = { PYTHONPATH = "qa:src" } }
+corpus-minimize = { cmd = "python -m nvert_qa.minimize", env = { PYTHONPATH = "qa:src" } }
 
 [tool.poe.tasks.audit]
 shell = """

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from nvert.services.pdf_v2.inspect import InspectionError, inspect_document
 from nvert.services.pdf_v2.publish import PublicationError, publish_comment_probe
+from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 from nvert.services.pdf_v2.verify import VerificationError
 from nvert.services.pdf_v2.writer import WriterError
 from nvert_qa.classify import classify_page
@@ -301,6 +302,30 @@ def _render_page(
     return records
 
 
+PUBLICATION_ERRORS = (PublicationError, WriterError, VerificationError)
+
+
+def comment_target(inventory: DocumentInventory) -> ObjectRef | None:
+    """Return the first page content stream that the comment probe edits."""
+    return next(
+        (content.streams[0] for content in inventory.page_contents if content.streams), None
+    )
+
+
+def publish_check(
+    source: Path, sha256: str, inventory: DocumentInventory, check: str, folder: Path
+) -> bytes:
+    """Publish the no-op or comment-probe output that a corpus check compares."""
+    if check not in {"noop", "comment"}:
+        raise ValueError(f"unknown publication check: {check}")
+    edited = comment_target(inventory) if check == "comment" else None
+    if check == "comment" and edited is None:
+        raise ValueError("document has no content stream to edit")
+    destination = folder / f"{check}.pdf"
+    publish_comment_probe(source, destination, sha256, edited)
+    return destination.read_bytes()
+
+
 def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     store = ObjectStore(root)
@@ -320,9 +345,9 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
         )
         with tempfile.TemporaryDirectory(prefix="nvert-qa-output-") as directory:
             folder = Path(directory)
-            noop = folder / "noop.pdf"
-            publish_comment_probe(source_path, noop, candidate.sha256, None)
-            outputs = {"noop": noop.read_bytes()}
+            outputs = {
+                "noop": publish_check(source_path, candidate.sha256, inventory, "noop", folder)
+            }
             records.append(
                 _record(
                     candidate,
@@ -334,14 +359,11 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
                     status="PASS",
                 )
             )
-            edited = next(
-                (content.streams[0] for content in inventory.page_contents if content.streams), None
-            )
-            if edited is not None:
+            if comment_target(inventory) is not None:
                 try:
-                    probe = folder / "comment.pdf"
-                    publish_comment_probe(source_path, probe, candidate.sha256, edited)
-                    outputs["comment"] = probe.read_bytes()
+                    outputs["comment"] = publish_check(
+                        source_path, candidate.sha256, inventory, "comment", folder
+                    )
                     records.append(
                         _record(
                             candidate,
@@ -353,7 +375,7 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
                             status="PASS",
                         )
                     )
-                except (PublicationError, WriterError, VerificationError) as error:
+                except PUBLICATION_ERRORS as error:
                     records.append(
                         _record(
                             candidate,

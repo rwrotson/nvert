@@ -1,0 +1,298 @@
+import argparse
+import hashlib
+import math
+import sys
+import tempfile
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from io import BytesIO
+from pathlib import Path
+
+import pikepdf
+
+from nvert.services.pdf_v2.inspect import InspectionError, inspect_bytes, inspect_document
+from nvert_qa.corpus.inspect import inspect_candidate
+from nvert_qa.corpus.run import PUBLICATION_ERRORS, publish_check
+from nvert_qa.corpus.store import CorpusError, ObjectStore, canonical_json, write_atomic
+from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
+from nvert_qa.render import RenderError, render_isolated
+
+type Predicate = Callable[[bytes], bool]
+type Instruction = pikepdf.ContentStreamInstruction | pikepdf.ContentStreamInlineImage
+type Unit = tuple[Instruction, ...]
+
+_OPENING = {"q": "Q", "BT": "ET"}
+_TIERS = ("T0", "T1", "T3", "render")
+
+
+@dataclass(frozen=True, slots=True)
+class Minimized:
+    """Hold a one-page reproduction and how far reduction progressed."""
+
+    data: bytes
+    reproduced: bool
+    units_before: int
+    units_after: int
+    timed_out: bool
+
+
+def _saved(pdf: pikepdf.Pdf) -> bytes:
+    output = BytesIO()
+    pdf.save(output, deterministic_id=True)
+    return output.getvalue()
+
+
+def extract_page(pdf_bytes: bytes, page: int) -> bytes:
+    """Copy one page into a new PDF; a rewrite used only to reproduce a failure."""
+    with pikepdf.open(BytesIO(pdf_bytes)) as source, pikepdf.new() as target:
+        target.pages.append(source.pages[page])
+        return _saved(target)
+
+
+def content_units(pdf_bytes: bytes) -> tuple[Unit, ...]:
+    """Group page-zero operators into top-level `q…Q`/`BT…ET` blocks and single operators."""
+    with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+        instructions = pikepdf.parse_content_stream(pdf.pages[0])
+    units: list[Unit] = []
+    current: list[Instruction] = []
+    stack: list[str] = []
+    for instruction in instructions:
+        operator = str(instruction.operator)
+        current.append(instruction)
+        if operator in _OPENING:
+            stack.append(_OPENING[operator])
+        elif stack and operator == stack[-1]:
+            stack.pop()
+        if not stack:
+            units.append(tuple(current))
+            current = []
+    if current:
+        units.append(tuple(current))
+    return tuple(units)
+
+
+def with_units(pdf_bytes: bytes, units: Sequence[Unit]) -> bytes:
+    """Replace page-zero content with the given operator units."""
+    with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+        flat = [instruction for unit in units for instruction in unit]
+        pdf.pages[0].obj.Contents = pdf.make_stream(pikepdf.unparse_content_stream(flat))
+        return _saved(pdf)
+
+
+class _DeadlineError(Exception):
+    pass
+
+
+def _first_failing(
+    candidates: Sequence[tuple[int, ...]], test: Callable[[tuple[int, ...]], bool], deadline: float
+) -> tuple[int, ...] | None:
+    for candidate in candidates:
+        if time.monotonic() > deadline:
+            raise _DeadlineError
+        if candidate and test(candidate):
+            return candidate
+    return None
+
+
+def ddmin(
+    count: int, test: Callable[[tuple[int, ...]], bool], deadline: float
+) -> tuple[tuple[int, ...], bool]:
+    """Reduce failing unit indices with delta debugging until the deadline."""
+    current = tuple(range(count))
+    granularity = 2
+    try:
+        while len(current) >= 2:  # noqa: PLR2004 - a single unit cannot be split further
+            size = math.ceil(len(current) / granularity)
+            subsets = [current[start : start + size] for start in range(0, len(current), size)]
+            found = _first_failing(subsets, test, deadline)
+            if found is not None:
+                current, granularity = found, 2
+                continue
+            complements = [tuple(i for i in current if i not in subset) for subset in subsets]
+            found = _first_failing(complements, test, deadline)
+            if found is not None:
+                current, granularity = found, max(granularity - 1, 2)
+            elif granularity >= len(current):
+                break
+            else:
+                granularity = min(len(current), granularity * 2)
+    except _DeadlineError:
+        return current, True
+    return current, False
+
+
+def minimize(
+    pdf_bytes: bytes, page: int, predicate: Predicate, *, deadline_seconds: float = 300
+) -> Minimized:
+    """Extract the failing page and remove content units while the failure persists."""
+    single = extract_page(pdf_bytes, page)
+    if not predicate(single):
+        return Minimized(single, reproduced=False, units_before=0, units_after=0, timed_out=False)
+    units = content_units(single)
+    cache: dict[tuple[int, ...], bool] = {}
+
+    def test(indices: tuple[int, ...]) -> bool:
+        if indices not in cache:
+            cache[indices] = predicate(with_units(single, [units[index] for index in indices]))
+        return cache[indices]
+
+    kept, timed_out = ddmin(len(units), test, time.monotonic() + deadline_seconds)
+    data = with_units(single, [units[index] for index in kept]) if units else single
+    return Minimized(
+        data, reproduced=True, units_before=len(units), units_after=len(kept), timed_out=timed_out
+    )
+
+
+def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[str, ...]) -> bool:
+    renders = {}
+    for engine in engines:
+        try:
+            before = render_isolated(original, engine, 0, dpi)
+        except RenderError:
+            return False
+        try:
+            after = render_isolated(output, engine, 0, dpi)
+        except RenderError:
+            return tier == "render"
+        renders[engine] = (before, after)
+    if tier == "T3":
+        result: TierResult = drift_tier(*renders["pdfium"], *renders["mupdf"])
+    else:
+        before, after = renders[engines[0]]
+        result = identity_tier(before, after) if tier == "T0" else geometry_tier(before, after)
+    return result.status == "FAIL"
+
+
+def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate:
+    """Repeat one corpus page check on a candidate one-page PDF."""
+    if tier not in _TIERS:
+        raise ValueError(f"cannot minimize tier {tier}")
+    engines = ("pdfium", "mupdf") if tier == "T3" else (engine,)
+
+    def predicate(data: bytes) -> bool:
+        with tempfile.TemporaryDirectory(prefix="nvert-qa-minimize-") as directory:
+            folder = Path(directory)
+            source = folder / "source.pdf"
+            source.write_bytes(data)
+            try:
+                inventory = inspect_document(source)
+                output = publish_check(
+                    source, hashlib.sha256(data).hexdigest(), inventory, check, folder
+                )
+            except (InspectionError, ValueError, *PUBLICATION_ERRORS):
+                return False
+            return _tier(tier, data, output, dpi, engines)
+
+    return predicate
+
+
+def feature_inventory(data: bytes) -> dict[str, object]:
+    """Describe a minimized page with corpus features and the V2 inventory."""
+    inventory: dict[str, object] = {}
+    with tempfile.TemporaryDirectory(prefix="nvert-qa-features-") as directory:
+        path = Path(directory) / "page.pdf"
+        path.write_bytes(data)
+        try:
+            producer, features = inspect_candidate(path)
+            inventory.update({"producer": producer, "features": list(features)})
+        except CorpusError as error:
+            inventory["features_error"] = error.code
+    try:
+        document = inspect_bytes(data)
+    except InspectionError as error:
+        inventory["v2_inventory_error"] = error.code
+        return inventory
+    inventory["v2_inventory"] = {
+        "effective_version": document.effective_version,
+        "resource_categories": sorted(
+            {category for item in document.page_resources for category in item.categories}
+        ),
+        "resource_streams": sorted({item.kind for item in document.resource_streams}),
+        "annotation_subtypes": sorted(
+            {
+                str(annotation.subtype)
+                for page in document.page_annotations
+                for annotation in page.annotations
+            }
+        ),
+        "content_forms": sorted({item.form for item in document.page_contents}),
+        "revision_count": document.revision_count,
+        "has_xref_stream": document.has_xref_stream,
+    }
+    return inventory
+
+
+def write_minimized(  # noqa: PLR0913 - the report records every reproduction parameter
+    root: Path,
+    sha256: str,
+    page: int,
+    result: Minimized,
+    *,
+    check: str,
+    tier: str,
+    engine: str,
+    dpi: int,
+) -> Path:
+    """Write the local minimized page and its JSON report under the corpus directory."""
+    folder = root / "minimized" / f"{sha256}-p{page}"
+    folder.mkdir(parents=True, exist_ok=True)
+    write_atomic(folder / "page.pdf", result.data)
+    report = {
+        "schema_version": 1,
+        "file_sha256": sha256,
+        "page": page,
+        "check": check,
+        "tier": tier,
+        "engine": engine,
+        "dpi": dpi,
+        "status": "MINIMIZED" if result.reproduced else "NOT_REPRODUCED",
+        "units_before": result.units_before,
+        "units_after": result.units_after,
+        "timed_out": result.timed_out,
+        "inventory": feature_inventory(result.data),
+    }
+    write_atomic(folder / "report.json", canonical_json(report))
+    return folder
+
+
+def main() -> None:
+    """Minimize one failing corpus page to a local one-page reproduction."""
+    parser = argparse.ArgumentParser()
+    parser.add_argument("sha256")
+    parser.add_argument("page", type=int)
+    parser.add_argument("--corpus-dir", type=Path, default=Path.home() / ".cache/nvert-corpus")
+    parser.add_argument("--check", choices=("noop", "comment"), default="noop")
+    parser.add_argument("--tier", choices=_TIERS, default="T0")
+    parser.add_argument("--engine", choices=("pdfium", "mupdf"), default="pdfium")
+    parser.add_argument("--dpi", type=int, default=72)
+    parser.add_argument("--deadline", type=float, default=300)
+    args = parser.parse_args()
+    try:
+        store = ObjectStore(args.corpus_dir)
+        path = store.verify(args.sha256, store.path(args.sha256).stat().st_size)
+        result = minimize(
+            path.read_bytes(),
+            args.page,
+            failure_predicate(args.check, args.tier, args.engine, args.dpi),
+            deadline_seconds=args.deadline,
+        )
+        folder = write_minimized(
+            args.corpus_dir,
+            args.sha256,
+            args.page,
+            result,
+            check=args.check,
+            tier=args.tier,
+            engine=args.engine,
+            dpi=args.dpi,
+        )
+    except (CorpusError, OSError, ValueError, IndexError, pikepdf.PdfError) as error:
+        code = error.code if isinstance(error, CorpusError) else "MINIMIZE_INVALID"
+        print(f"{code}: {error}", file=sys.stderr)  # noqa: T201 - local CLI diagnostic
+        raise SystemExit(1) from error
+    print(folder)  # noqa: T201 - local CLI output path
+
+
+if __name__ == "__main__":
+    main()
