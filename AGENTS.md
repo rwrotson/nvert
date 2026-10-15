@@ -16,7 +16,7 @@ This project uses [uv](https://docs.astral.sh/uv/) for package management.
 
 ```bash
 # Install dependencies
-uv sync --all-groups --locked
+uv sync --all-groups --no-group qa --locked
 
 # Run the CLI
 uv run nvert input.pdf
@@ -32,6 +32,7 @@ uv run poe test         # pytest (parallel, 95% branch coverage enforced)
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
+uv run --group qa poe qa-check # local renderer checks; never in CI
 
 # Or run tools directly
 uv run ruff check .
@@ -65,7 +66,7 @@ uv run --locked --package nvert-native python packages/nvert-native/tools/qualif
 ## Dependencies
 
 - Put runtime imports in `[project].dependencies`, development tools in the `dev` group, and documentation tools in the `docs` group.
-- Change dependencies through uv (`uv add`, `uv remove`) so `pyproject.toml` and `uv.lock` change together. Verify the lock with `uv sync --locked --all-groups`.
+- Change dependencies through uv (`uv add`, `uv remove`) so `pyproject.toml` and `uv.lock` change together. Verify the regular environment with `uv sync --locked --all-groups --no-group qa`.
 - Raise a direct dependency's lower bound when code needs a newer API. The locked environment does not check lower bounds; the CI `lowest` job does.
 - Do not import packages that are installed only as transitive dependencies (for example `click`, which Typer vendors).
 - Security floors for transitive dependencies go in `[tool.uv] constraint-dependencies`.

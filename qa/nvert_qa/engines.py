@@ -1,0 +1,176 @@
+import hashlib
+import importlib.metadata
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Protocol
+
+import numpy as np
+
+
+@dataclass(frozen=True, slots=True)
+class EngineIdentity:
+    """Record every renderer setting that affects image comparison."""
+
+    name: str
+    version: str
+    library_sha256: str
+    dpi: int
+    antialiasing: str
+    icc: bool
+    annotations: bool
+    forms: bool
+    font_list_sha256: str
+
+    def as_dict(self) -> dict[str, str | int | bool]:
+        """Return a JSON-compatible identity."""
+        return asdict(self)
+
+
+@dataclass(frozen=True, slots=True)
+class TextChar:
+    """Record an extracted character and its page-space rectangle."""
+
+    value: str
+    box: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True, slots=True)
+class RenderedPage:
+    """Hold one transparent RGBA render and independent geometry data."""
+
+    rgba: np.ndarray
+    identity: EngineIdentity
+    text: tuple[TextChar, ...]
+    vector_bboxes: tuple[tuple[str, tuple[float, float, float, float]], ...]
+
+
+class EngineAdapter(Protocol):
+    """Render and inspect one PDF page under fixed settings."""
+
+    name: str
+
+    def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
+        """Render a zero-based page with transparent background."""
+
+
+def _file_hash(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _font_hash() -> str:
+    roots = (Path("/System/Library/Fonts"), Path("/Library/Fonts"), Path("/usr/share/fonts"))
+    entries: list[str] = []
+    for root in roots:
+        if root.exists():
+            entries.extend(
+                f"{path}:{path.stat().st_size}:{path.stat().st_mtime_ns}"
+                for path in root.rglob("*")
+                if path.is_file()
+            )
+    return hashlib.sha256("\n".join(sorted(entries)).encode()).hexdigest()
+
+
+def _library_hash(distribution: str, names: tuple[str, ...]) -> str:
+    package = importlib.metadata.distribution(distribution)
+    for item in package.files or ():
+        path = Path(str(package.locate_file(item)))
+        if path.name in names and path.is_file():
+            return _file_hash(path)
+    raise RuntimeError(f"cannot identify the native {distribution} library")
+
+
+class PdfiumEngine:
+    """Render pages through PDFium with explicit transparent settings."""
+
+    name = "pdfium"
+
+    def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
+        """Render and extract page text in PDFium."""
+        import pypdfium2 as pdfium  # type: ignore[import-untyped]  # noqa: PLC0415 - untyped native worker library
+
+        document = pdfium.PdfDocument(pdf_bytes)
+        document.init_forms()
+        pdf_page = document[page]
+        bitmap = pdf_page.render(
+            scale=dpi / 72,
+            may_draw_forms=True,
+            fill_color=(0, 0, 0, 0),
+            optimize_mode=None,
+            draw_annots=True,
+        )
+        rgba = np.asarray(bitmap.to_pil().convert("RGBA")).copy()
+        text_page = pdf_page.get_textpage()
+        chars = tuple(
+            TextChar(text_page.get_text_range(index, 1), tuple(text_page.get_charbox(index)))
+            for index in range(text_page.count_chars())
+        )
+        identity = EngineIdentity(
+            name=self.name,
+            version=str(pdfium.PDFIUM_INFO.version),
+            library_sha256=_library_hash(
+                "pypdfium2", ("pdfium.raw.so", "libpdfium.dylib", "pdfium.dll")
+            ),
+            dpi=dpi,
+            antialiasing="default-no-lcd",
+            icc=True,
+            annotations=True,
+            forms=True,
+            font_list_sha256=_font_hash(),
+        )
+        return RenderedPage(rgba, identity, chars, ())
+
+
+class MupdfEngine:
+    """Render pages through MuPDF with fixed antialiasing and ICC policy."""
+
+    name = "mupdf"
+
+    def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
+        """Render and extract page geometry in MuPDF."""
+        import pymupdf  # noqa: PLC0415 - native module stays in render worker
+
+        # These native methods have no callable annotations in the installed bindings.
+        pymupdf.TOOLS.set_aa_level(8)  # type: ignore[no-untyped-call]
+        pymupdf.TOOLS.set_icc(True)  # type: ignore[no-untyped-call]
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:  # type: ignore[no-untyped-call]
+            pdf_page = document[page]
+            pixmap = pdf_page.get_pixmap(dpi=dpi, alpha=True, colorspace=pymupdf.csRGB, annots=True)
+            rgba = (
+                np.frombuffer(pixmap.samples, dtype=np.uint8)
+                .reshape(pixmap.height, pixmap.width, pixmap.n)
+                .copy()
+            )
+            raw = pdf_page.get_text("rawdict")
+            chars = tuple(
+                TextChar(char["c"], tuple(char["bbox"]))
+                for block in raw["blocks"]
+                if "lines" in block
+                for line in block["lines"]
+                for span in line["spans"]
+                for char in span["chars"]
+            )
+            boxes = tuple((kind, tuple(box)) for kind, box in pdf_page.get_bboxlog())
+        identity = EngineIdentity(
+            name=self.name,
+            version=pymupdf.VersionBind,
+            library_sha256=_library_hash(
+                "pymupdf", ("libmupdf.dylib", "libmupdf.so", "_mupdf.pyd")
+            ),
+            dpi=dpi,
+            antialiasing="8",
+            icc=True,
+            annotations=True,
+            forms=True,
+            font_list_sha256=_font_hash(),
+        )
+        return RenderedPage(rgba, identity, chars, boxes)
+
+
+def engine_named(name: str) -> EngineAdapter:
+    """Construct a supported renderer by its report name."""
+    if name == "pdfium":
+        return PdfiumEngine()
+    if name == "mupdf":
+        return MupdfEngine()
+    raise ValueError(f"unknown renderer: {name}")

@@ -22,7 +22,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: uv sync --locked --all-groups
+      - run: uv sync --locked --all-groups --no-group qa
       - run: uv run --no-sync poe fmt-check
       - run: uv run --no-sync poe lint
       - run: uv run --no-sync poe lint-imports
@@ -35,7 +35,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: uv sync --locked --all-groups
+      - run: uv sync --locked --all-groups --no-group qa
       - run: uv run --no-sync poe test
 
   native:
@@ -46,7 +46,7 @@ jobs:
         with:
           enable-cache: true
       - run: brew install qpdf little-cms2 pkgconf cmake ninja
-      - run: uv sync --locked --all-groups
+      - run: uv sync --locked --all-groups --no-group qa
       - run: uv build --package nvert-native
       - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
       - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
@@ -77,7 +77,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: uv sync --locked --all-groups
+      - run: uv sync --locked --all-groups --no-group qa
       - run: uv build
       - run: uv run --no-sync properdocs build --strict
       - run: uv run --no-sync poe audit

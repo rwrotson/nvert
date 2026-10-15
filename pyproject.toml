@@ -61,6 +61,12 @@ docs = [
     "mkdocstrings[python]>=1.0.6",
     "properdocs>=1.6.7",
 ]
+qa = [
+    "numpy>=2.3.0",
+    "pillow>=12.0.0",
+    "pymupdf>=1.26.0",
+    "pypdfium2>=5.1.0",
+]
 
 [project.scripts]
 nvert = "nvert.main:main"
@@ -90,7 +96,8 @@ module-root = "src"
 # PYTEST -----------------------------------------------------------------------
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --tb=short --strict-markers --strict-config -n auto"
+pythonpath = ["qa"]
+addopts = "-ra --tb=short --strict-markers --strict-config -n auto --ignore=tests/qa"
 xfail_strict = true
 filterwarnings = ["error"]
 timeout = 30
@@ -114,6 +121,7 @@ python_version = "3.14"
 mypy_path = "src"
 explicit_package_bases = true
 files = ["src", "tests", "docs"]
+exclude = ["^tests/qa/"]
 exclude_gitignore = true
 strict = true
 disallow_any_unimported = true
@@ -130,7 +138,7 @@ warn_required_dynamic_aliases = true
 [tool.ruff]
 line-length = 100
 target-version = "py314"
-src = ["src", "tests"]
+src = ["src", "tests", "qa"]
 
 [tool.ruff.lint]
 select = [
@@ -205,6 +213,7 @@ select = [
     "D102",
     "D103"
 ]
+"tests/qa/**" = ["PLR2004", "ARG", "S101", "S105", "S106", "D101", "D102", "D103"]
 "docs/**" = ["T20"]
 # Package __init__ files re-export from sibling modules.
 "src/**/__init__.py" = ["TID252"]
@@ -274,6 +283,12 @@ forbidden_modules = ["pikepdf", "pyhanko", "pypdf", "nvert_native"]
 # The CLI reaches pikepdf through use cases; it must not import it directly.
 allow_indirect_imports = true
 
+[[tool.importlinter.contracts]]
+name = "Application does not depend on local render qualification"
+type = "forbidden"
+source_modules = ["nvert"]
+forbidden_modules = ["pypdfium2", "pymupdf", "fitz", "numpy", "nvert_qa"]
+
 
 # POETHEPOET -------------------------------------------------------------------
 [tool.poe.tasks]
@@ -286,9 +301,12 @@ test = "pytest --cov"
 test-fast = "pytest"
 docs = "properdocs serve"
 check = ["fmt-check", "lint", "lint-imports", "typecheck", "test"]
+qa-typecheck = { shell = "MYPYPATH=src:qa mypy --strict qa/nvert_qa/*.py tests/qa/*.py" }
+qa-test = "pytest -q -n 0 -o addopts= --timeout=120 tests/qa"
+qa-check = ["qa-typecheck", "qa-test"]
 
 [tool.poe.tasks.audit]
 shell = """
-uv export --quiet --format requirements-txt --all-groups --locked --no-emit-project --no-hashes --output-file requirements-audit.txt
+uv export --quiet --format requirements-txt --all-groups --no-group qa --locked --no-emit-project --no-hashes --output-file requirements-audit.txt
 uv run --locked --with pip-audit pip-audit --requirement requirements-audit.txt --no-deps
 """

@@ -78,7 +78,7 @@ See `.env.example` and the generated configuration page in the documentation.
 ## Development
 
 ```bash
-uv sync --all-groups --locked
+uv sync --all-groups --no-group qa --locked
 uv run pre-commit install
 
 uv run poe check       # format check, lint, import contracts, type check, tests with coverage

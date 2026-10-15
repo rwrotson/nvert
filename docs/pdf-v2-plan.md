@@ -1003,7 +1003,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | --- | --- | --- |
 | 0 | Complete | Research, accepted contract, and this handoff document. |
 | 1 | Complete | Reader inventory, preservation verifier foundation, qualified incremental writer. |
-| 1b | Not started | Local external corpus tooling and render-diff harness. |
+| 1b | In progress | Local external corpus tooling and render-diff harness. |
 | 1c | Not started | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
@@ -1741,6 +1741,14 @@ Acceptance:
 Suggested handoff: `feat(pdf): add V2 preservation infrastructure and incremental writer`.
 
 ### Stage 1b: external corpus and render-diff harness
+
+Progress (2026-10-15): Added the local-only `qa` dependency group, PDFium/MuPDF adapters,
+worker-process rendering, independent T0–T3 comparisons, a conservative pikepdf page classifier,
+and five synthetic QA tests. Native renderer imports occur only inside the worker after an observed
+MuPDF import crash during pytest collection. `uv run poe check` passes (452 tests, 95.05% branch
+coverage), and `uv run --group qa poe qa-check` passes (five QA tests). Corpus acquisition,
+selection, reports, minimization, broader harness mutants, hard worker memory/CPU limits, and the
+smoke-corpus qualification remain open. Stage 1b is not complete.
 
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
