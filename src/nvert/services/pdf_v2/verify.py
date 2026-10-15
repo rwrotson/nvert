@@ -3,6 +3,7 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
+from typing import Literal
 
 import pikepdf
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
@@ -28,8 +29,24 @@ _CLASSIC_XREF_TABLE = re.compile(
 )
 
 
+type VerificationCheck = Literal[
+    "content_limit",
+    "document",
+    "edited_stream",
+    "existing_objects",
+    "plan",
+    "revision_bookkeeping",
+    "revision_layout",
+    "xref_objects",
+]
+
+
 class VerificationError(Exception):
-    """Report an unauthorized change in a probe revision."""
+    """Report an unauthorized change in a candidate revision."""
+
+    def __init__(self, message: str, *, check: VerificationCheck) -> None:
+        super().__init__(message)
+        self.check = check
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,42 +67,56 @@ def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
 
 
 def _check_edited_stream(
-    original: pikepdf.Object,
-    updated: pikepdf.Object,
+    original: object,
+    updated: object,
     expected_content: bytes,
     snapshot: _DecoderSnapshot,
     ref: ObjectRef,
 ) -> None:
     if not isinstance(original, pikepdf.Stream) or not isinstance(updated, pikepdf.Stream):
-        raise VerificationError("edited object is not a stream")
+        raise VerificationError("edited object is not a stream", check="edited_stream")
     if _protected_stream_dictionary(original) != _protected_stream_dictionary(updated):
-        raise VerificationError("edited stream dictionary changed")
+        raise VerificationError("edited stream dictionary changed", check="edited_stream")
     try:
         independently_decoded = decode_stream_bytes(snapshot.source, ref, _reader=snapshot.reader)
     except InspectionError as error:
-        raise VerificationError(f"{error.code}: {error}") from error
+        raise VerificationError(f"{error.code}: {error}", check="edited_stream") from error
     if independently_decoded != expected_content:
-        raise VerificationError("edited stream has unexpected content")
+        raise VerificationError("edited stream has unexpected content", check="edited_stream")
     try:
         qpdf_decoded = updated.read_bytes()
     except pikepdf.PdfError as error:
-        raise VerificationError("cannot decode edited stream with qpdf") from error
+        raise VerificationError(
+            "cannot decode edited stream with qpdf", check="edited_stream"
+        ) from error
     if qpdf_decoded != independently_decoded:
-        raise VerificationError("edited stream decoders disagree")
+        raise VerificationError("edited stream decoders disagree", check="edited_stream")
 
 
-def _check_untouched_object(
-    original: pikepdf.Object, updated: pikepdf.Object, ref: ObjectRef
-) -> None:
+def _scalar_identity(value: object) -> tuple[str, str]:
+    # pikepdf returns indirect numbers, booleans, and nulls as Python values; str keeps "0.10".
+    return type(value).__name__, str(value)
+
+
+def _same_value(original: object, updated: object) -> bool:
+    if isinstance(original, pikepdf.Object) and isinstance(updated, pikepdf.Object):
+        # Without resolved=True, pikepdf unparses an indirect object as its reference.
+        return original.unparse(resolved=True) == updated.unparse(resolved=True)
+    if isinstance(original, pikepdf.Object) or isinstance(updated, pikepdf.Object):
+        return False
+    return _scalar_identity(original) == _scalar_identity(updated)
+
+
+def _check_untouched_object(original: object, updated: object, ref: ObjectRef) -> None:
     if isinstance(original, pikepdf.Stream):
         if not isinstance(updated, pikepdf.Stream):
-            raise VerificationError(f"stream type changed: {ref}")
+            raise VerificationError(f"stream type changed: {ref}", check="existing_objects")
         if original.stream_dict.unparse() != updated.stream_dict.unparse():
-            raise VerificationError(f"stream dictionary changed: {ref}")
+            raise VerificationError(f"stream dictionary changed: {ref}", check="existing_objects")
         if original.read_raw_bytes() != updated.read_raw_bytes():
-            raise VerificationError(f"stream bytes changed: {ref}")
-    elif original.unparse() != updated.unparse():
-        raise VerificationError(f"object changed: {ref}")
+            raise VerificationError(f"stream bytes changed: {ref}", check="existing_objects")
+    elif not _same_value(original, updated):
+        raise VerificationError(f"object changed: {ref}", check="existing_objects")
 
 
 def _check_existing_objects(
@@ -94,17 +125,17 @@ def _check_existing_objects(
     snapshot: _DecoderSnapshot,
     expected_content: dict[ObjectRef, bytes],
 ) -> None:
-    source_xref = original.get_xref_table()
-    for item in original.objects:
-        if item is None or not isinstance(item, pikepdf.Object):
+    for objgen, entry in original.get_xref_table().items():
+        if entry.type == 0:
             continue
-        ref = ObjectRef(*item.objgen)
-        if item.objgen not in source_xref:
-            continue
+        ref = ObjectRef(*objgen)
+        item = original.get_object(objgen)
         try:
-            updated = candidate.get_object(item.objgen)
+            updated = candidate.get_object(objgen)
         except (KeyError, RuntimeError) as error:
-            raise VerificationError(f"original object disappeared: {ref}") from error
+            raise VerificationError(
+                f"original object disappeared: {ref}", check="existing_objects"
+            ) from error
         if ref in expected_content:
             _check_edited_stream(item, updated, expected_content[ref], snapshot, ref)
         else:
@@ -128,13 +159,13 @@ def _xref_binding(reader: PdfReader, ref: ObjectRef) -> tuple[str, int, int]:
         return "compressed", stream, index
     offset = reader.xref.get(ref.generation, {}).get(ref.number)
     if offset is None:
-        raise VerificationError(f"original object disappeared: {ref}")
+        raise VerificationError(f"original object disappeared: {ref}", check="xref_objects")
     return "direct", offset, 0
 
 
 def _serialized_object(value: PdfObject | None) -> bytes:
     if value is None:
-        raise VerificationError("unresolved indirect object")
+        raise VerificationError("unresolved indirect object", check="xref_objects")
     output = BytesIO()
     value.write_to_stream(output)
     return output.getvalue()
@@ -143,7 +174,7 @@ def _serialized_object(value: PdfObject | None) -> bytes:
 def _last_startxref(candidate: bytes) -> int:
     pointer = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*$", candidate)
     if pointer is None:
-        raise VerificationError("last startxref is missing")
+        raise VerificationError("last startxref is missing", check="revision_layout")
     return int(pointer.group(1))
 
 
@@ -153,7 +184,9 @@ def _latest_xref_stream_ref(candidate: bytes) -> ObjectRef | None:
         return None
     header = re.match(rb"(\d+)\s+(\d+)\s+obj\b", candidate[offset:])
     if header is None:
-        raise VerificationError("last startxref does not identify an xref stream")
+        raise VerificationError(
+            "last startxref does not identify an xref stream", check="revision_layout"
+        )
     return ObjectRef(int(header.group(1)), int(header.group(2)))
 
 
@@ -166,7 +199,9 @@ def _check_revision_link(
     else:
         previous = updated.get_object((latest.number, latest.generation)).get("/Prev")
     if previous is None or int(previous) != _last_startxref(source):
-        raise VerificationError("revision chain does not point to the source")
+        raise VerificationError(
+            "revision chain does not point to the source", check="revision_bookkeeping"
+        )
 
 
 def _trailer_value(value: object) -> bytes:
@@ -192,26 +227,26 @@ def _check_trailer(
     before = _protected_trailer(original, _latest_xref_stream_ref(source) is not None)
     after = _protected_trailer(updated, _latest_xref_stream_ref(candidate) is not None)
     if before != after:
-        raise VerificationError("protected trailer entry changed")
+        raise VerificationError("protected trailer entry changed", check="revision_bookkeeping")
     original_id = original.trailer.get("/ID")
     updated_id = updated.trailer.get("/ID")
     if updated_id is not None and (
         not isinstance(updated_id, pikepdf.Array) or len(updated_id) != _DOCUMENT_ID_PARTS
     ):
-        raise VerificationError("invalid trailer ID")
+        raise VerificationError("invalid trailer ID", check="revision_bookkeeping")
     if original_id is not None and (
         updated_id is None
         or not isinstance(original_id, pikepdf.Array)
         or len(original_id) != _DOCUMENT_ID_PARTS
         or _trailer_value(original_id[0]) != _trailer_value(updated_id[0])
     ):
-        raise VerificationError("first trailer ID changed")
+        raise VerificationError("first trailer ID changed", check="revision_bookkeeping")
     expected_size = max(
         int(original.trailer["/Size"]),
         (_latest_xref_stream_ref(candidate) or ObjectRef(0, 0)).number + 1,
     )
     if int(updated.trailer["/Size"]) != expected_size:
-        raise VerificationError("trailer size changed")
+        raise VerificationError("trailer size changed", check="revision_bookkeeping")
 
 
 def _check_unexpected_revisions(
@@ -221,7 +256,7 @@ def _check_unexpected_revisions(
         old = original.get_object(IndirectObject(ref.number, ref.generation, original))
         new = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
         if type(old) is not type(new) or _serialized_object(old) != _serialized_object(new):
-            raise VerificationError(f"object changed: {ref}")
+            raise VerificationError(f"object changed: {ref}", check="xref_objects")
 
 
 def _check_xref_objects(
@@ -234,16 +269,16 @@ def _check_xref_objects(
     prior = _live_refs(original)
     current = _live_refs(candidate)
     for ref in prior - current:
-        raise VerificationError(f"original object disappeared: {ref}")
+        raise VerificationError(f"original object disappeared: {ref}", check="xref_objects")
     added = current - prior
     bookkeeping = _latest_xref_stream_ref(candidate_bytes)
     allowed = {bookkeeping} if bookkeeping is not None else set()
     if added != allowed:
-        raise VerificationError(f"unexpected new object: {added ^ allowed}")
+        raise VerificationError(f"unexpected new object: {added ^ allowed}", check="xref_objects")
     for ref in added:
         item = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
         if not isinstance(item, StreamObject) or item.get("/Type") != "/XRef":
-            raise VerificationError(f"unexpected new object: {ref}")
+            raise VerificationError(f"unexpected new object: {ref}", check="xref_objects")
     revised = {
         ObjectRef(number, generation)
         for generation, entries in candidate.xref.items()
@@ -253,11 +288,13 @@ def _check_xref_objects(
     unexpected = revised - edited - allowed
     _check_unexpected_revisions(original, candidate, unexpected & prior)
     if revised != edited | allowed:
-        raise VerificationError(f"unexpected revised object: {revised ^ (edited | allowed)}")
+        raise VerificationError(
+            f"unexpected revised object: {revised ^ (edited | allowed)}", check="xref_objects"
+        )
     for ref in prior - edited:
         # Exact source prefix and unchanged xref binding preserve the original object bytes.
         if _xref_binding(original, ref) != _xref_binding(candidate, ref):
-            raise VerificationError(f"object changed: {ref}")
+            raise VerificationError(f"object changed: {ref}", check="xref_objects")
 
 
 def _check_new_xref_frees(candidate: bytes) -> None:
@@ -265,9 +302,11 @@ def _check_new_xref_frees(candidate: bytes) -> None:
         reader = PdfFileReader(BytesIO(candidate), strict=True)
         freed = reader.xrefs.refs_freed_in_revision(reader.total_revisions - 1)
     except (ValueError, KeyError, TypeError, PyHankoReadError) as error:
-        raise VerificationError("cannot inspect candidate xref") from error
+        raise VerificationError(
+            "cannot inspect candidate xref", check="revision_bookkeeping"
+        ) from error
     if freed:
-        raise VerificationError("unexpected free xref entry")
+        raise VerificationError("unexpected free xref entry", check="revision_bookkeeping")
 
 
 def _check_object_zero_xref(candidate: bytes, reader: PdfReader) -> None:
@@ -275,11 +314,11 @@ def _check_object_zero_xref(candidate: bytes, reader: PdfReader) -> None:
     if latest is None:
         xref = candidate[_last_startxref(candidate) :]
         if re.match(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n", xref) is None:
-            raise VerificationError("object-zero xref entry changed")
+            raise VerificationError("object-zero xref entry changed", check="revision_bookkeeping")
         return
     stream = reader.get_object(IndirectObject(latest.number, latest.generation, reader))
     if not isinstance(stream, StreamObject):
-        raise VerificationError("object-zero xref entry changed")
+        raise VerificationError("object-zero xref entry changed", check="revision_bookkeeping")
     widths = stream.get("/W")
     index = stream.get("/Index")
     if (
@@ -289,7 +328,7 @@ def _check_object_zero_xref(candidate: bytes, reader: PdfReader) -> None:
         or [int(value) for value in index[:2]] != [0, 1]
         or stream.get_data()[:11] != b"\x00" * 9 + b"\xff\xff"
     ):
-        raise VerificationError("object-zero xref entry changed")
+        raise VerificationError("object-zero xref entry changed", check="revision_bookkeeping")
 
 
 def _appended_object_end(candidate: bytes, reader: PdfReader, ref: ObjectRef, offset: int) -> int:
@@ -298,15 +337,21 @@ def _appended_object_end(candidate: bytes, reader: PdfReader, ref: ObjectRef, of
     try:
         number, generation = reader.read_object_header(stream)
         if (number, generation) != (ref.number, ref.generation):
-            raise VerificationError(f"xref points to the wrong object: {ref}")
+            raise VerificationError(
+                f"xref points to the wrong object: {ref}", check="revision_layout"
+            )
         read_object(stream, reader)
     except (ValueError, TypeError, PyPdfReadError) as error:
-        raise VerificationError(f"cannot parse appended object: {ref}") from error
+        raise VerificationError(
+            f"cannot parse appended object: {ref}", check="revision_layout"
+        ) from error
     cursor = stream.tell()
     while cursor < len(candidate) and candidate[cursor] in _PDF_WHITESPACE:
         cursor += 1
     if candidate[cursor : cursor + len(b"endobj")] != b"endobj":
-        raise VerificationError(f"appended object has no terminator: {ref}")
+        raise VerificationError(
+            f"appended object has no terminator: {ref}", check="revision_layout"
+        )
     return cursor + len(b"endobj")
 
 
@@ -323,14 +368,14 @@ def _check_appended_object_layout(source: bytes, candidate: bytes, reader: PdfRe
     cursor = len(source)
     for offset, ref in objects:
         if offset < cursor or candidate[cursor:offset].strip(_PDF_WHITESPACE):
-            raise VerificationError("unreferenced appended bytes")
+            raise VerificationError("unreferenced appended bytes", check="revision_layout")
         cursor = _appended_object_end(candidate, reader, ref, offset)
     xref_offset = _last_startxref(candidate)
     if _latest_xref_stream_ref(candidate) is None:
         if xref_offset < cursor or candidate[cursor:xref_offset].strip(_PDF_WHITESPACE):
-            raise VerificationError("unreferenced appended bytes")
+            raise VerificationError("unreferenced appended bytes", check="revision_layout")
     elif re.fullmatch(rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*", candidate[cursor:]) is None:
-        raise VerificationError("unreferenced appended bytes")
+        raise VerificationError("unreferenced appended bytes", check="revision_layout")
 
 
 def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
@@ -338,13 +383,13 @@ def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
         return
     marker = candidate.find(b"trailer\n", _last_startxref(candidate))
     if _CLASSIC_XREF_TABLE.fullmatch(candidate[_last_startxref(candidate) : marker]) is None:
-        raise VerificationError("unexpected classic trailer bytes")
+        raise VerificationError("unexpected classic trailer bytes", check="revision_layout")
     stream = BytesIO(candidate)
     stream.seek(marker + len(b"trailer\n"))
     try:
         trailer = read_object(stream, reader)
     except (ValueError, TypeError, PyPdfReadError) as error:
-        raise VerificationError("cannot parse classic trailer") from error
+        raise VerificationError("cannot parse classic trailer", check="revision_layout") from error
     if (
         not isinstance(trailer, DictionaryObject)
         or re.fullmatch(
@@ -352,7 +397,7 @@ def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
         )
         is None
     ):
-        raise VerificationError("unexpected classic trailer bytes")
+        raise VerificationError("unexpected classic trailer bytes", check="revision_layout")
 
 
 def _verify_candidate(
@@ -360,7 +405,7 @@ def _verify_candidate(
 ) -> VerificationReport:
     if not expected_content:
         if candidate != source:
-            raise VerificationError("no-op candidate differs from source")
+            raise VerificationError("no-op candidate differs from source", check="document")
         digest = hashlib.sha256(source).hexdigest()
         return VerificationReport(
             input_sha256=digest,
@@ -369,16 +414,16 @@ def _verify_candidate(
             original_prefix=True,
         )
     if not candidate.startswith(source):
-        raise VerificationError("original bytes are not an exact prefix")
+        raise VerificationError("original bytes are not an exact prefix", check="document")
     try:
         original_reader = PdfReader(BytesIO(source), strict=True)
         candidate_reader = PdfReader(BytesIO(candidate), strict=True)
         original_page_count = len(original_reader.pages)
         candidate_page_count = len(candidate_reader.pages)
     except (ValueError, KeyError, TypeError, PyPdfReadError) as error:
-        raise VerificationError("cannot read revision page tree") from error
+        raise VerificationError("cannot read revision page tree", check="document") from error
     if original_page_count != candidate_page_count:
-        raise VerificationError("page count changed")
+        raise VerificationError("page count changed", check="document")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(
             original, updated, _DecoderSnapshot(candidate, candidate_reader), expected_content
@@ -406,12 +451,14 @@ def _original_content(source: bytes, edited: ObjectRef) -> bytes:
     try:
         return decode_stream_bytes(source, edited)
     except InspectionError as error:
-        raise VerificationError(f"{error.code}: {error}") from error
+        raise VerificationError(f"{error.code}: {error}", check="plan") from error
 
 
 def _finish_expected_content(chunks: list[bytes], tail: bytes, output_size: int) -> bytes:
     if output_size > MAX_QUALIFIED_CONTENT_BYTES:
-        raise VerificationError("RESOURCE_LIMIT: decoded content output exceeds byte limit")
+        raise VerificationError(
+            "RESOURCE_LIMIT: decoded content output exceeds byte limit", check="content_limit"
+        )
     chunks.append(tail)
     return b"".join(chunks)
 
@@ -423,9 +470,9 @@ def _expected_patched_content(
     patches: Sequence[ContentPatch],
 ) -> bytes:
     if hashlib.sha256(original).hexdigest() != expected_decoded_sha256:
-        raise VerificationError("decoded stream hash changed")
+        raise VerificationError("decoded stream hash changed", check="plan")
     if not patches:
-        raise VerificationError("content revision requires at least one patch")
+        raise VerificationError("content revision requires at least one patch", check="plan")
     cursor = 0
     last_offset: int | None = None
     output_size = len(original)
@@ -434,13 +481,13 @@ def _expected_patched_content(
         span = patch.source
         end = span.offset + span.length
         if span.stream != edited:
-            raise VerificationError("patch belongs to a different stream")
+            raise VerificationError("patch belongs to a different stream", check="plan")
         if span.offset < 0 or span.length < 0 or end > len(original):
-            raise VerificationError("patch span is outside the decoded stream")
+            raise VerificationError("patch span is outside the decoded stream", check="plan")
         if span.offset < cursor or span.offset == last_offset:
-            raise VerificationError("patch spans overlap")
+            raise VerificationError("patch spans overlap", check="plan")
         if hashlib.sha256(original[span.offset : end]).hexdigest() != span.sha256:
-            raise VerificationError("patch source bytes changed")
+            raise VerificationError("patch source bytes changed", check="plan")
         output_size += len(patch.replacement) - span.length
         chunks.extend((original[cursor : span.offset], patch.replacement))
         cursor = end
@@ -465,13 +512,13 @@ def verify_content_batch_candidate(
 ) -> VerificationReport:
     """Check changed streams, untouched objects, and byte-identical no-ops."""
     if not revisions:
-        raise VerificationError("content revision requires at least one stream")
+        raise VerificationError("content revision requires at least one stream", check="plan")
     expected: dict[ObjectRef, bytes] = {}
     seen: set[ObjectRef] = set()
     for revision in revisions:
         ref = revision.stream
         if ref in seen:
-            raise VerificationError("content revision repeats a stream")
+            raise VerificationError("content revision repeats a stream", check="plan")
         seen.add(ref)
         original = _original_content(source, ref)
         patched = _expected_patched_content(
@@ -484,7 +531,7 @@ def verify_content_batch_candidate(
         try:
             check_page_content_output(candidate, set(expected))
         except InspectionError as error:
-            raise VerificationError(f"{error.code}: {error}") from error
+            raise VerificationError(f"{error.code}: {error}", check="content_limit") from error
     return report
 
 
@@ -497,5 +544,5 @@ def verify_comment_candidate(
     try:
         check_page_content_output(candidate, {edited})
     except InspectionError as error:
-        raise VerificationError(f"{error.code}: {error}") from error
+        raise VerificationError(f"{error.code}: {error}", check="content_limit") from error
     return report

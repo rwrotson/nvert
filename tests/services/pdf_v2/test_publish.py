@@ -196,7 +196,7 @@ def test_content_revision_verification_failure_leaves_no_output(
     destination = tmp_path / "rejected.pdf"
 
     def fail_verification(*_args: object) -> None:
-        raise VerificationError("forced failure")
+        raise VerificationError("forced failure", check="document")
 
     monkeypatch.setattr(publish, "verify_content_batch_candidate", fail_verification)
     with pytest.raises(VerificationError, match="forced failure"):
@@ -431,7 +431,7 @@ def test_verification_failure_leaves_no_output(
     destination = tmp_path / "output.pdf"
 
     def fail_verification(source_bytes: bytes, candidate: bytes, edited: ObjectRef) -> None:
-        raise VerificationError("forced failure")
+        raise VerificationError("forced failure", check="document")
 
     monkeypatch.setattr(publish, "verify_comment_candidate", fail_verification)
     with pytest.raises(VerificationError, match="forced failure"):

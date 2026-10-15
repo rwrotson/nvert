@@ -612,8 +612,9 @@ def test_verifier_rejects_xref_remap_to_old_source_bytes() -> None:
     candidate_reader = PdfReader(BytesIO(candidate), strict=True)
 
     assert candidate_reader.xref[0][3] == catalog_offset
-    with pytest.raises(VerificationError, match="object changed"):
+    with pytest.raises(VerificationError, match="object changed") as caught:
         _check_xref_objects(source_reader, candidate_reader, {edited}, source, candidate)
+    assert caught.value.check == "xref_objects"
 
 
 def test_verifier_rejects_redundant_free_xref_entry() -> None:
@@ -1176,8 +1177,9 @@ def test_verifier_rejects_catalog_change(make_pdf: Callable[..., Path]) -> None:
     output_stream = BytesIO()
     writer.write(output_stream)  # type: ignore[no-untyped-call]
 
-    with pytest.raises(VerificationError, match="object changed"):
+    with pytest.raises(VerificationError, match="object changed") as caught:
         verify_comment_candidate(source, output_stream.getvalue(), ref)
+    assert caught.value.check == "existing_objects"
 
 
 @pytest.mark.parametrize("entry", ["info", "annotation"])
@@ -1227,8 +1229,9 @@ def test_verifier_rejects_protected_object_change_in_same_revision(
     candidate = output_stream.getvalue()
 
     assert PdfFileReader(BytesIO(candidate), strict=True).total_revisions == 2
-    with pytest.raises(VerificationError, match="object changed"):
+    with pytest.raises(VerificationError, match="object changed") as caught:
         verify_comment_candidate(source, candidate, content_ref)
+    assert caught.value.check == "existing_objects"
 
 
 @pytest.mark.parametrize(
@@ -1313,8 +1316,9 @@ def test_verifier_rejects_unselected_resource_reference_swap(make_pdf: Callable[
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert ObjectRef(*pdf.pages[0].Resources.Font.F1.objgen) == second_ref
         assert ObjectRef(*pdf.pages[0].Resources.Font.F2.objgen) == second_ref
-    with pytest.raises(VerificationError, match="object changed"):
+    with pytest.raises(VerificationError, match="object changed") as caught:
         verify_comment_candidate(source, candidate, content_ref)
+    assert caught.value.check == "existing_objects"
 
 
 @pytest.mark.parametrize("property_name", ["mask_sample", "alpha"])
