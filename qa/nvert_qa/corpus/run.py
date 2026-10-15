@@ -100,6 +100,8 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
     flags: tuple[str, ...] = (),
     artifacts: dict[str, str] | None = None,
 ) -> dict[str, object]:
+    if rendered is not None and rendered.requested_dpi is not None:
+        flags = (*flags, "DPI_REDUCED")
     item: dict[str, object] = {
         "schema_version": 1,
         "run_sha256": options.run_sha256,

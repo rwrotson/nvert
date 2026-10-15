@@ -1766,6 +1766,12 @@ failure images and highlights failures absent from a previous run. A synthetic o
 run passes at 72 and 144 DPI in both engines. External smoke qualification, T2/T3 corpus checks,
 worker resource limits, and minimization remain open.
 
+Further progress (2026-10-15): Render workers now run under a CPU rlimit, a wall-clock timeout,
+and a memory limit checked from sampled and post-exit peak RSS (Linux also sets `RLIMIT_DATA`).
+A page above the pixel limit renders at the largest fitting DPI and is flagged `DPI_REDUCED`.
+Oracle tolerances live in the versioned `qa/tolerances.toml`, each with a rationale. The QA suite
+passes with 18 tests.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.

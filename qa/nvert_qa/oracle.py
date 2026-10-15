@@ -5,11 +5,11 @@ import numpy as np
 from numpy.typing import NDArray
 
 from nvert_qa.engines import RenderedPage, TextChar
+from nvert_qa.tolerances import tolerances
 
 type Status = Literal["PASS", "FAIL", "ENGINE_MISMATCH", "UNSTABLE", "RENDER_UNAVAILABLE"]
 _MAX_COMPONENT_PIXELS = 100_000
 _MAX_COMPONENTS = 100
-_BOX_TOLERANCE = 0.01
 _CHANNEL_MAX = 255
 _RGB_DIMENSIONS = 3
 
@@ -84,7 +84,9 @@ def identity_tier(original: RenderedPage, output: RenderedPage) -> TierResult:
 def _same_text(first: tuple[TextChar, ...], second: tuple[TextChar, ...]) -> bool:
     return len(first) == len(second) and all(
         left.value == right.value
-        and all(abs(a - b) <= _BOX_TOLERANCE for a, b in zip(left.box, right.box, strict=True))
+        and all(
+            abs(a - b) <= tolerances().t1_box_pt for a, b in zip(left.box, right.box, strict=True)
+        )
         for left, right in zip(first, second, strict=True)
     )
 
@@ -103,7 +105,9 @@ def geometry_tier(
         new_boxes = new_boxes[1:]
     if len(old_boxes) != len(new_boxes) or any(
         first[0] != second[0]
-        or any(abs(a - b) > _BOX_TOLERANCE for a, b in zip(first[1], second[1], strict=True))
+        or any(
+            abs(a - b) > tolerances().t1_box_pt for a, b in zip(first[1], second[1], strict=True)
+        )
         for first, second in zip(old_boxes, new_boxes, strict=True)
     ):
         return TierResult("T1", "FAIL", reason="vector operation boxes differ")
@@ -119,7 +123,7 @@ def color_tier(
     original: RenderedPage,
     output: RenderedPage,
     *,
-    tolerance: int = 2,
+    tolerance: int | None = None,
     observe: bool = False,
 ) -> TierResult:
     """Compare inversion with an independently calculated white-canvas expectation."""
@@ -130,7 +134,8 @@ def color_tier(
     composited = np.rint(alpha * source[:, :, :3] + (1 - alpha) * 255).astype(np.uint8)
     expected = 255 - composited
     actual = output.rgba[:, :, :3]
-    result = _compare_pixels("T2", actual, expected, tolerance)
+    limit = tolerances().t2_channel if tolerance is None else tolerance
+    result = _compare_pixels("T2", actual, expected, limit)
     if observe and result.status == "FAIL":
         return TierResult(
             "T2", "PASS", result.failing_pixels, result.max_delta, result.boxes, "observe"
@@ -144,7 +149,7 @@ def drift_tier(
     mupdf_original: RenderedPage,
     mupdf_output: RenderedPage,
     *,
-    tolerance: int = 2,
+    tolerance: int | None = None,
 ) -> TierResult:
     """Reject an increase in cross-engine RGBA disagreement."""
     if not _same_identity(pdfium_original, pdfium_output) or not _same_identity(
@@ -159,4 +164,5 @@ def drift_tier(
     before = np.abs(pdfium_original.rgba.astype(np.int16) - mupdf_original.rgba.astype(np.int16))
     after = np.abs(pdfium_output.rgba.astype(np.int16) - mupdf_output.rgba.astype(np.int16))
     growth = np.maximum(after - before, 0).astype(np.uint8)
-    return _compare_pixels("T3", growth, np.zeros_like(growth), tolerance)
+    limit = tolerances().t3_channel if tolerance is None else tolerance
+    return _compare_pixels("T3", growth, np.zeros_like(growth), limit)

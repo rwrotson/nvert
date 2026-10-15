@@ -42,12 +42,17 @@ class RenderedPage:
     identity: EngineIdentity
     text: tuple[TextChar, ...]
     vector_bboxes: tuple[tuple[str, tuple[float, float, float, float]], ...]
+    requested_dpi: int | None = None
+    """DPI requested before the worker lowered it to fit the pixel limit."""
 
 
 class EngineAdapter(Protocol):
     """Render and inspect one PDF page under fixed settings."""
 
     name: str
+
+    def page_size(self, pdf_bytes: bytes, page: int) -> tuple[float, float]:
+        """Return the displayed page width and height in points."""
 
     def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
         """Render a zero-based page with transparent background."""
@@ -98,9 +103,16 @@ class PdfiumEngine:
 
     name = "pdfium"
 
+    def page_size(self, pdf_bytes: bytes, page: int) -> tuple[float, float]:
+        """Return the PDFium page size."""
+        import pypdfium2 as pdfium  # type: ignore[import-untyped]  # noqa: PLC0415 - untyped native worker library
+
+        width, height = pdfium.PdfDocument(pdf_bytes)[page].get_size()
+        return float(width), float(height)
+
     def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
         """Render and extract page text in PDFium."""
-        import pypdfium2 as pdfium  # type: ignore[import-untyped]  # noqa: PLC0415 - untyped native worker library
+        import pypdfium2 as pdfium  # noqa: PLC0415 - untyped native worker library
 
         document = pdfium.PdfDocument(pdf_bytes)
         document.init_forms()
@@ -138,6 +150,14 @@ class MupdfEngine:
     """Render pages through MuPDF with fixed antialiasing and ICC policy."""
 
     name = "mupdf"
+
+    def page_size(self, pdf_bytes: bytes, page: int) -> tuple[float, float]:
+        """Return the MuPDF page rectangle size."""
+        import pymupdf  # noqa: PLC0415 - native module stays in render worker
+
+        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:  # type: ignore[no-untyped-call]
+            rect = document[page].rect
+            return float(rect.width), float(rect.height)
 
     def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
         """Render and extract page geometry in MuPDF."""

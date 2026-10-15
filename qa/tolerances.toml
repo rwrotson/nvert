@@ -1,0 +1,17 @@
+# Render-oracle tolerances. Changing a value requires updating Section 9.7 of docs/pdf-v2-plan.md.
+
+[t1_box_pt]
+value = 0.01
+rationale = "Engines report text and vector boxes as floats; unchanged geometry must agree to 1/100 pt."
+
+[t2_channel]
+value = 2
+rationale = "Independent compositing rounds alpha twice; inversion of an 8-bit composite may differ by two levels."
+
+[t2_edge_erosion_px]
+value = 2
+rationale = "Non-affine color maps differ from the expectation only on antialiased edges, at most two device pixels wide."
+
+[t3_channel]
+value = 2
+rationale = "Cross-engine disagreement may grow by rounding alone; larger growth means one engine reads the output differently."

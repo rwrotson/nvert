@@ -1,13 +1,17 @@
+import signal
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pikepdf
 import pytest
 
 from nvert_qa.classify import classify_page
 from nvert_qa.engines import EngineIdentity, RenderedPage, TextChar
 from nvert_qa.oracle import color_tier, drift_tier, geometry_tier, identity_tier
-from nvert_qa.render import RenderError, RenderPolicy, render_isolated
+from nvert_qa.render import RenderError, RenderPolicy, _exit_error, fitting_dpi, render_isolated
+from nvert_qa.tolerances import tolerances
 
 
 def _page(color: tuple[int, int, int, int]) -> RenderedPage:
@@ -63,3 +67,59 @@ def test_isolated_noop_render(make_pdf: Callable[..., Path], engine: str) -> Non
 def test_render_input_limit() -> None:
     with pytest.raises(RenderError, match="QA input limit"):
         render_isolated(b"too big", "pdfium", 0, 72, policy=RenderPolicy(max_input_bytes=1))
+
+
+def test_fitting_dpi_lowers_only_when_needed() -> None:
+    assert fitting_dpi(612, 792, 144, 50_000_000) == 144
+    reduced = fitting_dpi(14_400, 14_400, 72, 1_000_000)
+    assert reduced < 72
+    assert (14_400 * reduced / 72 + 2) ** 2 <= 1_000_000
+    with pytest.raises(RenderError, match="1 DPI"):
+        fitting_dpi(14_400, 14_400, 72, 10)
+
+
+@pytest.mark.parametrize("engine", ["pdfium", "mupdf"])
+def test_large_page_renders_at_reduced_dpi(tmp_path: Path, engine: str) -> None:
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(14_400, 14_400))
+    path = tmp_path / "large.pdf"
+    pdf.save(path)
+    rendered = render_isolated(
+        path.read_bytes(), engine, 0, 72, policy=RenderPolicy(max_pixels=1_000_000)
+    )
+    assert rendered.requested_dpi == 72
+    assert rendered.identity.dpi < 72
+    assert rendered.rgba.shape[0] * rendered.rgba.shape[1] <= 1_000_000
+
+
+def test_worker_refusal_code_is_reported(make_pdf: Callable[..., Path]) -> None:
+    pdf_bytes = make_pdf(b"").read_bytes()
+    with pytest.raises(RenderError) as error:
+        render_isolated(pdf_bytes, "pdfium", 0, 72, policy=RenderPolicy(max_pixels=1))
+    assert error.value.code == "PIXEL_LIMIT"
+
+
+def test_worker_memory_limit(make_pdf: Callable[..., Path]) -> None:
+    pdf_bytes = make_pdf(b"").read_bytes()
+    with pytest.raises(RenderError) as error:
+        render_isolated(
+            pdf_bytes, "mupdf", 0, 72, policy=RenderPolicy(max_memory_bytes=16 * 1024 * 1024)
+        )
+    # Linux enforces RLIMIT_DATA inside the worker, which may fail before reporting a peak.
+    allowed = {"RESOURCE_LIMIT"} if sys.platform == "darwin" else {"RESOURCE_LIMIT", "CRASH"}
+    assert error.value.code in allowed
+
+
+def test_worker_time_limits(make_pdf: Callable[..., Path]) -> None:
+    pdf_bytes = make_pdf(b"").read_bytes()
+    with pytest.raises(RenderError) as error:
+        render_isolated(pdf_bytes, "pdfium", 0, 72, policy=RenderPolicy(timeout_seconds=0))
+    assert error.value.code == "TIMEOUT"
+    assert _exit_error(-signal.SIGXCPU, "").code == "TIMEOUT"
+    assert _exit_error(1, "boom").code == "CRASH"
+
+
+def test_tolerances_have_rationale() -> None:
+    values = tolerances()
+    assert values.t1_box_pt == 0.01
+    assert values.t2_channel == values.t3_channel == 2
