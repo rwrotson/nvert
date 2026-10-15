@@ -1,6 +1,10 @@
+import errno
 import hashlib
+import io
 import os
-from collections.abc import Callable
+import secrets
+import stat
+from collections.abc import Callable, Iterator
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -700,3 +704,181 @@ def test_corrupted_temporary_output_is_not_published(
     else:
         assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+@pytest.fixture
+def umask() -> Iterator[Callable[[int], None]]:
+    original = os.umask(0o022)
+
+    def apply(value: int) -> None:
+        os.umask(value)
+
+    yield apply
+    os.umask(original)
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o077, 0o002])
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_published_output_mode_follows_umask(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    umask: Callable[[int], None],
+    mask: int,
+    overwrite: bool,
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    if overwrite:
+        destination.write_bytes(b"previous output")
+    umask(mask)
+
+    publish_comment_probe(
+        source, destination, _hash(source), _content_ref(source), overwrite=overwrite
+    )
+
+    assert stat.S_IMODE(destination.stat().st_mode) == 0o666 & ~mask
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_publication_syncs_directory_after_final_entry(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    overwrite: bool,
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    if overwrite:
+        destination.write_bytes(b"previous output")
+    original_fsync = os.fsync
+    directory_states: list[tuple[bytes, list[Path]]] = []
+
+    def record(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            directory_states.append((destination.read_bytes(), list(tmp_path.glob(".nvert-*.tmp"))))
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", record)
+    result = publish_comment_probe(source, destination, _hash(source), None, overwrite=overwrite)
+
+    assert directory_states == [(source.read_bytes(), [])]
+    assert result.unchanged
+
+
+@pytest.mark.parametrize(
+    ("error_number", "code"),
+    [(errno.EINVAL, None), (errno.ENOTSUP, None), (errno.EIO, RejectionCode.OUTPUT_IO)],
+)
+def test_directory_sync_failure_reporting(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error_number: int,
+    code: RejectionCode | None,
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    original_fsync = os.fsync
+
+    def fail_directory(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode):
+            raise OSError(error_number, os.strerror(error_number))
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fail_directory)
+    if code is None:
+        publish_comment_probe(source, destination, _hash(source), None)
+    else:
+        with pytest.raises(PublicationError, match="directory sync failed") as error:
+            publish_comment_probe(source, destination, _hash(source), None)
+        assert error.value.code == code
+    # The entry is visible before the directory sync; only its durability is unconfirmed.
+    assert destination.read_bytes() == source.read_bytes()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+def test_temporary_name_collision_retries(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    occupied = tmp_path / ".nvert-taken.tmp"
+    occupied.write_bytes(b"other")
+    names = iter(["taken", "free"])
+    monkeypatch.setattr(secrets, "token_hex", lambda _: next(names))
+
+    publish_comment_probe(source, destination, _hash(source), None)
+
+    assert destination.read_bytes() == source.read_bytes()
+    assert occupied.read_bytes() == b"other"
+    assert list(tmp_path.glob(".nvert-*.tmp")) == [occupied]
+
+
+def test_temporary_name_exhaustion_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    occupied = tmp_path / ".nvert-taken.tmp"
+    occupied.write_bytes(b"other")
+    monkeypatch.setattr(secrets, "token_hex", lambda _: "taken")
+
+    with pytest.raises(PublicationError, match="temporary output") as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == RejectionCode.OUTPUT_IO
+    assert not destination.exists()
+    assert occupied.read_bytes() == b"other"
+
+
+def test_removed_output_directory_during_write_is_rejected(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    output_directory = tmp_path / "out"
+    output_directory.mkdir()
+    moved_directory = tmp_path / "moved"
+    destination = output_directory / "output.pdf"
+    original_fsync = os.fsync
+
+    def move_directory(descriptor: int) -> None:
+        original_fsync(descriptor)
+        output_directory.rename(moved_directory)
+
+    monkeypatch.setattr(os, "fsync", move_directory)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == RejectionCode.OUTPUT_CHANGED
+    assert not list(moved_directory.iterdir())
+
+
+class _AlteredRead(io.BufferedReader):
+    """Return altered bytes while keeping the real descriptor and its stat identity."""
+
+    def __init__(self, path: Path, data: bytes) -> None:
+        super().__init__(io.FileIO(path, "rb"))
+        self._data = data
+
+    def read(self, size: int | None = -1, /) -> bytes:
+        return self._data
+
+
+@pytest.mark.parametrize(
+    ("alter", "message"),
+    [
+        (lambda data: data[:-1], "input size changed"),
+        (lambda data: data[:-1] + b"X", "input bytes changed"),
+    ],
+)
+def test_snapshot_rejects_bytes_changed_without_stat_change(
+    make_pdf: Callable[..., Path], alter: Callable[[bytes], bytes], message: str
+) -> None:
+    source = make_pdf()
+    data = source.read_bytes()
+    with _AlteredRead(source, alter(data)) as stream:
+        initial = os.fstat(stream.fileno())
+
+        with pytest.raises(PublicationError, match=message) as error:
+            publish._check_snapshot(source, stream, initial, hashlib.sha256(data).hexdigest())
+    assert error.value.code == RejectionCode.SOURCE_CHANGED

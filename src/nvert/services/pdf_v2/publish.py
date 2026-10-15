@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import os
 import secrets
@@ -33,6 +34,22 @@ def _check_destination(source: Path, destination: Path, overwrite: bool) -> None
         raise PublicationError(RejectionCode.OUTPUT_EXISTS, "output already exists")
 
 
+# The process umask applies, as for any newly created file.
+_OUTPUT_MODE = 0o666
+# Filesystems that cannot sync a directory report one of these after the link already exists.
+_UNSUPPORTED_DIRECTORY_SYNC = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
+
+
+def _sync_directory(directory_fd: int) -> None:
+    try:
+        os.fsync(directory_fd)
+    except OSError as error:
+        if error.errno not in _UNSUPPORTED_DIRECTORY_SYNC:
+            raise PublicationError(
+                RejectionCode.OUTPUT_IO, f"output published but directory sync failed: {error}"
+            ) from error
+
+
 def _publish_bytes(
     destination: Path,
     candidate: bytes,
@@ -47,7 +64,7 @@ def _publish_bytes(
             name = f".nvert-{secrets.token_hex(16)}.tmp"
             try:
                 descriptor = os.open(
-                    name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory_fd
+                    name, os.O_RDWR | os.O_CREAT | os.O_EXCL, _OUTPUT_MODE, dir_fd=directory_fd
                 )
             except FileExistsError:
                 continue
@@ -80,6 +97,9 @@ def _publish_bytes(
                 src_dir_fd=directory_fd,
                 dst_dir_fd=directory_fd,
             )
+            os.unlink(temporary, dir_fd=directory_fd)
+        temporary = None
+        _sync_directory(directory_fd)
     finally:
         try:
             if temporary is not None:
@@ -106,21 +126,27 @@ def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
     return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns
 
 
-def _check_snapshot(
-    source: Path, stream: BinaryIO, initial: os.stat_result, expected_sha256: str
-) -> None:
+def _check_identity(source: Path, stream: BinaryIO, initial: os.stat_result) -> None:
     try:
         current_path = source.stat()
     except OSError as error:
         raise PublicationError(
             RejectionCode.SOURCE_CHANGED, "input path changed during verification"
         ) from error
-    if _file_identity(os.fstat(stream.fileno())) != _file_identity(initial) or _file_identity(
-        current_path
-    ) != _file_identity(initial):
+    expected = _file_identity(initial)
+    if (
+        _file_identity(os.fstat(stream.fileno())) != expected
+        or _file_identity(current_path) != expected
+    ):
         raise PublicationError(
             RejectionCode.SOURCE_CHANGED, "input identity changed during verification"
         )
+
+
+def _check_snapshot(
+    source: Path, stream: BinaryIO, initial: os.stat_result, expected_sha256: str
+) -> None:
+    _check_identity(source, stream, initial)
     stream.seek(0)
     current = stream.read(initial.st_size + 1)
     if len(current) != initial.st_size:
@@ -128,18 +154,7 @@ def _check_snapshot(
             RejectionCode.SOURCE_CHANGED, "input size changed during verification"
         )
     current_sha256 = hashlib.sha256(current).hexdigest()
-    try:
-        current_path = source.stat()
-    except OSError as error:
-        raise PublicationError(
-            RejectionCode.SOURCE_CHANGED, "input path changed during verification"
-        ) from error
-    if _file_identity(os.fstat(stream.fileno())) != _file_identity(initial) or _file_identity(
-        current_path
-    ) != _file_identity(initial):
-        raise PublicationError(
-            RejectionCode.SOURCE_CHANGED, "input identity changed during verification"
-        )
+    _check_identity(source, stream, initial)
     if current_sha256 != expected_sha256:
         raise PublicationError(
             RejectionCode.SOURCE_CHANGED, "input bytes changed during verification"
