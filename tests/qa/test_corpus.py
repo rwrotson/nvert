@@ -1,13 +1,22 @@
 import hashlib
+import io
+import itertools
 import json
+import zipfile
+from collections import Counter
+from http.client import HTTPMessage
 from pathlib import Path
+from urllib.error import HTTPError
+from urllib.request import Request
 
 import pytest
 
-from nvert_qa.corpus import fetch
+from nvert_qa.corpus import fetch, remote
 from nvert_qa.corpus.select import select_candidates, select_lock
 from nvert_qa.corpus.sources import Source, load_sources
 from nvert_qa.corpus.store import Candidate, CorpusError, ObjectStore, load_pool
+
+_SOURCES = Path(__file__).resolve().parents[2] / "qa/corpus/sources.toml"
 
 
 def _candidate(index: int, *features: str) -> Candidate:
@@ -61,6 +70,192 @@ def test_local_pool_lock_and_hash_recheck(tmp_path: Path, monkeypatch: pytest.Mo
 def test_source_manifest_is_pinned() -> None:
     path = Path(__file__).resolve().parents[2] / "qa/corpus/sources.toml"
     sources = load_sources(path)
-    assert {source.id for source in sources} == {"pdfjs", "pdfium", "qpdf", "poppler", "verapdf"}
+    assert {source.id for source in sources} == {
+        "pdfjs",
+        "pdfium",
+        "qpdf",
+        "poppler",
+        "verapdf",
+        "commoncrawl",
+        "govdocs1",
+        "arxiv",
+    }
+    by_id = {source.id: source for source in sources}
+    assert by_id["commoncrawl"].archive_url(7932).endswith("/zipfiles/7000-7999/7932.zip")
+    assert by_id["commoncrawl"].archive_url(5).endswith("/zipfiles/0000-0999/0005.zip")
+    assert by_id["govdocs1"].archive_url(5).endswith("/govdocs1/zipfiles/005.zip")
+    with pytest.raises(ValueError, match="out of range"):
+        by_id["govdocs1"].archive_url(1000)
+    with pytest.raises(ValueError, match="invalid pinned"):
+        Source("arxiv2", "arxiv", "https://example.com/{id}", license="x", policy="local-only")
     with pytest.raises(ValueError, match="invalid pinned"):
         Source("bad", "git", "http://example.com/repo", "a" * 40, ".", "test", "local-only")
+
+
+def _zip(members: dict[str, bytes]) -> bytes:
+    output = io.BytesIO()
+    with zipfile.ZipFile(output, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for name, data in members.items():
+            bundle.writestr(name, data)
+    return output.getvalue()
+
+
+def test_sample_archive_filters_and_bounds_members(monkeypatch: pytest.MonkeyPatch) -> None:
+    members = {f"dir/{index}.pdf": b"%PDF-1.4\n" + bytes([index]) * 10 for index in range(6)}
+    members["dir/notes.txt"] = b"%PDF-1.4 but not a pdf name"
+    members["dir/html.pdf"] = b"<html>not a pdf</html>"
+    members["dir/huge.pdf"] = b"%PDF-1.7\n" + b"0" * 5000
+    data = _zip(members)
+    monkeypatch.setattr(remote, "MAX_PDF_BYTES", 1000)
+    outcomes: Counter[str] = Counter()
+    first = list(
+        remote.sample_archive(
+            io.BytesIO(data),
+            seed_key="s",
+            count=10,
+            remaining=10**6,
+            outcomes=outcomes,
+            source_id="z",
+        )
+    )
+    names = {name for name, _ in first}
+    assert names == {f"dir/{index}.pdf" for index in range(6)}
+    assert outcomes == Counter({"z:NOT_PDF": 1, "z:EXPECTED_REJECT": 1})
+    again = list(
+        remote.sample_archive(
+            io.BytesIO(data),
+            seed_key="s",
+            count=3,
+            remaining=10**6,
+            outcomes=Counter(),
+            source_id="z",
+        )
+    )
+    assert [name for name, _ in again] == [name for name, _ in first if name in dict(again)]
+    budget: Counter[str] = Counter()
+    limited = list(
+        remote.sample_archive(
+            io.BytesIO(data), seed_key="s", count=10, remaining=25, outcomes=budget, source_id="z"
+        )
+    )
+    assert len(limited) == 1
+    assert budget["z:BUDGET"] >= 1
+    with pytest.raises(CorpusError, match="readable zip"):
+        list(
+            remote.sample_archive(
+                io.BytesIO(b"not a zip"),
+                seed_key="s",
+                count=1,
+                remaining=10,
+                outcomes=Counter(),
+                source_id="z",
+            )
+        )
+
+
+class _Response:
+    def __init__(self, data: bytes, start: int, end: int, etag: str) -> None:
+        self.status = 206
+        self._data = data[start : end + 1]
+        self.headers = HTTPMessage()
+        self.headers["Content-Range"] = f"bytes {start}-{end}/{len(data)}"
+        self.headers["ETag"] = etag
+
+    def __enter__(self) -> _Response:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+    def read(self, size: int) -> bytes:
+        return self._data[:size]
+
+
+def test_range_file_reads_zip_and_detects_changed_archive(monkeypatch: pytest.MonkeyPatch) -> None:
+    data = _zip({"a.pdf": b"%PDF-1.4\n" + b"x" * 3_000_000})
+    etags = ['"one"']
+    requests: list[str] = []
+
+    def urlopen(request: Request) -> _Response:
+        requests.append(request.full_url)
+        span = str(request.get_header("Range")).split("=")[1]
+        start, end = (int(part) for part in span.split("-"))
+        match = request.get_header("If-match")
+        if match is not None and match != etags[-1]:
+            raise HTTPError(
+                request.full_url, 412, "Precondition Failed", HTTPMessage(), io.BytesIO()
+            )
+        return _Response(data, start, min(end, len(data) - 1), etags[-1])
+
+    monkeypatch.setattr(remote, "_urlopen", urlopen)
+    archive = remote.RangeFile("https://example.com/a.zip")
+    assert archive.size == len(data)
+    with zipfile.ZipFile(archive) as bundle:
+        assert bundle.read("a.pdf").startswith(b"%PDF-1.4")
+    assert len(requests) < 10
+    etags.append('"two"')
+    archive.seek(0)
+    archive._blocks.clear()
+    with pytest.raises(CorpusError, match="changed"):
+        archive.read(10)
+    with pytest.raises(CorpusError, match="HTTPS"):
+        remote.RangeFile("http://example.com/a.zip")
+
+
+def test_archive_and_arxiv_sampling_are_seeded() -> None:
+    sources = {item.id: item for item in load_sources(_SOURCES)}
+    archives = remote.sample_archive_numbers(sources["commoncrawl"], 0, 4)
+    assert archives == remote.sample_archive_numbers(sources["commoncrawl"], 0, 4)
+    assert archives != remote.sample_archive_numbers(sources["commoncrawl"], 1, 4)
+    assert len(set(archives)) == 4
+    first = list(itertools.islice(remote.arxiv_ids(sources["arxiv"], 0), 50))
+    assert first == list(itertools.islice(remote.arxiv_ids(sources["arxiv"], 0), 50))
+    assert len(set(first)) == 50
+    for identifier in first:
+        month, number = identifier.split(".")
+        assert "0704" <= month <= "2512"
+        assert len(number) == (4 if month <= "1412" else 5)
+
+
+def test_fetch_remote_sources_with_byte_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = {item.id: item for item in load_sources(_SOURCES)}
+    archive = _zip({f"{index}.pdf": b"%PDF-1.5\n" + bytes([index]) * 100 for index in range(80)})
+
+    class FakeRange(io.BytesIO):
+        def __init__(self, url: str) -> None:
+            super().__init__(archive)
+            self.etag = '"fixed"'
+
+    downloads: list[str] = []
+
+    def fake_download(url: str, limit: int = 0) -> bytes:
+        downloads.append(url)
+        return b"%PDF-1.6\n" + url.encode()
+
+    monkeypatch.setattr(fetch, "RangeFile", FakeRange)
+    monkeypatch.setattr(fetch, "download", fake_download)
+    monkeypatch.setattr("nvert_qa.corpus.fetch.time.sleep", lambda seconds: None)
+    monkeypatch.setattr(fetch, "inspect_candidate", lambda path: ("fixture", ("font:Type1",)))
+    pool = fetch.fetch_corpus(
+        tmp_path, tier="smoke", seed=0, sources=(sources["govdocs1"], sources["arxiv"])
+    )
+    by_source = Counter(item.source for item in pool)
+    assert by_source == {"govdocs1": 40, "arxiv": 20}
+    assert all('#"fixed":' in item.origin for item in pool if item.source == "govdocs1")
+    assert all(url.startswith("https://export.arxiv.org/pdf/") for url in downloads)
+    capped = fetch.fetch_corpus(
+        tmp_path / "capped", tier="smoke", seed=0, sources=(sources["govdocs1"],), max_bytes=500
+    )
+    assert sum(item.size for item in capped) <= 500
+    assert len(capped) == 4
+
+
+def test_tree_entries_keep_only_blobs() -> None:
+    listing = (
+        b"100644 blob " + b"a" * 40 + b"\ttest/one.pdf\0"
+        b"040000 tree " + b"b" * 40 + b"\ttest/dir\0"
+        b"160000 commit " + b"c" * 40 + b"\tsub\0"
+    )
+    assert fetch._tree_entries(listing) == [("test/one.pdf", "a" * 40)]

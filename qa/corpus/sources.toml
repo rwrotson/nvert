@@ -42,3 +42,38 @@ revision = "bb75f4f0073d9350dfd058c0162a367e6fadf25e"
 path = "."
 license = "CC-BY-4.0"
 policy = "local-only"
+
+# Range reads take only the zip central directory and sampled PDF members from each archive.
+[[source]]
+id = "commoncrawl"
+kind = "zip-sample"
+url = "https://digitalcorpora.s3.amazonaws.com/corpora/files/CC-MAIN-2021-31-PDF-UNTRUNCATED/zipfiles/{group}/{number}.zip"
+archives = 7933
+digits = 4
+group_size = 1000
+license = "third-party; Common Crawl terms of use"
+policy = "local-only"
+samples = { smoke = 1, full = 4 }
+members = { smoke = 60, full = 500 }
+
+[[source]]
+id = "govdocs1"
+kind = "zip-sample"
+url = "https://digitalcorpora.s3.amazonaws.com/corpora/files/govdocs1/zipfiles/{number}.zip"
+archives = 1000
+digits = 3
+license = "mostly public domain; Digital Corpora terms of use"
+policy = "local-only"
+samples = { smoke = 1, full = 8 }
+members = { smoke = 40, full = 250 }
+
+[[source]]
+id = "arxiv"
+kind = "arxiv"
+url = "https://export.arxiv.org/pdf/{id}v1"
+first_month = "0704"
+last_month = "2512"
+delay_seconds = 3
+license = "arXiv license per paper"
+policy = "local-only"
+samples = { smoke = 20, full = 300 }

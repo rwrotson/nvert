@@ -898,16 +898,18 @@ it. `corpus-run` records the lock-file hash so local runs can be compared.
 | `pdfium` | `pdfium` `testing/resources/*.pdf`; `.in` templates are skipped. | BSD. |
 | `qpdf` | `qpdf/qpdf` `qpdf/qtest/qpdf/*.pdf`. | Apache-2.0. |
 | `poppler` | `poppler/test` (freedesktop GitLab). | Mixed. |
-| `verapdf` | `veraPDF/veraPDF-corpus` and the PDF/UA Reference Suite. | CC BY 4.0 or per source. |
-| `commoncrawl` | Digital Corpora `CC-MAIN-2021-31-PDF-UNTRUNCATED`: a seeded sample of zip archives of about 1000 PDFs each, extracted to staging, selected, and staging removed. | Third-party rights. |
-| `govdocs1` | Digital Corpora GovDocs1 threads: a seeded zip sample filtered to PDFs. | Mostly public domain. |
-| `arxiv` | A seeded ID list across years and categories from `export.arxiv.org`, at least 3 seconds between requests. | arXiv license. |
+| `verapdf` | `veraPDF/veraPDF-corpus` at a pinned commit. The PDF/UA Reference Suite has no scriptable download (pdfa.org refuses automated requests), so it is downloaded by hand and added with `--source local --local-dir`. | CC BY 4.0 or per source. |
+| `commoncrawl` | Digital Corpora `CC-MAIN-2021-31-PDF-UNTRUNCATED` (7933 zip archives of about 1000 PDFs, 1–3 GB each): seeded archives and seeded PDF members are read through HTTP range requests, so neither a whole archive nor a staging directory is stored. | Third-party rights. |
+| `govdocs1` | Digital Corpora GovDocs1 (1000 zip archives of 1000 mixed files): seeded archives and seeded `.pdf` members through range requests. | Mostly public domain. |
+| `arxiv` | Seeded identifiers across months from `export.arxiv.org` (version `v1`), at least 3 seconds between requests. arXiv may regenerate a PDF, so the pool hash, not the URL, identifies the file. | arXiv license. |
 
 All sources are local-only regardless of license.
 
-**Downloader safety.** HTTPS only; per-file and per-run size limits; SHA-256 verified after download
-and on every use; each source extracted into its own empty directory; nothing downloaded is
-executed; files are parsed only through the isolated worker (`nvert_native.isolated`,
+**Downloader safety.** HTTPS only; per-file and per-run size limits (`--max-gib` lowers the run
+limit); SHA-256 verified after download and on every use; zip members are read into memory with a
+bound of their declared size, never extracted to archive paths, and must start with `%PDF-`; each
+range request carries the archive ETag (`If-Match`), so a changed archive stops the read; nothing
+downloaded is executed; files are parsed only through the isolated worker (`nvert_native.isolated`,
 `WorkerPolicy`). Files above the 128 MiB input limit go into a small `expected-reject` bucket.
 
 **Feature-based selection.** `corpus/select.py` builds a feature vector per candidate from the V2
@@ -1801,6 +1803,18 @@ the tier, unit counts, and features from the corpus extractor and the V2 invento
 unreproduced failure is reported as `NOT_REPRODUCED`. A seeded synthetic failure on page 2 of a
 three-page PDF reduces to one page and one unit, and a rendered T0 failure reduces to its single
 `q…Q` block. The QA suite passes with 42 tests.
+
+Further progress (2026-10-16): Added the `commoncrawl`, `govdocs1`, and `arxiv` sources. Archive
+sources read seeded zip members through ETag-checked HTTP range requests; a large member is one
+request, which cut a three-member Common Crawl probe from 98 to 12 seconds. arXiv identifiers are
+seeded across months and fetched as `v1` with a three-second delay. `corpus-fetch --max-gib`
+caps a run below the tier limit. The PDF/UA Reference Suite is not scriptable from pdfa.org and
+remains a manual `local` source. Offline tests cover member filtering, size and budget limits,
+non-PDF members, changed-archive detection, seeded archive and identifier sampling, and the byte
+cap. Git sources now fetch the selected blobs in batches of 250 object IDs; the previous lazy
+partial-clone fetch per `git show` took about a minute per PDF.js file, while the batched qpdf
+smoke source (485 files) completes in about two minutes, dominated by isolated inspection. The QA
+suite passes with 47 tests.
 
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
