@@ -319,8 +319,14 @@ def _import_local(
         if used >= budget:
             break
         try:
+            if path.stat().st_size > budget - used:
+                outcomes["local:BUDGET"] += 1
+                continue
             digest, size = store.import_file(path)
             if digest in by_hash:
+                continue
+            if size > budget - used:
+                outcomes["local:BUDGET"] += 1
                 continue
             producer, features = inspect_candidate(store.verify(digest, size))
             by_hash[digest] = Candidate(
@@ -339,6 +345,14 @@ def _import_local(
     return used
 
 
+def _existing_pool(root: Path, budget: int) -> tuple[dict[str, Candidate], int]:
+    existing = load_pool(root) if (root / "pool.json").exists() else ()
+    used = sum(item.size for item in existing)
+    if used > budget:
+        raise CorpusError("BUDGET", "existing corpus exceeds the requested byte limit")
+    return {item.sha256: item for item in existing}, used
+
+
 def fetch_corpus(  # noqa: PLR0913 - each source and limit is an explicit keyword
     root: Path,
     *,
@@ -354,9 +368,7 @@ def fetch_corpus(  # noqa: PLR0913 - each source and limit is an explicit keywor
     budget = min(_MAX_RUN_BYTES[tier], max_bytes or _MAX_RUN_BYTES[tier])
     root.mkdir(parents=True, exist_ok=True)
     store = ObjectStore(root)
-    existing = load_pool(root) if (root / "pool.json").exists() else ()
-    by_hash = {item.sha256: item for item in existing}
-    used = sum(item.size for item in existing)
+    by_hash, used = _existing_pool(root, budget)
     outcomes: Counter[str] = Counter()
     if local_dir is not None:
         used += _import_local(store, local_dir, by_hash, budget - used, outcomes)

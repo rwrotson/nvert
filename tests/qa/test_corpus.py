@@ -9,9 +9,11 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request
 
+import pikepdf
 import pytest
 
 from nvert_qa.corpus import fetch, remote
+from nvert_qa.corpus.inspect import inspect_candidate
 from nvert_qa.corpus.select import select_candidates, select_lock
 from nvert_qa.corpus.sources import Source, load_sources
 from nvert_qa.corpus.store import Candidate, CorpusError, ObjectStore, load_pool
@@ -65,6 +67,105 @@ def test_local_pool_lock_and_hash_recheck(tmp_path: Path, monkeypatch: pytest.Mo
     target.write_bytes(b"%PDF-1.4\nwrong")
     with pytest.raises(CorpusError, match="stored PDF"):
         load_pool(root)
+
+
+def test_local_fetch_obeys_total_byte_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    local = tmp_path / "input"
+    local.mkdir()
+    large = b"%PDF-1.4\n" + b"x" * 100
+    small = b"%PDF-1.4\n" + b"y" * 5
+    (local / "a-large.pdf").write_bytes(large)
+    (local / "b-small.pdf").write_bytes(small)
+    root = tmp_path / "cache"
+    monkeypatch.setattr(fetch, "inspect_candidate", lambda path: ("fixture", ()))
+
+    pool = fetch.fetch_corpus(root, tier="smoke", seed=0, local_dir=local, max_bytes=len(small))
+    assert len(pool) == 1
+    assert pool[0].size == len(small)
+    assert sum(item.size for item in pool) == len(small)
+    assert json.loads((root / "fetch-report.json").read_bytes())["rejections"] == {
+        "local:BUDGET": 1
+    }
+    assert not ObjectStore(root).path(hashlib.sha256(large).hexdigest()).exists()
+    with pytest.raises(CorpusError, match="existing corpus exceeds"):
+        fetch.fetch_corpus(root, tier="smoke", seed=0, max_bytes=len(small) - 1)
+
+
+def test_candidate_features_cover_document_resources_and_structure(tmp_path: Path) -> None:
+    path = tmp_path / "features.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page()
+        page.obj.Contents = pdf.make_stream(b"0 1 1 0 k 0 0 20 20 re f\n")
+        image = pdf.make_stream(b"\x00")
+        image.Subtype = pikepdf.Name.Image
+        image.Width = image.Height = image.BitsPerComponent = 1
+        image.ColorSpace = pikepdf.Name.DeviceGray
+        page.obj.Resources = pikepdf.Dictionary(
+            ColorSpace=pikepdf.Dictionary(CS1=pikepdf.Name.DeviceCMYK),
+            ExtGState=pikepdf.Dictionary(GS1=pikepdf.Dictionary(BM=pikepdf.Name.Multiply, ca=0.5)),
+            Font=pikepdf.Dictionary(
+                F1=pikepdf.Dictionary(
+                    Type=pikepdf.Name.Font,
+                    Subtype=pikepdf.Name.Type1,
+                    BaseFont=pikepdf.Name.Helvetica,
+                )
+            ),
+            Shading=pikepdf.Dictionary(S1=pikepdf.Dictionary(ShadingType=2)),
+            Pattern=pikepdf.Dictionary(P1=pikepdf.Dictionary(PatternType=2)),
+            XObject=pikepdf.Dictionary(Im1=image),
+        )
+        page.obj.Annots = pikepdf.Array(
+            [pikepdf.Dictionary(Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link)]
+        )
+        pdf.Root.AcroForm = pikepdf.Dictionary(XFA=pdf.make_stream(b"<xdp/>"))
+        pdf.save(path, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+
+    _, features = inspect_candidate(path)
+    assert {
+        "object_stream",
+        "acroform",
+        "xfa",
+        "annotation:/Link",
+        "font:/Type1",
+        "font:nonembedded",
+        "color:/DeviceCMYK",
+        "image:/FlateDecode",
+        "transparency:blend:/Multiply",
+        "transparency:alpha",
+        "shading:2",
+        "pattern:2",
+    } <= set(features)
+
+
+def test_candidate_features_include_v2_structure(tmp_path: Path) -> None:
+    path = tmp_path / "simple.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.save(path)
+    _, features = inspect_candidate(path)
+    assert {"xref:classic", "revision:single"} <= set(features)
+
+
+def test_candidate_features_include_form_colors_and_xmp_claims(tmp_path: Path) -> None:
+    path = tmp_path / "form.pdf"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page()
+        form = pdf.make_stream(b"0 1 1 0 k 0 0 20 20 re f\n")
+        form.Type = pikepdf.Name.XObject
+        form.Subtype = pikepdf.Name.Form
+        form.BBox = pikepdf.Array([0, 0, 20, 20])
+        form.Resources = pikepdf.Dictionary()
+        page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(F1=form))
+        page.obj.Contents = pdf.make_stream(b"q /F1 Do Q\n")
+        with pdf.open_metadata(set_pikepdf_as_editor=False) as metadata:
+            metadata["pdfaid:part"] = "2"
+            metadata["pdfuaid:part"] = "1"
+        pdf.save(path)
+
+    _, features = inspect_candidate(path)
+    assert {"color:/DeviceCMYK", "claim:pdfa", "claim:pdfua"} <= set(features)
 
 
 def test_source_manifest_is_pinned() -> None:

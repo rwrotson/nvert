@@ -1816,6 +1816,13 @@ partial-clone fetch per `git show` took about a minute per PDF.js file, while th
 smoke source (485 files) completes in about two minutes, dominated by isolated inspection. The QA
 suite passes with 47 tests.
 
+Further progress (2026-10-16): Local imports now enforce the total byte cap before copying a
+candidate and refuse a smaller cap than the existing pool. Candidate selection records more
+structural, resource, content, and metadata features, including object streams, XFA, font
+embedding, transparency, image filters, and PDF/A or PDF/UA claims. Native, pikepdf, and strict V2
+inspection contribute independently, so one rejection does not erase features found by another.
+The external smoke qualification and remaining harness review findings are still open.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.
