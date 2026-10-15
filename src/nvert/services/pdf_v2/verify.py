@@ -3,7 +3,6 @@ import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Literal
 
 import pikepdf
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
@@ -13,7 +12,13 @@ from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
 
 from nvert.services.pdf_v2.decode import check_page_content_output, decode_stream_bytes
-from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.errors import (
+    InspectionError,
+    RejectionCode,
+    VerificationError,
+    parser_errors_as,
+)
+from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
     MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
@@ -23,30 +28,12 @@ from nvert.services.pdf_v2.types import (
 )
 
 _DOCUMENT_ID_PARTS = 2
+# pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
+_QPDF_ERRORS: tuple[type[Exception], ...] = (RuntimeError,)
 _PDF_WHITESPACE = b"\x00\t\n\x0c\r "
 _CLASSIC_XREF_TABLE = re.compile(
     rb"xref\n(?:[0-9]+ [1-9][0-9]*\n(?:[0-9]{10} [0-9]{5} [nf] \n)+)+\Z"
 )
-
-
-type VerificationCheck = Literal[
-    "content_limit",
-    "document",
-    "edited_stream",
-    "existing_objects",
-    "plan",
-    "revision_bookkeeping",
-    "revision_layout",
-    "xref_objects",
-]
-
-
-class VerificationError(Exception):
-    """Report an unauthorized change in a candidate revision."""
-
-    def __init__(self, message: str, *, check: VerificationCheck) -> None:
-        super().__init__(message)
-        self.check = check
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,7 +67,7 @@ def _check_edited_stream(
     try:
         independently_decoded = decode_stream_bytes(snapshot.source, ref, _reader=snapshot.reader)
     except InspectionError as error:
-        raise VerificationError(f"{error.code}: {error}", check="edited_stream") from error
+        raise VerificationError(str(error), check="edited_stream", code=error.code) from error
     if independently_decoded != expected_content:
         raise VerificationError("edited stream has unexpected content", check="edited_stream")
     try:
@@ -416,8 +403,8 @@ def _verify_candidate(
     if not candidate.startswith(source):
         raise VerificationError("original bytes are not an exact prefix", check="document")
     try:
-        original_reader = PdfReader(BytesIO(source), strict=True)
-        candidate_reader = PdfReader(BytesIO(candidate), strict=True)
+        original_reader = strict_pypdf_reader(source)
+        candidate_reader = strict_pypdf_reader(candidate)
         original_page_count = len(original_reader.pages)
         candidate_page_count = len(candidate_reader.pages)
     except (ValueError, KeyError, TypeError, PyPdfReadError) as error:
@@ -451,13 +438,15 @@ def _original_content(source: bytes, edited: ObjectRef) -> bytes:
     try:
         return decode_stream_bytes(source, edited)
     except InspectionError as error:
-        raise VerificationError(f"{error.code}: {error}", check="plan") from error
+        raise VerificationError(str(error), check="plan", code=error.code) from error
 
 
 def _finish_expected_content(chunks: list[bytes], tail: bytes, output_size: int) -> bytes:
     if output_size > MAX_QUALIFIED_CONTENT_BYTES:
         raise VerificationError(
-            "RESOURCE_LIMIT: decoded content output exceeds byte limit", check="content_limit"
+            "decoded content output exceeds byte limit",
+            check="content_limit",
+            code=RejectionCode.RESOURCE_LIMIT,
         )
     chunks.append(tail)
     return b"".join(chunks)
@@ -495,6 +484,10 @@ def _expected_patched_content(
     return _finish_expected_content(chunks, original[cursor:], output_size)
 
 
+def _unreadable_candidate(message: str) -> VerificationError:
+    return VerificationError(message, check="document")
+
+
 def verify_content_patch_candidate(
     source: bytes,
     candidate: bytes,
@@ -526,12 +519,13 @@ def verify_content_batch_candidate(
         )
         if patched != original:
             expected[ref] = patched
-    report = _verify_candidate(source, candidate, expected)
+    with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
+        report = _verify_candidate(source, candidate, expected)
     if expected:
         try:
             check_page_content_output(candidate, set(expected))
         except InspectionError as error:
-            raise VerificationError(f"{error.code}: {error}", check="content_limit") from error
+            raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report
 
 
@@ -540,9 +534,10 @@ def verify_comment_candidate(
 ) -> VerificationReport:
     """Check that a candidate only adds a comment and revision bookkeeping."""
     expected = _original_content(source, edited) + b"\n% nvert preservation probe\n"
-    report = _verify_candidate(source, candidate, {edited: expected})
+    with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
+        report = _verify_candidate(source, candidate, {edited: expected})
     try:
         check_page_content_output(candidate, {edited})
     except InspectionError as error:
-        raise VerificationError(f"{error.code}: {error}", check="content_limit") from error
+        raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report

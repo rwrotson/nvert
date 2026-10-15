@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pikepdf
 
-from nvert.services.pdf_v2.inspect import InspectionError, inspect_bytes
+from nvert.services.pdf_v2.errors import InspectionError
+from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert_qa.corpus.store import CorpusError, canonical_json, write_atomic
 
 _MAX_INPUT_BYTES = 128 * 1024 * 1024

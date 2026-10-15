@@ -11,7 +11,7 @@ from pypdf._codecs._codecs import LzwCodec
 
 from nvert.services.pdf_v2 import IndependentContentDecoder, inspect_bytes
 from nvert.services.pdf_v2.decode import decode_stream_bytes
-from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.lzw import decode_lzw
 from nvert.services.pdf_v2.types import ObjectRef, PageContents
 

@@ -15,18 +15,21 @@ from pypdf._codecs._codecs import LzwCodec
 from pypdf.generic import IndirectObject, NullObject
 
 from nvert.services.pdf_v2 import inspect_document
-from nvert.services.pdf_v2.patches import PatchError
+from nvert.services.pdf_v2.errors import (
+    PatchError,
+    RejectionCode,
+    VerificationError,
+    WriterError,
+)
 from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
 from nvert.services.pdf_v2.verify import (
-    VerificationError,
     _check_xref_objects,
     verify_comment_candidate,
     verify_content_batch_candidate,
     verify_content_patch_candidate,
 )
 from nvert.services.pdf_v2.writer import (
-    WriterError,
     _PreservationWriter,
     _replacement_stream,
     append_comment_revision,
@@ -147,10 +150,12 @@ def test_writer_rejects_oversized_decoded_content_before_publication(
     ref = _content_ref(snapshot)
     destination = tmp_path / "oversized-output.pdf"
 
-    with pytest.raises(WriterError, match="RESOURCE_LIMIT"):
+    with pytest.raises(WriterError) as caught:
         append_comment_revision(snapshot, ref, digest)
-    with pytest.raises(WriterError, match="RESOURCE_LIMIT"):
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
+    with pytest.raises(WriterError) as caught:
         publish_comment_probe(source, destination, digest, ref)
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
 
     assert not destination.exists()
 
@@ -169,10 +174,12 @@ def test_writer_rejects_corrupt_flate_before_publication(
     ref = _content_ref(corrupt)
     destination = tmp_path / "corrupt-output.pdf"
 
-    with pytest.raises(WriterError, match="MALFORMED_INPUT"):
+    with pytest.raises(WriterError) as caught:
         append_comment_revision(corrupt, ref, digest)
-    with pytest.raises(WriterError, match="MALFORMED_INPUT"):
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
+    with pytest.raises(WriterError) as caught:
         publish_comment_probe(source, destination, digest, ref)
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
 
     assert not destination.exists()
 
@@ -182,8 +189,9 @@ def test_writer_rejects_xref_object_id_collision() -> None:
         b"/Size 11 /Root 1 0 R /Prev", b"/Size 8 /Root 1 0 R /Prev"
     )
 
-    with pytest.raises(WriterError, match="malformed input"):
+    with pytest.raises(WriterError) as caught:
         append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
 
 
 def test_writer_rejects_xref_stream_id_outside_declared_size(
@@ -204,8 +212,9 @@ def test_writer_rejects_xref_stream_id_outside_declared_size(
     size_offset = offset + size.start(1)
     source = source[:size_offset] + header.group(1) + source[size_offset + len(size.group(1)) :]
 
-    with pytest.raises(WriterError, match="malformed input"):
+    with pytest.raises(WriterError) as caught:
         append_comment_revision(source, _content_ref(source), hashlib.sha256(source).hexdigest())
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
 
 
 def test_writer_accepts_indirect_scalar_objects(
@@ -1153,8 +1162,12 @@ def test_verifier_rejects_unqualified_edited_stream(
     if mutation == "trailing_flate":
         with pikepdf.open(BytesIO(candidate)) as pdf:
             assert pdf.pages[0].Contents.read_bytes() == updated_content
-    expected_error = "trailing Flate" if mutation == "trailing_flate" else "UNSUPPORTED_FILTER"
-    with pytest.raises(VerificationError, match=expected_error):
+    expected_code = (
+        RejectionCode.MALFORMED_INPUT
+        if mutation == "trailing_flate"
+        else RejectionCode.UNSUPPORTED_FILTER
+    )
+    with pytest.raises(VerificationError) as caught:
         verify_content_patch_candidate(
             source,
             candidate,
@@ -1162,6 +1175,8 @@ def test_verifier_rejects_unqualified_edited_stream(
             hashlib.sha256(original_content).hexdigest(),
             (_content_patch(original_content, ref, b"1", b"0"),),
         )
+    assert caught.value.check == "edited_stream"
+    assert caught.value.code == expected_code
 
 
 def test_verifier_rejects_catalog_change(make_pdf: Callable[..., Path]) -> None:

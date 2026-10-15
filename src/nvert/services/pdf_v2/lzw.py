@@ -1,4 +1,4 @@
-from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 
 _CLEAR = 256
 _END = 257
@@ -12,7 +12,7 @@ _LITERALS = tuple(bytes((value,)) for value in range(_CLEAR))
 
 def _read_code(data: bytes, bit_offset: int, width: int) -> tuple[int, int]:
     if bit_offset + width > len(data) * _BITS_PER_BYTE:
-        raise InspectionError("MALFORMED_INPUT", "incomplete LZW content stream")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "incomplete LZW content stream")
     first = bit_offset // _BITS_PER_BYTE
     last = (bit_offset + width + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
     value = int.from_bytes(data[first:last], "big")
@@ -27,20 +27,20 @@ def _entry(code: int, table: dict[int, bytes], next_code: int, previous: bytes) 
         return table[code]
     if code == next_code and previous:
         return previous + previous[:1]
-    raise InspectionError("MALFORMED_INPUT", "invalid LZW content code")
+    raise InspectionError(RejectionCode.MALFORMED_INPUT, "invalid LZW content code")
 
 
 def _finish(data: bytes, bit_offset: int, output: bytearray) -> bytes:
     remaining = len(data) * _BITS_PER_BYTE - bit_offset
     if remaining >= _BITS_PER_BYTE or data[-1] & ((1 << remaining) - 1):
-        raise InspectionError("MALFORMED_INPUT", "trailing LZW content data")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "trailing LZW content data")
     return bytes(output)
 
 
 def _clear(table: dict[int, bytes], clear_count: int) -> int:
     clear_count += 1
     if clear_count > _MAX_CLEAR_CODES:
-        raise InspectionError("RESOURCE_LIMIT", "LZW clear-code limit exceeded")
+        raise InspectionError(RejectionCode.RESOURCE_LIMIT, "LZW clear-code limit exceeded")
     table.clear()
     return clear_count
 
@@ -65,12 +65,12 @@ def decode_lzw(data: bytes, limit: int) -> bytes:
             saw_clear = True
             continue
         if not saw_clear:
-            raise InspectionError("MALFORMED_INPUT", "LZW stream has no clear code")
+            raise InspectionError(RejectionCode.MALFORMED_INPUT, "LZW stream has no clear code")
         if code == _END:
             return _finish(data, bit_offset, output)
         phrase = _entry(code, table, next_code, previous)
         if len(output) + len(phrase) > limit:
-            raise InspectionError("RESOURCE_LIMIT", "page exceeds decoder byte limit")
+            raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder byte limit")
         output.extend(phrase)
         if previous and next_code <= _MAX_CODE:
             table[next_code] = previous + phrase[:1]
@@ -78,4 +78,4 @@ def decode_lzw(data: bytes, limit: int) -> bytes:
             if width < _MAX_WIDTH and next_code == (1 << width) - 1:
                 width += 1
         previous = phrase
-    raise InspectionError("MALFORMED_INPUT", "missing LZW end code")
+    raise InspectionError(RejectionCode.MALFORMED_INPUT, "missing LZW end code")

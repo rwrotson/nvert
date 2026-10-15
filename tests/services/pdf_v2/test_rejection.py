@@ -17,14 +17,15 @@ from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.sign import signers
 
 from nvert.services.pdf_v2 import inspect_document
-from nvert.services.pdf_v2.inspect import InspectionError
-from nvert.services.pdf_v2.publish import (
+from nvert.services.pdf_v2.errors import (
+    InspectionError,
     PublicationError,
-    publish_comment_probe,
-    publish_content_revision,
+    RejectionCode,
+    WriterError,
 )
+from nvert.services.pdf_v2.publish import publish_comment_probe, publish_content_revision
 from nvert.services.pdf_v2.types import ObjectRef
-from nvert.services.pdf_v2.writer import WriterError, append_comment_revision
+from nvert.services.pdf_v2.writer import append_comment_revision
 
 
 def _signed_pdf(source: bytes) -> bytes:
@@ -115,8 +116,9 @@ def test_malformed_startxref_is_rejected_without_output(
     with pytest.raises(InspectionError) as error:
         inspect_document(source)
     assert error.value.code == "MALFORMED_INPUT"
-    with pytest.raises(WriterError, match="malformed input"):
+    with pytest.raises(WriterError) as caught:
         append_comment_revision(source.read_bytes(), ObjectRef(3, 0), digest)
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
     with pytest.raises(InspectionError) as error:
         publish_comment_probe(source, destination, digest, ObjectRef(3, 0))
     assert error.value.code == "MALFORMED_INPUT"
@@ -156,8 +158,9 @@ def test_malformed_size_in_revision_is_rejected_without_output(
     with pytest.raises(InspectionError) as error:
         inspect_document(source)
     assert error.value.code == "MALFORMED_INPUT"
-    with pytest.raises(WriterError, match="malformed input"):
+    with pytest.raises(WriterError) as caught:
         append_comment_revision(source.read_bytes(), ref, digest)
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
     with pytest.raises(InspectionError) as error:
         publish_content_revision(source, destination, digest, None)
     assert error.value.code == "MALFORMED_INPUT"

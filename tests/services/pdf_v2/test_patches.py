@@ -3,7 +3,11 @@ from dataclasses import replace
 
 import pytest
 
-from nvert.services.pdf_v2.patches import PatchError, apply_content_patches
+from nvert.services.pdf_v2.errors import (
+    PatchError,
+    RejectionCode,
+)
+from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.types import (
     MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
@@ -65,8 +69,9 @@ def test_content_patch_checks_final_size_before_building_output() -> None:
     replacement = b"y" * MAX_QUALIFIED_CONTENT_BYTES
 
     assert len(_apply(original, (_patch(original, 0, 1, replacement),))) == len(replacement)
-    with pytest.raises(PatchError, match="RESOURCE_LIMIT"):
+    with pytest.raises(PatchError) as caught:
         _apply(original, (_patch(original, 0, 1, replacement + b"y"),))
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
 
 
 def test_content_patches_reject_changed_stream() -> None:

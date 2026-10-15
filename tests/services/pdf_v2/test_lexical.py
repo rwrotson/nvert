@@ -9,7 +9,7 @@ from nvert.services.pdf_v2 import (
     validate_decoded_page_spans,
     validate_page_spans,
 )
-from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.types import ObjectRef, PageContents
 
 

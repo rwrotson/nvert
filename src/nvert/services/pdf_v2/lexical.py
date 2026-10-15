@@ -1,7 +1,7 @@
 from collections.abc import Sequence
 from typing import Protocol
 
-from nvert.services.pdf_v2.inspect import InspectionError
+from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
 
@@ -42,7 +42,9 @@ def validate_page_spans(
 ) -> None:
     """Check native span ownership against an independent page inventory."""
     if input_sha256 != inventory.input_sha256:
-        raise InspectionError("SOURCE_CHANGED", "native spans refer to another input snapshot")
+        raise InspectionError(
+            RejectionCode.SOURCE_CHANGED, "native spans refer to another input snapshot"
+        )
     if not 0 <= page_index < inventory.page_count:
         raise ValueError("page index is out of range")
 
@@ -58,13 +60,16 @@ def validate_page_spans(
                 expected_index += 1
             if expected_index == len(expected):
                 raise InspectionError(
-                    "PARSER_DISAGREEMENT", "native content stream is absent or out of order"
+                    RejectionCode.PARSER_DISAGREEMENT,
+                    "native content stream is absent or out of order",
                 )
             expected_index += 1
             current_ref = ref
             next_offset = 0
         if span.length <= 0 or span.offset != next_offset:
-            raise InspectionError("PARSER_DISAGREEMENT", "native content span offsets differ")
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "native content span offsets differ"
+            )
         next_offset += span.length
 
 
@@ -79,14 +84,18 @@ def validate_decoded_page_spans(
     validate_page_spans(inventory, page_index, input_sha256, spans)
     expected = inventory.page_contents[page_index].streams
     if len(decoded_streams) != len(expected):
-        raise InspectionError("PARSER_DISAGREEMENT", "decoded content stream count differs")
+        raise InspectionError(
+            RejectionCode.PARSER_DISAGREEMENT, "decoded content stream count differs"
+        )
 
     position = 0
     for ref, decoded in zip(expected, decoded_streams, strict=True):
         offset = 0
         while offset < len(decoded):
             if position == len(spans):
-                raise InspectionError("PARSER_DISAGREEMENT", "native content stream is incomplete")
+                raise InspectionError(
+                    RejectionCode.PARSER_DISAGREEMENT, "native content stream is incomplete"
+                )
             span = spans[position]
             if (
                 (span.object_number, span.generation) != (ref.number, ref.generation)
@@ -94,8 +103,10 @@ def validate_decoded_page_spans(
                 or span.length > len(decoded) - offset
                 or span.raw != decoded[offset : offset + span.length]
             ):
-                raise InspectionError("PARSER_DISAGREEMENT", "native content bytes differ")
+                raise InspectionError(
+                    RejectionCode.PARSER_DISAGREEMENT, "native content bytes differ"
+                )
             offset += span.length
             position += 1
     if position != len(spans):
-        raise InspectionError("PARSER_DISAGREEMENT", "native content has extra spans")
+        raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "native content has extra spans")

@@ -1,16 +1,13 @@
 import hashlib
 from collections.abc import Sequence
 
+from nvert.services.pdf_v2.errors import PatchError, RejectionCode
 from nvert.services.pdf_v2.types import MAX_QUALIFIED_CONTENT_BYTES, ContentPatch, ObjectRef
-
-
-class PatchError(Exception):
-    """Report a rejected decoded-content patch set."""
 
 
 def _build_patched_bytes(original: bytes, ordered: list[ContentPatch], output_size: int) -> bytes:
     if output_size > MAX_QUALIFIED_CONTENT_BYTES:
-        raise PatchError("RESOURCE_LIMIT: decoded content output exceeds byte limit")
+        raise PatchError(RejectionCode.RESOURCE_LIMIT, "decoded content output exceeds byte limit")
     result = bytearray()
     previous_end = 0
     for patch in ordered:
@@ -31,7 +28,7 @@ def apply_content_patches(
 ) -> bytes:
     """Apply disjoint patches against verified original decoded bytes."""
     if hashlib.sha256(original).hexdigest() != expected_sha256:
-        raise PatchError("decoded stream hash changed")
+        raise PatchError(RejectionCode.SOURCE_CHANGED, "decoded stream hash changed")
     ordered = sorted(patches, key=lambda patch: patch.source.offset)
     output_size = len(original)
     previous_end = 0
@@ -40,13 +37,13 @@ def apply_content_patches(
         span = patch.source
         end = span.offset + span.length
         if span.stream != stream:
-            raise PatchError("patch belongs to a different stream")
+            raise PatchError(RejectionCode.INVALID_PLAN, "patch belongs to a different stream")
         if span.offset < 0 or span.length < 0 or end > len(original):
-            raise PatchError("patch span is outside the decoded stream")
+            raise PatchError(RejectionCode.INVALID_PLAN, "patch span is outside the decoded stream")
         if span.offset < previous_end or span.offset == previous_offset:
-            raise PatchError("patch spans overlap")
+            raise PatchError(RejectionCode.INVALID_PLAN, "patch spans overlap")
         if hashlib.sha256(original[span.offset : end]).hexdigest() != span.sha256:
-            raise PatchError("patch source bytes changed")
+            raise PatchError(RejectionCode.SOURCE_CHANGED, "patch source bytes changed")
         output_size += len(patch.replacement) - span.length
         previous_end = end
         previous_offset = span.offset

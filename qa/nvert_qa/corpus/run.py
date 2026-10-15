@@ -11,11 +11,10 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
-from nvert.services.pdf_v2.inspect import InspectionError, inspect_document
-from nvert.services.pdf_v2.publish import PublicationError, publish_comment_probe
+from nvert.services.pdf_v2.errors import PdfV2Error
+from nvert.services.pdf_v2.inspect import inspect_document
+from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
-from nvert.services.pdf_v2.verify import VerificationError
-from nvert.services.pdf_v2.writer import WriterError
 from nvert_qa.classify import classify_page
 from nvert_qa.corpus.store import Candidate, CorpusError, ObjectStore, canonical_json, load_pool
 from nvert_qa.engines import RenderedPage, environment_fingerprint
@@ -302,9 +301,6 @@ def _render_page(
     return records
 
 
-PUBLICATION_ERRORS = (PublicationError, WriterError, VerificationError)
-
-
 def comment_target(inventory: DocumentInventory) -> ObjectRef | None:
     """Return the first page content stream that the comment probe edits."""
     return next(
@@ -375,7 +371,7 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
                             status="PASS",
                         )
                     )
-                except PUBLICATION_ERRORS as error:
+                except PdfV2Error as error:
                     records.append(
                         _record(
                             candidate,
@@ -393,13 +389,7 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
                 page_limit = options.max_pages_per_file or inventory.page_count
                 for page in range(min(inventory.page_count, page_limit)):
                     records.extend(_render_page(candidate, options, source, outputs, page))
-    except (
-        CorpusError,
-        InspectionError,
-        PublicationError,
-        WriterError,
-        VerificationError,
-    ) as error:
+    except (CorpusError, PdfV2Error) as error:
         records.append(
             _record(
                 candidate,

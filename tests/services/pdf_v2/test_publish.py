@@ -10,10 +10,15 @@ import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 
 from nvert.services.pdf_v2 import publish, writer
-from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert.services.pdf_v2.patches import PatchError
-from nvert.services.pdf_v2.publish import (
+from nvert.services.pdf_v2.errors import (
+    PatchError,
     PublicationError,
+    RejectionCode,
+    VerificationError,
+    WriterError,
+)
+from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf_v2.publish import (
     publish_comment_probe,
     publish_content_batch_revision,
     publish_content_revision,
@@ -27,8 +32,8 @@ from nvert.services.pdf_v2.types import (
     ObjectRef,
     SourceSpan,
 )
-from nvert.services.pdf_v2.verify import VerificationError, verify_content_batch_candidate
-from nvert.services.pdf_v2.writer import WriterError, append_content_batch_revision
+from nvert.services.pdf_v2.verify import verify_content_batch_candidate
+from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 
 def _hash(path: Path) -> str:
@@ -99,13 +104,14 @@ def test_excessive_lzw_resets_leave_no_published_output(tmp_path: Path) -> None:
     destination = tmp_path / "output.pdf"
     pdf.save(source, compress_streams=False)
 
-    with pytest.raises(WriterError, match="RESOURCE_LIMIT: LZW clear-code limit exceeded"):
+    with pytest.raises(WriterError, match="LZW clear-code limit exceeded") as caught:
         publish_content_revision(
             source,
             destination,
             _hash(source),
             _stream_revision(_content_ref(source), content),
         )
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
 
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
@@ -123,10 +129,12 @@ def test_oversized_patch_leaves_no_published_output(
         patches=(replace(revision.patches[0], replacement=b"0" * MAX_QUALIFIED_CONTENT_BYTES),),
     )
 
-    with pytest.raises(PatchError, match="RESOURCE_LIMIT"):
+    with pytest.raises(PatchError) as caught:
         publish_content_revision(source, destination, _hash(source), oversized)
-    with pytest.raises(VerificationError, match="RESOURCE_LIMIT"):
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
+    with pytest.raises(VerificationError) as verified:
         verify_content_batch_candidate(source.read_bytes(), source.read_bytes(), (oversized,))
+    assert verified.value.code == RejectionCode.RESOURCE_LIMIT
 
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
@@ -138,8 +146,9 @@ def test_comment_probe_rejects_content_at_output_limit(
     source = make_pdf(b" " * MAX_QUALIFIED_CONTENT_BYTES)
     destination = tmp_path / "comment.pdf"
 
-    with pytest.raises(PatchError, match="RESOURCE_LIMIT"):
+    with pytest.raises(PatchError) as caught:
         publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
 
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
@@ -157,8 +166,9 @@ def test_revision_output_limit_rejects_before_publication(
         writer, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(candidate) - 1)
     )
 
-    with pytest.raises(WriterError, match="RESOURCE_LIMIT: revision output"):
+    with pytest.raises(WriterError, match="revision output") as caught:
         publish_comment_probe(source, destination, digest, ref)
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
@@ -280,10 +290,12 @@ def test_page_output_limit_rejects_multi_stream_growth(
     revision = ContentRevision(first_ref, hashlib.sha256(first_content).hexdigest(), (insertion,))
     destination = tmp_path / "oversized-page.pdf"
 
-    with pytest.raises(WriterError, match="RESOURCE_LIMIT: page content output"):
+    with pytest.raises(WriterError, match="page content output") as caught:
         publish_content_batch_revision(source, destination, _hash(source), (revision,))
-    with pytest.raises(WriterError, match="RESOURCE_LIMIT: page content output"):
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
+    with pytest.raises(WriterError, match="page content output") as caught:
         publish_comment_probe(source, destination, _hash(source), first_ref)
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
@@ -301,8 +313,9 @@ def test_page_output_limit_rejects_multi_stream_growth(
     candidate = append_content_batch_revision(
         original, hashlib.sha256(original).hexdigest(), (revision,)
     )
-    with pytest.raises(VerificationError, match="RESOURCE_LIMIT"):
+    with pytest.raises(VerificationError) as verified:
         verify_content_batch_candidate(original, candidate, (revision,))
+    assert verified.value.code == RejectionCode.RESOURCE_LIMIT
 
 
 def test_noop_publication_is_byte_identical(make_pdf: Callable[..., Path], tmp_path: Path) -> None:

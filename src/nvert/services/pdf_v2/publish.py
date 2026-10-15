@@ -7,18 +7,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from nvert.services.pdf_v2.errors import PublicationError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.types import ContentRevision, InspectionPolicy, ObjectRef
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_batch_candidate
 from nvert.services.pdf_v2.writer import append_comment_revision, append_content_batch_revision
-
-
-class PublicationError(Exception):
-    """Describe a rejected or failed atomic publication."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,11 +26,11 @@ class PublicationResult:
 
 def _check_destination(source: Path, destination: Path, overwrite: bool) -> None:
     if source.resolve() == destination.resolve():
-        raise PublicationError("OUTPUT_COLLISION", "output resolves to input")
+        raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output resolves to input")
     if destination.exists() and os.path.samefile(source, destination):
-        raise PublicationError("OUTPUT_COLLISION", "output is a hardlink to input")
+        raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output is a hardlink to input")
     if destination.exists() and not overwrite:
-        raise PublicationError("OUTPUT_EXISTS", "output already exists")
+        raise PublicationError(RejectionCode.OUTPUT_EXISTS, "output already exists")
 
 
 def _publish_bytes(
@@ -61,7 +54,7 @@ def _publish_bytes(
             temporary = name
             break
         else:
-            raise PublicationError("OUTPUT_IO", "cannot allocate temporary output")
+            raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate temporary output")
         with os.fdopen(descriptor, "w+b") as stream:
             stream.write(candidate)
             stream.flush()
@@ -69,7 +62,8 @@ def _publish_bytes(
             stream.seek(0)
             if hashlib.file_digest(stream, "sha256").digest() != expected_sha256:
                 raise PublicationError(
-                    "PRESERVATION_CHECK_FAILED", "temporary output differs from verified candidate"
+                    RejectionCode.PRESERVATION_CHECK_FAILED,
+                    "temporary output differs from verified candidate",
                 )
         before_publish(directory_fd)
         if overwrite:
@@ -102,10 +96,10 @@ def _check_destination_parent(
         original = os.fstat(directory_fd)
         current = destination.parent.stat()
     except OSError as error:
-        raise PublicationError("OUTPUT_CHANGED", "output directory changed") from error
+        raise PublicationError(RejectionCode.OUTPUT_CHANGED, "output directory changed") from error
     identities = {(state.st_dev, state.st_ino) for state in (initial, original, current)}
     if len(identities) != 1:
-        raise PublicationError("OUTPUT_CHANGED", "output directory changed")
+        raise PublicationError(RejectionCode.OUTPUT_CHANGED, "output directory changed")
 
 
 def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -119,29 +113,37 @@ def _check_snapshot(
         current_path = source.stat()
     except OSError as error:
         raise PublicationError(
-            "SOURCE_CHANGED", "input path changed during verification"
+            RejectionCode.SOURCE_CHANGED, "input path changed during verification"
         ) from error
     if _file_identity(os.fstat(stream.fileno())) != _file_identity(initial) or _file_identity(
         current_path
     ) != _file_identity(initial):
-        raise PublicationError("SOURCE_CHANGED", "input identity changed during verification")
+        raise PublicationError(
+            RejectionCode.SOURCE_CHANGED, "input identity changed during verification"
+        )
     stream.seek(0)
     current = stream.read(initial.st_size + 1)
     if len(current) != initial.st_size:
-        raise PublicationError("SOURCE_CHANGED", "input size changed during verification")
+        raise PublicationError(
+            RejectionCode.SOURCE_CHANGED, "input size changed during verification"
+        )
     current_sha256 = hashlib.sha256(current).hexdigest()
     try:
         current_path = source.stat()
     except OSError as error:
         raise PublicationError(
-            "SOURCE_CHANGED", "input path changed during verification"
+            RejectionCode.SOURCE_CHANGED, "input path changed during verification"
         ) from error
     if _file_identity(os.fstat(stream.fileno())) != _file_identity(initial) or _file_identity(
         current_path
     ) != _file_identity(initial):
-        raise PublicationError("SOURCE_CHANGED", "input identity changed during verification")
+        raise PublicationError(
+            RejectionCode.SOURCE_CHANGED, "input identity changed during verification"
+        )
     if current_sha256 != expected_sha256:
-        raise PublicationError("SOURCE_CHANGED", "input bytes changed during verification")
+        raise PublicationError(
+            RejectionCode.SOURCE_CHANGED, "input bytes changed during verification"
+        )
 
 
 def _publish_verified(
@@ -159,18 +161,20 @@ def _publish_verified(
             initial = os.fstat(stream.fileno())
             policy = InspectionPolicy()
             if initial.st_size > policy.max_input_bytes:
-                raise PublicationError("RESOURCE_LIMIT", "input exceeds byte limit")
+                raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
             original = stream.read(policy.max_input_bytes + 1)
             if len(original) > policy.max_input_bytes:
-                raise PublicationError("RESOURCE_LIMIT", "input exceeds byte limit")
+                raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
             digest = hashlib.sha256(original).hexdigest()
             if digest != expected_sha256:
-                raise PublicationError("SOURCE_CHANGED", "input differs from the planned hash")
+                raise PublicationError(
+                    RejectionCode.SOURCE_CHANGED, "input differs from the planned hash"
+                )
             _check_snapshot(source, stream, initial, digest)
             inventory = inspect_bytes(original, policy)
             _check_snapshot(source, stream, initial, digest)
             if inventory.signed:
-                raise PublicationError("SIGNED_INPUT", "signed input is inspect-only")
+                raise PublicationError(RejectionCode.SIGNED_INPUT, "signed input is inspect-only")
             candidate = produce(original, digest)
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)
@@ -182,7 +186,9 @@ def _publish_verified(
 
             _publish_bytes(destination, candidate, overwrite, before_publish)
     except OSError as error:
-        raise PublicationError("OUTPUT_IO", f"cannot publish output: {error}") from error
+        raise PublicationError(
+            RejectionCode.OUTPUT_IO, f"cannot publish output: {error}"
+        ) from error
     return PublicationResult(
         destination=destination,
         input_sha256=digest,

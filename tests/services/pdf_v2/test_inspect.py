@@ -11,8 +11,8 @@ from pypdf import PdfReader
 from pypdf.generic import DictionaryObject, IndirectObject, NameObject, StreamObject
 
 from nvert.services.pdf_v2 import InspectionPolicy, inspect_bytes, inspect_document
+from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.inspect import (
-    InspectionError,
     _appearance_uses,
     _catalog_features,
     _effective_page_resources,

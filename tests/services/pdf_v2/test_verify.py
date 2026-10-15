@@ -5,8 +5,9 @@ from io import BytesIO
 import pikepdf
 import pytest
 
+from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.types import ObjectRef
-from nvert.services.pdf_v2.verify import VerificationError, _check_untouched_object
+from nvert.services.pdf_v2.verify import _check_untouched_object
 
 _OBJECTS = {
     1: b"<< /Type /Catalog /Pages 2 0 R /Lang (en) /Extra 4 0 R /Real 5 0 R /Flag 6 0 R "

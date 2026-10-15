@@ -4,10 +4,9 @@ from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal
 
-from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
-from pypdf.errors import PdfReadError as PyPdfReadError
+from pypdf.errors import LimitReachedError
 from pypdf.generic import (
     ArrayObject,
     DictionaryObject,
@@ -17,6 +16,8 @@ from pypdf.generic import (
     StreamObject,
 )
 
+from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
+from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
     AppearanceUse,
@@ -31,15 +32,7 @@ from nvert.services.pdf_v2.types import (
     ResourceStream,
 )
 
-
-class InspectionError(Exception):
-    """Identify an input that cannot be safely inventoried."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-
-
+_INSPECTION_FAILURES: tuple[type[Exception], ...] = (OSError, *PARSER_ERRORS)
 _VERSION = re.compile(r"(?:1\.[0-7]|2\.0)\Z")
 _CATALOG_VERSION = re.compile(r"/(?:1\.[0-7]|2\.0)\Z")
 _RESOURCE_CATEGORIES = (
@@ -56,12 +49,14 @@ _RESOURCE_CATEGORIES = (
 def _page_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
     count = len(reader.pages)
     if count > limit:
-        raise InspectionError("RESOURCE_LIMIT", "input exceeds page limit")
+        raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds page limit")
     refs = []
     for page in reader.pages:
         ref = page.indirect_reference
         if ref is None:
-            raise InspectionError("PARSER_DISAGREEMENT", "page has no indirect reference")
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "page has no indirect reference"
+            )
         refs.append(ObjectRef(ref.idnum, ref.generation))
     return tuple(refs)
 
@@ -72,10 +67,10 @@ def _resolve_allocated(reader: PdfReader, value: IndirectObject, ref: ObjectRef)
         and not reader.xref_free_entry.get(ref.generation, {}).get(ref.number, False)
     )
     if not allocated:
-        raise InspectionError("MALFORMED_INPUT", f"dangling object reference: {ref}")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, f"dangling object reference: {ref}")
     resolved = value.get_object()
     if resolved is None:
-        raise InspectionError("MALFORMED_INPUT", f"unresolved object reference: {ref}")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, f"unresolved object reference: {ref}")
     return resolved
 
 
@@ -90,7 +85,9 @@ def _reachable_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
                 continue
             seen.add(ref)
             if len(seen) > limit:
-                raise InspectionError("RESOURCE_LIMIT", "input exceeds reachable-object limit")
+                raise InspectionError(
+                    RejectionCode.RESOURCE_LIMIT, "input exceeds reachable-object limit"
+                )
             pending.append(_resolve_allocated(reader, value, ref))
         elif isinstance(value, DictionaryObject):
             pending.extend(value.values())
@@ -102,7 +99,7 @@ def _reachable_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
 def _catalog_features(primary: PdfFileReader, independent: PdfReader) -> CatalogFeatures:
     catalog = independent.trailer["/Root"]
     if not isinstance(catalog, DictionaryObject):
-        raise InspectionError("MALFORMED_INPUT", "catalog is not a dictionary")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "catalog is not a dictionary")
     entries = {
         "output_intents": "/OutputIntents",
         "optional_content": "/OCProperties",
@@ -112,7 +109,7 @@ def _catalog_features(primary: PdfFileReader, independent: PdfReader) -> Catalog
     }
     flags = {name: key in catalog for name, key in entries.items()}
     if any(flags[name] != (key in primary.root) for name, key in entries.items()):
-        raise InspectionError("PARSER_DISAGREEMENT", "catalog features differ")
+        raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "catalog features differ")
     return CatalogFeatures(**flags)
 
 
@@ -125,7 +122,9 @@ def _resource_dictionary(
         dictionary_ref = ObjectRef(resources.idnum, resources.generation)
         resources = _resolve_allocated(reader, resources, dictionary_ref)
     if not isinstance(resources, DictionaryObject):
-        raise InspectionError("MALFORMED_INPUT", f"{kind} resources are not a dictionary")
+        raise InspectionError(
+            RejectionCode.MALFORMED_INPUT, f"{kind} resources are not a dictionary"
+        )
     return resources, dictionary_ref
 
 
@@ -143,10 +142,12 @@ def _resource_bindings(
             )
         if not isinstance(entries, DictionaryObject):
             raise InspectionError(
-                "MALFORMED_INPUT", f"resource category is not a dictionary: {category}"
+                RejectionCode.MALFORMED_INPUT, f"resource category is not a dictionary: {category}"
             )
         if len(bindings) + len(entries) > limit:
-            raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
+            raise InspectionError(
+                RejectionCode.RESOURCE_LIMIT, "input exceeds resource-binding limit"
+            )
         for name in sorted(entries):
             value = entries.raw_get(name)
             target = None
@@ -165,11 +166,13 @@ def _effective_page_resources(
     while True:
         owner = ObjectRef(current.idnum, current.generation)
         if owner in ancestors:
-            raise InspectionError("MALFORMED_INPUT", "cycle in page parent chain")
+            raise InspectionError(RejectionCode.MALFORMED_INPUT, "cycle in page parent chain")
         ancestors.add(owner)
         node = _resolve_allocated(reader, current, owner)
         if not isinstance(node, DictionaryObject):
-            raise InspectionError("MALFORMED_INPUT", "page tree node is not a dictionary")
+            raise InspectionError(
+                RejectionCode.MALFORMED_INPUT, "page tree node is not a dictionary"
+            )
         if "/Resources" in node:
             resources, dictionary_ref = _resource_dictionary(reader, node)
             return PageResources(
@@ -183,7 +186,7 @@ def _effective_page_resources(
             return PageResources(page=page, owner=None, dictionary=None, categories=(), bindings=())
         parent = node.raw_get("/Parent")
         if not isinstance(parent, IndirectObject):
-            raise InspectionError("MALFORMED_INPUT", "page parent is not indirect")
+            raise InspectionError(RejectionCode.MALFORMED_INPUT, "page parent is not indirect")
         current = parent
 
 
@@ -196,7 +199,9 @@ def _page_resources(
         resources = _effective_page_resources(reader, page, limit - binding_count)
         binding_count += len(resources.bindings)
         if binding_count > limit:
-            raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
+            raise InspectionError(
+                RejectionCode.RESOURCE_LIMIT, "input exceeds resource-binding limit"
+            )
         result.append(resources)
     return tuple(result)
 
@@ -229,7 +234,9 @@ def _resource_streams(
             bindings = ()
         binding_count += len(bindings)
         if binding_count > limit:
-            raise InspectionError("RESOURCE_LIMIT", "input exceeds resource-binding limit")
+            raise InspectionError(
+                RejectionCode.RESOURCE_LIMIT, "input exceeds resource-binding limit"
+            )
         streams.append(
             ResourceStream(
                 stream=ref,
@@ -245,10 +252,10 @@ def _resource_streams(
 
 def _content_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
     if not isinstance(value, IndirectObject):
-        raise InspectionError("MALFORMED_INPUT", "page content is not indirect")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "page content is not indirect")
     ref = ObjectRef(value.idnum, value.generation)
     if not isinstance(_resolve_allocated(reader, value, ref), StreamObject):
-        raise InspectionError("MALFORMED_INPUT", "page content is not a stream")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "page content is not a stream")
     return ref
 
 
@@ -259,7 +266,7 @@ def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[Pag
             reader, IndirectObject(page.number, page.generation, reader), page
         )
         if not isinstance(node, DictionaryObject):
-            raise InspectionError("MALFORMED_INPUT", "page is not a dictionary")
+            raise InspectionError(RejectionCode.MALFORMED_INPUT, "page is not a dictionary")
         if "/Contents" not in node:
             result.append(PageContents(page=page, form="absent", array=None, streams=()))
             continue
@@ -274,7 +281,9 @@ def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[Pag
             array_ref = ref
             value = resolved
         if not isinstance(value, ArrayObject):
-            raise InspectionError("MALFORMED_INPUT", "page contents are not a stream or array")
+            raise InspectionError(
+                RejectionCode.MALFORMED_INPUT, "page contents are not a stream or array"
+            )
         streams = tuple(_content_stream_ref(reader, item) for item in value)
         result.append(PageContents(page=page, form="array", array=array_ref, streams=streams))
     return tuple(result)
@@ -282,10 +291,10 @@ def _page_contents(reader: PdfReader, pages: tuple[ObjectRef, ...]) -> tuple[Pag
 
 def _appearance_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
     if not isinstance(value, IndirectObject):
-        raise InspectionError("MALFORMED_INPUT", "appearance stream is not indirect")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "appearance stream is not indirect")
     ref = ObjectRef(value.idnum, value.generation)
     if not isinstance(_resolve_allocated(reader, value, ref), StreamObject):
-        raise InspectionError("MALFORMED_INPUT", "appearance value is not a stream")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "appearance value is not a stream")
     return ref
 
 
@@ -303,10 +312,12 @@ def _appearance_uses(reader: PdfReader, appearance: DictionaryObject) -> tuple[A
                 continue
             value = resolved
         if isinstance(value, StreamObject):
-            raise InspectionError("MALFORMED_INPUT", "appearance stream is not indirect")
+            raise InspectionError(
+                RejectionCode.MALFORMED_INPUT, "appearance stream is not indirect"
+            )
         if not isinstance(value, DictionaryObject):
             raise InspectionError(
-                "MALFORMED_INPUT", "appearance entry is not a stream or state map"
+                RejectionCode.MALFORMED_INPUT, "appearance entry is not a stream or state map"
             )
         uses.extend(
             AppearanceUse(
@@ -321,17 +332,19 @@ def _appearance_uses(reader: PdfReader, appearance: DictionaryObject) -> tuple[A
 
 def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInventory:
     if not isinstance(value, IndirectObject):
-        raise InspectionError("MALFORMED_INPUT", "annotation is not indirect")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "annotation is not indirect")
     ref = ObjectRef(value.idnum, value.generation)
     annotation = _resolve_allocated(reader, value, ref)
     if not isinstance(annotation, DictionaryObject):
-        raise InspectionError("MALFORMED_INPUT", "annotation is not a dictionary")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "annotation is not a dictionary")
     subtype = annotation.raw_get("/Subtype") if "/Subtype" in annotation else None
     if subtype is not None and not isinstance(subtype, NameObject):
-        raise InspectionError("MALFORMED_INPUT", "annotation subtype is not a name")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "annotation subtype is not a name")
     selected_state = annotation.raw_get("/AS") if "/AS" in annotation else None
     if selected_state is not None and not isinstance(selected_state, NameObject):
-        raise InspectionError("MALFORMED_INPUT", "annotation appearance state is not a name")
+        raise InspectionError(
+            RejectionCode.MALFORMED_INPUT, "annotation appearance state is not a name"
+        )
     appearance_entries: tuple[str, ...] = ()
     appearances: tuple[AppearanceUse, ...] = ()
     if "/AP" in annotation:
@@ -341,7 +354,9 @@ def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInve
                 reader, appearance, ObjectRef(appearance.idnum, appearance.generation)
             )
         if not isinstance(appearance, DictionaryObject):
-            raise InspectionError("MALFORMED_INPUT", "annotation appearance is not a dictionary")
+            raise InspectionError(
+                RejectionCode.MALFORMED_INPUT, "annotation appearance is not a dictionary"
+            )
         appearance_entries = tuple(sorted(str(key) for key in appearance))
         appearances = _appearance_uses(reader, appearance)
     color_entries = tuple(key for key in ("/C", "/DA", "/IC", "/MK") if key in annotation)
@@ -365,7 +380,7 @@ def _page_annotations(
             reader, IndirectObject(page.number, page.generation, reader), page
         )
         if not isinstance(node, DictionaryObject):
-            raise InspectionError("MALFORMED_INPUT", "page is not a dictionary")
+            raise InspectionError(RejectionCode.MALFORMED_INPUT, "page is not a dictionary")
         if "/Annots" not in node:
             result.append(PageAnnotations(page=page, array=None, annotations=()))
             continue
@@ -375,10 +390,12 @@ def _page_annotations(
             array_ref = ObjectRef(annotations.idnum, annotations.generation)
             annotations = _resolve_allocated(reader, annotations, array_ref)
         if not isinstance(annotations, ArrayObject):
-            raise InspectionError("MALFORMED_INPUT", "page annotations are not an array")
+            raise InspectionError(
+                RejectionCode.MALFORMED_INPUT, "page annotations are not an array"
+            )
         total += len(annotations)
         if total > limit:
-            raise InspectionError("RESOURCE_LIMIT", "input exceeds annotation limit")
+            raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds annotation limit")
         result.append(
             PageAnnotations(
                 page=page,
@@ -393,31 +410,31 @@ def _check_size(size: int, policy: InspectionPolicy) -> None:
     if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
         raise ValueError("inspection limits must be positive")
     if size > policy.max_input_bytes:
-        raise InspectionError("RESOURCE_LIMIT", "input exceeds byte limit")
+        raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
 
 
 def _check_input(source: Path, policy: InspectionPolicy) -> None:
     try:
         size = source.stat().st_size
     except OSError as error:
-        raise InspectionError("INPUT_IO", f"cannot stat input: {error}") from error
+        raise InspectionError(RejectionCode.INPUT_IO, f"cannot stat input: {error}") from error
     _check_size(size, policy)
 
 
 def _header_version(stream: BinaryIO) -> str:
     header = stream.read(len(b"%PDF-1.0"))
     if len(header) != len(b"%PDF-1.0") or not header.startswith(b"%PDF-"):
-        raise InspectionError("MALFORMED_INPUT", "missing PDF header")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "missing PDF header")
     version = header[5:].decode("ascii")
     if _VERSION.fullmatch(version) is None:
-        raise InspectionError("MALFORMED_INPUT", "invalid PDF header version")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "invalid PDF header version")
     return version
 
 
 def _check_catalog_version(reader: PdfFileReader) -> None:
     version = reader.root.get("/Version")
     if version is not None and _CATALOG_VERSION.fullmatch(str(version)) is None:
-        raise InspectionError("MALFORMED_INPUT", "invalid catalog version")
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "invalid catalog version")
 
 
 def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> DocumentInventory:
@@ -434,12 +451,12 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         signed = bool(primary.embedded_signatures)
         encrypted = bool(primary.encrypt_dict)
         stream.seek(0)
-        independent = PdfReader(stream, strict=True)
+        independent = strict_pypdf_reader(stream)
         if independent.is_encrypted != encrypted:
-            raise InspectionError("PARSER_DISAGREEMENT", "encryption status differs")
+            raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "encryption status differs")
         if encrypted:
             raise InspectionError(
-                "UNSUPPORTED_ENCRYPTION", "encrypted inventory requires credentials"
+                RejectionCode.UNSUPPORTED_ENCRYPTION, "encrypted inventory requires credentials"
             )
         page_refs = _page_refs(independent, policy.max_pages)
         page_resources = _page_resources(independent, page_refs, policy.max_reachable_objects)
@@ -455,7 +472,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         catalog_features = _catalog_features(primary, independent)
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
-            raise InspectionError("PARSER_DISAGREEMENT", "page count differs")
+            raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page count differs")
         return DocumentInventory(
             schema_version=8,
             input_sha256=digest,
@@ -477,8 +494,12 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         )
     except InspectionError:
         raise
-    except (OSError, ValueError, KeyError, TypeError, PyHankoReadError, PyPdfReadError) as error:
-        raise InspectionError("MALFORMED_INPUT", f"cannot inspect PDF: {error}") from error
+    except LimitReachedError as error:
+        raise InspectionError(RejectionCode.RESOURCE_LIMIT, f"parser limit: {error}") from error
+    except _INSPECTION_FAILURES as error:
+        raise InspectionError(
+            RejectionCode.MALFORMED_INPUT, f"cannot inspect PDF: {error}"
+        ) from error
 
 
 def inspect_bytes(source: bytes, policy: InspectionPolicy | None = None) -> DocumentInventory:
@@ -497,5 +518,5 @@ def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> Do
         with source.open("rb") as stream:
             snapshot = stream.read(policy.max_input_bytes + 1)
     except OSError as error:
-        raise InspectionError("INPUT_IO", f"cannot read input: {error}") from error
+        raise InspectionError(RejectionCode.INPUT_IO, f"cannot read input: {error}") from error
     return inspect_bytes(snapshot, policy)

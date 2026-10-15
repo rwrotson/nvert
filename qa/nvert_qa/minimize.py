@@ -11,9 +11,10 @@ from pathlib import Path
 
 import pikepdf
 
-from nvert.services.pdf_v2.inspect import InspectionError, inspect_bytes, inspect_document
+from nvert.services.pdf_v2.errors import InspectionError, PdfV2Error
+from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert_qa.corpus.inspect import inspect_candidate
-from nvert_qa.corpus.run import PUBLICATION_ERRORS, publish_check
+from nvert_qa.corpus.run import publish_check
 from nvert_qa.corpus.store import CorpusError, ObjectStore, canonical_json, write_atomic
 from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, render_isolated
@@ -180,7 +181,7 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
                 output = publish_check(
                     source, hashlib.sha256(data).hexdigest(), inventory, check, folder
                 )
-            except (InspectionError, ValueError, *PUBLICATION_ERRORS):
+            except PdfV2Error, ValueError:
                 return False
             return _tier(tier, data, output, dpi, engines)
 
