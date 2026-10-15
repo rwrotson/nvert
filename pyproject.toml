@@ -310,6 +310,8 @@ qa-test = "pytest -q -n 0 -o addopts= --timeout=120 tests/qa"
 qa-check = ["qa-typecheck", "qa-test"]
 corpus-fetch = { cmd = "python -m nvert_qa.corpus.fetch", env = { PYTHONPATH = "qa:src" } }
 corpus-select = { cmd = "python -m nvert_qa.corpus.select", env = { PYTHONPATH = "qa:src" } }
+corpus-run = { cmd = "python -m nvert_qa.corpus.run", env = { PYTHONPATH = "qa:src" } }
+corpus-report = { cmd = "python -m nvert_qa.report", env = { PYTHONPATH = "qa:src" } }
 
 [tool.poe.tasks.audit]
 shell = """

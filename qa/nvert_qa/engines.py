@@ -80,6 +80,19 @@ def _library_hash(distribution: str, names: tuple[str, ...]) -> str:
     raise RuntimeError(f"cannot identify the native {distribution} library")
 
 
+def environment_fingerprint() -> dict[str, str]:
+    """Identify installed render binaries and fonts without importing native modules."""
+    return {
+        "pdfium_package": importlib.metadata.version("pypdfium2"),
+        "pdfium_library": _library_hash(
+            "pypdfium2", ("pdfium.raw.so", "libpdfium.so", "libpdfium.dylib", "pdfium.dll")
+        ),
+        "mupdf_package": importlib.metadata.version("pymupdf"),
+        "mupdf_library": _library_hash("pymupdf", ("libmupdf.so", "libmupdf.dylib", "_mupdf.pyd")),
+        "fonts": _font_hash(),
+    }
+
+
 class PdfiumEngine:
     """Render pages through PDFium with explicit transparent settings."""
 

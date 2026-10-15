@@ -1756,7 +1756,15 @@ isolated candidate feature extraction, deterministic feature-quota and Producer-
 selection, and local `corpus-fetch`/`corpus-select` tasks. A one-file local test and one-file pinned
 qpdf fetch produced verified candidates; selecting the same pool twice yielded byte-identical
 locks. The QA suite passes with eight tests. Common Crawl, GovDocs1, arXiv, PDF/UA Reference Suite,
-corpus execution/reports, renderer qualification, and minimization remain open.
+corpus execution/reports, renderer qualification, and minimization remained open at this point.
+
+Further progress (2026-10-15): Added `corpus-run` with per-file process execution, resumable
+JSONL output tied to the selected lock, code, renderer libraries, and fonts. It checks inventory,
+no-op and comment-probe publication, render stability (T0), and original/output identity and
+geometry (T0/T1) in PDFium and MuPDF. `corpus-report` writes local HTML and JSON summaries with
+failure images and highlights failures absent from a previous run. A synthetic one-page smoke
+run passes at 72 and 144 DPI in both engines. External smoke qualification, T2/T3 corpus checks,
+worker resource limits, and minimization remain open.
 
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
