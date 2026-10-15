@@ -1780,6 +1780,18 @@ images and ignores antialiased edges for non-affine maps. Reports list `UNSTABLE
 `FONT_SUBSTITUTION`, and `DPI_REDUCED` pages and count outcomes by tier, rejection code, and engine
 identity. The QA suite passes with 23 tests.
 
+Further progress (2026-10-15): A synthetic render suite compares nine pages (fill, stroke,
+antialiased curve, text, image, Form XObject, annotation, `/Rotate`, nonzero `MediaBox`) with
+themselves in both engines at 72 and 144 DPI and finds no T0, T1, or T3 difference. Rendered
+mutants fail their assigned tiers: a 1/255 fill change (T0), a 0.5 pt glyph shift (T1 text), a
+removed path (T1 coverage; MuPDF also vector boxes), `ca 0.5` (T1 coverage), a moved annotation
+(T1 coverage), a missing inverted background (T2), and a changed image sample (T0 and T2 inside
+the preserved image region). Handcrafted inverted pages with antialiased edges and with a
+preserved image pass T2 in both engines. Developing these tests showed that MuPDF returns
+premultiplied alpha; its adapter now converts to straight alpha so T2 compositing and T3 baselines
+compare the same encoding. T2 composites the output over the white viewer canvas. The QA suite
+passes with 36 tests.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.

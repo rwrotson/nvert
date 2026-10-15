@@ -171,12 +171,12 @@ def color_tier(  # noqa: PLR0913 - each option selects an independent oracle rul
     if preserved is not None and preserved.shape != original.rgba.shape[:2]:
         raise ValueError("preserved mask does not match the render")
     expected = inverted_expectation(original, preserved)
-    actual = output.rgba[:, :, :3]
+    # A viewer shows the output over its white canvas, so a missing background stays visible.
+    actual = composited_over_white(output)
     limit = tolerances().t2_channel if tolerance is None else tolerance
     if not affine and actual.shape == expected.shape:
         # Non-affine maps are only predictable away from antialiased edges.
         ignored = edge_mask(composited_over_white(original), tolerances().t2_edge_erosion_px)
-        actual = actual.copy()
         actual[ignored] = expected[ignored]
     result = _compare_pixels("T2", actual, expected, limit)
     if observe and result.status == "FAIL":

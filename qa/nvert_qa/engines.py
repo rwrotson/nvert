@@ -58,6 +58,15 @@ class EngineAdapter(Protocol):
         """Render a zero-based page with transparent background."""
 
 
+def unpremultiply(rgba: np.ndarray) -> np.ndarray:
+    """Convert premultiplied RGBA to the straight alpha that PDFium and the oracle use."""
+    alpha = rgba[:, :, 3:4].astype(np.uint32)
+    color = rgba[:, :, :3].astype(np.uint32)
+    safe = np.maximum(alpha, 1)
+    straight = np.where(alpha > 0, np.minimum((color * 255 + safe // 2) // safe, 255), 0)
+    return np.concatenate([straight.astype(np.uint8), rgba[:, :, 3:4]], axis=2)
+
+
 def _file_hash(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -169,10 +178,10 @@ class MupdfEngine:
         with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:  # type: ignore[no-untyped-call]
             pdf_page = document[page]
             pixmap = pdf_page.get_pixmap(dpi=dpi, alpha=True, colorspace=pymupdf.csRGB, annots=True)
-            rgba = (
-                np.frombuffer(pixmap.samples, dtype=np.uint8)
-                .reshape(pixmap.height, pixmap.width, pixmap.n)
-                .copy()
+            rgba = unpremultiply(
+                np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+                    pixmap.height, pixmap.width, pixmap.n
+                )
             )
             raw = pdf_page.get_text("rawdict")
             chars = tuple(
@@ -191,7 +200,7 @@ class MupdfEngine:
                 "pymupdf", ("libmupdf.dylib", "libmupdf.so", "_mupdf.pyd")
             ),
             dpi=dpi,
-            antialiasing="8",
+            antialiasing="8-straight-alpha",
             icc=True,
             annotations=True,
             forms=True,

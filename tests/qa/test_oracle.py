@@ -8,7 +8,7 @@ import pikepdf
 import pytest
 
 from nvert_qa.classify import classify_page
-from nvert_qa.engines import EngineIdentity, RenderedPage, TextChar
+from nvert_qa.engines import EngineIdentity, RenderedPage, TextChar, unpremultiply
 from nvert_qa.oracle import (
     color_tier,
     drift_tier,
@@ -167,3 +167,8 @@ def test_canvas_inversion_identity_on_antialiased_edge() -> None:
     expected = inverted_expectation(edge)
     composited = np.rint(128 / 255 * 200 + (1 - 128 / 255) * 255)
     assert int(expected[0, 0, 0]) == 255 - int(composited)
+
+
+def test_unpremultiply_restores_straight_alpha() -> None:
+    pixels = np.array([[[9, 0, 0, 9], [0, 0, 0, 0], [128, 64, 0, 128]]], dtype=np.uint8)
+    assert unpremultiply(pixels).tolist() == [[[255, 0, 0, 9], [0, 0, 0, 0], [255, 128, 0, 128]]]
