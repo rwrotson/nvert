@@ -18,7 +18,7 @@ from nvert.services.pdf_v2.writer import WriterError
 from nvert_qa.classify import classify_page
 from nvert_qa.corpus.store import Candidate, CorpusError, ObjectStore, canonical_json, load_pool
 from nvert_qa.engines import RenderedPage, environment_fingerprint
-from nvert_qa.oracle import TierResult, geometry_tier, identity_tier
+from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, render_isolated
 from nvert_qa.report import artifact_key, save_images
 
@@ -134,63 +134,145 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
     return item
 
 
-def _render_operation(  # noqa: PLR0913 - page comparison needs its snapshots and labels
-    candidate: Candidate,
-    options: RunOptions,
-    output: bytes,
-    *,
-    page: int,
-    check: str,
-    engine: str,
-    dpi: int,
-    original_render: RenderedPage,
-    flags: tuple[str, ...],
-) -> list[dict[str, object]]:
-    try:
-        output_render = render_isolated(output, engine, page, dpi)
-    except RenderError as error:
-        return [
-            _record(
-                candidate,
-                options,
-                kind="page",
-                page=page,
-                check=check,
-                tier="render",
-                engine=engine,
-                dpi=dpi,
-                status="FAIL",
-                code=error.code,
-                flags=flags,
-            )
-        ]
-    results = (
-        identity_tier(original_render, output_render),
-        geometry_tier(original_render, output_render),
-    )
-    records = []
-    for result in results:
+_ENGINES = ("pdfium", "mupdf")
+# Oracle tiers per published output; Stage 2 adds a color transformation with T2.
+_OUTPUT_TIERS: dict[str, tuple[str, ...]] = {
+    "noop": ("T0", "T1", "T3"),
+    "comment": ("T0", "T1", "T3"),
+}
+_PASSING = frozenset({"PASS", "SKIPPED"})
+
+
+@dataclass(frozen=True, slots=True)
+class _PageRun:
+    candidate: Candidate
+    options: RunOptions
+    page: int
+    dpi: int
+    flags: tuple[str, ...]
+
+    def record(  # noqa: PLR0913 - mirrors the persisted page record fields
+        self,
+        *,
+        check: str,
+        tier: str,
+        status: str,
+        engine: str = "",
+        code: str = "",
+        result: TierResult | None = None,
+        rendered: RenderedPage | None = None,
+        artifacts: dict[str, str] | None = None,
+    ) -> dict[str, object]:
+        return _record(
+            self.candidate,
+            self.options,
+            kind="page",
+            page=self.page,
+            check=check,
+            tier=tier,
+            engine=engine,
+            dpi=self.dpi,
+            status=status,
+            code=code,
+            result=result,
+            rendered=rendered,
+            flags=self.flags,
+            artifacts=artifacts,
+        )
+
+    def compared(
+        self,
+        check: str,
+        engine: str,
+        result: TierResult,
+        pair: tuple[RenderedPage, RenderedPage],
+    ) -> dict[str, object]:
         images = None
         if result.status == "FAIL":
-            key = artifact_key(candidate.sha256, page, check, result.tier, engine, dpi)
-            images = save_images(options.artifacts, key, original_render, output_render)
-        records.append(
-            _record(
-                candidate,
-                options,
-                kind="page",
-                page=page,
-                check=check,
-                tier=result.tier,
-                engine=engine,
-                dpi=dpi,
-                status=result.status,
-                result=result,
-                rendered=output_render,
-                flags=flags,
-                artifacts=images,
+            key = artifact_key(
+                self.candidate.sha256, self.page, check, result.tier, engine, self.dpi
             )
+            images = save_images(self.options.artifacts, key, *pair)
+        return self.record(
+            check=check,
+            tier=result.tier,
+            status=result.status,
+            engine=engine,
+            result=result,
+            rendered=pair[1],
+            artifacts=images,
         )
+
+
+def _stable_original(
+    run: _PageRun, source: bytes, engine: str
+) -> tuple[RenderedPage | None, dict[str, object]]:
+    try:
+        original = render_isolated(source, engine, run.page, run.dpi)
+        repeat = render_isolated(source, engine, run.page, run.dpi)
+    except RenderError as error:
+        return None, run.record(
+            check="stability",
+            tier="T0",
+            status="RENDER_UNAVAILABLE",
+            engine=engine,
+            code=error.code,
+        )
+    stable = identity_tier(original, repeat)
+    if stable.status != "PASS":
+        return None, run.record(
+            check="stability",
+            tier="T0",
+            status="UNSTABLE",
+            engine=engine,
+            result=stable,
+            rendered=original,
+        )
+    return original, run.record(
+        check="stability", tier="T0", status="PASS", engine=engine, result=stable, rendered=original
+    )
+
+
+def _compare_output(
+    run: _PageRun,
+    check: str,
+    output: bytes,
+    originals: dict[str, RenderedPage],
+) -> list[dict[str, object]]:
+    tiers = _OUTPUT_TIERS[check]
+    records: list[dict[str, object]] = []
+    outputs: dict[str, RenderedPage] = {}
+    for engine, original in originals.items():
+        try:
+            rendered = render_isolated(output, engine, run.page, run.dpi)
+        except RenderError as error:
+            records.append(
+                run.record(
+                    check=check, tier="render", status="FAIL", engine=engine, code=error.code
+                )
+            )
+            continue
+        outputs[engine] = rendered
+        pair = (original, rendered)
+        if "T0" in tiers:
+            records.append(run.compared(check, engine, identity_tier(*pair), pair))
+        if "T1" in tiers:
+            records.append(run.compared(check, engine, geometry_tier(*pair), pair))
+    if "T3" in tiers:
+        if set(outputs) == set(_ENGINES):
+            result = drift_tier(
+                originals["pdfium"], outputs["pdfium"], originals["mupdf"], outputs["mupdf"]
+            )
+            records.append(
+                run.compared(
+                    check, "pdfium+mupdf", result, (originals["pdfium"], outputs["pdfium"])
+                )
+            )
+        else:
+            missing = ",".join(sorted(set(_ENGINES) - set(outputs)))
+            records.append(
+                run.record(check=check, tier="T3", status="SKIPPED", code=f"NO_RENDER:{missing}")
+            )
     return records
 
 
@@ -201,80 +283,21 @@ def _render_page(
     outputs: dict[str, bytes],
     page: int,
 ) -> list[dict[str, object]]:
-    records = []
     page_class = classify_page(source, page)
-    flags = ("FONT_SUBSTITUTION",) if page_class.font_substitution else ()
+    flags = ("SIMPLE",) if page_class.simple else tuple(f"class:{r}" for r in page_class.reasons)
+    if page_class.font_substitution:
+        flags = (*flags, "FONT_SUBSTITUTION")
+    records: list[dict[str, object]] = []
     for dpi in options.dpis:
-        for engine in ("pdfium", "mupdf"):
-            try:
-                original = render_isolated(source, engine, page, dpi)
-                repeat = render_isolated(source, engine, page, dpi)
-            except RenderError as error:
-                records.append(
-                    _record(
-                        candidate,
-                        options,
-                        kind="page",
-                        page=page,
-                        check="stability",
-                        tier="T0",
-                        engine=engine,
-                        dpi=dpi,
-                        status="RENDER_UNAVAILABLE",
-                        code=error.code,
-                        flags=flags,
-                    )
-                )
-                continue
-            stable = identity_tier(original, repeat)
-            if stable.status != "PASS":
-                records.append(
-                    _record(
-                        candidate,
-                        options,
-                        kind="page",
-                        page=page,
-                        check="stability",
-                        tier="T0",
-                        engine=engine,
-                        dpi=dpi,
-                        status="UNSTABLE",
-                        result=stable,
-                        rendered=original,
-                        flags=flags,
-                    )
-                )
-                continue
-            records.append(
-                _record(
-                    candidate,
-                    options,
-                    kind="page",
-                    page=page,
-                    check="stability",
-                    tier="T0",
-                    engine=engine,
-                    dpi=dpi,
-                    status="PASS",
-                    result=stable,
-                    rendered=original,
-                    flags=flags,
-                )
-            )
-            for check, output in outputs.items():
-                records.extend(
-                    _render_operation(
-                        candidate,
-                        options,
-                        output,
-                        page=page,
-                        check=check,
-                        engine=engine,
-                        dpi=dpi,
-                        original_render=original,
-                        flags=flags,
-                    )
-                )
+        run = _PageRun(candidate, options, page, dpi, flags)
+        originals: dict[str, RenderedPage] = {}
+        for engine in _ENGINES:
+            original, record = _stable_original(run, source, engine)
+            records.append(record)
+            if original is not None:
+                originals[engine] = original
+        for check, output in outputs.items():
+            records.extend(_compare_output(run, check, output, originals))
     return records
 
 
@@ -380,7 +403,7 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
                 code=type(error).__name__,
             )
         )
-    status = "PASS" if all(item["status"] == "PASS" for item in records) else "REJECTED"
+    status = "PASS" if all(item["status"] in _PASSING for item in records) else "REJECTED"
     if any(item["status"] in {"FAIL", "CRASH"} for item in records):
         status = "FAIL"
     records.append(

@@ -4,27 +4,36 @@ import html
 import json
 import sys
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image
 
 from nvert_qa.corpus.store import canonical_json, write_atomic
 from nvert_qa.engines import RenderedPage
 
 _FAILURES = {"FAIL", "CRASH", "TIMEOUT"}
+_LISTED_FLAGS = ("FONT_SUBSTITUTION", "DPI_REDUCED")
 
 
 def save_images(
-    root: Path, key: str, original: RenderedPage, output: RenderedPage
+    root: Path,
+    key: str,
+    original: RenderedPage,
+    output: RenderedPage,
+    expected: NDArray[np.uint8] | None = None,
 ) -> dict[str, str]:
     """Save local original, output, expected, and heatmap images for a failure."""
     folder = root / "artifacts" / key
     folder.mkdir(parents=True, exist_ok=True)
     original_image = Image.fromarray(original.rgba)
     output_image = Image.fromarray(output.rgba)
-    if original.rgba.shape == output.rgba.shape:
-        delta = np.abs(original.rgba.astype(np.int16) - output.rgba.astype(np.int16))
+    target = original.rgba if expected is None else expected
+    actual = output.rgba[:, :, : target.shape[2]]
+    if target.shape == actual.shape:
+        delta = np.abs(target.astype(np.int16) - actual.astype(np.int16))
         heat = np.clip(np.max(delta, axis=2) * 4, 0, 255).astype(np.uint8)
     else:
         heat = np.full(original.rgba.shape[:2], 255, dtype=np.uint8)
@@ -36,7 +45,7 @@ def save_images(
     }
     original_image.save(folder / names["original"])
     output_image.save(folder / names["output"])
-    original_image.save(folder / names["expected"])
+    Image.fromarray(target).save(folder / names["expected"])
     Image.fromarray(heat).save(folder / names["heatmap"])
     return {name: str(Path("artifacts") / key / filename) for name, filename in names.items()}
 
@@ -66,7 +75,24 @@ def build_report(run_path: Path, previous_path: Path | None = None) -> dict[str,
         for item in previous
         if item.get("kind") != "file_end" and item.get("status") in _FAILURES
     }
-    counts = Counter(str(item.get("status")) for item in records if item.get("kind") == "page")
+    pages = [item for item in records if item.get("kind") == "page"]
+    counts = Counter(str(item.get("status")) for item in pages)
+    tier_counts = Counter(f"{item.get('tier')}:{item.get('status')}" for item in pages)
+    rejections = Counter(
+        str(item.get("code")) for item in records if item.get("status") == "REJECTED"
+    )
+    identities = {
+        canonical_json(item["engine_identity"]): item["engine_identity"]
+        for item in pages
+        if isinstance(item.get("engine_identity"), dict)
+    }
+    listed = {
+        "UNSTABLE": _page_keys(item for item in pages if item.get("status") == "UNSTABLE"),
+        **{
+            flag: _page_keys(item for item in pages if flag in _flags(item))
+            for flag in _LISTED_FLAGS
+        },
+    }
     new_failures = [
         item
         for item in records
@@ -77,7 +103,12 @@ def build_report(run_path: Path, previous_path: Path | None = None) -> dict[str,
     summary: dict[str, object] = {
         "schema_version": 1,
         "run": run_path.name,
+        "lock_sha256": next((item.get("lock_sha256") for item in records), None),
         "counts": dict(sorted(counts.items())),
+        "tier_counts": dict(sorted(tier_counts.items())),
+        "rejections": dict(sorted(rejections.items())),
+        "engine_identities": [identities[key] for key in sorted(identities)],
+        "pages": {name: len(keys) for name, keys in listed.items()},
         "new_failures": len(new_failures),
     }
     write_atomic(run_path.with_suffix(".summary.json"), canonical_json(summary))
@@ -110,13 +141,30 @@ def build_report(run_path: Path, previous_path: Path | None = None) -> dict[str,
         "td,th{border:1px solid #ccc;padding:4px}.new{background:#ffdddd}</style>"
         f"<h1>nvert QA: {html.escape(run_path.name)}</h1>"
         f"<p>New failures: {len(new_failures)}</p>"
-        "<table><tr><th>SHA-256</th><th>Page</th><th>Check</th><th>Tier</th>"
+        + "".join(_page_section(name, keys) for name, keys in listed.items())
+        + "<table><tr><th>SHA-256</th><th>Page</th><th>Check</th><th>Tier</th>"
         "<th>Engine</th><th>DPI</th><th>Status</th><th>Code</th><th>Images</th></tr>"
         + "".join(rows)
         + "</table>"
     )
     write_atomic(run_path.with_suffix(".html"), body.encode())
     return summary
+
+
+def _flags(item: dict[str, object]) -> tuple[str, ...]:
+    flags = item.get("flags")
+    return tuple(str(flag) for flag in flags) if isinstance(flags, list | tuple) else ()
+
+
+def _page_keys(items: Iterable[dict[str, object]]) -> list[str]:
+    return sorted(
+        {f"{item.get('file_sha256')} p{item.get('page')} {item.get('dpi')}dpi" for item in items}
+    )
+
+
+def _page_section(name: str, keys: list[str]) -> str:
+    entries = "".join(f"<li>{html.escape(key)}</li>" for key in keys) or "<li>none</li>"
+    return f"<h2>{html.escape(name)} ({len(keys)})</h2><ul>{entries}</ul>"
 
 
 def artifact_key(*parts: object) -> str:

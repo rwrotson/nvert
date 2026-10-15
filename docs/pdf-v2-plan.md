@@ -1772,6 +1772,14 @@ A page above the pixel limit renders at the largest fitting DPI and is flagged `
 Oracle tolerances live in the versioned `qa/tolerances.toml`, each with a rationale. The QA suite
 passes with 18 tests.
 
+Further progress (2026-10-15): `corpus-run` now renders each original twice and each output once
+in both engines, then records T0 and T1 per engine and T3 drift per output; T3 is `SKIPPED` with
+the missing engine when either original is unavailable or unstable. Page records carry the
+classifier result (`SIMPLE` or `class:<reason>`). T2 accepts a preserved-region mask for skipped
+images and ignores antialiased edges for non-affine maps. Reports list `UNSTABLE`,
+`FONT_SUBSTITUTION`, and `DPI_REDUCED` pages and count outcomes by tier, rejection code, and engine
+identity. The QA suite passes with 23 tests.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.

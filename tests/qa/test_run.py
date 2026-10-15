@@ -3,11 +3,14 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pytest
 
+from nvert_qa.corpus import run
 from nvert_qa.corpus.run import run_corpus
 from nvert_qa.corpus.select import select_lock
 from nvert_qa.corpus.store import Candidate, ObjectStore, canonical_json, save_pool
 from nvert_qa.engines import EngineIdentity, RenderedPage
+from nvert_qa.render import RenderError, render_isolated
 from nvert_qa.report import build_report, save_images
 
 
@@ -50,9 +53,16 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
         ("pdfium", 144),
         ("mupdf", 72),
         ("mupdf", 144),
+        ("pdfium+mupdf", 72),
+        ("pdfium+mupdf", 144),
     }
-    assert {item["tier"] for item in pages} == {"T0", "T1"}
+    assert {item["tier"] for item in pages} == {"T0", "T1", "T3"}
+    assert {(item["check"], item["tier"]) for item in pages if item["tier"] == "T3"} == {
+        ("noop", "T3"),
+        ("comment", "T3"),
+    }
     assert all(item["status"] == "PASS" for item in pages)
+    assert all("SIMPLE" in item["flags"] for item in pages)
     assert all(item["file_sha256"] == candidate.sha256 for item in records)
     path.write_bytes(first + canonical_json({**records[0], "kind": "page"}) + b'{"partial":')
     assert (
@@ -63,6 +73,11 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     summary = build_report(path, path)
     assert summary["new_failures"] == 0
     assert summary["counts"] == {"PASS": len(pages)}
+    assert summary["lock_sha256"] == records[0]["lock_sha256"]
+    assert summary["pages"] == {"UNSTABLE": 0, "FONT_SUBSTITUTION": 0, "DPI_REDUCED": 0}
+    identities = summary["engine_identities"]
+    assert isinstance(identities, list)
+    assert {item["name"] for item in identities} == {"pdfium", "mupdf"}
     assert path.with_suffix(".html").is_file()
 
 
@@ -119,3 +134,46 @@ def test_report_includes_document_failures(tmp_path: Path) -> None:
     )
     assert build_report(path)["new_failures"] == 1
     assert "RuntimeError" in path.with_suffix(".html").read_text()
+
+
+def test_drift_is_skipped_without_both_engines(
+    tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"0 0 1 rg 0 0 20 20 re f\n").read_bytes()
+    root = tmp_path / "corpus"
+    candidate = _lock_fixture(root, make_pdf(b"", name="other.pdf"))
+    real = render_isolated
+
+    def render(data: bytes, engine: str, page: int, dpi: int) -> RenderedPage:
+        if engine == "mupdf":
+            raise RenderError("CRASH", "unavailable")
+        return real(data, engine, page, dpi)
+
+    monkeypatch.setattr("nvert_qa.corpus.run.render_isolated", render)
+    options = run.RunOptions(("render",), (72,), 1, "r" * 64, "l" * 64, tmp_path / "runs")
+    records = run._render_page(candidate, options, source, {"noop": source}, 0)
+    statuses = {(item["check"], item["tier"], item["engine"]): item["status"] for item in records}
+    assert statuses[("stability", "T0", "mupdf")] == "RENDER_UNAVAILABLE"
+    assert statuses[("noop", "T0", "pdfium")] == "PASS"
+    assert statuses[("noop", "T3", "")] == "SKIPPED"
+
+
+def test_report_lists_unstable_and_flagged_pages(tmp_path: Path) -> None:
+    base = {"file_sha256": "c" * 64, "kind": "page", "page": 3, "dpi": 72, "check": "stability"}
+    path = tmp_path / "run.jsonl"
+    path.write_bytes(
+        canonical_json({**base, "tier": "T0", "status": "UNSTABLE", "flags": []})
+        + canonical_json(
+            {**base, "tier": "T0", "status": "PASS", "flags": ["FONT_SUBSTITUTION", "DPI_REDUCED"]}
+        )
+        + canonical_json(
+            {"file_sha256": "d" * 64, "kind": "document", "status": "REJECTED", "code": "ENCRYPTED"}
+        )
+    )
+    summary = build_report(path)
+    assert summary["pages"] == {"UNSTABLE": 1, "FONT_SUBSTITUTION": 1, "DPI_REDUCED": 1}
+    assert summary["rejections"] == {"ENCRYPTED": 1}
+    assert summary["tier_counts"] == {"T0:PASS": 1, "T0:UNSTABLE": 1}
+    text = path.with_suffix(".html").read_text()
+    assert "UNSTABLE (1)" in text
+    assert f"{'c' * 64} p3 72dpi" in text

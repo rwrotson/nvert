@@ -119,22 +119,65 @@ def geometry_tier(
     return _compare_pixels("T1", output.rgba[:, :, 3], original.rgba[:, :, 3], 0)
 
 
-def color_tier(
+def composited_over_white(page: RenderedPage) -> NDArray[np.uint8]:
+    """Composite a transparent render over the white viewer canvas."""
+    source = page.rgba.astype(np.float64)
+    alpha = source[:, :, 3:4] / 255.0
+    return np.rint(alpha * source[:, :, :3] + (1 - alpha) * 255).astype(np.uint8)
+
+
+def inverted_expectation(
+    original: RenderedPage, preserved: NDArray[np.bool_] | None = None
+) -> NDArray[np.uint8]:
+    """Predict inverted RGB, keeping preserved regions such as skipped images unchanged."""
+    composited = composited_over_white(original)
+    expected = 255 - composited
+    if preserved is not None:
+        expected[preserved] = composited[preserved]
+    return expected
+
+
+def edge_mask(rgb: NDArray[np.uint8], radius: int) -> NDArray[np.bool_]:
+    """Mark pixels within the radius of a color change in the image."""
+    edges = np.zeros(rgb.shape[:2], dtype=np.bool_)
+    horizontal = np.any(rgb[:, 1:] != rgb[:, :-1], axis=2)
+    vertical = np.any(rgb[1:] != rgb[:-1], axis=2)
+    edges[:, 1:] |= horizontal
+    edges[:, :-1] |= horizontal
+    edges[1:] |= vertical
+    edges[:-1] |= vertical
+    for _ in range(radius):
+        grown = edges.copy()
+        grown[1:] |= edges[:-1]
+        grown[:-1] |= edges[1:]
+        grown[:, 1:] |= edges[:, :-1]
+        grown[:, :-1] |= edges[:, 1:]
+        edges = grown
+    return edges
+
+
+def color_tier(  # noqa: PLR0913 - each option selects an independent oracle rule
     original: RenderedPage,
     output: RenderedPage,
     *,
+    preserved: NDArray[np.bool_] | None = None,
+    affine: bool = True,
     tolerance: int | None = None,
     observe: bool = False,
 ) -> TierResult:
     """Compare inversion with an independently calculated white-canvas expectation."""
     if not _same_identity(original, output):
         return TierResult("T2", "ENGINE_MISMATCH")
-    source = original.rgba.astype(np.float64)
-    alpha = source[:, :, 3:4] / 255.0
-    composited = np.rint(alpha * source[:, :, :3] + (1 - alpha) * 255).astype(np.uint8)
-    expected = 255 - composited
+    if preserved is not None and preserved.shape != original.rgba.shape[:2]:
+        raise ValueError("preserved mask does not match the render")
+    expected = inverted_expectation(original, preserved)
     actual = output.rgba[:, :, :3]
     limit = tolerances().t2_channel if tolerance is None else tolerance
+    if not affine and actual.shape == expected.shape:
+        # Non-affine maps are only predictable away from antialiased edges.
+        ignored = edge_mask(composited_over_white(original), tolerances().t2_edge_erosion_px)
+        actual = actual.copy()
+        actual[ignored] = expected[ignored]
     result = _compare_pixels("T2", actual, expected, limit)
     if observe and result.status == "FAIL":
         return TierResult(

@@ -9,7 +9,13 @@ import pytest
 
 from nvert_qa.classify import classify_page
 from nvert_qa.engines import EngineIdentity, RenderedPage, TextChar
-from nvert_qa.oracle import color_tier, drift_tier, geometry_tier, identity_tier
+from nvert_qa.oracle import (
+    color_tier,
+    drift_tier,
+    geometry_tier,
+    identity_tier,
+    inverted_expectation,
+)
 from nvert_qa.render import RenderError, RenderPolicy, _exit_error, fitting_dpi, render_isolated
 from nvert_qa.tolerances import tolerances
 
@@ -123,3 +129,41 @@ def test_tolerances_have_rationale() -> None:
     values = tolerances()
     assert values.t1_box_pt == 0.01
     assert values.t2_channel == values.t3_channel == 2
+
+
+def test_color_tier_keeps_preserved_regions() -> None:
+    pixels = np.zeros((2, 2, 4), dtype=np.uint8)
+    pixels[:] = (255, 0, 0, 255)
+    pixels[0, 0] = (10, 20, 30, 255)
+    original = RenderedPage(pixels, _page((0, 0, 0, 0)).identity, (), ())
+    inverted = pixels.copy()
+    inverted[:, :, :3] = 255 - pixels[:, :, :3]
+    inverted[0, 0] = (10, 20, 30, 255)
+    output = RenderedPage(inverted, original.identity, (), ())
+    preserved = np.zeros((2, 2), dtype=np.bool_)
+    preserved[0, 0] = True
+    assert color_tier(original, output, tolerance=0).status == "FAIL"
+    assert color_tier(original, output, preserved=preserved, tolerance=0).status == "PASS"
+    with pytest.raises(ValueError, match="preserved mask"):
+        color_tier(original, output, preserved=np.zeros((1, 1), dtype=np.bool_))
+
+
+def test_color_tier_ignores_edges_for_non_affine_maps() -> None:
+    pixels = np.zeros((8, 8, 4), dtype=np.uint8)
+    pixels[:, :4] = (255, 0, 0, 255)
+    original = RenderedPage(pixels, _page((0, 0, 0, 0)).identity, (), ())
+    expected = inverted_expectation(original)
+    actual = np.dstack([expected, np.full((8, 8), 255, dtype=np.uint8)])
+    actual[:, 3:5, :3] = 128
+    output = RenderedPage(actual, original.identity, (), ())
+    assert color_tier(original, output).status == "FAIL"
+    assert color_tier(original, output, affine=False).status == "PASS"
+    actual[0, 0, :3] = 0
+    assert color_tier(original, output, affine=False).status == "FAIL"
+
+
+def test_canvas_inversion_identity_on_antialiased_edge() -> None:
+    edge = _page((200, 0, 0, 128))
+    expected = inverted_expectation(edge)
+    composited = np.rint(128 / 255 * 200 + (1 - 128 / 255) * 255)
+    assert int(expected[0, 0, 0]) == 255 - int(composited)
