@@ -33,8 +33,11 @@ uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check # local renderer checks; never in CI
-uv run --group qa poe corpus-fetch --source local --local-dir test_files
-uv run --group qa poe corpus-select --seed 0
+uv run --group qa poe corpus-fetch --tier smoke --seed 0 --local-dir test_files # add --max-gib N to cap
+uv run --group qa poe corpus-select --tier smoke --seed 0
+uv run --group qa poe corpus-run --tier smoke --checks structure,render
+uv run --group qa poe corpus-report ~/.cache/nvert-corpus/runs/<run>.jsonl [--previous <run>.jsonl]
+uv run --group qa poe corpus-minimize <sha256> <page> --check noop --tier T0 --engine pdfium --dpi 72
 
 # Or run tools directly
 uv run ruff check .
@@ -194,6 +197,10 @@ Before `setup_logging()` is called (e.g. in tests), structlog defaults to stderr
 `tests/` mirrors the package (`cli/`, `config/`, `services/`, `utils/`). Test use cases and processors directly in `tests/services/`, and argument parsing, output, and exit codes with `CliRunner` in `tests/cli/`. Build PDFs in tests with the `make_pdf` and `make_image` fixtures from `tests/conftest.py`; do not commit sample documents (`test_files/` is ignored).
 
 Tests run in parallel (pytest-xdist) and in random order (pytest-randomly); warnings are errors and each test has a 30-second timeout. Autouse fixtures in `tests/conftest.py` remove `NVERT_*` variables, run each test in a temporary working directory (so a local `.env` is not read), restore logging and structlog configuration, and clear the cached console. Tests must not depend on process-wide state or on each other. Reproduce an order-dependent failure with `uv run pytest -p randomly --randomly-seed=<seed>` (the seed is printed at the top of the run).
+
+### Local render qualification
+
+`qa/nvert_qa/` is a local-only harness (Sections 9.7–9.8 of `docs/pdf-v2-plan.md`) using the `qa` dependency group, which CI never installs; import-linter forbids `nvert` from importing it or the renderers. `render.py` renders PDFium/MuPDF pages in bounded worker processes, `oracle.py` holds tiers T0–T3 with tolerances from `qa/tolerances.toml`, `corpus/` fetches, selects, and runs the external corpus, `report.py` writes HTML/JSON summaries, and `minimize.py` reduces a failure to one page. Tests live in `tests/qa/` (excluded from `poe test`). Corpus files, locks, runs, reports, and minimized pages stay under `--corpus-dir` (default `~/.cache/nvert-corpus`) and are never committed.
 
 ### Type Checking
 
