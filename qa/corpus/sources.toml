@@ -1,0 +1,44 @@
+[[source]]
+id = "pdfjs"
+kind = "git"
+url = "https://github.com/mozilla/pdf.js.git"
+revision = "43c5e0d5e46529e2da98804236f5856a3022db85"
+path = "test/pdfs"
+license = "Apache-2.0; linked files unknown"
+policy = "local-only"
+
+[[source]]
+id = "pdfium"
+kind = "git"
+url = "https://pdfium.googlesource.com/pdfium.git"
+revision = "fe163fdddb9fdc24aeb67da8ce90b5af5751be2d"
+path = "testing/resources"
+license = "BSD"
+policy = "local-only"
+
+[[source]]
+id = "qpdf"
+kind = "git"
+url = "https://github.com/qpdf/qpdf.git"
+revision = "4eba95899886e851cc41d76886483b347612f2a8"
+path = "qpdf/qtest/qpdf"
+license = "Apache-2.0"
+policy = "local-only"
+
+[[source]]
+id = "poppler"
+kind = "git"
+url = "https://gitlab.freedesktop.org/poppler/test.git"
+revision = "48b6219b84fc0a708040cb279d51095cc4e1c603"
+path = "."
+license = "mixed"
+policy = "local-only"
+
+[[source]]
+id = "verapdf"
+kind = "git"
+url = "https://github.com/veraPDF/veraPDF-corpus.git"
+revision = "bb75f4f0073d9350dfd058c0162a367e6fadf25e"
+path = "."
+license = "CC-BY-4.0"
+policy = "local-only"

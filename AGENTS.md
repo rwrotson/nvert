@@ -33,6 +33,8 @@ uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check # local renderer checks; never in CI
+uv run --group qa poe corpus-fetch --source local --local-dir test_files
+uv run --group qa poe corpus-select --seed 0
 
 # Or run tools directly
 uv run ruff check .

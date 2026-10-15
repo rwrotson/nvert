@@ -1750,6 +1750,14 @@ coverage), and `uv run --group qa poe qa-check` passes (five QA tests). Corpus a
 selection, reports, minimization, broader harness mutants, hard worker memory/CPU limits, and the
 smoke-corpus qualification remain open. Stage 1b is not complete.
 
+Further progress (2026-10-15): Added a hash-addressed local PDF store, pinned Git source
+definitions for PDF.js, PDFium, qpdf, Poppler, and veraPDF, bounded HTTPS link and Git blob reads,
+isolated candidate feature extraction, deterministic feature-quota and Producer-stratified
+selection, and local `corpus-fetch`/`corpus-select` tasks. A one-file local test and one-file pinned
+qpdf fetch produced verified candidates; selecting the same pool twice yielded byte-identical
+locks. The QA suite passes with eight tests. Common Crawl, GovDocs1, arXiv, PDF/UA Reference Suite,
+corpus execution/reports, renderer qualification, and minimization remain open.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.

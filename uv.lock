@@ -1523,6 +1523,7 @@ docs = [
 ]
 qa = [
     { name = "numpy" },
+    { name = "nvert-native" },
     { name = "pillow" },
     { name = "pymupdf" },
     { name = "pypdfium2" },
@@ -1566,6 +1567,7 @@ docs = [
 ]
 qa = [
     { name = "numpy", specifier = ">=2.3.0" },
+    { name = "nvert-native", editable = "packages/nvert-native" },
     { name = "pillow", specifier = ">=12.0.0" },
     { name = "pymupdf", specifier = ">=1.26.0" },
     { name = "pypdfium2", specifier = ">=5.1.0" },
