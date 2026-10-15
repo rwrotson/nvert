@@ -170,7 +170,7 @@ def _open_source(source: bytes, expected_sha256: str) -> tuple[BytesIO, PdfFileR
 
 
 def _read_content(
-    source: bytes, reader: PdfFileReader, ref: ObjectRef
+    source: bytes, reader: PdfFileReader, ref: ObjectRef, policy: InspectionPolicy
 ) -> tuple[generic.StreamObject, bytes]:
     if not _is_page_content(source, ref):
         raise WriterError(RejectionCode.INVALID_PLAN, "target is not a page content stream")
@@ -188,7 +188,7 @@ def _read_content(
             "unsupported negative-zero serialization in stream dictionary",
         )
     try:
-        decoded = decode_stream_bytes(source, ref)
+        decoded = decode_stream_bytes(source, ref, policy=policy)
     except InspectionError as error:
         raise WriterError(error.code, str(error)) from error
     return original, decoded
@@ -211,11 +211,12 @@ def _write_revision(
     input_stream: BytesIO,
     reader: PdfFileReader,
     edits: Sequence[tuple[ObjectRef, generic.StreamObject, bytes]],
+    policy: InspectionPolicy,
 ) -> bytes:
     writer = _PreservationWriter(input_stream, reader)
     for ref, original, updated in edits:
         writer.objects[(ref.generation, ref.number)] = _replacement_stream(original, updated)
-    output_stream = _BoundedRevisionOutput(InspectionPolicy().max_input_bytes)
+    output_stream = _BoundedRevisionOutput(policy.max_output_bytes)
     writer.write(output_stream)  # type: ignore[no-untyped-call]
     return output_stream.getvalue()
 
@@ -227,15 +228,20 @@ def append_content_patch_revision(
     expected_decoded_sha256: str,
     patches: Sequence[ContentPatch],
 ) -> bytes:
-    """Apply one page-content patch set, retaining source bytes on no-op."""
+    """Apply one page-content patch set under the default policy, keeping bytes on no-op."""
     revision = ContentRevision(ref, expected_decoded_sha256, tuple(patches))
     return append_content_batch_revision(source, expected_sha256, (revision,))
 
 
 def append_content_batch_revision(
-    source: bytes, expected_sha256: str, revisions: Sequence[ContentRevision]
+    source: bytes,
+    expected_sha256: str,
+    revisions: Sequence[ContentRevision],
+    *,
+    policy: InspectionPolicy | None = None,
 ) -> bytes:
     """Replace changed page-content streams in one revision, or keep source bytes."""
+    policy = policy or InspectionPolicy()
     with parser_errors_as(_malformed):
         if not revisions:
             raise WriterError(
@@ -251,9 +257,13 @@ def append_content_batch_revision(
                 raise WriterError(
                     RejectionCode.INVALID_PLAN, "content revision requires at least one patch"
                 )
-            original, decoded = _read_content(source, reader, revision.stream)
+            original, decoded = _read_content(source, reader, revision.stream, policy)
             updated = apply_content_patches(
-                decoded, revision.stream, revision.decoded_sha256, revision.patches
+                decoded,
+                revision.stream,
+                revision.decoded_sha256,
+                revision.patches,
+                policy=policy,
             )
             if updated != decoded:
                 edits.append((revision.stream, original, updated))
@@ -261,18 +271,28 @@ def append_content_batch_revision(
             return source
         try:
             check_page_content_output(
-                source, {ref for ref, _, _ in edits}, {ref: updated for ref, _, updated in edits}
+                source,
+                {ref for ref, _, _ in edits},
+                {ref: updated for ref, _, updated in edits},
+                policy=policy,
             )
         except InspectionError as error:
             raise WriterError(error.code, str(error)) from error
-        return _write_revision(input_stream, reader, edits)
+        return _write_revision(input_stream, reader, edits, policy)
 
 
-def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str) -> bytes:
+def append_comment_revision(
+    source: bytes,
+    ref: ObjectRef,
+    expected_sha256: str,
+    *,
+    policy: InspectionPolicy | None = None,
+) -> bytes:
     """Append a diagnostic content comment in a new PDF revision."""
+    policy = policy or InspectionPolicy()
     with parser_errors_as(_malformed):
         input_stream, reader = _open_source(source, expected_sha256)
-        original, decoded = _read_content(source, reader, ref)
+        original, decoded = _read_content(source, reader, ref, policy)
         insertion = ContentPatch(
             source=SourceSpan(
                 stream=ref,
@@ -284,10 +304,10 @@ def append_comment_revision(source: bytes, ref: ObjectRef, expected_sha256: str)
             replacement=b"\n% nvert preservation probe\n",
         )
         updated = apply_content_patches(
-            decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,)
+            decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,), policy=policy
         )
         try:
-            check_page_content_output(source, {ref}, {ref: updated})
+            check_page_content_output(source, {ref}, {ref: updated}, policy=policy)
         except InspectionError as error:
             raise WriterError(error.code, str(error)) from error
-        return _write_revision(input_stream, reader, ((ref, original, updated),))
+        return _write_revision(input_stream, reader, ((ref, original, updated),), policy)

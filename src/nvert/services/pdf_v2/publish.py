@@ -4,7 +4,7 @@ import os
 import secrets
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO
 
@@ -13,6 +13,14 @@ from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.types import ContentRevision, InspectionPolicy, ObjectRef
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_batch_candidate
 from nvert.services.pdf_v2.writer import append_comment_revision, append_content_batch_revision
+
+
+@dataclass(frozen=True, slots=True)
+class PublicationOptions:
+    """Select destination handling and resource limits for one publication."""
+
+    overwrite: bool = False
+    policy: InspectionPolicy = field(default_factory=InspectionPolicy)
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,15 +174,15 @@ def _publish_verified(
     destination: Path,
     expected_sha256: str,
     produce: Callable[[bytes, str], bytes],
-    *,
-    overwrite: bool = False,
+    options: PublicationOptions,
 ) -> PublicationResult:
+    overwrite = options.overwrite
+    policy = options.policy
     _check_destination(source, destination, overwrite)
     try:
         initial_destination_parent = destination.parent.stat()
         with source.open("rb") as stream:
             initial = os.fstat(stream.fileno())
-            policy = InspectionPolicy()
             if initial.st_size > policy.max_input_bytes:
                 raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
             original = stream.read(policy.max_input_bytes + 1)
@@ -218,18 +226,20 @@ def publish_comment_probe(
     expected_sha256: str,
     edited: ObjectRef | None,
     *,
-    overwrite: bool = False,
+    options: PublicationOptions | None = None,
 ) -> PublicationResult:
     """Publish a verified comment probe or byte-identical no-op atomically."""
+    selected = options or PublicationOptions()
+    limits = selected.policy
 
     def produce(original: bytes, digest: str) -> bytes:
         if edited is None:
             return original
-        candidate = append_comment_revision(original, edited, digest)
-        verify_comment_candidate(original, candidate, edited)
+        candidate = append_comment_revision(original, edited, digest, policy=limits)
+        verify_comment_candidate(original, candidate, edited, policy=limits)
         return candidate
 
-    return _publish_verified(source, destination, expected_sha256, produce, overwrite=overwrite)
+    return _publish_verified(source, destination, expected_sha256, produce, selected)
 
 
 def publish_content_revision(
@@ -238,12 +248,12 @@ def publish_content_revision(
     expected_sha256: str,
     revision: ContentRevision | None,
     *,
-    overwrite: bool = False,
+    options: PublicationOptions | None = None,
 ) -> PublicationResult:
     """Publish one verified stream patch revision or a byte-identical no-op."""
     revisions = (revision,) if revision is not None else None
     return publish_content_batch_revision(
-        source, destination, expected_sha256, revisions, overwrite=overwrite
+        source, destination, expected_sha256, revisions, options=options
     )
 
 
@@ -253,16 +263,18 @@ def publish_content_batch_revision(
     expected_sha256: str,
     revisions: Sequence[ContentRevision] | None,
     *,
-    overwrite: bool = False,
+    options: PublicationOptions | None = None,
 ) -> PublicationResult:
     """Publish one verified multi-stream revision or a byte-identical no-op."""
     planned = tuple(revisions) if revisions is not None else None
+    selected = options or PublicationOptions()
+    limits = selected.policy
 
     def produce(original: bytes, digest: str) -> bytes:
         if planned is None:
             return original
-        candidate = append_content_batch_revision(original, digest, planned)
-        verify_content_batch_candidate(original, candidate, planned)
+        candidate = append_content_batch_revision(original, digest, planned, policy=limits)
+        verify_content_batch_candidate(original, candidate, planned, policy=limits)
         return candidate
 
-    return _publish_verified(source, destination, expected_sha256, produce, overwrite=overwrite)
+    return _publish_verified(source, destination, expected_sha256, produce, selected)

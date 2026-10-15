@@ -11,7 +11,11 @@ from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
 
-from nvert.services.pdf_v2.decode import check_page_content_output, decode_stream_bytes
+from nvert.services.pdf_v2.decode import (
+    check_page_content_output,
+    decode_stream_bytes,
+    decode_with_reader,
+)
 from nvert.services.pdf_v2.errors import (
     InspectionError,
     RejectionCode,
@@ -20,9 +24,9 @@ from nvert.services.pdf_v2.errors import (
 )
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
-    MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
     ContentRevision,
+    InspectionPolicy,
     ObjectRef,
     VerificationReport,
 )
@@ -38,8 +42,8 @@ _CLASSIC_XREF_TABLE = re.compile(
 
 @dataclass(frozen=True, slots=True)
 class _DecoderSnapshot:
-    source: bytes
     reader: PdfReader
+    policy: InspectionPolicy
 
 
 def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
@@ -65,7 +69,7 @@ def _check_edited_stream(
     if _protected_stream_dictionary(original) != _protected_stream_dictionary(updated):
         raise VerificationError("edited stream dictionary changed", check="edited_stream")
     try:
-        independently_decoded = decode_stream_bytes(snapshot.source, ref, _reader=snapshot.reader)
+        independently_decoded = decode_with_reader(snapshot.reader, ref, snapshot.policy)
     except InspectionError as error:
         raise VerificationError(str(error), check="edited_stream", code=error.code) from error
     if independently_decoded != expected_content:
@@ -388,7 +392,10 @@ def _check_classic_trailer_tail(candidate: bytes, reader: PdfReader) -> None:
 
 
 def _verify_candidate(
-    source: bytes, candidate: bytes, expected_content: dict[ObjectRef, bytes]
+    source: bytes,
+    candidate: bytes,
+    expected_content: dict[ObjectRef, bytes],
+    policy: InspectionPolicy,
 ) -> VerificationReport:
     if not expected_content:
         if candidate != source:
@@ -413,7 +420,7 @@ def _verify_candidate(
         raise VerificationError("page count changed", check="document")
     with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
         _check_existing_objects(
-            original, updated, _DecoderSnapshot(candidate, candidate_reader), expected_content
+            original, updated, _DecoderSnapshot(candidate_reader, policy), expected_content
         )
         _check_xref_objects(
             original_reader, candidate_reader, set(expected_content), source, candidate
@@ -434,15 +441,17 @@ def _verify_candidate(
     )
 
 
-def _original_content(source: bytes, edited: ObjectRef) -> bytes:
+def _original_content(source: bytes, edited: ObjectRef, policy: InspectionPolicy) -> bytes:
     try:
-        return decode_stream_bytes(source, edited)
+        return decode_stream_bytes(source, edited, policy=policy)
     except InspectionError as error:
         raise VerificationError(str(error), check="plan", code=error.code) from error
 
 
-def _finish_expected_content(chunks: list[bytes], tail: bytes, output_size: int) -> bytes:
-    if output_size > MAX_QUALIFIED_CONTENT_BYTES:
+def _finish_expected_content(
+    chunks: list[bytes], tail: bytes, output_size: int, limit: int
+) -> bytes:
+    if output_size > limit:
         raise VerificationError(
             "decoded content output exceeds byte limit",
             check="content_limit",
@@ -457,6 +466,7 @@ def _expected_patched_content(
     edited: ObjectRef,
     expected_decoded_sha256: str,
     patches: Sequence[ContentPatch],
+    limit: int,
 ) -> bytes:
     if hashlib.sha256(original).hexdigest() != expected_decoded_sha256:
         raise VerificationError("decoded stream hash changed", check="plan")
@@ -481,7 +491,7 @@ def _expected_patched_content(
         chunks.extend((original[cursor : span.offset], patch.replacement))
         cursor = end
         last_offset = span.offset
-    return _finish_expected_content(chunks, original[cursor:], output_size)
+    return _finish_expected_content(chunks, original[cursor:], output_size, limit)
 
 
 def _unreadable_candidate(message: str) -> VerificationError:
@@ -495,15 +505,20 @@ def verify_content_patch_candidate(
     expected_decoded_sha256: str,
     patches: Sequence[ContentPatch],
 ) -> VerificationReport:
-    """Check one stream patch revision or byte-identical no-op."""
+    """Check one stream patch revision or byte-identical no-op under the default policy."""
     revision = ContentRevision(edited, expected_decoded_sha256, tuple(patches))
     return verify_content_batch_candidate(source, candidate, (revision,))
 
 
 def verify_content_batch_candidate(
-    source: bytes, candidate: bytes, revisions: Sequence[ContentRevision]
+    source: bytes,
+    candidate: bytes,
+    revisions: Sequence[ContentRevision],
+    *,
+    policy: InspectionPolicy | None = None,
 ) -> VerificationReport:
     """Check changed streams, untouched objects, and byte-identical no-ops."""
+    policy = policy or InspectionPolicy()
     if not revisions:
         raise VerificationError("content revision requires at least one stream", check="plan")
     expected: dict[ObjectRef, bytes] = {}
@@ -513,31 +528,36 @@ def verify_content_batch_candidate(
         if ref in seen:
             raise VerificationError("content revision repeats a stream", check="plan")
         seen.add(ref)
-        original = _original_content(source, ref)
+        original = _original_content(source, ref, policy)
         patched = _expected_patched_content(
-            original, ref, revision.decoded_sha256, revision.patches
+            original, ref, revision.decoded_sha256, revision.patches, policy.max_page_content_bytes
         )
         if patched != original:
             expected[ref] = patched
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
-        report = _verify_candidate(source, candidate, expected)
+        report = _verify_candidate(source, candidate, expected, policy)
     if expected:
         try:
-            check_page_content_output(candidate, set(expected))
+            check_page_content_output(candidate, set(expected), policy=policy)
         except InspectionError as error:
             raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report
 
 
 def verify_comment_candidate(
-    source: bytes, candidate: bytes, edited: ObjectRef
+    source: bytes,
+    candidate: bytes,
+    edited: ObjectRef,
+    *,
+    policy: InspectionPolicy | None = None,
 ) -> VerificationReport:
     """Check that a candidate only adds a comment and revision bookkeeping."""
-    expected = _original_content(source, edited) + b"\n% nvert preservation probe\n"
+    policy = policy or InspectionPolicy()
+    expected = _original_content(source, edited, policy) + b"\n% nvert preservation probe\n"
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
-        report = _verify_candidate(source, candidate, {edited: expected})
+        report = _verify_candidate(source, candidate, {edited: expected}, policy)
     try:
-        check_page_content_output(candidate, {edited})
+        check_page_content_output(candidate, {edited}, policy=policy)
     except InspectionError as error:
         raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report

@@ -2,11 +2,13 @@ import hashlib
 from collections.abc import Sequence
 
 from nvert.services.pdf_v2.errors import PatchError, RejectionCode
-from nvert.services.pdf_v2.types import MAX_QUALIFIED_CONTENT_BYTES, ContentPatch, ObjectRef
+from nvert.services.pdf_v2.types import ContentPatch, InspectionPolicy, ObjectRef
 
 
-def _build_patched_bytes(original: bytes, ordered: list[ContentPatch], output_size: int) -> bytes:
-    if output_size > MAX_QUALIFIED_CONTENT_BYTES:
+def _build_patched_bytes(
+    original: bytes, ordered: list[ContentPatch], output_size: int, limit: int
+) -> bytes:
+    if output_size > limit:
         raise PatchError(RejectionCode.RESOURCE_LIMIT, "decoded content output exceeds byte limit")
     result = bytearray()
     previous_end = 0
@@ -25,6 +27,8 @@ def apply_content_patches(
     stream: ObjectRef,
     expected_sha256: str,
     patches: Sequence[ContentPatch],
+    *,
+    policy: InspectionPolicy | None = None,
 ) -> bytes:
     """Apply disjoint patches against verified original decoded bytes."""
     if hashlib.sha256(original).hexdigest() != expected_sha256:
@@ -47,4 +51,5 @@ def apply_content_patches(
         output_size += len(patch.replacement) - span.length
         previous_end = end
         previous_offset = span.offset
-    return _build_patched_bytes(original, ordered, output_size)
+    limit = (policy or InspectionPolicy()).max_page_content_bytes
+    return _build_patched_bytes(original, ordered, output_size, limit)

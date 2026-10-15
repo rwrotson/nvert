@@ -1,6 +1,7 @@
 import hashlib
 import zlib
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError
@@ -10,7 +11,7 @@ from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, Rejecti
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.lzw import decode_lzw
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
-from nvert.services.pdf_v2.types import MAX_QUALIFIED_CONTENT_BYTES, DocumentInventory, ObjectRef
+from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
 
 _PREDICTOR_BITS = 8
 _MAX_PREDICTOR_COLORS = 16
@@ -274,15 +275,20 @@ def _apply_predictor(data: bytes, parameters: DictionaryObject, remaining: int) 
             )
 
 
-def _decode_flate(
-    data: bytes, parameters: DictionaryObject, remaining: int, work_limit: int
-) -> bytes:
+@dataclass(frozen=True, slots=True)
+class _Budget:
+    output: int
+    work: int
+    clear_codes: int
+
+
+def _decode_flate(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
     predictor = _parameter(parameters, "/Predictor", 1)
-    limit = work_limit if predictor != 1 else remaining
-    return _apply_predictor(_strict_flate(data, limit), parameters, remaining)
+    limit = budget.work if predictor != 1 else budget.output
+    return _apply_predictor(_strict_flate(data, limit), parameters, budget.output)
 
 
-def _decode_lzw(data: bytes, parameters: DictionaryObject, remaining: int) -> bytes:
+def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
     if any(str(key) not in {"/EarlyChange", "/Predictor"} for key in parameters):
         raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "LZW parameters are not qualified")
     if (
@@ -290,7 +296,7 @@ def _decode_lzw(data: bytes, parameters: DictionaryObject, remaining: int) -> by
         or _parameter(parameters, "/Predictor", 1) != 1
     ):
         raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "LZW parameters are not qualified")
-    return decode_lzw(data, remaining)
+    return decode_lzw(data, budget.output, max_clear_codes=budget.clear_codes)
 
 
 def _decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
@@ -311,34 +317,33 @@ def _decode_filter_chain(
     names: tuple[str, ...],
     parameters: tuple[DictionaryObject, ...],
     raw: bytes,
-    remaining: int,
-    work_limit: int,
+    budget: _Budget,
 ) -> bytes:
     if len(names) == _DOUBLE_FILTER_CHAIN:
         if names[1] not in ("/FlateDecode", "/Fl", "/LZWDecode", "/LZW") or parameters[0]:
             raise InspectionError(
                 RejectionCode.UNSUPPORTED_FILTER, "content filter chain is not qualified"
             )
-        intermediate = _decode_plain_filter(names[0], raw, work_limit)
+        intermediate = _decode_plain_filter(names[0], raw, budget.work)
         if names[1] in ("/LZWDecode", "/LZW"):
-            return _decode_lzw(intermediate, parameters[1], remaining)
-        return _decode_flate(intermediate, parameters[1], remaining, work_limit)
+            return _decode_lzw(intermediate, parameters[1], budget)
+        return _decode_flate(intermediate, parameters[1], budget)
     if len(names) != 1:
         raise InspectionError(
             RejectionCode.UNSUPPORTED_FILTER, "content filter chain is not qualified"
         )
     if names[0] in ("/FlateDecode", "/Fl"):
-        return _decode_flate(raw, parameters[0], remaining, work_limit)
+        return _decode_flate(raw, parameters[0], budget)
     if names[0] in ("/LZWDecode", "/LZW"):
-        return _decode_lzw(raw, parameters[0], remaining)
+        return _decode_lzw(raw, parameters[0], budget)
     if parameters[0]:
         raise InspectionError(
             RejectionCode.UNSUPPORTED_FILTER, "content filter parameters are not qualified"
         )
-    return _decode_plain_filter(names[0], raw, remaining)
+    return _decode_plain_filter(names[0], raw, budget.output)
 
 
-def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int) -> bytes | None:
+def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None:
     filters = stream.get("/Filter")
     if filters is None:
         if stream.get("/DecodeParms") is not None:
@@ -351,11 +356,12 @@ def _validate_filter_data(stream: StreamObject, remaining: int, work_limit: int)
         if isinstance(filters, ArrayObject)
         else (str(filters),)
     )
+    # pypdf exposes no public accessor for the still-encoded stream bytes.
     raw = stream._data
-    if len(raw) > work_limit:
+    if len(raw) > budget.work:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder work limit")
     parameters = _filter_parameters(stream, len(names))
-    return _decode_filter_chain(names, parameters, raw, remaining, work_limit)
+    return _decode_filter_chain(names, parameters, raw, budget)
 
 
 def _open_reader(source: bytes) -> PdfReader:
@@ -369,16 +375,16 @@ def _open_reader(source: bytes) -> PdfReader:
         ) from error
 
 
-def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: int) -> bytes:
+def _decode_ref(reader: PdfReader, ref: ObjectRef, budget: _Budget) -> bytes:
     try:
         stream = IndirectObject(ref.number, ref.generation, reader).get_object()
         if not isinstance(stream, StreamObject):
             raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page content is not a stream")
-        checked = _validate_filter_data(stream, remaining, work_limit)
+        checked = _validate_filter_data(stream, budget)
         with apply_configuration(
-            zlib_maximum_output_length=work_limit + 1,
-            lzw_maximum_output_length=remaining,
-            stream_decoding_work_maximum_length=work_limit,
+            zlib_maximum_output_length=budget.work + 1,
+            lzw_maximum_output_length=budget.output,
+            stream_decoding_work_maximum_length=budget.work,
         ):
             decoded = stream.get_data()
     except LimitReachedError as error:
@@ -391,28 +397,34 @@ def _decode_ref(reader: PdfReader, ref: ObjectRef, remaining: int, work_limit: i
         raise InspectionError(
             RejectionCode.MALFORMED_INPUT, "cannot decode page content"
         ) from error
-    if len(decoded) > remaining:
+    if len(decoded) > budget.output:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder byte limit")
     if checked is not None and decoded != checked:
         raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "content decoders disagree")
     return decoded
 
 
-def decode_stream_bytes(
-    source: bytes,
-    ref: ObjectRef,
-    *,
-    max_input_bytes: int = 128 * 1024 * 1024,
-    max_decoded_bytes: int = MAX_QUALIFIED_CONTENT_BYTES,
-    _reader: PdfReader | None = None,
-) -> bytes:
-    """Decode one indirect stream within input and decoded-byte limits."""
-    if min(max_input_bytes, max_decoded_bytes) <= 0:
-        raise ValueError("decoder limits must be positive")
-    if len(source) > max_input_bytes:
+def _page_budget(policy: InspectionPolicy, remaining: int) -> _Budget:
+    return _Budget(remaining, policy.decode_work_bytes, policy.max_lzw_clear_codes)
+
+
+def _check_source_size(source: bytes, policy: InspectionPolicy) -> None:
+    if len(source) > policy.max_input_bytes:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds decoder byte limit")
-    reader = _reader if _reader is not None else _open_reader(source)
-    return _decode_ref(reader, ref, max_decoded_bytes, max_decoded_bytes * 4)
+
+
+def decode_with_reader(reader: PdfReader, ref: ObjectRef, policy: InspectionPolicy) -> bytes:
+    """Decode one indirect stream through an already opened independent reader."""
+    return _decode_ref(reader, ref, _page_budget(policy, policy.max_page_content_bytes))
+
+
+def decode_stream_bytes(
+    source: bytes, ref: ObjectRef, *, policy: InspectionPolicy | None = None
+) -> bytes:
+    """Decode one indirect stream within the policy's input and page-content limits."""
+    policy = policy or InspectionPolicy()
+    _check_source_size(source, policy)
+    return decode_with_reader(_open_reader(source), ref, policy)
 
 
 class IndependentContentDecoder:
@@ -423,45 +435,44 @@ class IndependentContentDecoder:
         source: bytes,
         inventory: DocumentInventory,
         *,
-        max_input_bytes: int = 128 * 1024 * 1024,
-        max_decoded_bytes: int = MAX_QUALIFIED_CONTENT_BYTES,
-        max_streams: int = 64,
+        policy: InspectionPolicy | None = None,
     ) -> None:
-        if min(max_input_bytes, max_decoded_bytes, max_streams) <= 0:
-            raise ValueError("decoder limits must be positive")
-        if len(source) > max_input_bytes:
-            raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds decoder byte limit")
+        self._policy = policy or InspectionPolicy()
+        _check_source_size(source, self._policy)
         if hashlib.sha256(source).hexdigest() != inventory.input_sha256:
             raise InspectionError(
                 RejectionCode.SOURCE_CHANGED, "decoder input differs from inventory"
             )
         self._reader = _open_reader(source)
         self._inventory = inventory
-        self._max_decoded_bytes = max_decoded_bytes
-        self._max_streams = max_streams
 
     def decode_page(self, page_index: int) -> tuple[bytes, ...]:
         """Return ordered decoded streams within the aggregate page limit."""
         if not 0 <= page_index < self._inventory.page_count:
             raise ValueError("page index is out of range")
         refs = self._inventory.page_contents[page_index].streams
-        if len(refs) > self._max_streams:
+        if len(refs) > self._policy.max_page_streams:
             raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder stream limit")
-        remaining = self._max_decoded_bytes
+        remaining = self._policy.max_page_content_bytes
         result = []
         for ref in refs:
-            decoded = _decode_ref(self._reader, ref, remaining, self._max_decoded_bytes * 4)
+            decoded = _decode_ref(self._reader, ref, _page_budget(self._policy, remaining))
             remaining -= len(decoded)
             result.append(decoded)
         return tuple(result)
 
 
 def check_page_content_output(
-    source: bytes, edited: set[ObjectRef], replacements: Mapping[ObjectRef, bytes] | None = None
+    source: bytes,
+    edited: set[ObjectRef],
+    replacements: Mapping[ObjectRef, bytes] | None = None,
+    *,
+    policy: InspectionPolicy | None = None,
 ) -> None:
-    """Reject edited pages whose aggregate decoded output exceeds the qualified limit."""
-    inventory = inspect_bytes(source)
-    decoder = IndependentContentDecoder(source, inventory)
+    """Reject edited pages whose aggregate decoded output exceeds the policy limit."""
+    policy = policy or InspectionPolicy()
+    inventory = inspect_bytes(source, policy)
+    decoder = IndependentContentDecoder(source, inventory, policy=policy)
     updates = replacements or {}
     for page_index, contents in enumerate(inventory.page_contents):
         if not edited.intersection(contents.streams):
@@ -469,7 +480,7 @@ def check_page_content_output(
         total = 0
         for ref, decoded in zip(contents.streams, decoder.decode_page(page_index), strict=True):
             total += len(updates.get(ref, decoded))
-            if total > MAX_QUALIFIED_CONTENT_BYTES:
+            if total > policy.max_page_content_bytes:
                 raise InspectionError(
                     RejectionCode.RESOURCE_LIMIT, "page content output exceeds byte limit"
                 )

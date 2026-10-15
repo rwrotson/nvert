@@ -13,7 +13,7 @@ from nvert.services.pdf_v2 import IndependentContentDecoder, inspect_bytes
 from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.lzw import decode_lzw
-from nvert.services.pdf_v2.types import ObjectRef, PageContents
+from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef, PageContents
 
 
 def test_decoder_preserves_order_empty_streams_and_repeated_references(
@@ -38,10 +38,14 @@ def test_decoder_rejects_bad_limits_and_wrong_snapshot(make_pdf: Callable[..., P
     snapshot = make_pdf(b"0 0 m\n").read_bytes()
     inventory = inspect_bytes(snapshot)
 
-    with pytest.raises(ValueError, match="limits must be positive"):
-        IndependentContentDecoder(snapshot, inventory, max_decoded_bytes=0)
+    with pytest.raises(ValueError, match="positive integer"):
+        IndependentContentDecoder(
+            snapshot, inventory, policy=InspectionPolicy(max_page_content_bytes=0)
+        )
     with pytest.raises(InspectionError, match="input exceeds decoder byte limit") as error:
-        IndependentContentDecoder(snapshot, inventory, max_input_bytes=len(snapshot) - 1)
+        IndependentContentDecoder(
+            snapshot, inventory, policy=InspectionPolicy(max_input_bytes=len(snapshot) - 1)
+        )
     assert error.value.code == "RESOURCE_LIMIT"
     with pytest.raises(InspectionError, match="decoder input differs") as error:
         IndependentContentDecoder(snapshot + b" ", inventory)
@@ -51,7 +55,9 @@ def test_decoder_rejects_bad_limits_and_wrong_snapshot(make_pdf: Callable[..., P
 def test_decoder_rejects_invalid_page_and_stream_count(make_pdf: Callable[..., Path]) -> None:
     snapshot = make_pdf(b"0 0 m\n").read_bytes()
     inventory = inspect_bytes(snapshot)
-    decoder = IndependentContentDecoder(snapshot, inventory, max_streams=1)
+    decoder = IndependentContentDecoder(
+        snapshot, inventory, policy=InspectionPolicy(max_page_streams=1)
+    )
 
     with pytest.raises(ValueError, match="page index"):
         decoder.decode_page(1)
@@ -67,7 +73,9 @@ def test_decoder_rejects_invalid_page_and_stream_count(make_pdf: Callable[..., P
         ),
     )
     with pytest.raises(InspectionError, match="stream limit") as error:
-        IndependentContentDecoder(snapshot, doubled, max_streams=1).decode_page(0)
+        IndependentContentDecoder(
+            snapshot, doubled, policy=InspectionPolicy(max_page_streams=1)
+        ).decode_page(0)
     assert error.value.code == "RESOURCE_LIMIT"
 
 
@@ -84,7 +92,9 @@ def test_decoder_enforces_aggregate_limit_on_repeated_stream(
     inventory = inspect_bytes(snapshot)
 
     with pytest.raises(InspectionError, match=r"decoder .* limit") as error:
-        IndependentContentDecoder(snapshot, inventory, max_decoded_bytes=11).decode_page(0)
+        IndependentContentDecoder(
+            snapshot, inventory, policy=InspectionPolicy(max_page_content_bytes=11)
+        ).decode_page(0)
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -94,7 +104,9 @@ def test_decoder_limits_flate_expansion(make_pdf: Callable[..., Path]) -> None:
     inventory = inspect_bytes(snapshot)
 
     with pytest.raises(InspectionError, match=r"decoder .* limit") as error:
-        IndependentContentDecoder(snapshot, inventory, max_decoded_bytes=1_024).decode_page(0)
+        IndependentContentDecoder(
+            snapshot, inventory, policy=InspectionPolicy(max_page_content_bytes=1_024)
+        ).decode_page(0)
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -130,14 +142,19 @@ def test_single_stream_decoder_enforces_input_and_flate_limits(
     snapshot = make_pdf(b" " * 100_000).read_bytes()
     ref = inspect_bytes(snapshot).page_contents[0].streams[0]
 
-    assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=100_000) == b" " * 100_000
+    assert (
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=100_000))
+        == b" " * 100_000
+    )
     with pytest.raises(InspectionError, match=r"decoder .* limit") as error:
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=1_024)
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=1_024))
     assert error.value.code == "RESOURCE_LIMIT"
     with pytest.raises(InspectionError, match="input exceeds decoder byte limit"):
-        decode_stream_bytes(snapshot, ref, max_input_bytes=len(snapshot) - 1)
-    with pytest.raises(ValueError, match="limits must be positive"):
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=0)
+        decode_stream_bytes(
+            snapshot, ref, policy=InspectionPolicy(max_input_bytes=len(snapshot) - 1)
+        )
+    with pytest.raises(ValueError, match="positive integer"):
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=0))
 
 
 def test_decoder_rejects_corrupt_flate_that_pypdf_recovers(
@@ -242,7 +259,7 @@ def test_decoder_limits_compressed_work(make_pdf: Callable[..., Path]) -> None:
     ref = inspect_bytes(snapshot).page_contents[0].streams[0]
 
     with pytest.raises(InspectionError, match="decoder work limit") as error:
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=1)
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=1))
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -292,7 +309,12 @@ def test_decoder_qualifies_png_predictors(encoded: bytes, expected: bytes) -> No
     snapshot, ref = _predictor_pdf(encoded, pikepdf.Dictionary(Predictor=15, Columns=6))
 
     assert decode_stream_bytes(snapshot, ref) == expected
-    assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=len(expected)) == expected
+    assert (
+        decode_stream_bytes(
+            snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=len(expected))
+        )
+        == expected
+    )
 
 
 def test_decoder_qualifies_tiff_predictor() -> None:
@@ -315,7 +337,7 @@ def test_decoder_rejects_predictor_output_over_limit() -> None:
     )
 
     with pytest.raises(InspectionError, match="decoder byte limit") as error:
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=11)
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=11))
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -343,7 +365,7 @@ def test_decoder_rejects_predictor_row_wider_than_limit() -> None:
     snapshot, ref = _predictor_pdf(b"\x00abcdef", pikepdf.Dictionary(Predictor=15, Columns=6))
 
     with pytest.raises(InspectionError, match="decoder byte limit") as error:
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=5)
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=5))
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -382,7 +404,7 @@ def test_decoder_limits_unfiltered_content_bytes() -> None:
     ref = inspect_bytes(snapshot).page_contents[0].streams[0]
 
     with pytest.raises(InspectionError, match="decoder byte limit") as error:
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=5)
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=5))
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -500,7 +522,11 @@ def test_decoder_rejects_malformed_ascii_hex_and_run_length(
         decode_stream_bytes(
             snapshot,
             ref,
-            max_decoded_bytes=(2 if raw == b"303030>" else 1) if code == "RESOURCE_LIMIT" else 100,
+            policy=InspectionPolicy(
+                max_page_content_bytes=(2 if raw == b"303030>" else 1)
+                if code == "RESOURCE_LIMIT"
+                else 100
+            ),
         )
 
     assert error.value.code == code
@@ -543,7 +569,7 @@ def test_decoder_limits_run_length_expansion_before_flate() -> None:
     )
 
     with pytest.raises(InspectionError, match="decoder work limit") as error:
-        decode_stream_bytes(snapshot, ref, max_decoded_bytes=16)
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=16))
 
     assert error.value.code == "RESOURCE_LIMIT"
 
@@ -553,7 +579,12 @@ def test_decoder_qualifies_lzw_content(length: int) -> None:
     content = bytes((index * 37 + index // 13) % 256 for index in range(length))
     snapshot, ref = _filtered_pdf(LzwCodec().encode(content), pikepdf.Name.LZWDecode)
 
-    assert decode_stream_bytes(snapshot, ref, max_decoded_bytes=max(length, 1)) == content
+    assert (
+        decode_stream_bytes(
+            snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=max(length, 1))
+        )
+        == content
+    )
 
 
 @pytest.mark.parametrize(
@@ -583,7 +614,10 @@ def _pack_nine_bit_codes(*codes: int) -> bytes:
 
 
 def test_lzw_decoder_handles_reset_and_next_code_phrase() -> None:
-    assert decode_lzw(_pack_nine_bit_codes(256, 65, 258, 256, 66, 257), 4) == b"AAAB"
+    assert (
+        decode_lzw(_pack_nine_bit_codes(256, 65, 258, 256, 66, 257), 4, max_clear_codes=1_024)
+        == b"AAAB"
+    )
 
 
 def test_decoder_rejects_excessive_lzw_resets_before_secondary_decode() -> None:
@@ -597,12 +631,36 @@ def test_decoder_rejects_excessive_lzw_resets_before_secondary_decode() -> None:
 
 
 def test_lzw_decoder_accepts_clear_code_limit() -> None:
-    assert decode_lzw(_pack_nine_bit_codes(*([256] * 1024), 257), 1) == b""
+    assert decode_lzw(_pack_nine_bit_codes(*([256] * 1024), 257), 1, max_clear_codes=1_024) == b""
+
+
+def test_policy_sets_lzw_clear_code_limit() -> None:
+    raw = _pack_nine_bit_codes(256, 256, 256, 257)
+    snapshot, ref = _filtered_pdf(raw, pikepdf.Name.LZWDecode)
+
+    assert decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_lzw_clear_codes=3)) == b""
+    with pytest.raises(InspectionError, match="clear-code limit") as error:
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_lzw_clear_codes=2))
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+@pytest.mark.parametrize("factor", [1, 4])
+def test_policy_sets_decoder_work_limit(factor: int) -> None:
+    content = b" " * 64
+    snapshot, ref = _filtered_pdf(content.hex().encode() + b">", pikepdf.Name.ASCIIHexDecode)
+    policy = InspectionPolicy(max_page_content_bytes=len(content), decode_work_factor=factor)
+
+    if factor == 1:
+        with pytest.raises(InspectionError, match="work limit") as error:
+            decode_stream_bytes(snapshot, ref, policy=policy)
+        assert error.value.code == "RESOURCE_LIMIT"
+    else:
+        assert decode_stream_bytes(snapshot, ref, policy=policy) == content
 
 
 def test_lzw_reset_invalidates_dynamic_codes() -> None:
     with pytest.raises(InspectionError, match="invalid LZW") as error:
-        decode_lzw(_pack_nine_bit_codes(256, 65, 66, 256, 258, 257), 10)
+        decode_lzw(_pack_nine_bit_codes(256, 65, 66, 256, 258, 257), 10, max_clear_codes=1_024)
 
     assert error.value.code == "MALFORMED_INPUT"
 
@@ -618,7 +676,7 @@ def test_lzw_reset_invalidates_dynamic_codes() -> None:
 )
 def test_lzw_decoder_enforces_termination_and_output_limit(raw: bytes, code: str) -> None:
     with pytest.raises(InspectionError) as error:
-        decode_lzw(raw, 0 if code == "RESOURCE_LIMIT" else 10)
+        decode_lzw(raw, 0 if code == "RESOURCE_LIMIT" else 10, max_clear_codes=1_024)
 
     assert error.value.code == code
 

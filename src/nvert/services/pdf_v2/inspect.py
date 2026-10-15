@@ -407,8 +407,6 @@ def _page_annotations(
 
 
 def _check_size(size: int, policy: InspectionPolicy) -> None:
-    if policy.max_input_bytes <= 0 or policy.max_pages <= 0 or policy.max_reachable_objects <= 0:
-        raise ValueError("inspection limits must be positive")
     if size > policy.max_input_bytes:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
 

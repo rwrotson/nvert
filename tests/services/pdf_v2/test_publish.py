@@ -23,12 +23,12 @@ from nvert.services.pdf_v2.errors import (
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.publish import (
+    PublicationOptions,
     publish_comment_probe,
     publish_content_batch_revision,
     publish_content_revision,
 )
 from nvert.services.pdf_v2.types import (
-    MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
     ContentRevision,
     DocumentInventory,
@@ -38,6 +38,8 @@ from nvert.services.pdf_v2.types import (
 )
 from nvert.services.pdf_v2.verify import verify_content_batch_candidate
 from nvert.services.pdf_v2.writer import append_content_batch_revision
+
+_PAGE_LIMIT = InspectionPolicy().max_page_content_bytes
 
 
 def _hash(path: Path) -> str:
@@ -130,7 +132,7 @@ def test_oversized_patch_leaves_no_published_output(
     revision = _revision(source, content)
     oversized = replace(
         revision,
-        patches=(replace(revision.patches[0], replacement=b"0" * MAX_QUALIFIED_CONTENT_BYTES),),
+        patches=(replace(revision.patches[0], replacement=b"0" * _PAGE_LIMIT),),
     )
 
     with pytest.raises(PatchError) as caught:
@@ -147,7 +149,7 @@ def test_oversized_patch_leaves_no_published_output(
 def test_comment_probe_rejects_content_at_output_limit(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
-    source = make_pdf(b" " * MAX_QUALIFIED_CONTENT_BYTES)
+    source = make_pdf(b" " * _PAGE_LIMIT)
     destination = tmp_path / "comment.pdf"
 
     with pytest.raises(PatchError) as caught:
@@ -159,27 +161,23 @@ def test_comment_probe_rejects_content_at_output_limit(
 
 
 def test_revision_output_limit_rejects_before_publication(
-    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
     source = make_pdf(b"0 0 10 10 re f\n")
     ref = _content_ref(source)
     digest = _hash(source)
     candidate = writer.append_comment_revision(source.read_bytes(), ref, digest)
     destination = tmp_path / "bounded.pdf"
-    monkeypatch.setattr(
-        writer, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(candidate) - 1)
-    )
+    below = PublicationOptions(policy=InspectionPolicy(max_output_bytes=len(candidate) - 1))
 
     with pytest.raises(WriterError, match="revision output") as caught:
-        publish_comment_probe(source, destination, digest, ref)
+        publish_comment_probe(source, destination, digest, ref, options=below)
     assert caught.value.code == RejectionCode.RESOURCE_LIMIT
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
-    monkeypatch.setattr(
-        writer, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(candidate))
-    )
-    result = publish_comment_probe(source, destination, digest, ref)
+    exact = PublicationOptions(policy=InspectionPolicy(max_output_bytes=len(candidate)))
+    result = publish_comment_probe(source, destination, digest, ref, options=exact)
     assert not result.unchanged
     assert len(destination.read_bytes()) == len(candidate)
     assert destination.read_bytes().startswith(source.read_bytes())
@@ -209,7 +207,7 @@ def test_content_revision_verification_failure_leaves_no_output(
     source = make_pdf(content)
     destination = tmp_path / "rejected.pdf"
 
-    def fail_verification(*_args: object) -> None:
+    def fail_verification(*_args: object, **_options: object) -> None:
         raise VerificationError("forced failure", check="document")
 
     monkeypatch.setattr(publish, "verify_content_batch_candidate", fail_verification)
@@ -227,7 +225,7 @@ def test_content_revision_rejects_source_change_after_verification(
     source = make_pdf(content)
     destination = tmp_path / "rejected.pdf"
 
-    def change_source(*_args: object) -> None:
+    def change_source(*_args: object, **_options: object) -> None:
         source.write_bytes(source.read_bytes() + b"% changed\n")
 
     monkeypatch.setattr(publish, "verify_content_batch_candidate", change_source)
@@ -279,7 +277,7 @@ def test_multi_stream_publication_is_atomic(make_pdf: Callable[..., Path], tmp_p
 def test_page_output_limit_rejects_multi_stream_growth(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first_content = b" " * (MAX_QUALIFIED_CONTENT_BYTES - 64)
+    first_content = b" " * (_PAGE_LIMIT - 64)
     second_content = b" " * 64
     source = tmp_path / "full-page.pdf"
     with pikepdf.open(make_pdf(first_content)) as pdf:
@@ -312,7 +310,7 @@ def test_page_output_limit_rejects_multi_stream_growth(
     result = publish_content_batch_revision(source, exact_destination, _hash(source), (at_limit,))
     assert not result.unchanged
 
-    monkeypatch.setattr(writer, "check_page_content_output", lambda *args: None)
+    monkeypatch.setattr(writer, "check_page_content_output", lambda *_args, **_options: None)
     original = source.read_bytes()
     candidate = append_content_batch_revision(
         original, hashlib.sha256(original).hexdigest(), (revision,)
@@ -354,7 +352,9 @@ def test_rejects_input_alias(make_pdf: Callable[..., Path], tmp_path: Path, alia
         os.link(source, destination)
 
     with pytest.raises(PublicationError) as error:
-        publish_comment_probe(source, destination, _hash(source), None, overwrite=True)
+        publish_comment_probe(
+            source, destination, _hash(source), None, options=PublicationOptions(overwrite=True)
+        )
 
     assert error.value.code == "OUTPUT_COLLISION"
     assert source.is_file()
@@ -377,7 +377,9 @@ def test_explicit_overwrite_replaces_output(make_pdf: Callable[..., Path], tmp_p
     destination = tmp_path / "existing.pdf"
     destination.write_bytes(b"existing")
 
-    publish_comment_probe(source, destination, _hash(source), None, overwrite=True)
+    publish_comment_probe(
+        source, destination, _hash(source), None, options=PublicationOptions(overwrite=True)
+    )
 
     assert destination.read_bytes() == source.read_bytes()
 
@@ -428,12 +430,12 @@ def test_publication_rejects_source_growth_during_initial_read(
                 stream.write(b"xx")
         return state
 
-    monkeypatch.setattr(
-        publish, "InspectionPolicy", lambda: InspectionPolicy(max_input_bytes=len(original) + 1)
-    )
+    options = PublicationOptions(policy=InspectionPolicy(max_input_bytes=len(original) + 1))
     monkeypatch.setattr(os, "fstat", grow_after_fstat)
     with pytest.raises(PublicationError, match="byte limit") as error:
-        publish_comment_probe(source, destination, hashlib.sha256(original).hexdigest(), None)
+        publish_comment_probe(
+            source, destination, hashlib.sha256(original).hexdigest(), None, options=options
+        )
 
     assert grown
     assert error.value.code == "RESOURCE_LIMIT"
@@ -447,7 +449,9 @@ def test_verification_failure_leaves_no_output(
     source = make_pdf(b"0 0 10 10 re f\n")
     destination = tmp_path / "output.pdf"
 
-    def fail_verification(source_bytes: bytes, candidate: bytes, edited: ObjectRef) -> None:
+    def fail_verification(
+        source_bytes: bytes, candidate: bytes, edited: ObjectRef, **_options: object
+    ) -> None:
         raise VerificationError("forced failure", check="document")
 
     monkeypatch.setattr(publish, "verify_comment_candidate", fail_verification)
@@ -464,7 +468,9 @@ def test_changed_source_during_verification_is_rejected(
     source = make_pdf(b"0 0 10 10 re f\n")
     destination = tmp_path / "output.pdf"
 
-    def change_source(source_bytes: bytes, candidate: bytes, edited: ObjectRef) -> None:
+    def change_source(
+        source_bytes: bytes, candidate: bytes, edited: ObjectRef, **_options: object
+    ) -> None:
         source.write_bytes(source_bytes + b"% changed\n")
 
     monkeypatch.setattr(publish, "verify_comment_candidate", change_source)
@@ -482,7 +488,7 @@ def test_replaced_source_with_identical_bytes_is_rejected(
     destination = tmp_path / "output.pdf"
     original = source.read_bytes()
 
-    def replace_source(*_args: object) -> None:
+    def replace_source(*_args: object, **_options: object) -> None:
         replacement = tmp_path / "replacement.pdf"
         replacement.write_bytes(original)
         os.replace(replacement, source)
@@ -524,7 +530,7 @@ def test_removed_source_during_verification_is_rejected(
     source = make_pdf(b"0 0 10 10 re f\n")
     destination = tmp_path / "output.pdf"
 
-    def remove_source(*_args: object) -> None:
+    def remove_source(*_args: object, **_options: object) -> None:
         source.unlink()
 
     monkeypatch.setattr(publish, "verify_comment_candidate", remove_source)
@@ -541,7 +547,7 @@ def test_source_metadata_change_during_verification_is_rejected(
     source = make_pdf(b"0 0 10 10 re f\n")
     destination = tmp_path / "output.pdf"
 
-    def change_source_timestamp(*_args: object) -> None:
+    def change_source_timestamp(*_args: object, **_options: object) -> None:
         state = source.stat()
         os.utime(source, ns=(state.st_atime_ns, state.st_mtime_ns + 2_000_000_000))
 
@@ -646,7 +652,9 @@ def test_output_created_during_verification_is_not_overwritten(
     source = make_pdf(b"0 0 10 10 re f\n")
     destination = tmp_path / "output.pdf"
 
-    def create_output(source_bytes: bytes, candidate: bytes, edited: ObjectRef) -> None:
+    def create_output(
+        source_bytes: bytes, candidate: bytes, edited: ObjectRef, **_options: object
+    ) -> None:
         destination.write_bytes(b"other writer")
 
     monkeypatch.setattr(publish, "verify_comment_candidate", create_output)
@@ -696,7 +704,13 @@ def test_corrupted_temporary_output_is_not_published(
 
     monkeypatch.setattr(os, "fsync", corrupt_after_fsync)
     with pytest.raises(PublicationError, match="temporary output differs") as error:
-        publish_comment_probe(source, destination, _hash(source), None, overwrite=overwrite)
+        publish_comment_probe(
+            source,
+            destination,
+            _hash(source),
+            None,
+            options=PublicationOptions(overwrite=overwrite),
+        )
 
     assert error.value.code == "PRESERVATION_CHECK_FAILED"
     if overwrite:
@@ -733,7 +747,11 @@ def test_published_output_mode_follows_umask(
     umask(mask)
 
     publish_comment_probe(
-        source, destination, _hash(source), _content_ref(source), overwrite=overwrite
+        source,
+        destination,
+        _hash(source),
+        _content_ref(source),
+        options=PublicationOptions(overwrite=overwrite),
     )
 
     assert stat.S_IMODE(destination.stat().st_mode) == 0o666 & ~mask
@@ -759,7 +777,9 @@ def test_publication_syncs_directory_after_final_entry(
         original_fsync(descriptor)
 
     monkeypatch.setattr(os, "fsync", record)
-    result = publish_comment_probe(source, destination, _hash(source), None, overwrite=overwrite)
+    result = publish_comment_probe(
+        source, destination, _hash(source), None, options=PublicationOptions(overwrite=overwrite)
+    )
 
     assert directory_states == [(source.read_bytes(), [])]
     assert result.unchanged

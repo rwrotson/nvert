@@ -1,7 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from typing import Literal
-
-MAX_QUALIFIED_CONTENT_BYTES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,11 +40,27 @@ class ContentRevision:
 
 @dataclass(frozen=True, slots=True)
 class InspectionPolicy:
-    """Bound the input accepted by the initial inventory reader."""
+    """Bound the input size and processing work accepted by V2 services."""
 
     max_input_bytes: int = 128 * 1024 * 1024
     max_pages: int = 2_000
     max_reachable_objects: int = 100_000
+    max_page_content_bytes: int = 4 * 1024 * 1024
+    decode_work_factor: int = 4
+    max_page_streams: int = 64
+    max_lzw_clear_codes: int = 1_024
+    max_output_bytes: int = 128 * 1024 * 1024
+
+    def __post_init__(self) -> None:
+        for field in fields(self):
+            value = getattr(self, field.name)
+            if type(value) is not int or value <= 0:
+                raise ValueError(f"policy limit must be a positive integer: {field.name}")
+
+    @property
+    def decode_work_bytes(self) -> int:
+        """Return the encoded and intermediate byte budget for one page decode."""
+        return self.max_page_content_bytes * self.decode_work_factor
 
 
 @dataclass(frozen=True, slots=True)

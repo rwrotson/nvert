@@ -9,8 +9,8 @@ from nvert.services.pdf_v2.errors import (
 )
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.types import (
-    MAX_QUALIFIED_CONTENT_BYTES,
     ContentPatch,
+    InspectionPolicy,
     ObjectRef,
     SourceSpan,
 )
@@ -66,7 +66,7 @@ def test_content_patch_inserts_at_stream_end() -> None:
 
 def test_content_patch_checks_final_size_before_building_output() -> None:
     original = b"x"
-    replacement = b"y" * MAX_QUALIFIED_CONTENT_BYTES
+    replacement = b"y" * InspectionPolicy().max_page_content_bytes
 
     assert len(_apply(original, (_patch(original, 0, 1, replacement),))) == len(replacement)
     with pytest.raises(PatchError) as caught:
