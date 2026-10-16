@@ -809,8 +809,9 @@ independent of the planner under test.
 - An import-linter forbidden contract prevents `nvert` from importing `pypdfium2`, `fitz`, `pymupdf`,
   `numpy`, and `nvert_qa`. `nvert_qa` calls only public `nvert.services` use cases.
 
-**Engine adapter.** An `EngineAdapter` protocol provides `render(pdf_bytes, page, dpi)` returning an
-RGBA array, `text_chars(page)`, `vector_bboxes(page)`, and `identity()`:
+**Engine adapter.** An `EngineAdapter` protocol opens a document once (`open(pdf_bytes)`); the open
+document reports `page_count` and `page_size(page)`, and `render(page, dpi)` returns the RGBA array,
+text characters, vector boxes, and engine identity:
 
 - `PdfiumEngine`: pypdfium2 with `may_draw_forms=True`, transparent background
   `fill_color=(0, 0, 0, 0)`, and no LCD text.
@@ -823,10 +824,14 @@ RGBA array, `text_chars(page)`, `vector_bboxes(page)`, and `identity()`:
 1. *Fixed, recorded configuration.* `EngineIdentity` records the engine version, the SHA-256 of the
    native library, DPI, antialiasing, ICC, annotation/form flags, and a hash of the system font
    list. Renders with different identities are never compared; the result is `ENGINE_MISMATCH`.
-2. *Isolation.* Each page render runs in a separate process with a timeout, CPU and memory limits,
-   and a 50-megapixel limit. Exceeding the pixel limit lowers DPI and is recorded. An engine failure
-   on the original page yields `RENDER_UNAVAILABLE`; a failure only on the output yields `FAIL`.
-3. *Stability control.* The original page is rendered twice. If the renders differ, the page is
+2. *Isolation.* Renders run in separate worker processes, one per file, engine, output, and chunk
+   of at most eight pages, with a per-page wall timeout, CPU and memory limits, and a 50-megapixel
+   limit. A worker that dies or stalls fails only the current page and is replaced from the next
+   one. Exceeding the pixel limit lowers DPI and is recorded. An engine failure on the original
+   page yields `RENDER_UNAVAILABLE`; a failure only on the output yields `FAIL`. The no-op output is
+   checked for byte identity with the source instead of being rendered.
+3. *Stability control.* The original page is rendered twice, in separate worker processes. If the
+   renders differ, the page is
    `UNSTABLE` and is excluded from T0 and T2 with a report entry. Pages with nonembedded fonts are
    marked `FONT_SUBSTITUTION` and compared only within one identity.
 4. *Absolute metrics only.* Use failing pixel counts, maximum channel delta, and connected
@@ -843,7 +848,7 @@ RGBA array, `text_chars(page)`, `vector_bboxes(page)`, and `identity()`:
 | T0 identity | No-op, comment probe, unselected pages | RGBA buffers are byte-identical. |
 | T1 geometry | Every transformation | (a) The alpha channel of a transparent-background render is byte-identical: coverage does not depend on paint color and masks are protected. The only exception is an authorized background fill, where alpha must be 255 across the page box. (b) `get_bboxlog` yields the same operation types and boxes (±0.01 pt) apart from authorized background insertions. (c) Text characters, order, and boxes (±0.01 pt) match in both engines. |
 | T2 color | Simple pages per the independent classifier | For an affine map `f` such as inversion `255 − x`: `output == f(original composited over white)`. This holds on antialiased edges and over the canvas because `255 − (a·c + (1 − a)·255) = a·(255 − c)`, which equals inverted content over a black background. Interiors of image boxes not overlapped by vector content must be unchanged while images are preserved. For non-affine replacement, exclude a 2-pixel band around edges. Tolerance: ±2 levels per channel. |
-| T3 engine drift | Every transformation | Per-pixel `abs(pdfium(output) − mupdf(output))` must not exceed `abs(pdfium(original) − mupdf(original))` by more than the tolerance. This catches output that one engine interprets differently without an expected image. |
+| T3 engine drift | Every transformation | Per-pixel `abs(pdfium(output) − mupdf(output))` must not exceed `abs(pdfium(original) − mupdf(original))` by more than the tolerance. This catches output that one engine interprets differently without an expected image. If the engines already render the original at different pixel dimensions (for example `/UserUnit` or a degenerate `/CropBox`), T3 is `SKIPPED`; an output whose dimensions differ from its own engine's original fails. |
 
 **Independent simple-page classifier.** `classify.py` uses pikepdf and never the planner or the
 transformer. A page is simple when its resources, recursively through Forms and Patterns, contain
@@ -1881,6 +1886,16 @@ status. That run also exposed a classifier crash on a string-valued font resourc
 as `invalid_resources`. No corpus file, run, or report entered the working tree. Stage 1b meets
 its acceptance criteria and is complete.
 
+Batch rendering (2026-10-16): each render previously started a Python process, re-imported the
+engine, copied the whole source PDF to a temporary file, and rehashed the system font list and
+native library, about 0.5 s per render against about 0.1 s in-process; a page needed 16 renders.
+Workers now open a document once and render a chunk of up to eight pages at every requested DPI;
+the identity hashes are cached per process, page classification opens the document once, and the
+no-op output is compared byte for byte instead of rendered (12 renders per page). A failing page
+records its error and the batch resumes on a fresh worker from the next page. On the five local
+books, all 1,226 pages at 72 and 144 DPI took 11 minutes with five workers (17,164 passing
+checks); the first 20 pages took 63 s instead of 175 s.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.
@@ -1968,6 +1983,50 @@ qualified handling:
 Each family has synthetic fixtures. All 18 newly accepted Books files pass no-op and comment
 publication with T0, T1, and T3 at 72 and 144 DPI on their first 20 pages in both engines (4,512
 page checks, no failure or unstable page).
+
+Full-book render run (2026-10-16, batch workers): every page of the 99 unique Books PDFs (11,486
+pages) at 72 and 144 DPI in both engines, six workers, 74 minutes. All 160,804 page checks pass:
+91,888 T0 (original stability and comment output), 45,944 T1, and 22,972 T3; no crash, timeout,
+or unstable page. The report lists 3,768 `FONT_SUBSTITUTION` pages and two `DPI_REDUCED` pages
+rendered at 33 DPI under the pixel limit.
+
+Full-tier render run (2026-10-16): 5,000 locked files, every page at 144 DPI in both engines, six
+workers, 298 minutes; 374,067 page checks pass. The run found no nvert output defect; it found
+three harness defects and one inspection defect, all fixed with regression tests:
+
+- T3 failed on 32 pages where PDFium and MuPDF already size the original differently (`/UserUnit`,
+  a degenerate `/CropBox`, or one-pixel rounding of fractional boxes); T0 had passed in each
+  engine. Such pages are now `SKIPPED` for T3, and an output whose size differs from its own
+  engine's original still fails.
+- Four password-protected originals crashed the run worker: pikepdf's `PasswordError` does not
+  derive from `PdfError`. They are now recorded as unreadable pages.
+- One arXiv paper with 10,043 form XObjects crashed the page classifier with `RecursionError`.
+  The resource walk is now iterative and does not rescan inherited or shared resources.
+- One xref stream with descending `/Index` subsections raised `AssertionError` from pyHanko
+  through inspection. pyHanko checks several input invariants with `assert`; an `AssertionError`
+  whose innermost frame is in pyHanko now rejects as `MALFORMED_INPUT` (nvert itself bans
+  `assert` in `src`). Under `python -O` those pyHanko checks disappear, leaving strict pypdf,
+  qpdf, and the verifier.
+
+Forty-three original renders are `RENDER_UNAVAILABLE` (engine refusals or timeouts, almost all in
+engine test suites). Document outcomes: 4,368 files publish a verified comment revision, 43 verify
+only the no-op because no page has a content stream, and 589 reject (including the file above).
+The 2,591 real-world files (govdocs1, Common Crawl, arXiv) account for 211 rejections, a
+91.9% acceptance rate; the 2,409 engine and validator test-suite files account for the remaining
+378, mostly deliberately damaged syntax. Real-world rejection families, by count:
+
+| Files | Code | Family |
+|---:|---|---|
+| 58 | `UNSUPPORTED_ENCRYPTION` | Unqualified method (54), non-empty user password (2), unencrypted metadata (2) |
+| 35 | `MALFORMED_INPUT` | LZW content data after the end-of-data code |
+| 46 | `MALFORMED_INPUT` | pyHanko strict xref checks: orphaned generation (23), free entry with a next generation after the first revision (10), illegal generation (8), xref size mismatch (5) |
+| 13 | `SIGNED_INPUT` | Signed input is inspect-only by design |
+| 13 | `MALFORMED_INPUT` | Missing `%%EOF` or unsafe bytes after it (12), missing final `startxref` (1) |
+| 11 | `MALFORMED_INPUT` | Direct (non-indirect) annotation dictionaries |
+| 6 | `MALFORMED_INPUT` | Dangling object reference on a rendering path |
+| 6 | `RESOURCE_LIMIT` | Page content above the decoder byte or stream limit |
+| 3 | `PRESERVATION_CHECK_FAILED` | Verifier cannot encode text strings containing lone surrogates |
+| 20 | various | Other syntax damage, at most 5 files per family |
 
 Only admit an input form when the original bytes remain a prefix of the incremental output, the
 independent verifier proves the intended revision and protected-object equality, and Stage 1b T0

@@ -187,7 +187,7 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
                 inventory = inspect_document(source)
                 output = publish_check(
                     source, hashlib.sha256(data).hexdigest(), inventory, check, folder
-                )
+                ).read_bytes()
             except PdfV2Error, ValueError:
                 return False
             return _tier(tier, data, output, dpi, engines)

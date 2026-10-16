@@ -7,7 +7,9 @@ from numpy.typing import NDArray
 from nvert_qa.engines import IMAGE_DIMENSIONS, RenderedPage, TextChar
 from nvert_qa.tolerances import tolerances
 
-type Status = Literal["PASS", "FAIL", "ENGINE_MISMATCH", "UNSTABLE", "RENDER_UNAVAILABLE"]
+type Status = Literal[
+    "PASS", "FAIL", "SKIPPED", "ENGINE_MISMATCH", "UNSTABLE", "RENDER_UNAVAILABLE"
+]
 _MAX_COMPONENT_PIXELS = 100_000
 _MAX_COMPONENTS = 100
 _CHANNEL_MAX = 255
@@ -199,11 +201,16 @@ def drift_tier(
         mupdf_original, mupdf_output
     ):
         return TierResult("T3", "ENGINE_MISMATCH")
-    shapes = {
-        page.rgba.shape for page in (pdfium_original, pdfium_output, mupdf_original, mupdf_output)
-    }
-    if len(shapes) != 1:
-        return TierResult("T3", "FAIL", reason="engine render dimensions differ")
+    if (
+        pdfium_original.rgba.shape != pdfium_output.rgba.shape
+        or mupdf_original.rgba.shape != mupdf_output.rgba.shape
+    ):
+        return TierResult("T3", "FAIL", reason="output render dimensions differ")
+    if pdfium_original.rgba.shape != mupdf_original.rgba.shape:
+        # The engines already size the original differently (for example `/UserUnit` or a
+        # degenerate `/CropBox`), so there is no per-pixel disagreement to compare; T0 still
+        # compares each engine's output with its own original.
+        return TierResult("T3", "SKIPPED", reason="engines disagree on original dimensions")
     before = np.abs(pdfium_original.rgba.astype(np.int16) - mupdf_original.rgba.astype(np.int16))
     after = np.abs(pdfium_output.rgba.astype(np.int16) - mupdf_output.rgba.astype(np.int16))
     growth = np.maximum(after - before, 0).astype(np.uint8)

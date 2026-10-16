@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from nvert.services.pdf_v2.errors import PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_document
 from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
-from nvert_qa.classify import classify_page
+from nvert_qa.classify import PageClass, classify_pages
 from nvert_qa.corpus.store import (
     CORPUS_TIERS,
     DEFAULT_CORPUS_DIR,
@@ -31,7 +32,7 @@ from nvert_qa.corpus.store import (
 )
 from nvert_qa.engines import ENGINE_NAMES, RenderedPage, environment_fingerprint
 from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
-from nvert_qa.render import RenderError, render_isolated
+from nvert_qa.render import RenderError, RenderPolicy, RenderResult, render_batch
 from nvert_qa.report import artifact_key, save_images
 
 
@@ -149,14 +150,16 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
     return item
 
 
-# Oracle tiers per published output; Stage 2 adds a color transformation with T2.
-_OUTPUT_TIERS: dict[str, tuple[str, ...]] = {
-    "noop": ("T0", "T1", "T3"),
-    "comment": ("T0", "T1", "T3"),
-}
+# Oracle tiers per rendered output; Stage 2 adds a color transformation with T2. The no-op
+# output is byte-identical to the source, so it is checked structurally instead of rendered.
+_OUTPUT_TIERS: dict[str, tuple[str, ...]] = {"comment": ("T0", "T1", "T3")}
 _PASSING = frozenset({"PASS", "SKIPPED"})
+# pikepdf's PasswordError does not derive from PdfError.
+_PIKEPDF_OPEN_ERRORS = (pikepdf.PdfError, pikepdf.PasswordError)
 # A comparison between renders of different identities is a broken run, not a pass.
 _FAILING = frozenset({"FAIL", "CRASH", "ENGINE_MISMATCH"})
+
+type _Renders = dict[str, list[RenderResult]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -223,12 +226,10 @@ class _PageRun:
 
 
 def _stable_original(
-    run: _PageRun, source: bytes, engine: str
+    run: _PageRun, engine: str, original: RenderResult, repeat: RenderResult
 ) -> tuple[RenderedPage | None, dict[str, object]]:
-    try:
-        original = render_isolated(source, engine, run.page, run.dpi)
-        repeat = render_isolated(source, engine, run.page, run.dpi)
-    except RenderError as error:
+    if isinstance(original, RenderError) or isinstance(repeat, RenderError):
+        error = next(item for item in (original, repeat) if isinstance(item, RenderError))
         return None, run.record(
             check="stability",
             tier="T0",
@@ -255,24 +256,23 @@ def _stable_original(
 def _compare_output(
     run: _PageRun,
     check: str,
-    output: bytes,
+    rendered_outputs: dict[str, RenderResult],
     originals: dict[str, RenderedPage],
 ) -> list[dict[str, object]]:
     tiers = _OUTPUT_TIERS[check]
     records: list[dict[str, object]] = []
     outputs: dict[str, RenderedPage] = {}
     for engine, original in originals.items():
-        try:
-            rendered = render_isolated(output, engine, run.page, run.dpi)
-        except RenderError as error:
+        rendered = rendered_outputs[engine]
+        if isinstance(rendered, RenderError):
             records.append(
                 run.record(
                     check=check,
                     tier="render",
                     status="FAIL",
                     engine=engine,
-                    code=error.code,
-                    reason=str(error),
+                    code=rendered.code,
+                    reason=str(rendered),
                 )
             )
             continue
@@ -300,34 +300,80 @@ def _compare_output(
     return records
 
 
-def _render_page(
+def _page_flags(page_class: PageClass | None) -> tuple[str, ...]:
+    if page_class is None:
+        return ("class:unreadable",)
+    flags = ("SIMPLE",) if page_class.simple else tuple(f"class:{r}" for r in page_class.reasons)
+    return (*flags, "FONT_SUBSTITUTION") if page_class.font_substitution else flags
+
+
+def _render_all(source: Path, requests: list[tuple[int, int]]) -> _Renders:
+    renders: _Renders = {}
+    for engine in ENGINE_NAMES:
+        try:
+            renders[engine] = render_batch(source, engine, requests)
+        except RenderError as error:
+            renders[engine] = [error] * len(requests)
+    return renders
+
+
+def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualification
     candidate: Candidate,
     options: RunOptions,
-    source: bytes,
-    outputs: dict[str, bytes],
-    page: int,
+    *,
+    source: Path,
+    outputs: dict[str, Path],
+    classes: dict[int, PageClass | None],
+    pages: Sequence[int],
 ) -> list[dict[str, object]]:
-    try:
-        page_class = classify_page(source, page)
-    except pikepdf.PdfError:
-        flags: tuple[str, ...] = ("class:unreadable",)
-    else:
-        flags = (
-            ("SIMPLE",) if page_class.simple else tuple(f"class:{r}" for r in page_class.reasons)
-        )
-        if page_class.font_substitution:
-            flags = (*flags, "FONT_SUBSTITUTION")
+    requests = [(page, dpi) for page in pages for dpi in options.dpis]
+    # The repeat runs in separate worker processes, so stability covers process-level state.
+    originals, repeats = _render_all(source, requests), _render_all(source, requests)
+    rendered_outputs = {check: _render_all(path, requests) for check, path in outputs.items()}
     records: list[dict[str, object]] = []
-    for dpi in options.dpis:
-        run = _PageRun(candidate, options, page, dpi, flags)
-        originals: dict[str, RenderedPage] = {}
+    for index, (page, dpi) in enumerate(requests):
+        run = _PageRun(candidate, options, page, dpi, _page_flags(classes[page]))
+        stable: dict[str, RenderedPage] = {}
         for engine in ENGINE_NAMES:
-            original, record = _stable_original(run, source, engine)
+            original, record = _stable_original(
+                run, engine, originals[engine][index], repeats[engine][index]
+            )
             records.append(record)
             if original is not None:
-                originals[engine] = original
-        for check, output in outputs.items():
-            records.extend(_compare_output(run, check, output, originals))
+                stable[engine] = original
+        for check, renders in rendered_outputs.items():
+            current = {engine: renders[engine][index] for engine in ENGINE_NAMES}
+            records.extend(_compare_output(run, check, current, stable))
+    return records
+
+
+def _classes(source: bytes, pages: Sequence[int]) -> dict[int, PageClass | None]:
+    try:
+        return dict(classify_pages(source, pages))
+    except _PIKEPDF_OPEN_ERRORS:
+        return dict.fromkeys(pages)
+
+
+def _render_pages(
+    candidate: Candidate,
+    options: RunOptions,
+    source: Path,
+    outputs: dict[str, Path],
+    page_count: int,
+) -> list[dict[str, object]]:
+    pages = range(min(page_count, options.max_pages_per_file or page_count))
+    if not pages:
+        return []
+    classes = _classes(source.read_bytes(), pages)
+    size = RenderPolicy().batch_pages
+    records: list[dict[str, object]] = []
+    for start in range(0, len(pages), size):
+        chunk = pages[start : start + size]
+        records.extend(
+            _render_chunk(
+                candidate, options, source=source, outputs=outputs, classes=classes, pages=chunk
+            )
+        )
     return records
 
 
@@ -340,7 +386,7 @@ def comment_target(inventory: DocumentInventory) -> ObjectRef | None:
 
 def publish_check(
     source: Path, sha256: str, inventory: DocumentInventory, check: str, folder: Path
-) -> bytes:
+) -> Path:
     """Publish the no-op or comment-probe output that a corpus check compares."""
     if check not in {"noop", "comment"}:
         raise ValueError(f"unknown publication check: {check}")
@@ -349,11 +395,17 @@ def publish_check(
         raise ValueError("document has no content stream to edit")
     destination = folder / f"{check}.pdf"
     publish_comment_probe(source, destination, sha256, edited)
-    return destination.read_bytes()
+    return destination
 
 
-def _document(
-    candidate: Candidate, options: RunOptions, check: str, status: str, code: str = ""
+def _document(  # noqa: PLR0913 - mirrors the persisted document record fields
+    candidate: Candidate,
+    options: RunOptions,
+    check: str,
+    status: str,
+    *,
+    code: str = "",
+    reason: str = "",
 ) -> dict[str, object]:
     return _record(
         candidate,
@@ -364,7 +416,14 @@ def _document(
         tier="structure",
         status=status,
         code=code,
+        reason=reason,
     )
+
+
+def _rejection(
+    candidate: Candidate, options: RunOptions, check: str, error: Exception
+) -> dict[str, object]:
+    return _document(candidate, options, check, "REJECTED", code=_error_code(error))
 
 
 def _publish_outputs(
@@ -373,17 +432,26 @@ def _publish_outputs(
     source_path: Path,
     folder: Path,
     records: list[dict[str, object]],
-) -> tuple[int | None, dict[str, bytes]]:
-    """Inspect and publish the checked outputs; return the page count and published bytes."""
-    outputs: dict[str, bytes] = {}
+) -> tuple[int | None, dict[str, Path]]:
+    """Inspect and publish the checked outputs; return the page count and rendered outputs."""
+    outputs: dict[str, Path] = {}
     try:
         inventory = inspect_document(source_path)
         records.append(_document(candidate, options, "inventory", "PASS"))
-        outputs["noop"] = publish_check(source_path, candidate.sha256, inventory, "noop", folder)
-        records.append(_document(candidate, options, "noop", "PASS"))
+        noop = publish_check(source_path, candidate.sha256, inventory, "noop", folder)
     except (CorpusError, PdfV2Error) as error:
-        records.append(_document(candidate, options, "structure", "REJECTED", _error_code(error)))
+        records.append(_rejection(candidate, options, "structure", error))
         return None, outputs
+    identical = noop.read_bytes() == source_path.read_bytes()
+    records.append(
+        _document(
+            candidate,
+            options,
+            "noop",
+            "PASS" if identical else "FAIL",
+            reason="byte-identical" if identical else "no-op output differs from source",
+        )
+    )
     if comment_target(inventory) is not None:
         try:
             outputs["comment"] = publish_check(
@@ -391,7 +459,7 @@ def _publish_outputs(
             )
             records.append(_document(candidate, options, "comment", "PASS"))
         except PdfV2Error as error:
-            records.append(_document(candidate, options, "comment", "REJECTED", _error_code(error)))
+            records.append(_rejection(candidate, options, "comment", error))
     return inventory.page_count, outputs
 
 
@@ -411,22 +479,21 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
                 candidate, options, source_path, Path(directory), records
             )
             if "render" in options.checks:
-                source = source_path.read_bytes()
                 if page_count is None:
                     try:
-                        page_count = _fallback_page_count(source)
-                    except pikepdf.PdfError as error:
+                        page_count = _fallback_page_count(source_path.read_bytes())
+                    except _PIKEPDF_OPEN_ERRORS as error:
                         records.append(
-                            _document(candidate, options, "pages", "REJECTED", _error_code(error))
+                            _document(
+                                candidate, options, "pages", "REJECTED", code=_error_code(error)
+                            )
                         )
                         page_count = 0
-                page_limit = options.max_pages_per_file or page_count
-                for page in range(min(page_count, page_limit)):
-                    records.extend(_render_page(candidate, options, source, outputs, page))
+                records.extend(_render_pages(candidate, options, source_path, outputs, page_count))
     except CorpusError as error:
-        records.append(_document(candidate, options, "structure", "REJECTED", _error_code(error)))
+        records.append(_rejection(candidate, options, "structure", error))
     except Exception as error:  # noqa: BLE001 - corpus failures are reported per file
-        records.append(_document(candidate, options, "worker", "CRASH", type(error).__name__))
+        records.append(_document(candidate, options, "worker", "CRASH", code=type(error).__name__))
     status = "PASS" if all(item["status"] in _PASSING for item in records) else "REJECTED"
     if any(item["status"] in _FAILING for item in records):
         status = "FAIL"
@@ -477,7 +544,7 @@ def _append_records(path: Path, records: list[dict[str, object]]) -> None:
 
 def _crash_records(candidate: Candidate, options: RunOptions, code: str) -> list[dict[str, object]]:
     return [
-        _document(candidate, options, "worker", "CRASH", code),
+        _document(candidate, options, "worker", "CRASH", code=code),
         _record(
             candidate,
             options,

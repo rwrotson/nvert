@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -18,24 +19,26 @@ from nvert_qa.corpus.store import MAX_PDF_BYTES
 from nvert_qa.engines import (
     IMAGE_DIMENSIONS,
     EngineIdentity,
+    OpenDocument,
     RenderedPage,
     TextChar,
     engine_named,
 )
 
 _RGBA_CHANNELS = 4
-_WORKER_ERROR_EXIT = 3
-_ERROR_PREFIX = "RENDER_ERROR:"
 _POLL_SECONDS = 0.02
 _RSS_SAMPLE_SECONDS = 0.2
+_PROGRESS = "progress"
 
 
 @dataclass(frozen=True, slots=True)
 class RenderPolicy:
-    """Bound one render worker and its input."""
+    """Bound render workers and their input; time limits apply to each requested page."""
 
     timeout_seconds: int = 60
     cpu_seconds: int = 60
+    # Pages per worker process: amortizes start-up while bounding held results and temp files.
+    batch_pages: int = 8
     max_memory_bytes: int = 4 * 1024**3
     max_pixels: int = 50_000_000
     max_input_bytes: int = MAX_PDF_BYTES
@@ -74,26 +77,50 @@ def _limit_worker(cpu_seconds: int, memory_bytes: int) -> None:
         resource.setrlimit(resource.RLIMIT_DATA, (memory_bytes, memory_bytes))
 
 
-def _worker(  # noqa: PLR0913 - one worker argument per protocol field
-    source: Path, result: Path, engine: str, *, page: int, dpi: int, pixels: int
-) -> None:
-    data = source.read_bytes()
-    adapter = engine_named(engine)
-    width, height = adapter.page_size(data, page)
-    effective = fitting_dpi(width, height, dpi, pixels)
-    rendered = adapter.render(data, page, effective)
-    if effective != dpi:
-        rendered = replace(rendered, requested_dpi=dpi)
-    rows, columns = rendered.rgba.shape[:2]
-    if rows * columns > pixels:
-        raise RenderError("PIXEL_LIMIT", "rendered page exceeds pixel limit")
+type RenderRequest = tuple[int, int]
+type RenderResult = RenderedPage | RenderError
+
+
+def _save_page(path: Path, rendered: RenderedPage) -> None:
     metadata = {
         "identity": asdict(rendered.identity),
         "text": [asdict(char) for char in rendered.text],
         "vector_bboxes": rendered.vector_bboxes,
         "requested_dpi": rendered.requested_dpi,
     }
-    np.savez_compressed(result, rgba=rendered.rgba, metadata=json.dumps(metadata))
+    np.savez_compressed(path, rgba=rendered.rgba, metadata=json.dumps(metadata))
+
+
+def _render_request(document: OpenDocument, page: int, dpi: int, pixels: int) -> RenderedPage:
+    width, height = document.page_size(page)
+    effective = fitting_dpi(width, height, dpi, pixels)
+    rendered = document.render(page, effective)
+    if effective != dpi:
+        rendered = replace(rendered, requested_dpi=dpi)
+    rows, columns = rendered.rgba.shape[:2]
+    if rows * columns > pixels:
+        raise RenderError("PIXEL_LIMIT", "rendered page exceeds pixel limit")
+    return rendered
+
+
+def _worker(source: Path, folder: Path, engine: str, pixels: int) -> None:
+    requests = json.loads((folder / "requests.json").read_text())
+    document = engine_named(engine).open(source.read_bytes())
+    try:
+        for index, (page, dpi) in enumerate(requests):
+            try:
+                _save_page(folder / f"{index}.npz", _render_request(document, page, dpi, pixels))
+            except RenderError as error:
+                (folder / f"{index}.err").write_text(f"{error.code}\n{error}")
+            except Exception as error:  # noqa: BLE001 - an engine failure belongs to one page
+                (folder / f"{index}.err").write_text(
+                    f"CRASH\nrender worker raised {type(error).__name__}: {error}"
+                )
+            # The parent measures each page's wall time from the last progress update.
+            (folder / f".{_PROGRESS}").write_text(str(index + 1))
+            os.replace(folder / f".{_PROGRESS}", folder / _PROGRESS)
+    finally:
+        document.close()
 
 
 def _rss_bytes(pid: int) -> int | None:
@@ -126,21 +153,36 @@ def _reap(process: subprocess.Popen[bytes], memory_bytes: int) -> int | None:
     return code
 
 
-def _wait(process: subprocess.Popen[bytes], policy: RenderPolicy) -> int:
-    start = time.monotonic()
-    next_sample = start
+def _progress(folder: Path) -> int:
+    try:
+        return int((folder / _PROGRESS).read_text())
+    except OSError, ValueError:
+        return 0
+
+
+def _check_memory(pid: int, policy: RenderPolicy) -> None:
+    rss = _rss_bytes(pid)
+    if rss is not None and rss > policy.max_memory_bytes:
+        raise RenderError("RESOURCE_LIMIT", "render worker exceeded memory limit")
+
+
+def _wait(process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy) -> int:
+    """Wait for the worker; raise for the request that stalled or exceeded memory."""
+    last_progress = (_progress(folder), time.monotonic())
+    next_sample = last_progress[1]
     try:
         while True:
             code = _reap(process, policy.max_memory_bytes)
             if code is not None:
                 return code
             now = time.monotonic()
-            if now - start > policy.timeout_seconds:
+            done = _progress(folder)
+            if done != last_progress[0]:
+                last_progress = (done, now)
+            elif now - last_progress[1] > policy.timeout_seconds:
                 raise RenderError("TIMEOUT", "render worker timed out")
             if now >= next_sample:
-                rss = _rss_bytes(process.pid)
-                if rss is not None and rss > policy.max_memory_bytes:
-                    raise RenderError("RESOURCE_LIMIT", "render worker exceeded memory limit")
+                _check_memory(process.pid, policy)
                 next_sample = now + _RSS_SAMPLE_SECONDS
             time.sleep(_POLL_SECONDS)
     except RenderError:
@@ -154,10 +196,6 @@ def _exit_error(code: int, stderr: str) -> RenderError:
     cpu_signal = getattr(signal, "SIGXCPU", None)
     if cpu_signal is not None and code == -cpu_signal:
         return RenderError("TIMEOUT", "render worker exceeded CPU limit")
-    if code == _WORKER_ERROR_EXIT:
-        for line in reversed(stderr.splitlines()):
-            if line.startswith(_ERROR_PREFIX):
-                return RenderError(line.removeprefix(_ERROR_PREFIX), "render worker refused page")
     # Keep the exit status: a negative code names the signal, such as SIGKILL under memory pressure.
     return RenderError("CRASH", f"render worker exited with {code}: {stderr[-1000:]}")
 
@@ -185,26 +223,23 @@ def _load_result(result: Path, policy: RenderPolicy) -> RenderedPage:
         raise RenderError("WORKER_PROTOCOL", "invalid render worker result") from error
 
 
-def render_isolated(
-    pdf_bytes: bytes,
-    engine: str,
-    page: int,
-    dpi: int,
-    *,
-    policy: RenderPolicy | None = None,
-) -> RenderedPage:
-    """Render in a disposable worker bounded by input, pixels, CPU, memory, and time."""
-    policy = policy or RenderPolicy()
-    if len(pdf_bytes) > policy.max_input_bytes:
-        raise RenderError("RESOURCE_LIMIT", "PDF exceeds QA input limit")
-    if page < 0 or dpi <= 0:
-        raise ValueError("page or DPI is invalid")
+def _read_result(folder: Path, index: int, policy: RenderPolicy) -> RenderResult | None:
+    error = folder / f"{index}.err"
+    if error.exists():
+        code, _, message = error.read_text(errors="replace").partition("\n")
+        return RenderError(code, message)
+    result = folder / f"{index}.npz"
+    return _load_result(result, policy) if result.exists() else None
+
+
+def _run_worker(
+    source: Path, engine: str, requests: Sequence[RenderRequest], policy: RenderPolicy
+) -> list[RenderResult | None]:
+    """Run one worker over the requests; unfinished requests stay None except the failed one."""
     with tempfile.TemporaryDirectory(prefix="nvert-render-") as directory:
         folder = Path(directory)
-        source = folder / "source.pdf"
-        result = folder / "result.npz"
+        (folder / "requests.json").write_text(json.dumps(list(requests)))
         errors = folder / "stderr.txt"
-        source.write_bytes(pdf_bytes)
         environment = os.environ.copy()
         qa_root = str(Path(__file__).resolve().parents[1])
         environment["PYTHONPATH"] = os.pathsep.join(
@@ -216,14 +251,13 @@ def render_isolated(
             "nvert_qa.render",
             "--worker",
             str(source),
-            str(result),
+            str(folder),
             engine,
-            str(page),
-            str(dpi),
             str(policy.max_pixels),
-            str(policy.cpu_seconds),
+            str(policy.cpu_seconds * len(requests)),
             str(policy.max_memory_bytes),
         ]
+        failure: RenderError | None = None
         # A file avoids a blocked worker on a full stderr pipe while the parent polls wait4.
         with errors.open("wb") as stderr:
             process = subprocess.Popen(  # noqa: S603 - fixed interpreter and module
@@ -233,12 +267,63 @@ def render_isolated(
                 stderr=stderr,
                 env=environment,
             )
-            code = _wait(process, policy)
+            try:
+                code = _wait(process, folder, policy)
+            except RenderError as error:
+                failure, code = error, 0
         if code:
-            raise _exit_error(code, errors.read_text(errors="replace"))
-        if not result.exists():
-            raise RenderError("WORKER_PROTOCOL", "render worker produced no result")
-        return _load_result(result, policy)
+            failure = _exit_error(code, errors.read_text(errors="replace"))
+        results = [_read_result(folder, index, policy) for index in range(len(requests))]
+    missing = next((index for index, item in enumerate(results) if item is None), None)
+    if missing is not None:
+        results[missing] = failure or RenderError(
+            "WORKER_PROTOCOL", "render worker produced no result"
+        )
+    return results
+
+
+def render_batch(
+    source: Path,
+    engine: str,
+    requests: Sequence[RenderRequest],
+    *,
+    policy: RenderPolicy | None = None,
+) -> list[RenderResult]:
+    """Render `(page, dpi)` requests in bounded workers that open the document once."""
+    policy = policy or RenderPolicy()
+    if source.stat().st_size > policy.max_input_bytes:
+        raise RenderError("RESOURCE_LIMIT", "PDF exceeds QA input limit")
+    if any(page < 0 or dpi <= 0 for page, dpi in requests):
+        raise ValueError("page or DPI is invalid")
+    results: list[RenderResult] = []
+    while len(results) < len(requests):
+        # A worker that fails on one request is replaced, starting after that request.
+        for item in _run_worker(source, engine, requests[len(results) :], policy):
+            if item is None:
+                break
+            results.append(item)
+    return results
+
+
+def render_isolated(
+    pdf_bytes: bytes,
+    engine: str,
+    page: int,
+    dpi: int,
+    *,
+    policy: RenderPolicy | None = None,
+) -> RenderedPage:
+    """Render one page in a disposable worker bounded by input, pixels, CPU, memory, and time."""
+    policy = policy or RenderPolicy()
+    if len(pdf_bytes) > policy.max_input_bytes:
+        raise RenderError("RESOURCE_LIMIT", "PDF exceeds QA input limit")
+    with tempfile.TemporaryDirectory(prefix="nvert-source-") as directory:
+        source = Path(directory) / "source.pdf"
+        source.write_bytes(pdf_bytes)
+        (result,) = render_batch(source, engine, [(page, dpi)], policy=policy)
+    if isinstance(result, RenderError):
+        raise result
+    return result
 
 
 def main() -> None:
@@ -246,22 +331,14 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--worker", action="store_true", required=True)
     parser.add_argument("source", type=Path)
-    parser.add_argument("result", type=Path)
+    parser.add_argument("folder", type=Path)
     parser.add_argument("engine")
-    parser.add_argument("page", type=int)
-    parser.add_argument("dpi", type=int)
     parser.add_argument("pixels", type=int)
     parser.add_argument("cpu_seconds", type=int)
     parser.add_argument("memory_bytes", type=int)
     args = parser.parse_args()
     _limit_worker(args.cpu_seconds, args.memory_bytes)
-    try:
-        _worker(
-            args.source, args.result, args.engine, page=args.page, dpi=args.dpi, pixels=args.pixels
-        )
-    except RenderError as error:
-        print(f"{_ERROR_PREFIX}{error.code}", file=sys.stderr)  # noqa: T201 - worker protocol
-        raise SystemExit(_WORKER_ERROR_EXIT) from error
+    _worker(args.source, args.folder, args.engine, args.pixels)
 
 
 if __name__ == "__main__":

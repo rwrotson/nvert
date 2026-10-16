@@ -1,8 +1,9 @@
+import functools
 import hashlib
 import importlib.metadata
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -46,16 +47,28 @@ class RenderedPage:
     """DPI requested before the worker lowered it to fit the pixel limit."""
 
 
+class OpenDocument(Protocol):
+    """Render pages of one document that stays open for a batch of requests."""
+
+    page_count: int
+
+    def page_size(self, page: int) -> tuple[float, float]:
+        """Return the displayed page width and height in points."""
+
+    def render(self, page: int, dpi: int) -> RenderedPage:
+        """Render a zero-based page with transparent background."""
+
+    def close(self) -> None:
+        """Release the native document."""
+
+
 class EngineAdapter(Protocol):
-    """Render and inspect one PDF page under fixed settings."""
+    """Open PDF documents under fixed render settings."""
 
     name: str
 
-    def page_size(self, pdf_bytes: bytes, page: int) -> tuple[float, float]:
-        """Return the displayed page width and height in points."""
-
-    def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
-        """Render a zero-based page with transparent background."""
+    def open(self, pdf_bytes: bytes) -> OpenDocument:
+        """Open a document for rendering."""
 
 
 def unpremultiply(rgba: np.ndarray) -> np.ndarray:
@@ -67,11 +80,13 @@ def unpremultiply(rgba: np.ndarray) -> np.ndarray:
     return np.concatenate([straight.astype(np.uint8), rgba[:, :, 3:4]], axis=2)
 
 
+@functools.cache
 def _file_hash(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+@functools.cache
 def _font_hash() -> str:
     roots = (Path("/System/Library/Fonts"), Path("/Library/Fonts"), Path("/usr/share/fonts"))
     entries: list[str] = []
@@ -85,6 +100,7 @@ def _font_hash() -> str:
     return hashlib.sha256("\n".join(sorted(entries)).encode()).hexdigest()
 
 
+@functools.cache
 def _library_hash(distribution: str, names: tuple[str, ...]) -> str:
     package = importlib.metadata.distribution(distribution)
     for item in package.files or ():
@@ -107,25 +123,24 @@ def environment_fingerprint() -> dict[str, str]:
     }
 
 
-class PdfiumEngine:
-    """Render pages through PDFium with explicit transparent settings."""
-
-    name = "pdfium"
-
-    def page_size(self, pdf_bytes: bytes, page: int) -> tuple[float, float]:
-        """Return the PDFium page size."""
+class _PdfiumDocument:
+    def __init__(self, pdf_bytes: bytes) -> None:
         import pypdfium2 as pdfium  # type: ignore[import-untyped]  # noqa: PLC0415 - untyped native worker library
 
-        width, height = pdfium.PdfDocument(pdf_bytes)[page].get_size()
+        self._document = pdfium.PdfDocument(pdf_bytes)
+        self._document.init_forms()
+        self.page_count = len(self._document)
+        self._version = str(pdfium.PDFIUM_INFO.version)
+        self._library = _library_hash(
+            "pypdfium2", ("pdfium.raw.so", "libpdfium.dylib", "pdfium.dll")
+        )
+
+    def page_size(self, page: int) -> tuple[float, float]:
+        width, height = self._document[page].get_size()
         return float(width), float(height)
 
-    def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
-        """Render and extract page text in PDFium."""
-        import pypdfium2 as pdfium  # noqa: PLC0415 - untyped native worker library
-
-        document = pdfium.PdfDocument(pdf_bytes)
-        document.init_forms()
-        pdf_page = document[page]
+    def render(self, page: int, dpi: int) -> RenderedPage:
+        pdf_page = self._document[page]
         bitmap = pdf_page.render(
             scale=dpi / 72,
             may_draw_forms=True,
@@ -140,11 +155,9 @@ class PdfiumEngine:
             for index in range(text_page.count_chars())
         )
         identity = EngineIdentity(
-            name=self.name,
-            version=str(pdfium.PDFIUM_INFO.version),
-            library_sha256=_library_hash(
-                "pypdfium2", ("pdfium.raw.so", "libpdfium.dylib", "pdfium.dll")
-            ),
+            name=PdfiumEngine.name,
+            version=self._version,
+            library_sha256=self._library,
             dpi=dpi,
             antialiasing="default-no-lcd",
             icc=True,
@@ -154,51 +167,62 @@ class PdfiumEngine:
         )
         return RenderedPage(rgba, identity, chars, ())
 
+    def close(self) -> None:
+        self._document.close()
 
-class MupdfEngine:
-    """Render pages through MuPDF with fixed antialiasing and ICC policy."""
 
-    name = "mupdf"
+class PdfiumEngine:
+    """Render pages through PDFium with explicit transparent settings."""
 
-    def page_size(self, pdf_bytes: bytes, page: int) -> tuple[float, float]:
-        """Return the MuPDF page rectangle size."""
-        import pymupdf  # noqa: PLC0415 - native module stays in render worker
+    name = "pdfium"
 
-        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:  # type: ignore[no-untyped-call]
-            rect = document[page].rect
-            return float(rect.width), float(rect.height)
+    def open(self, pdf_bytes: bytes) -> OpenDocument:
+        """Open a document in PDFium with forms initialized."""
+        return _PdfiumDocument(pdf_bytes)
 
-    def render(self, pdf_bytes: bytes, page: int, dpi: int) -> RenderedPage:
-        """Render and extract page geometry in MuPDF."""
+
+class _MupdfDocument:
+    def __init__(self, pdf_bytes: bytes) -> None:
         import pymupdf  # noqa: PLC0415 - native module stays in render worker
 
         # These native methods have no callable annotations in the installed bindings.
         pymupdf.TOOLS.set_aa_level(8)  # type: ignore[no-untyped-call]
         pymupdf.TOOLS.set_icc(True)  # type: ignore[no-untyped-call]
-        with pymupdf.open(stream=pdf_bytes, filetype="pdf") as document:  # type: ignore[no-untyped-call]
-            pdf_page = document[page]
-            pixmap = pdf_page.get_pixmap(dpi=dpi, alpha=True, colorspace=pymupdf.csRGB, annots=True)
-            rgba = unpremultiply(
-                np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
-                    pixmap.height, pixmap.width, pixmap.n
-                )
+        self._pymupdf = pymupdf
+        # The installed MuPDF bindings leave most document and page methods unannotated.
+        self._document: Any = pymupdf.open(stream=pdf_bytes, filetype="pdf")  # type: ignore[no-untyped-call]
+        self.page_count = self._document.page_count
+        self._version = str(pymupdf.VersionBind)
+        self._library = _library_hash("pymupdf", ("libmupdf.dylib", "libmupdf.so", "_mupdf.pyd"))
+
+    def page_size(self, page: int) -> tuple[float, float]:
+        rect = self._document[page].rect
+        return float(rect.width), float(rect.height)
+
+    def render(self, page: int, dpi: int) -> RenderedPage:
+        pdf_page = self._document[page]
+        pixmap = pdf_page.get_pixmap(
+            dpi=dpi, alpha=True, colorspace=self._pymupdf.csRGB, annots=True
+        )
+        rgba = unpremultiply(
+            np.frombuffer(pixmap.samples, dtype=np.uint8).reshape(
+                pixmap.height, pixmap.width, pixmap.n
             )
-            raw = pdf_page.get_text("rawdict")
-            chars = tuple(
-                TextChar(char["c"], tuple(char["bbox"]))
-                for block in raw["blocks"]
-                if "lines" in block
-                for line in block["lines"]
-                for span in line["spans"]
-                for char in span["chars"]
-            )
-            boxes = tuple((kind, tuple(box)) for kind, box in pdf_page.get_bboxlog())
+        )
+        raw = pdf_page.get_text("rawdict")
+        chars = tuple(
+            TextChar(char["c"], tuple(char["bbox"]))
+            for block in raw["blocks"]
+            if "lines" in block
+            for line in block["lines"]
+            for span in line["spans"]
+            for char in span["chars"]
+        )
+        boxes = tuple((kind, tuple(box)) for kind, box in pdf_page.get_bboxlog())
         identity = EngineIdentity(
-            name=self.name,
-            version=pymupdf.VersionBind,
-            library_sha256=_library_hash(
-                "pymupdf", ("libmupdf.dylib", "libmupdf.so", "_mupdf.pyd")
-            ),
+            name=MupdfEngine.name,
+            version=self._version,
+            library_sha256=self._library,
             dpi=dpi,
             antialiasing="8-straight-alpha",
             icc=True,
@@ -207,6 +231,19 @@ class MupdfEngine:
             font_list_sha256=_font_hash(),
         )
         return RenderedPage(rgba, identity, chars, boxes)
+
+    def close(self) -> None:
+        self._document.close()
+
+
+class MupdfEngine:
+    """Render pages through MuPDF with fixed antialiasing and ICC policy."""
+
+    name = "mupdf"
+
+    def open(self, pdf_bytes: bytes) -> OpenDocument:
+        """Open a document in MuPDF with fixed antialiasing and ICC settings."""
+        return _MupdfDocument(pdf_bytes)
 
 
 _ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine]] = {

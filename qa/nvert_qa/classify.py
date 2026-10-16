@@ -1,3 +1,4 @@
+from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -57,39 +58,56 @@ def _fonts(resources: pikepdf.Dictionary, reasons: set[str]) -> bool:
     return font_substitution
 
 
-def _resources(resources: pikepdf.Object, reasons: set[str], seen: set[tuple[int, int]]) -> bool:
-    if not isinstance(resources, pikepdf.Dictionary):
-        reasons.add("invalid_resources")
-        return False
-    _colors(resources, reasons)
-    _graphics_states(resources, reasons)
-    font_substitution = _fonts(resources, reasons)
-    for xobject in resources.get("/XObject", {}).values():
-        if _name(xobject.get("/Subtype", "")) != "/Form":
+def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:
+    # Forms can nest deeper than Python's recursion limit, so the walk keeps an explicit stack.
+    font_substitution = False
+    seen: set[tuple[int, int]] = set()
+    pending = [resources]
+    while pending:
+        current = pending.pop()
+        if not isinstance(current, pikepdf.Dictionary):
+            reasons.add("invalid_resources")
             continue
-        ref = xobject.objgen
-        if ref in seen:
-            continue
-        seen.add(ref)
-        child = xobject.get("/Resources", resources)
-        font_substitution |= _resources(child, reasons, seen)
+        if current.is_indirect:
+            if current.objgen in seen:
+                continue
+            seen.add(current.objgen)
+        _colors(current, reasons)
+        _graphics_states(current, reasons)
+        font_substitution |= _fonts(current, reasons)
+        for xobject in current.get("/XObject", {}).values():
+            if _name(xobject.get("/Subtype", "")) != "/Form" or xobject.objgen in seen:
+                continue
+            seen.add(xobject.objgen)
+            # A form without its own resources inherits `current`, which is already scanned.
+            if "/Resources" in xobject:
+                pending.append(xobject["/Resources"])
     return font_substitution
 
 
-def classify_page(pdf_bytes: bytes, page: int) -> PageClass:
-    """Classify a page using pikepdf without consulting the V2 planner."""
+def _classify(pdf: pikepdf.Pdf, page: int) -> PageClass:
     reasons: set[str] = set()
-    with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
-        current = pdf.pages[page]
-        if "/OCProperties" in pdf.Root:
-            reasons.add("optional_content")
-        if "/Annots" in current.obj:
-            reasons.add("annotations")
-        resources = current.obj.get("/Resources", pikepdf.Dictionary())
-        try:
-            font_substitution = _resources(resources, reasons, set())
-        except ValueError, TypeError, AttributeError, IndexError:
-            # A resource object of an unexpected type makes the page ineligible for T2.
-            reasons.add("invalid_resources")
-            font_substitution = False
+    current = pdf.pages[page]
+    if "/OCProperties" in pdf.Root:
+        reasons.add("optional_content")
+    if "/Annots" in current.obj:
+        reasons.add("annotations")
+    resources = current.obj.get("/Resources", pikepdf.Dictionary())
+    try:
+        font_substitution = _resources(resources, reasons)
+    except ValueError, TypeError, AttributeError, IndexError:
+        # A resource object of an unexpected type makes the page ineligible for T2.
+        reasons.add("invalid_resources")
+        font_substitution = False
     return PageClass(not reasons, tuple(sorted(reasons)), font_substitution)
+
+
+def classify_pages(pdf_bytes: bytes, pages: Sequence[int]) -> dict[int, PageClass]:
+    """Classify pages of one document using pikepdf without consulting the V2 planner."""
+    with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+        return {page: _classify(pdf, page) for page in pages}
+
+
+def classify_page(pdf_bytes: bytes, page: int) -> PageClass:
+    """Classify one page using pikepdf without consulting the V2 planner."""
+    return classify_pages(pdf_bytes, (page,))[page]

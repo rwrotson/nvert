@@ -1,6 +1,6 @@
 import signal
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from io import BytesIO
 from pathlib import Path
 
@@ -8,6 +8,7 @@ import numpy as np
 import pikepdf
 import pytest
 
+from nvert_qa import render
 from nvert_qa.classify import classify_page
 from nvert_qa.engines import EngineIdentity, RenderedPage, TextChar, unpremultiply
 from nvert_qa.oracle import (
@@ -17,7 +18,15 @@ from nvert_qa.oracle import (
     identity_tier,
     inverted_expectation,
 )
-from nvert_qa.render import RenderError, RenderPolicy, _exit_error, fitting_dpi, render_isolated
+from nvert_qa.render import (
+    RenderError,
+    RenderPolicy,
+    RenderResult,
+    _exit_error,
+    fitting_dpi,
+    render_batch,
+    render_isolated,
+)
 from nvert_qa.tolerances import tolerances
 
 
@@ -57,6 +66,19 @@ def test_color_and_drift_mutants() -> None:
     assert color_tier(original, _page((1, 255, 255, 255)), tolerance=0).status == "FAIL"
     assert drift_tier(original, inverted, original, inverted).status == "PASS"
     assert drift_tier(original, inverted, original, original).status == "FAIL"
+
+
+def test_drift_skips_engines_that_size_the_original_differently() -> None:
+    small = _page((255, 0, 0, 255))
+    large = RenderedPage(np.zeros((4, 4, 4), dtype=np.uint8), small.identity, (), ())
+
+    skipped = drift_tier(small, small, large, large)
+    assert (skipped.status, skipped.reason) == (
+        "SKIPPED",
+        "engines disagree on original dimensions",
+    )
+    assert drift_tier(small, large, large, large).status == "FAIL"
+    assert drift_tier(small, small, large, small).status == "FAIL"
 
 
 @pytest.mark.parametrize("engine", ["pdfium", "mupdf"])
@@ -188,3 +210,79 @@ def test_classifier_marks_malformed_resources_ineligible() -> None:
 
     assert not page_class.simple
     assert page_class.reasons == ("invalid_resources",)
+
+
+def test_classifier_walks_forms_deeper_than_the_recursion_limit() -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(50, 50))
+    innermost = pikepdf.Dictionary(
+        Font=pikepdf.Dictionary(F1=pikepdf.Dictionary(Subtype=pikepdf.Name.Type3))
+    )
+    resources = innermost
+    for _ in range(sys.getrecursionlimit() + 100):
+        form = pdf.make_stream(b"", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+        form.Resources = resources
+        # A sibling form without resources inherits the enclosing dictionary.
+        inherited = pdf.make_stream(b"", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+        resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm0=form, Fm1=inherited))
+    page.obj.Resources = resources
+    stream = BytesIO()
+    pdf.save(stream)
+
+    assert classify_page(stream.getvalue(), 0).reasons == ("type3",)
+
+
+def test_batch_renders_pages_and_dpis_in_one_worker(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    source = make_pdf(b"1 0 0 rg 0 0 20 20 re f\n")
+    requests = [(0, 72), (0, 144)]
+
+    results = render_batch(source, "pdfium", requests)
+
+    assert all(isinstance(item, RenderedPage) for item in results)
+    for (page, dpi), item in zip(requests, results, strict=True):
+        assert isinstance(item, RenderedPage)
+        single = render_isolated(source.read_bytes(), "pdfium", page, dpi)
+        assert np.array_equal(item.rgba, single.rgba)
+
+
+def test_batch_reports_a_failing_page_and_continues(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf(b"")
+
+    first, missing, last = render_batch(source, "mupdf", [(0, 72), (5, 72), (0, 72)])
+
+    assert isinstance(first, RenderedPage)
+    assert isinstance(last, RenderedPage)
+    assert isinstance(missing, RenderError)
+    assert missing.code == "CRASH"
+    assert "raised" in str(missing)
+
+
+def test_batch_restarts_after_the_failed_request(
+    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"")
+    page = _page((0, 0, 0, 0))
+    calls: list[int] = []
+
+    def worker(
+        path: Path, engine: str, requests: Sequence[tuple[int, int]], policy: RenderPolicy
+    ) -> list[RenderResult | None]:
+        calls.append(len(requests))
+        if len(calls) == 1:
+            # The worker died on the second request; later requests have no result.
+            return [page, RenderError("CRASH", "render worker exited with -9: "), None, None]
+        return [page] * len(requests)
+
+    monkeypatch.setattr(render, "_run_worker", worker)
+
+    results = render_batch(source, "pdfium", [(0, 72)] * 4)
+
+    assert calls == [4, 2]
+    assert [type(item) for item in results] == [
+        RenderedPage,
+        RenderError,
+        RenderedPage,
+        RenderedPage,
+    ]

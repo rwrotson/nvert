@@ -3,6 +3,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
+import pikepdf
 import pytest
 
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
@@ -11,7 +12,7 @@ from nvert_qa.corpus.run import run_corpus
 from nvert_qa.corpus.select import select_lock
 from nvert_qa.corpus.store import Candidate, ObjectStore, canonical_json, save_pool
 from nvert_qa.engines import EngineIdentity, RenderedPage
-from nvert_qa.render import RenderError, render_isolated
+from nvert_qa.render import RenderError, RenderResult, render_batch
 from nvert_qa.report import build_report, save_images
 
 
@@ -59,9 +60,11 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     }
     assert {item["tier"] for item in pages} == {"T0", "T1", "T3"}
     assert {(item["check"], item["tier"]) for item in pages if item["tier"] == "T3"} == {
-        ("noop", "T3"),
         ("comment", "T3"),
     }
+    assert not any(item["check"] == "noop" for item in pages)
+    noop = next(item for item in records if item["check"] == "noop")
+    assert (noop["status"], noop["reason"]) == ("PASS", "byte-identical")
     assert all(item["status"] == "PASS" for item in pages)
     assert all("SIMPLE" in item["flags"] for item in pages)
     assert all(item["file_sha256"] == candidate.sha256 for item in records)
@@ -140,23 +143,58 @@ def test_report_includes_document_failures(tmp_path: Path) -> None:
 def test_drift_is_skipped_without_both_engines(
     tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = make_pdf(b"0 0 1 rg 0 0 20 20 re f\n").read_bytes()
+    source = make_pdf(b"0 0 1 rg 0 0 20 20 re f\n")
     root = tmp_path / "corpus"
     candidate = _lock_fixture(root, make_pdf(b"", name="other.pdf"))
-    real = render_isolated
+    real = render_batch
 
-    def render(data: bytes, engine: str, page: int, dpi: int) -> RenderedPage:
+    def render(path: Path, engine: str, requests: list[tuple[int, int]]) -> list[RenderResult]:
         if engine == "mupdf":
-            raise RenderError("CRASH", "unavailable")
-        return real(data, engine, page, dpi)
+            return [RenderError("CRASH", "unavailable")] * len(requests)
+        return real(path, engine, requests)
 
-    monkeypatch.setattr("nvert_qa.corpus.run.render_isolated", render)
+    monkeypatch.setattr("nvert_qa.corpus.run.render_batch", render)
     options = run.RunOptions(("render",), (72,), 1, "r" * 64, "l" * 64, tmp_path / "runs")
-    records = run._render_page(candidate, options, source, {"noop": source}, 0)
+    records = run._render_chunk(
+        candidate,
+        options,
+        source=source,
+        outputs={"comment": source},
+        classes={0: None},
+        pages=[0],
+    )
     statuses = {(item["check"], item["tier"], item["engine"]): item["status"] for item in records}
     assert statuses[("stability", "T0", "mupdf")] == "RENDER_UNAVAILABLE"
-    assert statuses[("noop", "T0", "pdfium")] == "PASS"
-    assert statuses[("noop", "T3", "")] == "SKIPPED"
+    assert statuses[("comment", "T0", "pdfium")] == "PASS"
+    assert statuses[("comment", "T3", "")] == "SKIPPED"
+    assert all(item["flags"] == ("class:unreadable",) for item in records)
+
+
+def test_chunks_cover_every_page_once(
+    tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    candidate = _lock_fixture(tmp_path / "corpus", make_pdf(b""))
+    seen: list[list[tuple[int, int]]] = []
+
+    def chunk(  # noqa: PLR0913 - mirrors the replaced function's signature
+        candidate_arg: Candidate,
+        options_arg: run.RunOptions,
+        *,
+        source: Path,
+        outputs: dict[str, Path],
+        classes: dict[int, object],
+        pages: range,
+    ) -> list[dict[str, object]]:
+        seen.append([(page, dpi) for page in pages for dpi in options_arg.dpis])
+        return []
+
+    monkeypatch.setattr(run, "_render_chunk", chunk)
+    monkeypatch.setattr(run, "_classes", lambda source, pages: dict.fromkeys(pages))
+    options = run.RunOptions(("render",), (72, 144), None, "r" * 64, "l" * 64, tmp_path / "runs")
+    run._render_pages(candidate, options, make_pdf(b""), {}, 19)
+
+    assert [len(requests) for requests in seen] == [16, 16, 6]
+    assert sorted(page for requests in seen for page, _ in requests[::2]) == list(range(19))
 
 
 def test_report_lists_unstable_and_flagged_pages(tmp_path: Path) -> None:
@@ -197,6 +235,23 @@ def test_rejected_original_still_gets_stability_checks(
     assert statuses[("stability", "pdfium")] == "PASS"
     assert statuses[("stability", "mupdf")] == "PASS"
     assert not any(item["check"] in {"noop", "comment"} for item in records)
+    assert records[-1]["status"] == "REJECTED"
+
+
+def test_password_protected_original_is_rejected_without_a_crash(tmp_path: Path) -> None:
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(50, 50))
+    source = tmp_path / "locked.pdf"
+    pdf.save(source, encryption=pikepdf.Encryption(owner="owner", user="user", R=6))
+    root = tmp_path / "corpus"
+    candidate = _lock_fixture(root, source)
+    options = run.RunOptions(("render",), (72,), 1, "r" * 64, "l" * 64, tmp_path / "runs")
+
+    records = run._run_file(candidate, root, options)
+
+    statuses = {item["check"]: (item["status"], item["code"]) for item in records}
+    assert statuses["structure"] == ("REJECTED", "UNSUPPORTED_ENCRYPTION")
+    assert statuses["pages"] == ("REJECTED", "PasswordError")
     assert records[-1]["status"] == "REJECTED"
 
 
