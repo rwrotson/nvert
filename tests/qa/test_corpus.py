@@ -360,3 +360,28 @@ def test_tree_entries_keep_only_blobs() -> None:
         b"160000 commit " + b"c" * 40 + b"\tsub\0"
     )
     assert fetch._tree_entries(listing) == [("test/one.pdf", "a" * 40)]
+
+
+def test_interrupted_fetch_keeps_completed_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = {item.id: item for item in load_sources(_SOURCES)}
+    store = ObjectStore(tmp_path)
+
+    def fake_source(
+        store_arg: ObjectStore,
+        source: Source,
+        outcomes: Counter[str],
+        limits: object,
+    ) -> tuple[Candidate, ...]:
+        if source.id == "arxiv":
+            raise KeyboardInterrupt
+        digest, size = store.import_bytes(b"%PDF-1.4\nfirst source")
+        return (Candidate(f"qpdf-{digest[:16]}", "qpdf", digest, size, "x", "p", (), "o"),)
+
+    monkeypatch.setattr(fetch, "_source_candidates", fake_source)
+    with pytest.raises(KeyboardInterrupt):
+        fetch.fetch_corpus(
+            tmp_path, tier="smoke", seed=0, sources=(sources["qpdf"], sources["arxiv"])
+        )
+    assert [item.source for item in load_pool(tmp_path)] == ["qpdf"]

@@ -372,6 +372,7 @@ def fetch_corpus(  # noqa: PLR0913 - each source and limit is an explicit keywor
     outcomes: Counter[str] = Counter()
     if local_dir is not None:
         used += _import_local(store, local_dir, by_hash, budget - used, outcomes)
+        _checkpoint(root, by_hash, outcomes)
     for source in sources:
         if used >= budget:
             break
@@ -389,6 +390,14 @@ def fetch_corpus(  # noqa: PLR0913 - each source and limit is an explicit keywor
             if item.sha256 not in by_hash:
                 by_hash[item.sha256] = item
                 used += item.size
+        # A long fetch keeps every completed source if a later source is interrupted.
+        _checkpoint(root, by_hash, outcomes)
+    return _checkpoint(root, by_hash, outcomes)
+
+
+def _checkpoint(
+    root: Path, by_hash: dict[str, Candidate], outcomes: Counter[str]
+) -> tuple[Candidate, ...]:
     pool = tuple(by_hash.values())
     save_pool(root, pool)
     write_atomic(

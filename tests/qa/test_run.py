@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert_qa.corpus import run
 from nvert_qa.corpus.run import run_corpus
 from nvert_qa.corpus.select import select_lock
@@ -177,3 +178,57 @@ def test_report_lists_unstable_and_flagged_pages(tmp_path: Path) -> None:
     text = path.with_suffix(".html").read_text()
     assert "UNSTABLE (1)" in text
     assert f"{'c' * 64} p3 72dpi" in text
+
+
+def test_rejected_original_still_gets_stability_checks(
+    tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "corpus"
+    candidate = _lock_fixture(root, make_pdf(b"1 0 0 rg 0 0 20 20 re f\n"))
+
+    def reject(path: Path) -> object:
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "fixture")
+
+    monkeypatch.setattr(run, "inspect_document", reject)
+    options = run.RunOptions(("render",), (72,), 1, "r" * 64, "l" * 64, tmp_path / "runs")
+    records = run._run_file(candidate, root, options)
+    statuses = {(item["check"], item["engine"]): item["status"] for item in records}
+    assert statuses[("structure", "")] == "REJECTED"
+    assert statuses[("stability", "pdfium")] == "PASS"
+    assert statuses[("stability", "mupdf")] == "PASS"
+    assert not any(item["check"] in {"noop", "comment"} for item in records)
+    assert records[-1]["status"] == "REJECTED"
+
+
+def test_broken_pool_files_are_retried_alone(
+    tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "corpus"
+    good = _lock_fixture(root, make_pdf(b""))
+    bad = Candidate("bad", "fixture", "f" * 64, 1, "test", "fixture", (), "local")
+    calls: list[tuple[list[str], int]] = []
+
+    def fake_pool(
+        pending: list[Candidate], root_arg: Path, options: run.RunOptions, path: Path, jobs: int
+    ) -> list[Candidate]:
+        calls.append(([item.id for item in pending], jobs))
+        if len(calls) == 1:
+            return [bad, good]
+        return [item for item in pending if item.id == "bad"]
+
+    monkeypatch.setattr(run, "_run_pool", fake_pool)
+    path = run_corpus(root, tier="smoke", checks=("structure",), jobs=2)
+    assert calls == [(["one"], 2), (["bad"], 1), (["one"], 1)]
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert [(item["file_sha256"], item["status"]) for item in records] == [
+        ("f" * 64, "CRASH"),
+        ("f" * 64, "FAIL"),
+    ]
+    assert records[0]["code"] == "BrokenProcessPool"
+
+
+def test_report_counts_engine_mismatch_as_failure(tmp_path: Path) -> None:
+    path = tmp_path / "run.jsonl"
+    record = {"file_sha256": "e" * 64, "kind": "page", "page": 0, "check": "noop"}
+    path.write_bytes(canonical_json({**record, "tier": "T0", "status": "ENGINE_MISMATCH"}))
+    assert build_report(path)["new_failures"] == 1

@@ -14,7 +14,7 @@ from PIL import Image
 from nvert_qa.corpus.store import canonical_json, write_atomic
 from nvert_qa.engines import RenderedPage
 
-_FAILURES = {"FAIL", "CRASH", "TIMEOUT"}
+_FAILURES = {"FAIL", "CRASH", "TIMEOUT", "ENGINE_MISMATCH"}
 _LISTED_FLAGS = ("FONT_SUBSTITUTION", "DPI_REDUCED")
 
 

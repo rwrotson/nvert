@@ -8,8 +8,12 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
+
+import pikepdf
 
 from nvert.services.pdf_v2.errors import PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_document
@@ -141,6 +145,8 @@ _OUTPUT_TIERS: dict[str, tuple[str, ...]] = {
     "comment": ("T0", "T1", "T3"),
 }
 _PASSING = frozenset({"PASS", "SKIPPED"})
+# A comparison between renders of different identities is a broken run, not a pass.
+_FAILING = frozenset({"FAIL", "CRASH", "ENGINE_MISMATCH"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,10 +289,16 @@ def _render_page(
     outputs: dict[str, bytes],
     page: int,
 ) -> list[dict[str, object]]:
-    page_class = classify_page(source, page)
-    flags = ("SIMPLE",) if page_class.simple else tuple(f"class:{r}" for r in page_class.reasons)
-    if page_class.font_substitution:
-        flags = (*flags, "FONT_SUBSTITUTION")
+    try:
+        page_class = classify_page(source, page)
+    except pikepdf.PdfError:
+        flags: tuple[str, ...] = ("class:unreadable",)
+    else:
+        flags = (
+            ("SIMPLE",) if page_class.simple else tuple(f"class:{r}" for r in page_class.reasons)
+        )
+        if page_class.font_substitution:
+            flags = (*flags, "FONT_SUBSTITUTION")
     records: list[dict[str, object]] = []
     for dpi in options.dpis:
         run = _PageRun(candidate, options, page, dpi, flags)
@@ -322,101 +334,83 @@ def publish_check(
     return destination.read_bytes()
 
 
+def _document(
+    candidate: Candidate, options: RunOptions, check: str, status: str, code: str = ""
+) -> dict[str, object]:
+    return _record(
+        candidate,
+        options,
+        kind="document",
+        page=-1,
+        check=check,
+        tier="structure",
+        status=status,
+        code=code,
+    )
+
+
+def _publish_outputs(
+    candidate: Candidate,
+    options: RunOptions,
+    source_path: Path,
+    folder: Path,
+    records: list[dict[str, object]],
+) -> tuple[int | None, dict[str, bytes]]:
+    """Inspect and publish the checked outputs; return the page count and published bytes."""
+    outputs: dict[str, bytes] = {}
+    try:
+        inventory = inspect_document(source_path)
+        records.append(_document(candidate, options, "inventory", "PASS"))
+        outputs["noop"] = publish_check(source_path, candidate.sha256, inventory, "noop", folder)
+        records.append(_document(candidate, options, "noop", "PASS"))
+    except (CorpusError, PdfV2Error) as error:
+        records.append(_document(candidate, options, "structure", "REJECTED", _error_code(error)))
+        return None, outputs
+    if comment_target(inventory) is not None:
+        try:
+            outputs["comment"] = publish_check(
+                source_path, candidate.sha256, inventory, "comment", folder
+            )
+            records.append(_document(candidate, options, "comment", "PASS"))
+        except PdfV2Error as error:
+            records.append(_document(candidate, options, "comment", "REJECTED", _error_code(error)))
+    return inventory.page_count, outputs
+
+
+def _fallback_page_count(source: bytes) -> int:
+    """Count pages with pikepdf so a V2-rejected original still gets stability checks."""
+    with pikepdf.open(BytesIO(source)) as pdf:
+        return len(pdf.pages)
+
+
 def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dict[str, object]]:
     records: list[dict[str, object]] = []
     store = ObjectStore(root)
     try:
         source_path = store.verify(candidate.sha256, candidate.size)
-        inventory = inspect_document(source_path)
-        records.append(
-            _record(
-                candidate,
-                options,
-                kind="document",
-                page=-1,
-                check="inventory",
-                tier="structure",
-                status="PASS",
-            )
-        )
         with tempfile.TemporaryDirectory(prefix="nvert-qa-output-") as directory:
-            folder = Path(directory)
-            outputs = {
-                "noop": publish_check(source_path, candidate.sha256, inventory, "noop", folder)
-            }
-            records.append(
-                _record(
-                    candidate,
-                    options,
-                    kind="document",
-                    page=-1,
-                    check="noop",
-                    tier="structure",
-                    status="PASS",
-                )
+            page_count, outputs = _publish_outputs(
+                candidate, options, source_path, Path(directory), records
             )
-            if comment_target(inventory) is not None:
-                try:
-                    outputs["comment"] = publish_check(
-                        source_path, candidate.sha256, inventory, "comment", folder
-                    )
-                    records.append(
-                        _record(
-                            candidate,
-                            options,
-                            kind="document",
-                            page=-1,
-                            check="comment",
-                            tier="structure",
-                            status="PASS",
-                        )
-                    )
-                except PdfV2Error as error:
-                    records.append(
-                        _record(
-                            candidate,
-                            options,
-                            kind="document",
-                            page=-1,
-                            check="comment",
-                            tier="structure",
-                            status="REJECTED",
-                            code=_error_code(error),
-                        )
-                    )
             if "render" in options.checks:
                 source = source_path.read_bytes()
-                page_limit = options.max_pages_per_file or inventory.page_count
-                for page in range(min(inventory.page_count, page_limit)):
+                if page_count is None:
+                    try:
+                        page_count = _fallback_page_count(source)
+                    except pikepdf.PdfError as error:
+                        records.append(
+                            _document(candidate, options, "pages", "REJECTED", _error_code(error))
+                        )
+                        page_count = 0
+                page_limit = options.max_pages_per_file or page_count
+                for page in range(min(page_count, page_limit)):
                     records.extend(_render_page(candidate, options, source, outputs, page))
-    except (CorpusError, PdfV2Error) as error:
-        records.append(
-            _record(
-                candidate,
-                options,
-                kind="document",
-                page=-1,
-                check="structure",
-                tier="structure",
-                status="REJECTED",
-                code=_error_code(error),
-            )
-        )
+    except CorpusError as error:
+        records.append(_document(candidate, options, "structure", "REJECTED", _error_code(error)))
     except Exception as error:  # noqa: BLE001 - corpus failures are reported per file
-        records.append(
-            _record(
-                candidate,
-                options,
-                kind="document",
-                page=-1,
-                check="worker",
-                tier="structure",
-                status="CRASH",
-                code=type(error).__name__,
-            )
-        )
+        records.append(_document(candidate, options, "worker", "CRASH", type(error).__name__))
     status = "PASS" if all(item["status"] in _PASSING for item in records) else "REJECTED"
-    if any(item["status"] in {"FAIL", "CRASH"} for item in records):
+    if any(item["status"] in _FAILING for item in records):
         status = "FAIL"
     records.append(
         _record(
@@ -463,6 +457,44 @@ def _append_records(path: Path, records: list[dict[str, object]]) -> None:
         os.fsync(stream.fileno())
 
 
+def _crash_records(candidate: Candidate, options: RunOptions, code: str) -> list[dict[str, object]]:
+    return [
+        _document(candidate, options, "worker", "CRASH", code),
+        _record(
+            candidate,
+            options,
+            kind="file_end",
+            page=-1,
+            check="complete",
+            tier="run",
+            status="FAIL",
+        ),
+    ]
+
+
+def _run_pool(
+    pending: list[Candidate], root: Path, options: RunOptions, path: Path, jobs: int
+) -> list[Candidate]:
+    """Append each finished file and return files whose worker pool broke."""
+    broken: list[Candidate] = []
+    with ProcessPoolExecutor(
+        max_workers=jobs, mp_context=multiprocessing.get_context("spawn")
+    ) as pool:
+        futures = {pool.submit(_run_file, item, root, options): item for item in pending}
+        for future in as_completed(futures):
+            candidate = futures[future]
+            try:
+                records = future.result()
+            except BrokenProcessPool:
+                # One dead worker fails every unfinished future in the pool.
+                broken.append(candidate)
+                continue
+            except Exception as error:  # noqa: BLE001 - process failure is a corpus result
+                records = _crash_records(candidate, options, type(error).__name__)
+            _append_records(path, records)
+    return sorted(broken, key=lambda item: item.sha256)
+
+
 def run_corpus(
     root: Path,
     *,
@@ -494,37 +526,11 @@ def run_corpus(
     pending = [item for item in entries if item.sha256 not in completed]
     if not pending:
         return path
-    with ProcessPoolExecutor(
-        max_workers=jobs, mp_context=multiprocessing.get_context("spawn")
-    ) as pool:
-        futures = {pool.submit(_run_file, item, root, options): item for item in pending}
-        for future in as_completed(futures):
-            candidate = futures[future]
-            try:
-                records = future.result()
-            except Exception as error:  # noqa: BLE001 - process crash is a corpus result
-                records = [
-                    _record(
-                        candidate,
-                        options,
-                        kind="document",
-                        page=-1,
-                        check="worker",
-                        tier="structure",
-                        status="CRASH",
-                        code=type(error).__name__,
-                    ),
-                    _record(
-                        candidate,
-                        options,
-                        kind="file_end",
-                        page=-1,
-                        check="complete",
-                        tier="run",
-                        status="FAIL",
-                    ),
-                ]
-            _append_records(path, records)
+    suspects = _run_pool(pending, root, options, path, jobs)
+    for candidate in suspects:
+        # Rerun each file from a broken pool alone, so only the file that kills a worker crashes.
+        for retried in _run_pool([candidate], root, options, path, 1):
+            _append_records(path, _crash_records(retried, options, "BrokenProcessPool"))
     return path
 
 

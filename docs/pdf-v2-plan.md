@@ -1854,6 +1854,15 @@ embedding, transparency, image filters, and PDF/A or PDF/UA claims. Native, pike
 inspection contribute independently, so one rejection does not erase features found by another.
 The external smoke qualification and remaining harness review findings are still open.
 
+Harness review (2026-10-16): `corpus-fetch` now saves the pool and fetch report after local import
+and after each source; an interrupted full-tier fetch had previously left about 6,000 stored PDFs
+with no pool. `corpus-run` renders the stability check for originals that V2 inspection or no-op
+publication rejects, counting pages with pikepdf, so every selected original is compared with
+itself. A worker that dies breaks every unfinished future in its process pool; those files are now
+rerun one at a time, and only a file that breaks a pool alone is recorded as `CRASH`. Before, all
+of them received a final `CRASH` record and were skipped on resume. `ENGINE_MISMATCH` now fails
+the file and counts as a report failure. The QA suite passes with 57 tests.
+
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
 `corpus-*` poe tasks, and the synthetic render suite with harness self-tests in `tests/qa/`.
