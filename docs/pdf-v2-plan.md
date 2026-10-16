@@ -2025,7 +2025,7 @@ The 2,591 real-world files (govdocs1, Common Crawl, arXiv) account for 211 rejec
 | 11 | `MALFORMED_INPUT` | Direct (non-indirect) annotation dictionaries |
 | 6 | `MALFORMED_INPUT` | Dangling object reference on a rendering path |
 | 6 | `RESOURCE_LIMIT` | Page content above the decoder byte or stream limit |
-| 3 | `PRESERVATION_CHECK_FAILED` | Verifier cannot encode text strings containing lone surrogates |
+| 3 | `PRESERVATION_CHECK_FAILED` | Verifier cannot serialize dictionary names that are not UTF-8 (fixed after the run) |
 | 20 | various | Other syntax damage, at most 5 files per family |
 
 Stage 1c acceptance review (2026-10-16): `corpus-report` summaries now count file outcomes
@@ -2042,6 +2042,16 @@ and inspection defects listed above, fixed after that run; the 298-minute run wa
 65 tests, `uv run --group qa poe qa-check` with 63 tests, and the strict documentation build.
 Stage 1c is complete. The hard process-memory production gate remains open, and the real-world
 rejection families above remain explicit rejections.
+
+Non-UTF-8 names (2026-10-16): pikepdf returns name bytes as `str` decoded with UTF-8 and
+`surrogateescape`, so the verifier's canonical form failed on keys such as `/P#20Zero#92`. The
+verifier now restores each key's bytes and serializes it as escaped PDF name syntax, and compares
+the edited stream dictionary without rebuilding it through qpdf. The six affected corpus files
+(three real-world) pass inventory, no-op, comment publication, and T0, T1, and T3 render checks.
+The run's other 14 `PRESERVATION_CHECK_FAILED` files, all from test suites, are unchanged: 13 gain
+a `/DocChecksum` entry in the appended trailer, and one candidate has no readable page tree. pypdf
+still rewrites a non-UTF-8 name in the edited stream's own dictionary as UTF-8; the verifier
+rejects that candidate as `edited stream dictionary changed`.
 
 Only admit an input form when the original bytes remain a prefix of the incremental output, the
 independent verifier proves the intended revision and protected-object equality, and Stage 1b T0

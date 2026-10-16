@@ -24,6 +24,7 @@ from nvert.services.pdf_v2.verify import (
     _check_xref_objects,
     _DecoderSnapshot,
     _KnownObjects,
+    _name_token,
     _revision_layout,
     _RevisionLayout,
     _same_value,
@@ -36,14 +37,14 @@ from nvert.services.pdf_v2.writer import append_comment_revision
 
 _OBJECTS = {
     1: b"<< /Type /Catalog /Pages 2 0 R /Lang (en) /Extra 4 0 R /Real 5 0 R /Flag 6 0 R "
-    b"/Nothing 7 0 R /Data 8 0 R >>",
+    b"/Nothing 7 0 R /Data 8 0 R /P#20Zero#92 1 >>",
     2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
     3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 9 0 R >>",
     4: b"[1 2 3]",
     5: b"0.10",
     6: b"true",
     7: b"null",
-    8: b"<< /Kind /Original /Length 7 >>\nstream\npayload\nendstream",
+    8: b"<< /Kind /Original /K#ff 1 /Length 7 >>\nstream\npayload\nendstream",
     9: b"<< /Length 15 >>\nstream\n0 0 10 10 re f\nendstream",
 }
 _CONTENT = ObjectRef(9, 0)
@@ -111,6 +112,7 @@ def _pair(**changes: bytes) -> Iterator[tuple[pikepdf.Pdf, pikepdf.Pdf]]:
     ("number", "replacement", "message"),
     [
         (1, _OBJECTS[1].replace(b"(en)", b"(zz)"), "object changed"),
+        (1, _OBJECTS[1].replace(b"#92", b"#93"), "object changed"),
         (4, b"[1 20 3]", "object changed"),
         (5, b"0.1", "object changed"),
         (5, b"0.11", "object changed"),
@@ -118,6 +120,7 @@ def _pair(**changes: bytes) -> Iterator[tuple[pikepdf.Pdf, pikepdf.Pdf]]:
         (7, b"0", "object changed"),
         (7, b"<< >>", "object changed"),
         (8, _OBJECTS[8].replace(b"/Original", b"/Changed!"), "stream dictionary changed"),
+        (8, _OBJECTS[8].replace(b"/K#ff", b"/K#fe"), "stream dictionary changed"),
         (8, _OBJECTS[8].replace(b"payload", b"PAYLOAD"), "stream bytes changed"),
         (8, b"<< /Kind /Original >>", "stream type changed"),
     ],
@@ -203,6 +206,64 @@ def test_verifier_preserves_scalar_trailer_entries() -> None:
         verify_comment_candidate(
             source, _manual_probe(source, trailer_extra=b"/Custom 6 "), _CONTENT
         )
+
+
+@pytest.mark.parametrize(
+    ("key", "token"),
+    [
+        ("/Plain", b"/Plain"),
+        ("/A\u00e9", b"/A#c3#a9"),
+        ("/K\udcff", b"/K#ff"),
+        ("/P Zero\udc92", b"/P#20Zero#92"),
+        ("/A#B", b"/A#23B"),
+        ("/A/B", b"/A#2fB"),
+    ],
+)
+def test_name_token_restores_name_bytes(key: str, token: bytes) -> None:
+    assert _name_token(key) == token
+
+
+def _content_stream(dictionary_extra: bytes, content: bytes) -> bytes:
+    return b"<< %s/Length %d >>\nstream\n%s\nendstream" % (
+        dictionary_extra,
+        len(content),
+        content,
+    )
+
+
+def test_non_utf8_names_verify_end_to_end() -> None:
+    source = _pdf()
+    candidate = append_comment_revision(source, _CONTENT, hashlib.sha256(source).hexdigest())
+
+    report = verify_comment_candidate(source, candidate, _CONTENT)
+
+    assert report.changed_objects == (_CONTENT,)
+
+
+def test_verifier_accepts_unchanged_non_utf8_edited_dictionary() -> None:
+    source = _pdf(o9=_content_stream(b"/X#e9 1 ", b"0 0 10 10 re f\n"))
+    probe = _content_stream(b"/X#e9 1 ", b"0 0 10 10 re f\n" + DIAGNOSTIC_COMMENT)
+
+    verify_comment_candidate(source, _append_revision(source, {9: probe}), _CONTENT)
+
+
+@pytest.mark.parametrize("probe_extra", [b"", b"/X#e8 1 ", b"/X#e9 2 ", b"/X#c3#a9 1 "])
+def test_verifier_rejects_changed_non_utf8_edited_dictionary(probe_extra: bytes) -> None:
+    source = _pdf(o9=_content_stream(b"/X#e9 1 ", b"0 0 10 10 re f\n"))
+    probe = _content_stream(probe_extra, b"0 0 10 10 re f\n" + DIAGNOSTIC_COMMENT)
+
+    with pytest.raises(VerificationError, match="edited stream dictionary changed") as caught:
+        verify_comment_candidate(source, _append_revision(source, {9: probe}), _CONTENT)
+    assert _rejected_check(caught) == "edited_stream"
+
+
+def test_verifier_rejects_writer_reencoded_edited_key() -> None:
+    # pypdf decodes /X#e9 as latin-1 "/X\u00e9" and writes it back as UTF-8 /X#C3#A9.
+    source = _pdf(o9=_content_stream(b"/X#e9 1 ", b"0 0 10 10 re f\n"))
+    candidate = append_comment_revision(source, _CONTENT, hashlib.sha256(source).hexdigest())
+
+    with pytest.raises(VerificationError, match="edited stream dictionary changed"):
+        verify_comment_candidate(source, candidate, _CONTENT)
 
 
 def test_verifier_rejects_plan_for_non_stream_target() -> None:

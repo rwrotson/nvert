@@ -53,15 +53,28 @@ class _DecoderSnapshot:
     policy: InspectionPolicy
 
 
-def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
-    protected = pikepdf.Dictionary(
-        {
-            str(key): obj.stream_dict[str(key)]
-            for key in obj.stream_dict
-            if key not in ("/Length", "/Filter", "/DecodeParms")
-        }
+# Printable ASCII except PDF delimiters and the "#" escape character.
+_NAME_REGULAR = frozenset(range(0x21, 0x7F)) - frozenset(b"()<>[]{}/%#")
+
+
+def _name_token(key: str) -> bytes:
+    """Serialize a dictionary key as PDF name syntax, escaping bytes that are not regular."""
+    # pikepdf decodes name bytes as UTF-8 with surrogateescape; reverse it to recover the bytes.
+    raw = key.encode("utf-8", "surrogateescape")
+    return b"/" + b"".join(
+        bytes((byte,)) if byte in _NAME_REGULAR else b"#%02x" % byte for byte in raw[1:]
     )
-    return protected.unparse()
+
+
+def _protected_stream_dictionary(obj: pikepdf.Object) -> bytes:
+    # Rebuilding a pikepdf.Dictionary from non-UTF-8 keys fails in qpdf, so serialize directly.
+    dictionary = obj.stream_dict
+    entries = (
+        _name_token(key) + b" " + _unparsed_value(dictionary[key])
+        for key in sorted(dictionary.keys())
+        if key not in ("/Length", "/Filter", "/DecodeParms")
+    )
+    return b"<< " + b" ".join(entries) + b" >>"
 
 
 def _check_edited_stream(
@@ -123,7 +136,7 @@ def _canonical_body(
         return b"stream " + _canonical_body(value.stream_dict, known, ancestors) + b" " + digest
     if isinstance(value, pikepdf.Dictionary):
         entries = (
-            str(key).encode() + b" " + _canonical(value[key], known, ancestors)
+            _name_token(key) + b" " + _canonical(value[key], known, ancestors)
             for key in sorted(value.keys())
         )
         return b"<< " + b" ".join(entries) + b" >>"
@@ -253,7 +266,7 @@ def _check_revision_link(
         )
 
 
-def _trailer_value(value: object) -> bytes:
+def _unparsed_value(value: object) -> bytes:
     if isinstance(value, pikepdf.Object):
         return value.unparse()
     return str(value).encode("ascii")
@@ -264,7 +277,7 @@ def _protected_trailer(pdf: pikepdf.Pdf, has_xref_stream: bool) -> dict[str, byt
     if has_xref_stream:
         bookkeeping.update({"/Type", "/W", "/Index", "/Length", "/Filter", "/DecodeParms"})
     return {
-        str(key): _trailer_value(pdf.trailer[str(key)])
+        str(key): _unparsed_value(pdf.trailer[str(key)])
         for key in pdf.trailer
         if str(key) not in bookkeeping
     }
@@ -290,7 +303,7 @@ def _check_trailer(
         updated_id is None
         or not isinstance(original_id, pikepdf.Array)
         or len(original_id) != _DOCUMENT_ID_PARTS
-        or _trailer_value(original_id[0]) != _trailer_value(updated_id[0])
+        or _unparsed_value(original_id[0]) != _unparsed_value(updated_id[0])
     ):
         raise VerificationError("first trailer ID changed", check="revision_bookkeeping")
     expected_size = max(
