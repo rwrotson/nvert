@@ -623,6 +623,9 @@ Initial diagnostic families include `MISSING_SOURCE_PROFILE`, `AMBIGUOUS_BACKGRO
 `UNSAFE_RESOURCE_ISOLATION`, `SIGNED_INPUT`, `MALFORMED_INPUT`, `RESOURCE_LIMIT`, and
 `PRESERVATION_CHECK_FAILED`. Diagnostics must explain which selected paint cannot be transformed.
 
+Stage 1 implements the input, writer, and publication codes in
+`nvert.services.pdf_v2.errors.RejectionCode`. Add new diagnostic families to that enumeration.
+
 ## 8. CLI and compatibility
 
 Introduce explicit commands at final CLI integration:
@@ -1722,6 +1725,34 @@ verified on all five and on 82 of 99 user-authorized Books PDFs; the remaining 1
 inspection or writer rejections. Stage 1 is complete for its qualified preservation subset.
 Hard process-memory enforcement remains a production integration gate; external render
 qualification begins in Stage 1b and is not claimed here.
+
+Stage 1 review follow-up (2026-10-16): A code review of the preservation services found and fixed
+these issues.
+
+- The qpdf verification layer compared indirect objects with `unparse()`, which returns only the
+  reference, and skipped indirect numbers, booleans, and nulls. Only the pypdf xref layer detected
+  such changes. The qpdf layer now compares resolved values and exact scalar spellings, and each
+  `VerificationError` names the check that rejected the candidate.
+- Mutated inputs leaked pypdf, pyHanko, and qpdf exceptions without a rejection code. All V2
+  errors now derive from `PdfV2Error` with a stable `RejectionCode`; parser failures map to
+  `MALFORMED_INPUT`, and parser limits map to `RESOURCE_LIMIT`. A seeded mutation test (three
+  seeds of 3,000 mutations each, against inspection, the writer, and the verifier) reports no
+  uncoded exception.
+- Publication now syncs the output directory after linking or replacing the output, and the
+  output mode follows the process umask instead of `0600`.
+- `InspectionPolicy` now holds every V2 limit: input bytes, pages, reachable objects, decoded
+  page content, decoder work factor, page content streams, LZW clear codes, and revision output
+  bytes. Inspection, decoding, patching, writing, verification, and publication accept it;
+  publication takes it through `PublicationOptions`.
+- The writer parsed the source three times per edited stream. It now parses once per revision:
+  a 200-stream batch fell from 602 pypdf parses (1.96 s) to two (0.04 s). The verifier now
+  locates the final `startxref` once per document instead of scanning the candidate about ten
+  times.
+
+`uv run poe check` passes with 552 tests and 99.73% branch coverage, including 99.9% for
+`nvert.services.pdf_v2`. `uv run --group qa poe qa-check` passes with 51 tests. The two
+uncovered lines guard against parser disagreement. The preservation contract and Stage 1
+acceptance results are unchanged.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into
