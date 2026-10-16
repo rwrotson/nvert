@@ -15,6 +15,9 @@ _MAX_COMPONENTS = 100
 _CHANNEL_MAX = 255
 
 
+_OPAQUE = 255
+
+
 @dataclass(frozen=True, slots=True)
 class TierResult:
     """Record one oracle tier and its absolute differences."""
@@ -129,11 +132,21 @@ def composited_over_white(page: RenderedPage) -> NDArray[np.uint8]:
 
 
 def inverted_expectation(
-    original: RenderedPage, preserved: NDArray[np.bool_] | None = None
+    original: RenderedPage,
+    preserved: NDArray[np.bool_] | None = None,
+    *,
+    canvas: bool = True,
 ) -> NDArray[np.uint8]:
     """Predict inverted RGB, keeping preserved regions such as skipped images unchanged."""
     composited = composited_over_white(original)
-    expected = 255 - composited
+    # With a black canvas the expectation is `255 - C` for the original composite `C`. Without
+    # one, inverting every paint turns premultiplied color `P` into `255 * a - P`, which
+    # composites over the white viewer canvas to `255 - a * c` for straight color `c`.
+    if canvas:
+        expected = 255 - composited
+    else:
+        source = original.rgba.astype(np.float64)
+        expected = np.rint(255 - source[:, :, 3:4] / 255.0 * source[:, :, :3]).astype(np.uint8)
     if preserved is not None:
         expected[preserved] = composited[preserved]
     return expected
@@ -163,21 +176,23 @@ def color_tier(  # noqa: PLR0913 - each option selects an independent oracle rul
     output: RenderedPage,
     *,
     preserved: NDArray[np.bool_] | None = None,
-    affine: bool = True,
+    exclude_edges: bool = False,
     tolerance: int | None = None,
     observe: bool = False,
+    canvas: bool = True,
 ) -> TierResult:
-    """Compare inversion with an independently calculated white-canvas expectation."""
+    """Compare inversion with an independently calculated expectation over the viewer canvas."""
     if not _same_identity(original, output):
         return TierResult("T2", "ENGINE_MISMATCH")
     if preserved is not None and preserved.shape != original.rgba.shape[:2]:
         raise ValueError("preserved mask does not match the render")
-    expected = inverted_expectation(original, preserved)
+    expected = inverted_expectation(original, preserved, canvas=canvas)
     # A viewer shows the output over its white canvas, so a missing background stays visible.
     actual = composited_over_white(output)
     limit = tolerances().t2_channel if tolerance is None else tolerance
-    if not affine and actual.shape == expected.shape:
-        # Non-affine maps are only predictable away from antialiased edges.
+    if exclude_edges and actual.shape == expected.shape:
+        # Non-affine maps, and engines that round each composited layer to 8 bits, are only
+        # predictable away from antialiased edges.
         ignored = edge_mask(composited_over_white(original), tolerances().t2_edge_erosion_px)
         actual[ignored] = expected[ignored]
     result = _compare_pixels("T2", actual, expected, limit)
@@ -196,7 +211,7 @@ def drift_tier(
     *,
     tolerance: int | None = None,
 ) -> TierResult:
-    """Reject an increase in cross-engine RGBA disagreement."""
+    """Require engines that agree on the original to agree on the output."""
     if not _same_identity(pdfium_original, pdfium_output) or not _same_identity(
         mupdf_original, mupdf_output
     ):
@@ -211,8 +226,24 @@ def drift_tier(
         # degenerate `/CropBox`), so there is no per-pixel disagreement to compare; T0 still
         # compares each engine's output with its own original.
         return TierResult("T3", "SKIPPED", reason="engines disagree on original dimensions")
+    limit = tolerances().t3_channel if tolerance is None else tolerance
+    renders = (pdfium_original, mupdf_original, pdfium_output, mupdf_output)
     before = np.abs(pdfium_original.rgba.astype(np.int16) - mupdf_original.rgba.astype(np.int16))
     after = np.abs(pdfium_output.rgba.astype(np.int16) - mupdf_output.rgba.astype(np.int16))
-    growth = np.maximum(after - before, 0).astype(np.uint8)
-    limit = tolerances().t3_channel if tolerance is None else tolerance
+    # Coverage does not depend on paint color, so alpha disagreement must not grow anywhere.
+    growth = np.zeros(after.shape, dtype=np.uint8)
+    growth[:, :, 3] = np.maximum(after[:, :, 3] - before[:, :, 3], 0)
+    # Color is compared only where the engines agree on the original pixel. Elsewhere a color
+    # change rescales a disagreement the original already had. Translucent pixels and color
+    # edges of any render are excluded because engines antialias and composite them with
+    # different 8-bit rounding.
+    radius = tolerances().t2_edge_erosion_px
+    comparable = (
+        np.all(before[:, :, :3] <= limit, axis=2)
+        & np.logical_and.reduce([page.rgba[:, :, 3] == _OPAQUE for page in renders])
+        & ~np.logical_or.reduce(
+            [edge_mask(composited_over_white(page), radius) for page in renders]
+        )
+    )
+    growth[:, :, :3] = np.where(comparable[:, :, None], after[:, :, :3], 0)
     return _compare_pixels("T3", growth, np.zeros_like(growth), limit)

@@ -47,6 +47,24 @@ Unexpected exceptions are not caught and keep their traceback.
 - Pages get a black rectangle covering the media box before their content, since the white paper is not drawn and would otherwise stay white.
 - Form XObjects are patched like page content, and their resources are visited recursively. Indirect XObjects are tracked by object number, so a form shared by several pages is inverted once.
 
+## V2 color transformation
+
+The V2 engine in `services/pdf_v2/` replaces whole-document rewriting with verifiable incremental
+edits. It is a service-level API; the CLI still runs the V1 processor above.
+
+1. `inspect_bytes` builds an inventory with independent readers (pyHanko and pypdf) and rejects
+   malformed, signed-only, or oversized input.
+2. `native.interpret_document` runs the C++ interpreter of `nvert-native` in bounded worker
+   processes. It returns each page's lexical spans, color instructions, paint uses, and blockers;
+   it is the only module that imports `nvert_native`.
+3. `plan_transform` resolves DeviceGray and DeviceRGB colors exactly, applies `Invert` or `Replace`
+   to the paint uses a `PaintSelector` chooses, and plans byte patches: changed numeric operands,
+   explicit setters for implicit colors, or local set and restore pairs. Any blocker rejects the
+   whole plan with stable codes.
+4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
+   `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
+   that every paint has the color the operation requires while all other instructions are equal.
+
 ## Adding a document format
 
 Implement the `DocumentProcessor` protocol (`services/base.py`) in a new package under `services/`, register it there with `register("ext", MyProcessor)`, and import the package in `services/invert.py` next to `nvert.services.pdf`. Raise `DocumentError` for unreadable documents.

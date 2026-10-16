@@ -14,7 +14,7 @@ import pikepdf
 from nvert.services.pdf_v2.errors import InspectionError, PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert_qa.corpus.inspect import inspect_candidate
-from nvert_qa.corpus.run import publish_check
+from nvert_qa.corpus.run import TransformRejectedError, publish_check
 from nvert_qa.corpus.store import (
     DEFAULT_CORPUS_DIR,
     CorpusError,
@@ -23,7 +23,7 @@ from nvert_qa.corpus.store import (
     write_atomic,
 )
 from nvert_qa.engines import ENGINE_NAMES
-from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
+from nvert_qa.oracle import TierResult, color_tier, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, render_isolated
 
 type Predicate = Callable[[bytes], bool]
@@ -31,7 +31,7 @@ type Instruction = pikepdf.ContentStreamInstruction | pikepdf.ContentStreamInlin
 type Unit = tuple[Instruction, ...]
 
 _OPENING = {"q": "Q", "BT": "ET"}
-_TIERS = ("T0", "T1", "T3", "render")
+_TIERS = ("T0", "T1", "T2", "T3", "render")
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +166,8 @@ def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[st
         renders[engine] = (before, after)
     if tier == "T3":
         result: TierResult = drift_tier(*renders["pdfium"], *renders["mupdf"])
+    elif tier == "T2":
+        result = color_tier(*renders[engines[0]], canvas=False, exclude_edges=True)
     else:
         before, after = renders[engines[0]]
         result = identity_tier(before, after) if tier == "T0" else geometry_tier(before, after)
@@ -188,7 +190,7 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
                 output = publish_check(
                     source, hashlib.sha256(data).hexdigest(), inventory, check, folder
                 ).read_bytes()
-            except PdfV2Error, ValueError:
+            except PdfV2Error, ValueError, TransformRejectedError:
                 return False
             return _tier(tier, data, output, dpi, engines)
 
@@ -270,7 +272,7 @@ def main() -> None:
     parser.add_argument("sha256")
     parser.add_argument("page", type=int)
     parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
-    parser.add_argument("--check", choices=("noop", "comment"), default="noop")
+    parser.add_argument("--check", choices=("noop", "comment", "invert"), default="noop")
     parser.add_argument("--tier", choices=_TIERS, default="T0")
     parser.add_argument("--engine", choices=ENGINE_NAMES, default="pdfium")
     parser.add_argument("--dpi", type=int, default=72)

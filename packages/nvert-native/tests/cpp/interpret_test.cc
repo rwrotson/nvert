@@ -309,6 +309,19 @@ TEST(InterpretTest, CountsGraphicsStatesAndRejectsMissingOnes) {
             Codes({"MISSING_RESOURCE", "INVALID_CONTENT", "INVALID_CONTENT"}));
 }
 
+TEST(InterpretTest, RejectsNonNormalBlendModes) {
+  const PageInterpretation page = InterpretWithResources(
+      "/N gs /C gs /A gs /M gs /X gs /E gs /I gs",
+      "<< /ExtGState << /N << /BM /Normal /ca 0.5 >> /C << /BM /Compatible >> "
+      "/A << /BM [/Normal /Compatible] >> /M << /BM /Multiply >> "
+      "/X << /BM [/Normal /Screen] >> /E << /BM [] >> /I << /BM 1 >> >> >>");
+
+  EXPECT_EQ(BlockerCodes(page),
+            Codes({"UNSUPPORTED_BLEND_MODE", "UNSUPPORTED_BLEND_MODE",
+                   "UNSUPPORTED_BLEND_MODE", "UNSUPPORTED_BLEND_MODE"}));
+  EXPECT_EQ(Raw(page, static_cast<std::size_t>(page.blockers[0].span)), "gs");
+}
+
 TEST(InterpretTest, RejectsUnsupportedColorSpaces) {
   const std::string resources =
       "<< /ColorSpace << /Icc [/ICCBased 5 0 R] /Pat [/Pattern /DeviceRGB] "

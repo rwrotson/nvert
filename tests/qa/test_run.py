@@ -48,6 +48,7 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
         "inventory",
         "noop",
         "comment",
+        "invert",
     }
     pages = [item for item in records if item["kind"] == "page"]
     assert {(item["engine"], item["dpi"]) for item in pages} == {
@@ -58,10 +59,12 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
         ("pdfium+mupdf", 72),
         ("pdfium+mupdf", 144),
     }
-    assert {item["tier"] for item in pages} == {"T0", "T1", "T3"}
+    assert {item["tier"] for item in pages} == {"T0", "T1", "T2", "T3"}
     assert {(item["check"], item["tier"]) for item in pages if item["tier"] == "T3"} == {
         ("comment", "T3"),
+        ("invert", "T3"),
     }
+    assert all(item["reason"] == "" for item in pages if item["tier"] == "T2")
     assert not any(item["check"] == "noop" for item in pages)
     noop = next(item for item in records if item["check"] == "noop")
     assert (noop["status"], noop["reason"]) == ("PASS", "byte-identical")
@@ -77,7 +80,12 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     summary = build_report(path, path)
     assert summary["new_failures"] == 0
     assert summary["counts"] == {"PASS": len(pages)}
-    assert summary["documents"] == {"comment:PASS": 1, "inventory:PASS": 1, "noop:PASS": 1}
+    assert summary["documents"] == {
+        "comment:PASS": 1,
+        "invert:PASS": 1,
+        "inventory:PASS": 1,
+        "noop:PASS": 1,
+    }
     assert summary["files"] == {"PASS": 1}
     assert summary["lock_sha256"] == records[0]["lock_sha256"]
     assert summary["pages"] == {"UNSTABLE": 0, "FONT_SUBSTITUTION": 0, "DPI_REDUCED": 0}

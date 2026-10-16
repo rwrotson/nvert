@@ -609,9 +609,30 @@ class PageInterpreter {
     ++result_->graphics_state_uses;
     const std::string name =
         NameOperand(operator_span, "invalid ExtGState operand");
-    if (!name.empty() && !Lookup("/ExtGState", name).isDictionary()) {
+    if (name.empty()) return;
+    const QPDFObjectHandle state = Lookup("/ExtGState", name);
+    if (!state.isDictionary()) {
       Block("MISSING_RESOURCE", operator_span, "missing ExtGState resource");
+      return;
     }
+    if (!IsNormalBlendMode(state.getKey("/BM"))) {
+      Block("UNSUPPORTED_BLEND_MODE", operator_span,
+            "non-normal blend mode is not qualified");
+    }
+  }
+
+  static bool IsNormalBlendName(const QPDFObjectHandle& name) {
+    return name.isNameAndEquals("/Normal") ||
+           name.isNameAndEquals("/Compatible");
+  }
+
+  // Normal and Compatible compose affinely; a viewer picks the first blend mode
+  // it supports from an array, so every entry must be one of them.
+  static bool IsNormalBlendMode(const QPDFObjectHandle& mode) {
+    if (mode.isNull()) return true;
+    if (mode.isName()) return IsNormalBlendName(mode);
+    if (!mode.isArray() || mode.getArrayNItems() == 0) return false;
+    return std::ranges::all_of(mode.getArrayAsVector(), IsNormalBlendName);
   }
 
   void ExecuteUnsupported(const std::string& op, std::size_t operator_span) {

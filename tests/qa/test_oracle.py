@@ -182,9 +182,9 @@ def test_color_tier_ignores_edges_for_non_affine_maps() -> None:
     actual[:, 3:5, :3] = 128
     output = RenderedPage(actual, original.identity, (), ())
     assert color_tier(original, output).status == "FAIL"
-    assert color_tier(original, output, affine=False).status == "PASS"
+    assert color_tier(original, output, exclude_edges=True).status == "PASS"
     actual[0, 0, :3] = 0
-    assert color_tier(original, output, affine=False).status == "FAIL"
+    assert color_tier(original, output, exclude_edges=True).status == "FAIL"
 
 
 def test_canvas_inversion_identity_on_antialiased_edge() -> None:
@@ -286,3 +286,56 @@ def test_batch_restarts_after_the_failed_request(
         RenderedPage,
         RenderedPage,
     ]
+
+
+def test_inversion_without_canvas_keeps_uncovered_pixels_white() -> None:
+    edge = inverted_expectation(_page((200, 0, 0, 128)), canvas=False)
+    blank = inverted_expectation(_page((0, 0, 0, 0)), canvas=False)
+    opaque = inverted_expectation(_page((200, 10, 0, 255)), canvas=False)
+
+    assert edge[0, 0].tolist() == [round(255 - 128 / 255 * 200), 255, 255]
+    assert blank[0, 0].tolist() == [255, 255, 255]
+    assert opaque[0, 0].tolist() == [55, 245, 255]
+
+
+def test_color_tier_distinguishes_canvas_modes() -> None:
+    original = _page((200, 10, 0, 128))
+    without_canvas = _page((55, 245, 255, 128))
+
+    assert color_tier(original, without_canvas, canvas=False).status == "PASS"
+    assert color_tier(original, without_canvas).status == "FAIL"
+
+
+def test_classifier_observes_images_but_not_image_masks(
+    make_pdf: Callable[..., Path], make_image: Callable[..., pikepdf.Stream]
+) -> None:
+    def resources(mask: bool) -> Callable[[pikepdf.Pdf], pikepdf.Dictionary]:
+        def build(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+            image = make_image(pdf, b"\x00", width=1, height=1, color_space=None, bpc=None)
+            if mask:
+                image.ImageMask = True
+            return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=image))
+
+        return build
+
+    image = make_pdf(b"/Im0 Do", name="image.pdf", resources=resources(mask=False))
+    stencil = make_pdf(b"/Im0 Do", name="mask.pdf", resources=resources(mask=True))
+
+    assert classify_page(image.read_bytes(), 0).reasons == ("image_observe",)
+    assert classify_page(stencil.read_bytes(), 0).simple
+
+
+def test_drift_compares_color_only_where_engines_agreed() -> None:
+    white = _page((255, 255, 255, 255))
+    gray = _page((128, 128, 128, 255))
+    black = _page((0, 0, 0, 255))
+    edge = (_page((40, 40, 40, 120)), _page((40, 40, 40, 110)))
+    inverted_edge = (_page((215, 215, 215, 120)), _page((215, 215, 215, 110)))
+    uncovered = (_page((215, 215, 215, 120)), _page((215, 215, 215, 90)))
+
+    # Engines that disagreed on the original give no basis for comparing the output color.
+    assert drift_tier(white, black, gray, white).status == "PASS"
+    # Where they agreed, one engine reading the output differently fails.
+    assert drift_tier(white, black, white, gray).status == "FAIL"
+    assert drift_tier(edge[0], inverted_edge[0], edge[1], inverted_edge[1]).status == "PASS"
+    assert drift_tier(edge[0], uncovered[0], edge[1], uncovered[1]).status == "FAIL"

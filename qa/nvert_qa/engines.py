@@ -187,7 +187,9 @@ class _MupdfDocument:
 
         # These native methods have no callable annotations in the installed bindings.
         pymupdf.TOOLS.set_aa_level(8)  # type: ignore[no-untyped-call]
-        pymupdf.TOOLS.set_icc(True)  # type: ignore[no-untyped-call]
+        # Device colors follow the screen-sRGB policy; MuPDF's CMS maps DeviceGray through a gray
+        # profile whose curve differs from sRGB, which no other engine or the oracle assumes.
+        pymupdf.TOOLS.set_icc(False)  # type: ignore[no-untyped-call]
         self._pymupdf = pymupdf
         # The installed MuPDF bindings leave most document and page methods unannotated.
         self._document: Any = pymupdf.open(stream=pdf_bytes, filetype="pdf")  # type: ignore[no-untyped-call]
@@ -225,7 +227,7 @@ class _MupdfDocument:
             library_sha256=self._library,
             dpi=dpi,
             antialiasing="8-straight-alpha",
-            icc=True,
+            icc=False,
             annotations=True,
             forms=True,
             font_list_sha256=_font_hash(),

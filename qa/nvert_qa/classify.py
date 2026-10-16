@@ -58,6 +58,13 @@ def _fonts(resources: pikepdf.Dictionary, reasons: set[str]) -> bool:
     return font_substitution
 
 
+def _images(resources: pikepdf.Dictionary, reasons: set[str]) -> None:
+    for xobject in resources.get("/XObject", {}).values():
+        if _name(xobject.get("/Subtype", "")) == "/Image" and not xobject.get("/ImageMask", False):
+            # Skipped images keep their samples, so the inversion oracle only observes them.
+            reasons.add("image_observe")
+
+
 def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:
     # Forms can nest deeper than Python's recursion limit, so the walk keeps an explicit stack.
     font_substitution = False
@@ -75,6 +82,7 @@ def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:
         _colors(current, reasons)
         _graphics_states(current, reasons)
         font_substitution |= _fonts(current, reasons)
+        _images(current, reasons)
         for xobject in current.get("/XObject", {}).values():
             if _name(xobject.get("/Subtype", "")) != "/Form" or xobject.objgen in seen:
                 continue

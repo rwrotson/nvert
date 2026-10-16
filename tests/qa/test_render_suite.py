@@ -6,6 +6,7 @@ import numpy as np
 import pikepdf
 import pytest
 
+from nvert.services.pdf_v2 import Invert, apply_transform, plan_transform
 from nvert_qa.engines import RenderedPage
 from nvert_qa.oracle import color_tier, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import render_isolated
@@ -230,3 +231,87 @@ def test_preserved_image_and_changed_sample(
         changed = _render(mutant, engine, dpi)
         assert color_tier(before, changed, preserved=preserved, tolerance=0).status == "FAIL"
         assert identity_tier(_render(inverted, engine, dpi), changed).status == "FAIL"
+
+
+def _planned_inversion(source: bytes, tmp_path: Path) -> bytes:
+    path = tmp_path / "planned-source.pdf"
+    path.write_bytes(source)
+    plan = plan_transform(path, Invert())
+    assert not plan.rejected, plan.blockers
+    output = tmp_path / "planned-output.pdf"
+    output.unlink(missing_ok=True)
+    assert apply_transform(path, plan, output).status == "complete"
+    return output.read_bytes()
+
+
+def _contents(*streams: bytes, resources: Resources | None = None) -> bytes:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(PAGE_WIDTH, PAGE_HEIGHT))
+    page.obj.Contents = pikepdf.Array([pdf.make_stream(item) for item in streams])
+    if resources is not None:
+        page.obj.Resources = resources(pdf)
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+def _assert_inverted(original: bytes, inverted: bytes, dpi: int) -> None:
+    renders = {
+        engine: (_render(original, engine, dpi), _render(inverted, engine, dpi))
+        for engine in ENGINES
+    }
+    for engine, (before, after) in renders.items():
+        assert color_tier(before, after, canvas=False).status == "PASS", engine
+        assert geometry_tier(before, after).status == "PASS", engine
+    assert drift_tier(*renders["pdfium"], *renders["mupdf"]).status == "PASS"
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_inversion_matches_the_independent_expectation(
+    make_pdf: Callable[..., Path], tmp_path: Path, dpi: int
+) -> None:
+    gray_text = b"0.2 g BT /F1 24 Tf 72 700 Td (Hello) Tj ET\n"
+    original = make_pdf(
+        RED_RECT + CIRCLE + gray_text, name="mixed.pdf", resources=_helvetica
+    ).read_bytes()
+
+    _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
+
+
+@pytest.mark.parametrize(
+    "streams",
+    [
+        (b"1 0 0 rg", b"\n72 72 200 100 re f\n"),
+        (b"0.3 0.6", b" 0.9 RG 6 w 100 400 m 400 600 l S\n"),
+        (b"/DeviceRGB cs 72 72 200 100 re f\n",),
+        (b"72 72 200 100 re f\n0 0 m 300 300 l S\n",),
+    ],
+)
+def test_planned_inversion_of_contents_boundaries_and_implicit_colors(
+    tmp_path: Path, streams: tuple[bytes, ...]
+) -> None:
+    original = _contents(*streams)
+
+    _assert_inverted(original, _planned_inversion(original, tmp_path), 72)
+
+
+def test_planned_inversion_renders_like_handcrafted_expected_colors(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    original = make_pdf(RED_RECT, name="red.pdf").read_bytes()
+    expected = make_pdf(CYAN_RECT, name="cyan.pdf").read_bytes()
+    inverted = _planned_inversion(original, tmp_path)
+
+    for engine in ENGINES:
+        assert identity_tier(_render(expected, engine), _render(inverted, engine)).status == "PASS"
+
+
+def test_off_by_levels_mutants_fail_the_color_tier(make_pdf: Callable[..., Path]) -> None:
+    original = make_pdf(RED_RECT, name="red.pdf").read_bytes()
+    three_levels = make_pdf(b"0 0.988235 1 rg 72 72 200 100 re f\n", name="m3.pdf").read_bytes()
+    one_level = make_pdf(b"0 0.996078 1 rg 72 72 200 100 re f\n", name="m1.pdf").read_bytes()
+    for engine in ENGINES:
+        before = _render(original, engine)
+        assert color_tier(before, _render(three_levels, engine), canvas=False).status == "FAIL"
+        result = color_tier(before, _render(one_level, engine), canvas=False, tolerance=0)
+        assert result.status == "FAIL", engine

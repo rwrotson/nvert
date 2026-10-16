@@ -200,6 +200,10 @@ def _type3(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
     )
 
 
+def _multiply(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    return pikepdf.Dictionary(GS0=pikepdf.Dictionary(BM=pikepdf.Name.Multiply))
+
+
 def _icc(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
     profile = pdf.make_stream(b"profile", N=3)
     return pikepdf.Dictionary(Icc=pikepdf.Array([pikepdf.Name.ICCBased, profile]))
@@ -216,6 +220,7 @@ def _icc(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         (b"/Fm0 Do", _resources_with(XObject=_form), RejectionCode.UNSUPPORTED_FORM_CONTEXT),
         (b"BT /F3 1 Tf (a) Tj ET", _resources_with(Font=_type3), "UNSUPPORTED_TYPE3_FONT"),
         (b"foo", None, RejectionCode.UNSUPPORTED_OPERATOR),
+        (b"/GS0 gs", _resources_with(ExtGState=_multiply), "UNSUPPORTED_BLEND_MODE"),
         (b"Q", None, RejectionCode.INVALID_CONTENT),
         (b"/Gone cs", None, RejectionCode.MISSING_RESOURCE),
     ],

@@ -10,7 +10,7 @@ rationale = "Independent compositing rounds alpha twice; inversion of an 8-bit c
 
 [t2_edge_erosion_px]
 value = 2
-rationale = "Non-affine color maps differ from the expectation only on antialiased edges, at most two device pixels wide."
+rationale = "Non-affine color maps, and the 8-bit rounding engines apply to each composited layer, differ from the expectation only on antialiased edges, at most two device pixels wide."
 
 [t3_channel]
 value = 2

@@ -18,7 +18,9 @@ import pikepdf
 
 from nvert.services.pdf_v2.errors import PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_document
-from nvert.services.pdf_v2.publish import publish_comment_probe
+from nvert.services.pdf_v2.operations import Invert
+from nvert.services.pdf_v2.planner import plan_transform
+from nvert.services.pdf_v2.publish import apply_transform, publish_comment_probe
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 from nvert_qa.classify import PageClass, classify_pages
 from nvert_qa.corpus.store import (
@@ -31,7 +33,7 @@ from nvert_qa.corpus.store import (
     load_pool,
 )
 from nvert_qa.engines import ENGINE_NAMES, RenderedPage, environment_fingerprint
-from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
+from nvert_qa.oracle import TierResult, color_tier, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, RenderPolicy, RenderResult, render_batch
 from nvert_qa.report import artifact_key, save_images
 
@@ -150,9 +152,12 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
     return item
 
 
-# Oracle tiers per rendered output; Stage 2 adds a color transformation with T2. The no-op
-# output is byte-identical to the source, so it is checked structurally instead of rendered.
-_OUTPUT_TIERS: dict[str, tuple[str, ...]] = {"comment": ("T0", "T1", "T3")}
+# Oracle tiers per rendered output. The no-op output is byte-identical to the source, so it is
+# checked structurally instead of rendered. Inversion adds no canvas until Stage 4.
+_OUTPUT_TIERS: dict[str, tuple[str, ...]] = {
+    "comment": ("T0", "T1", "T3"),
+    "invert": ("T1", "T2", "T3"),
+}
 _PASSING = frozenset({"PASS", "SKIPPED"})
 # pikepdf's PasswordError does not derive from PdfError.
 _PIKEPDF_OPEN_ERRORS = (pikepdf.PdfError, pikepdf.PasswordError)
@@ -282,6 +287,11 @@ def _compare_output(
             records.append(run.compared(check, engine, identity_tier(*pair), pair))
         if "T1" in tiers:
             records.append(run.compared(check, engine, geometry_tier(*pair), pair))
+        if "T2" in tiers:
+            # Only independently classified simple pages must match; others are observed.
+            observe = "SIMPLE" not in run.flags
+            result = color_tier(*pair, canvas=False, exclude_edges=True, observe=observe)
+            records.append(run.compared(check, engine, result, pair))
     if "T3" in tiers:
         if set(outputs) == set(ENGINE_NAMES):
             result = drift_tier(
@@ -385,11 +395,24 @@ def comment_target(inventory: DocumentInventory) -> ObjectRef | None:
 
 
 def publish_check(
-    source: Path, sha256: str, inventory: DocumentInventory, check: str, folder: Path
+    source: Path, sha256: str, inventory: DocumentInventory | None, check: str, folder: Path
 ) -> Path:
-    """Publish the no-op or comment-probe output that a corpus check compares."""
-    if check not in {"noop", "comment"}:
+    """Publish the no-op, comment-probe, or inverted output that a corpus check compares."""
+    if check not in {"noop", "comment", "invert"}:
         raise ValueError(f"unknown publication check: {check}")
+    if check == "invert":
+        destination = folder / "invert.pdf"
+        plan = plan_transform(source, Invert())
+        if plan.input_sha256 != sha256:
+            raise CorpusError("SOURCE_CHANGED", "corpus file differs from its recorded hash")
+        if plan.rejected:
+            raise TransformRejectedError(plan.blockers[0].code)
+        if plan.unchanged:
+            raise TransformRejectedError("UNCHANGED")
+        apply_transform(source, plan, destination)
+        return destination
+    if inventory is None:
+        raise ValueError("no-op and comment checks need the inventory")
     edited = comment_target(inventory) if check == "comment" else None
     if check == "comment" and edited is None:
         raise ValueError("document has no content stream to edit")
@@ -426,6 +449,34 @@ def _rejection(
     return _document(candidate, options, check, "REJECTED", code=_error_code(error))
 
 
+class TransformRejectedError(Exception):
+    """Report that a planned transformation produced no rendered output."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+def _publish_invert(
+    candidate: Candidate,
+    options: RunOptions,
+    source_path: Path,
+    folder: Path,
+    records: list[dict[str, object]],
+) -> Path | None:
+    try:
+        output = publish_check(source_path, candidate.sha256, None, "invert", folder)
+    except TransformRejectedError as error:
+        status = "PASS" if error.code == "UNCHANGED" else "REJECTED"
+        records.append(_document(candidate, options, "invert", status, code=error.code))
+        return None
+    except PdfV2Error as error:
+        records.append(_rejection(candidate, options, "invert", error))
+        return None
+    records.append(_document(candidate, options, "invert", "PASS"))
+    return output
+
+
 def _publish_outputs(
     candidate: Candidate,
     options: RunOptions,
@@ -460,6 +511,9 @@ def _publish_outputs(
             records.append(_document(candidate, options, "comment", "PASS"))
         except PdfV2Error as error:
             records.append(_rejection(candidate, options, "comment", error))
+    inverted = _publish_invert(candidate, options, source_path, folder, records)
+    if inverted is not None:
+        outputs["invert"] = inverted
     return inventory.page_count, outputs
 
 

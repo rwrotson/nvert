@@ -189,6 +189,8 @@ comment that explains why.
 
 All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
 
+The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is a service-level API that the CLI does not use yet: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`) and plans byte patches, and `apply_transform` appends, verifies (`verify_transform`), and publishes one incremental revision. Never route V2 failures through V1.
+
 ### Configuration via Environment Variables
 
 `src/nvert/config/settings.py` defines `Settings` (Pydantic `BaseSettings`, prefix `NVERT_`, nested delimiter `__`) with defaults in code and the sections `ConsoleSettings` (`NVERT_CONSOLE__*`) and `LogSettings` (`NVERT_LOG__*`). `load_settings()` reads the environment and `.env`; empty values use defaults. `setup_logging()` and `build_console()` take a section instead of reading the environment themselves.
@@ -231,7 +233,7 @@ Tests run in parallel (pytest-xdist) and in random order (pytest-randomly); warn
 
 ### Local render qualification
 
-`qa/nvert_qa/` is a local-only harness (Sections 9.7–9.8 of `docs/pdf-v2-plan.md`) using the `qa` dependency group, which CI never installs; import-linter forbids `nvert` from importing it or the renderers. `render.py` renders PDFium/MuPDF pages in bounded worker processes, `oracle.py` holds tiers T0–T3 with tolerances from `qa/tolerances.toml`, `corpus/` fetches, selects, and runs the external corpus, `report.py` writes HTML/JSON summaries, and `minimize.py` reduces a failure to one page. Tests live in `tests/qa/` (excluded from `poe test`). Corpus files, locks, runs, reports, and minimized pages stay under `--corpus-dir` (default `~/.cache/nvert-corpus`) and are never committed.
+`qa/nvert_qa/` is a local-only harness (Sections 9.7–9.8 of `docs/pdf-v2-plan.md`) using the `qa` dependency group, which CI never installs; import-linter forbids `nvert` from importing it or the renderers. `render.py` renders PDFium/MuPDF pages in bounded worker processes (MuPDF with ICC off, matching the screen-sRGB policy), `oracle.py` holds tiers T0–T3 with tolerances from `qa/tolerances.toml`, `corpus/` fetches, selects, and runs the external corpus, `report.py` writes HTML/JSON summaries, and `minimize.py` reduces a failure to one page. Tests live in `tests/qa/` (excluded from `poe test`). Corpus files, locks, runs, reports, and minimized pages stay under `--corpus-dir` (default `~/.cache/nvert-corpus`) and are never committed.
 
 ### Type Checking
 
