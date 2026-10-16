@@ -86,5 +86,10 @@ def classify_page(pdf_bytes: bytes, page: int) -> PageClass:
         if "/Annots" in current.obj:
             reasons.add("annotations")
         resources = current.obj.get("/Resources", pikepdf.Dictionary())
-        font_substitution = _resources(resources, reasons, set())
+        try:
+            font_substitution = _resources(resources, reasons, set())
+        except ValueError, TypeError, AttributeError, IndexError:
+            # A resource object of an unexpected type makes the page ineligible for T2.
+            reasons.add("invalid_resources")
+            font_substitution = False
     return PageClass(not reasons, tuple(sorted(reasons)), font_substitution)

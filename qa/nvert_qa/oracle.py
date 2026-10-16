@@ -4,14 +4,13 @@ from typing import Literal
 import numpy as np
 from numpy.typing import NDArray
 
-from nvert_qa.engines import RenderedPage, TextChar
+from nvert_qa.engines import IMAGE_DIMENSIONS, RenderedPage, TextChar
 from nvert_qa.tolerances import tolerances
 
 type Status = Literal["PASS", "FAIL", "ENGINE_MISMATCH", "UNSTABLE", "RENDER_UNAVAILABLE"]
 _MAX_COMPONENT_PIXELS = 100_000
 _MAX_COMPONENTS = 100
 _CHANNEL_MAX = 255
-_RGB_DIMENSIONS = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,7 +58,8 @@ def _compare_pixels(
     if actual.shape != expected.shape:
         return TierResult(tier, "FAIL", reason="render dimensions differ")
     delta = np.abs(actual.astype(np.int16) - expected.astype(np.int16))
-    mask = np.any(delta > tolerance, axis=2) if delta.ndim == _RGB_DIMENSIONS else delta > tolerance
+    exceeded = delta > tolerance
+    mask = np.any(exceeded, axis=2) if delta.ndim == IMAGE_DIMENSIONS else exceeded
     count = int(np.count_nonzero(mask))
     return TierResult(
         tier,

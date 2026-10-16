@@ -21,6 +21,9 @@ from nvert_qa.corpus.remote import (
 )
 from nvert_qa.corpus.sources import Source, load_sources
 from nvert_qa.corpus.store import (
+    CORPUS_TIERS,
+    DEFAULT_CORPUS_DIR,
+    MAX_PDF_BYTES,
     Candidate,
     CorpusError,
     ObjectStore,
@@ -30,7 +33,6 @@ from nvert_qa.corpus.store import (
     write_atomic,
 )
 
-_MAX_PDF_BYTES = 128 * 1024 * 1024
 _MAX_LINK_BYTES = 2048
 _MAX_TREE_BYTES = 16 * 1024 * 1024
 _MAX_PER_SOURCE = {"smoke": 500, "full": 2_500}
@@ -196,7 +198,7 @@ def _git_candidates(
         candidates = []
         used = 0
         for name in selected:
-            limit = _MAX_LINK_BYTES if name.endswith(".link") else _MAX_PDF_BYTES
+            limit = _MAX_LINK_BYTES if name.endswith(".link") else MAX_PDF_BYTES
             try:
                 data = _git(checkout, "show", f"FETCH_HEAD:{name}", limit=limit)
                 origin = f"{source.revision}:{name}"
@@ -416,13 +418,13 @@ def _checkpoint(
 def main() -> None:
     """Populate a local hash-verified PDF candidate pool."""
     parser = argparse.ArgumentParser(description="Fetch local-only PDF corpus candidates")
-    parser.add_argument("--corpus-dir", type=Path, default=Path.home() / ".cache/nvert-corpus")
+    parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument(
         "--sources", type=Path, default=Path(__file__).resolve().parents[2] / "corpus/sources.toml"
     )
     parser.add_argument("--source", action="append", default=[])
     parser.add_argument("--local-dir", type=Path)
-    parser.add_argument("--tier", choices=("smoke", "full"), default="smoke")
+    parser.add_argument("--tier", choices=CORPUS_TIERS, default="smoke")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-gib", type=float, help="cap total corpus bytes below the tier limit")
     args = parser.parse_args()

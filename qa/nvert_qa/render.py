@@ -14,9 +14,15 @@ from pathlib import Path
 
 import numpy as np
 
-from nvert_qa.engines import EngineIdentity, RenderedPage, TextChar, engine_named
+from nvert_qa.corpus.store import MAX_PDF_BYTES
+from nvert_qa.engines import (
+    IMAGE_DIMENSIONS,
+    EngineIdentity,
+    RenderedPage,
+    TextChar,
+    engine_named,
+)
 
-_RGB_DIMENSIONS = 3
 _RGBA_CHANNELS = 4
 _WORKER_ERROR_EXIT = 3
 _ERROR_PREFIX = "RENDER_ERROR:"
@@ -32,7 +38,7 @@ class RenderPolicy:
     cpu_seconds: int = 60
     max_memory_bytes: int = 4 * 1024**3
     max_pixels: int = 50_000_000
-    max_input_bytes: int = 128 * 1024 * 1024
+    max_input_bytes: int = MAX_PDF_BYTES
 
 
 class RenderError(Exception):
@@ -152,7 +158,8 @@ def _exit_error(code: int, stderr: str) -> RenderError:
         for line in reversed(stderr.splitlines()):
             if line.startswith(_ERROR_PREFIX):
                 return RenderError(line.removeprefix(_ERROR_PREFIX), "render worker refused page")
-    return RenderError("CRASH", stderr[-1000:] or "render worker failed")
+    # Keep the exit status: a negative code names the signal, such as SIGKILL under memory pressure.
+    return RenderError("CRASH", f"render worker exited with {code}: {stderr[-1000:]}")
 
 
 def _load_result(result: Path, policy: RenderPolicy) -> RenderedPage:
@@ -161,7 +168,7 @@ def _load_result(result: Path, policy: RenderPolicy) -> RenderedPage:
             rgba = payload["rgba"]
             metadata = json.loads(str(payload["metadata"]))
         if (
-            rgba.ndim != _RGB_DIMENSIONS
+            rgba.ndim != IMAGE_DIMENSIONS
             or rgba.shape[2] != _RGBA_CHANNELS
             or rgba.shape[0] * rgba.shape[1] > policy.max_pixels
         ):

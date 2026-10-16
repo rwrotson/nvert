@@ -14,9 +14,8 @@ from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from nvert_qa.corpus.sources import Source
-from nvert_qa.corpus.store import CorpusError
+from nvert_qa.corpus.store import MAX_PDF_BYTES, CorpusError
 
-MAX_PDF_BYTES = 128 * 1024 * 1024
 _USER_AGENT = "nvert-local-qa/1"
 _BLOCK_BYTES = 256 * 1024
 _CACHED_BLOCKS = 8

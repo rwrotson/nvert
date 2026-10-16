@@ -15,7 +15,14 @@ from nvert.services.pdf_v2.errors import InspectionError, PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert_qa.corpus.inspect import inspect_candidate
 from nvert_qa.corpus.run import publish_check
-from nvert_qa.corpus.store import CorpusError, ObjectStore, canonical_json, write_atomic
+from nvert_qa.corpus.store import (
+    DEFAULT_CORPUS_DIR,
+    CorpusError,
+    ObjectStore,
+    canonical_json,
+    write_atomic,
+)
+from nvert_qa.engines import ENGINE_NAMES
 from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, render_isolated
 
@@ -169,7 +176,7 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
     """Repeat one corpus page check on a candidate one-page PDF."""
     if tier not in _TIERS:
         raise ValueError(f"cannot minimize tier {tier}")
-    engines = ("pdfium", "mupdf") if tier == "T3" else (engine,)
+    engines = ENGINE_NAMES if tier == "T3" else (engine,)
 
     def predicate(data: bytes) -> bool:
         with tempfile.TemporaryDirectory(prefix="nvert-qa-minimize-") as directory:
@@ -262,10 +269,10 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("sha256")
     parser.add_argument("page", type=int)
-    parser.add_argument("--corpus-dir", type=Path, default=Path.home() / ".cache/nvert-corpus")
+    parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument("--check", choices=("noop", "comment"), default="noop")
     parser.add_argument("--tier", choices=_TIERS, default="T0")
-    parser.add_argument("--engine", choices=("pdfium", "mupdf"), default="pdfium")
+    parser.add_argument("--engine", choices=ENGINE_NAMES, default="pdfium")
     parser.add_argument("--dpi", type=int, default=72)
     parser.add_argument("--deadline", type=float, default=300)
     args = parser.parse_args()

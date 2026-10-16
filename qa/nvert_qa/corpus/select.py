@@ -5,7 +5,15 @@ from collections import Counter, defaultdict
 from dataclasses import asdict
 from pathlib import Path
 
-from nvert_qa.corpus.store import Candidate, CorpusError, canonical_json, load_pool, write_atomic
+from nvert_qa.corpus.store import (
+    CORPUS_TIERS,
+    DEFAULT_CORPUS_DIR,
+    Candidate,
+    CorpusError,
+    canonical_json,
+    load_pool,
+    write_atomic,
+)
 
 _QUOTA = {"smoke": 3, "full": 30}
 _TARGET = {"smoke": 300, "full": 5_000}
@@ -90,8 +98,8 @@ def select_lock(root: Path, tier: str, seed: int) -> bytes:
 def main() -> None:
     """Write a deterministic selection from the verified local pool."""
     parser = argparse.ArgumentParser(description="Select a local PDF corpus lock")
-    parser.add_argument("--corpus-dir", type=Path, default=Path.home() / ".cache/nvert-corpus")
-    parser.add_argument("--tier", choices=("smoke", "full"), default="smoke")
+    parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
+    parser.add_argument("--tier", choices=CORPUS_TIERS, default="smoke")
     parser.add_argument("--seed", type=int, required=True)
     args = parser.parse_args()
     try:

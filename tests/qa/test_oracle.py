@@ -1,6 +1,7 @@
 import signal
 import sys
 from collections.abc import Callable
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -122,7 +123,9 @@ def test_worker_time_limits(make_pdf: Callable[..., Path]) -> None:
         render_isolated(pdf_bytes, "pdfium", 0, 72, policy=RenderPolicy(timeout_seconds=0))
     assert error.value.code == "TIMEOUT"
     assert _exit_error(-signal.SIGXCPU, "").code == "TIMEOUT"
-    assert _exit_error(1, "boom").code == "CRASH"
+    crashed = _exit_error(-signal.SIGKILL, "")
+    assert crashed.code == "CRASH"
+    assert f"exited with {-signal.SIGKILL}" in str(crashed)
 
 
 def test_tolerances_have_rationale() -> None:
@@ -172,3 +175,16 @@ def test_canvas_inversion_identity_on_antialiased_edge() -> None:
 def test_unpremultiply_restores_straight_alpha() -> None:
     pixels = np.array([[[9, 0, 0, 9], [0, 0, 0, 0], [128, 64, 0, 128]]], dtype=np.uint8)
     assert unpremultiply(pixels).tolist() == [[[255, 0, 0, 9], [0, 0, 0, 0], [255, 128, 0, 128]]]
+
+
+def test_classifier_marks_malformed_resources_ineligible() -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(50, 50))
+    page.obj.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=pikepdf.String("x")))
+    stream = BytesIO()
+    pdf.save(stream)
+
+    page_class = classify_page(stream.getvalue(), 0)
+
+    assert not page_class.simple
+    assert page_class.reasons == ("invalid_resources",)

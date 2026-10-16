@@ -20,8 +20,16 @@ from nvert.services.pdf_v2.inspect import inspect_document
 from nvert.services.pdf_v2.publish import publish_comment_probe
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 from nvert_qa.classify import classify_page
-from nvert_qa.corpus.store import Candidate, CorpusError, ObjectStore, canonical_json, load_pool
-from nvert_qa.engines import RenderedPage, environment_fingerprint
+from nvert_qa.corpus.store import (
+    CORPUS_TIERS,
+    DEFAULT_CORPUS_DIR,
+    Candidate,
+    CorpusError,
+    ObjectStore,
+    canonical_json,
+    load_pool,
+)
+from nvert_qa.engines import ENGINE_NAMES, RenderedPage, environment_fingerprint
 from nvert_qa.oracle import TierResult, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, render_isolated
 from nvert_qa.report import artifact_key, save_images
@@ -103,6 +111,7 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
     rendered: RenderedPage | None = None,
     flags: tuple[str, ...] = (),
     artifacts: dict[str, str] | None = None,
+    reason: str = "",
 ) -> dict[str, object]:
     if rendered is not None and rendered.requested_dpi is not None:
         flags = (*flags, "DPI_REDUCED")
@@ -122,6 +131,8 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
         "code": code,
         "flags": flags,
     }
+    if reason:
+        item["reason"] = reason
     if result is not None:
         item.update(
             {
@@ -138,7 +149,6 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
     return item
 
 
-_ENGINES = ("pdfium", "mupdf")
 # Oracle tiers per published output; Stage 2 adds a color transformation with T2.
 _OUTPUT_TIERS: dict[str, tuple[str, ...]] = {
     "noop": ("T0", "T1", "T3"),
@@ -168,6 +178,7 @@ class _PageRun:
         result: TierResult | None = None,
         rendered: RenderedPage | None = None,
         artifacts: dict[str, str] | None = None,
+        reason: str = "",
     ) -> dict[str, object]:
         return _record(
             self.candidate,
@@ -184,6 +195,7 @@ class _PageRun:
             rendered=rendered,
             flags=self.flags,
             artifacts=artifacts,
+            reason=reason,
         )
 
     def compared(
@@ -223,6 +235,7 @@ def _stable_original(
             status="RENDER_UNAVAILABLE",
             engine=engine,
             code=error.code,
+            reason=str(error),
         )
     stable = identity_tier(original, repeat)
     if stable.status != "PASS":
@@ -254,7 +267,12 @@ def _compare_output(
         except RenderError as error:
             records.append(
                 run.record(
-                    check=check, tier="render", status="FAIL", engine=engine, code=error.code
+                    check=check,
+                    tier="render",
+                    status="FAIL",
+                    engine=engine,
+                    code=error.code,
+                    reason=str(error),
                 )
             )
             continue
@@ -265,7 +283,7 @@ def _compare_output(
         if "T1" in tiers:
             records.append(run.compared(check, engine, geometry_tier(*pair), pair))
     if "T3" in tiers:
-        if set(outputs) == set(_ENGINES):
+        if set(outputs) == set(ENGINE_NAMES):
             result = drift_tier(
                 originals["pdfium"], outputs["pdfium"], originals["mupdf"], outputs["mupdf"]
             )
@@ -275,7 +293,7 @@ def _compare_output(
                 )
             )
         else:
-            missing = ",".join(sorted(set(_ENGINES) - set(outputs)))
+            missing = ",".join(sorted(set(ENGINE_NAMES) - set(outputs)))
             records.append(
                 run.record(check=check, tier="T3", status="SKIPPED", code=f"NO_RENDER:{missing}")
             )
@@ -303,7 +321,7 @@ def _render_page(
     for dpi in options.dpis:
         run = _PageRun(candidate, options, page, dpi, flags)
         originals: dict[str, RenderedPage] = {}
-        for engine in _ENGINES:
+        for engine in ENGINE_NAMES:
             original, record = _stable_original(run, source, engine)
             records.append(record)
             if original is not None:
@@ -537,8 +555,8 @@ def run_corpus(
 def main() -> None:
     """Run local qualification for the selected corpus lock."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--corpus-dir", type=Path, default=Path.home() / ".cache/nvert-corpus")
-    parser.add_argument("--tier", choices=("smoke", "full"), default="smoke")
+    parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
+    parser.add_argument("--tier", choices=CORPUS_TIERS, default="smoke")
     parser.add_argument("--checks", default="structure,render")
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--max-pages-per-file", type=int)

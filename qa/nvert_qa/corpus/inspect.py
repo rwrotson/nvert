@@ -11,9 +11,8 @@ import pikepdf
 
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert_qa.corpus.store import CorpusError, canonical_json, write_atomic
+from nvert_qa.corpus.store import MAX_PDF_BYTES, CorpusError, canonical_json, write_atomic
 
-_MAX_INPUT_BYTES = 128 * 1024 * 1024
 _TIMEOUT_SECONDS = 90
 
 
@@ -218,7 +217,7 @@ def _worker(path: Path, output: Path) -> None:
     features = {f"size:{_bucket(len(data), (1024 * 1024, 16 * 1024 * 1024))}"}
     producer = "unknown"
     try:
-        with open_isolated_document(data, WorkerPolicy()) as document:
+        with open_isolated_document(data, WorkerPolicy(max_input_bytes=MAX_PDF_BYTES)) as document:
             summary = document.inspect()
             features.update(
                 {
@@ -247,7 +246,7 @@ def _worker(path: Path, output: Path) -> None:
 
 def inspect_candidate(path: Path) -> tuple[str, tuple[str, ...]]:
     """Extract bounded features without parsing the PDF in the caller."""
-    if path.stat().st_size > _MAX_INPUT_BYTES:
+    if path.stat().st_size > MAX_PDF_BYTES:
         raise CorpusError("EXPECTED_REJECT", "PDF exceeds qualified input size")
     with tempfile.TemporaryDirectory(prefix="nvert-corpus-inspect-") as directory:
         result = Path(directory) / "result.json"

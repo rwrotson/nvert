@@ -6,8 +6,13 @@ import secrets
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from nvert.services.pdf_v2 import InspectionPolicy
+
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
-_MAX_PDF_BYTES = 128 * 1024 * 1024
+# The corpus admits exactly the inputs the product's inspection policy admits.
+MAX_PDF_BYTES = InspectionPolicy().max_input_bytes
+DEFAULT_CORPUS_DIR = Path.home() / ".cache/nvert-corpus"
+CORPUS_TIERS = ("smoke", "full")
 
 
 class CorpusError(Exception):
@@ -34,7 +39,7 @@ class Candidate:
     def __post_init__(self) -> None:
         if not self.id or not self.source or not _SHA256.fullmatch(self.sha256):
             raise ValueError("invalid candidate identity")
-        if self.size <= 0 or self.size > _MAX_PDF_BYTES:
+        if self.size <= 0 or self.size > MAX_PDF_BYTES:
             raise ValueError("candidate exceeds qualified input size")
         if tuple(sorted(set(self.features))) != self.features:
             raise ValueError("features must be sorted and unique")
@@ -77,17 +82,17 @@ class ObjectStore:
         """Copy a bounded PDF while hashing and verify the stored copy."""
         if not source.is_file():
             raise CorpusError("INPUT_IO", "source is not a file")
-        if source.stat().st_size > _MAX_PDF_BYTES:
+        if source.stat().st_size > MAX_PDF_BYTES:
             raise CorpusError("EXPECTED_REJECT", "PDF exceeds qualified input size")
         with source.open("rb") as stream:
-            data = stream.read(_MAX_PDF_BYTES + 1)
-        if len(data) > _MAX_PDF_BYTES:
+            data = stream.read(MAX_PDF_BYTES + 1)
+        if len(data) > MAX_PDF_BYTES:
             raise CorpusError("EXPECTED_REJECT", "PDF exceeds qualified input size")
         return self.import_bytes(data)
 
     def import_bytes(self, data: bytes) -> tuple[str, int]:
         """Store one bounded PDF byte snapshot by its verified hash."""
-        if len(data) > _MAX_PDF_BYTES:
+        if len(data) > MAX_PDF_BYTES:
             raise CorpusError("EXPECTED_REJECT", "PDF exceeds qualified input size")
         if not data.startswith(b"%PDF-"):
             raise CorpusError("MALFORMED_INPUT", "source has no PDF header")

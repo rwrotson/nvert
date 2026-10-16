@@ -209,10 +209,18 @@ class MupdfEngine:
         return RenderedPage(rgba, identity, chars, boxes)
 
 
+_ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine]] = {
+    "pdfium": PdfiumEngine,
+    "mupdf": MupdfEngine,
+}
+ENGINE_NAMES = tuple(_ENGINE_TYPES)
+# A rendered page array is height x width x channels.
+IMAGE_DIMENSIONS = 3
+
+
 def engine_named(name: str) -> EngineAdapter:
     """Construct a supported renderer by its report name."""
-    if name == "pdfium":
-        return PdfiumEngine()
-    if name == "mupdf":
-        return MupdfEngine()
-    raise ValueError(f"unknown renderer: {name}")
+    engine = _ENGINE_TYPES.get(name)
+    if engine is None:
+        raise ValueError(f"unknown renderer: {name}")
+    return engine()

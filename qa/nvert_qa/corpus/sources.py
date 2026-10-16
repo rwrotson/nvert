@@ -4,12 +4,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlparse
 
-from nvert_qa.corpus.store import CorpusError
+from nvert_qa.corpus.store import CORPUS_TIERS, CorpusError
 
 _COMMIT = re.compile(r"[0-9a-f]{40}\Z")
 _MONTH = re.compile(r"\d{4}\Z")
 _KINDS = frozenset({"git", "zip-sample", "arxiv"})
-_TIERS = frozenset({"smoke", "full"})
+_TIERS = frozenset(CORPUS_TIERS)
 
 
 @dataclass(frozen=True, slots=True)
