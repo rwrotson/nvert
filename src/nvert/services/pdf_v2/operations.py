@@ -1,0 +1,81 @@
+from dataclasses import dataclass, field
+
+from nvert.services.pdf_v2.colors import RGB8, ColorValue
+from nvert.services.pdf_v2.types import InspectionPolicy
+
+_PATH_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke"})
+
+
+def _check_rgb8(value: RGB8) -> None:
+    if len(value) != 3 or any(type(item) is not int or not 0 <= item <= 255 for item in value):  # noqa: PLR2004 - RGB triplet bounds
+        raise ValueError("colors must be three 8-bit channels")
+
+
+@dataclass(frozen=True, slots=True)
+class Invert:
+    """Complement every selected paint color in encoded sRGB."""
+
+    def apply(self, value: ColorValue) -> ColorValue:
+        """Return the transformed color of a selected paint."""
+        return value.inverted()
+
+
+@dataclass(frozen=True, slots=True)
+class Replace:
+    """Replace selected paints whose 8-bit sRGB color matches the source color."""
+
+    source: RGB8
+    target: RGB8
+    tolerance: int = 0
+
+    def __post_init__(self) -> None:
+        _check_rgb8(self.source)
+        _check_rgb8(self.target)
+        if type(self.tolerance) is not int or not 0 <= self.tolerance <= 255:  # noqa: PLR2004 - channel bound
+            raise ValueError("tolerance must be between 0 and 255")
+
+    def matches(self, value: ColorValue) -> bool:
+        """Report whether a color is within the per-channel tolerance of the source."""
+        return all(
+            abs(actual - expected) <= self.tolerance
+            for actual, expected in zip(value.srgb8(), self.source, strict=True)
+        )
+
+    def apply(self, value: ColorValue) -> ColorValue:
+        """Return the replacement for a matching color, or the color itself."""
+        if not self.matches(value):
+            return value
+        return ColorValue.from_rgb8(self.target, value.family)
+
+
+type ColorOperation = Invert | Replace
+
+
+@dataclass(frozen=True, slots=True)
+class PaintSelector:
+    """Select paint uses by kind; the default selects every paint."""
+
+    paths: bool = True
+    text: bool = True
+    stencils: bool = True
+
+    def selects(self, kind: str) -> bool:
+        """Report whether a native paint kind is selected."""
+        if kind in _PATH_KINDS:
+            return self.paths
+        if kind == "text":
+            return self.text
+        return self.stencils
+
+
+@dataclass(frozen=True, slots=True)
+class TransformPolicy:
+    """Bound a transformation and choose the paint uses it edits."""
+
+    inspection: InspectionPolicy = field(default_factory=InspectionPolicy)
+    selector: PaintSelector = field(default_factory=PaintSelector)
+    max_pages_per_worker: int = 32
+
+    def __post_init__(self) -> None:
+        if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:
+            raise ValueError("worker page chunk must be a positive integer")

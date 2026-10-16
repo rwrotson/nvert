@@ -1085,12 +1085,19 @@ def test_page_contents_preserve_stream_ownership(tmp_path: Path) -> None:
     )
 
 
-def test_page_contents_reject_token_crossing_stream_boundary(tmp_path: Path) -> None:
+def test_page_contents_treat_stream_boundaries_as_whitespace(tmp_path: Path) -> None:
     source = tmp_path / "split-token.pdf"
     _make_pdf(source, streams=(b"1", b".000 0 0 rg\n"))
 
-    with pytest.raises(RuntimeError, match="token crosses content stream boundary"):
-        scan_page_contents(str(source), 0, 1024, 100, 2)
+    spans = scan_page_contents(str(source), 0, 1024, 100, 2)
+
+    assert [span.raw for span in spans if span.kind != "space"] == [
+        b"1",
+        b".000",
+        b"0",
+        b"0",
+        b"rg",
+    ]
 
 
 def test_page_contents_enforce_aggregate_limits(tmp_path: Path) -> None:

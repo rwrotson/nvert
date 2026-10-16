@@ -1,0 +1,577 @@
+import hashlib
+import logging
+from collections import defaultdict
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Literal
+
+from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, format_number, parse_number
+from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
+from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf_v2.native import (
+    NativeColorOp,
+    NativePage,
+    NativePaint,
+    NativeSpan,
+    interpret_document,
+)
+from nvert.services.pdf_v2.operations import ColorOperation, PaintSelector, TransformPolicy
+from nvert.services.pdf_v2.types import (
+    ContentPatch,
+    ContentRevision,
+    DocumentInventory,
+    ObjectRef,
+    SourceSpan,
+)
+
+logger = logging.getLogger(__name__)
+
+PLAN_SCHEMA_VERSION = 1
+_INITIAL = -1
+_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_RESET_OPERATORS = frozenset({"cs", "CS"})
+_COMPONENT_OPERATORS = frozenset({"sc", "SC", "scn", "SCN"})
+_FAMILIES: dict[str, ColorFamily] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
+_ASSUMPTIONS: dict[ColorFamily, str] = {
+    "DeviceGray": "DeviceGray is interpreted as neutral screen gray",
+    "DeviceRGB": "DeviceRGB is interpreted as encoded sRGB",
+}
+
+type Channel = Literal["fill", "stroke"]
+type _PatchKey = tuple[int, int, str, bytes]
+type _UseKey = tuple[Channel, int]
+
+
+@dataclass(frozen=True, slots=True)
+class PlanBlocker:
+    """Identify a feature that prevents the requested transformation."""
+
+    code: RejectionCode
+    page_index: int | None
+    stream: ObjectRef | None
+    offset: int | None
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlanCounts:
+    """Count the paint uses a plan inspected, selected, and changed."""
+
+    paints: int = 0
+    paints_selected: int = 0
+    paints_changed: int = 0
+    operands_changed: int = 0
+    instructions_replaced: int = 0
+    insertions: int = 0
+    images_skipped: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class TransformPlan:
+    """An immutable, verifiable set of content edits for one input snapshot."""
+
+    schema_version: int
+    input_sha256: str
+    operation: ColorOperation
+    selector: PaintSelector
+    assumptions: tuple[str, ...]
+    qpdf_version: str
+    lcms_version: int
+    revisions: tuple[ContentRevision, ...]
+    affected_pages: tuple[int, ...]
+    counts: PlanCounts
+    blockers: tuple[PlanBlocker, ...]
+
+    @property
+    def rejected(self) -> bool:
+        """Report whether a blocker prevents applying the plan."""
+        return bool(self.blockers)
+
+    @property
+    def unchanged(self) -> bool:
+        """Report whether an accepted plan leaves the document byte-identical."""
+        return not self.blockers and not self.revisions
+
+
+@dataclass(frozen=True, slots=True)
+class _Edit:
+    occurrence: int
+    stream: ObjectRef
+    offset: int
+    length: int
+    source_sha256: str
+    replacement: bytes
+    sequence: int
+
+
+@dataclass(slots=True)
+class _Tally:
+    paints: int = 0
+    paints_selected: int = 0
+    paints_changed: int = 0
+    operands_changed: int = 0
+    instructions_replaced: int = 0
+    insertions: int = 0
+    images_skipped: int = 0
+    families: set[ColorFamily] = field(default_factory=set)
+
+
+def _ref(span: NativeSpan) -> ObjectRef:
+    return ObjectRef(span.object_number, span.generation)
+
+
+def _occurrences(spans: tuple[NativeSpan, ...]) -> list[int]:
+    """Number each content stream occurrence, restarting when a repeated stream restarts."""
+    result = []
+    occurrence = -1
+    previous: tuple[ObjectRef, int] | None = None
+    for span in spans:
+        ref = _ref(span)
+        if previous is None or ref != previous[0] or (span.offset == 0 and previous[1] != 0):
+            occurrence += 1
+        result.append(occurrence)
+        previous = (ref, span.offset + span.length)
+    return result
+
+
+def _instruction_text(spans: tuple[NativeSpan, ...], op: NativeColorOp) -> bytes:
+    return b" ".join(
+        [*(spans[index].raw for index in op.operand_spans), spans[op.operator_span].raw]
+    )
+
+
+def _setter(channel: Channel, value: ColorValue) -> bytes:
+    operator = b"g" if value.family == "DeviceGray" else b"rg"
+    if channel == "stroke":
+        operator = operator.upper()
+    return value.operands() + b" " + operator
+
+
+def _wrap(instruction: bytes) -> bytes:
+    # Surrounding newlines keep inserted tokens separate from their neighbors.
+    return b"\n" + instruction + b"\n"
+
+
+class _PagePlanner:
+    """Plan the edits of one interpreted page."""
+
+    def __init__(
+        self, page: NativePage, operation: ColorOperation, selector: PaintSelector, tally: _Tally
+    ) -> None:
+        self._page = page
+        self._operation = operation
+        self._selector = selector
+        self._tally = tally
+        self._occurrence = _occurrences(page.spans)
+        self.edits: list[_Edit] = []
+        self.blockers: list[PlanBlocker] = []
+        self._values = [self._value(op) for op in page.color_ops]
+
+    def _block(self, code: RejectionCode, span: int | None, message: str) -> None:
+        location = self._page.spans[span] if span is not None and span >= 0 else None
+        self.blockers.append(
+            PlanBlocker(
+                code,
+                self._page.page_index,
+                _ref(location) if location is not None else None,
+                location.offset if location is not None else None,
+                message,
+            )
+        )
+
+    def _value(self, op: NativeColorOp) -> ColorValue | None:
+        family = _FAMILIES.get(op.family)
+        if family is None:
+            return None
+        if op.op in _RESET_OPERATORS:
+            return ColorValue.black(family)
+        try:
+            components = tuple(parse_number(self._page.spans[i].raw) for i in op.operand_spans)
+            return ColorValue(family, components)
+        except ValueError:
+            self._block(RejectionCode.INVALID_CONTENT, op.operator_span, "invalid color operand")
+            return None
+
+    def _source_value(self, source: int) -> ColorValue | None:
+        if source == _INITIAL:
+            return ColorValue.black("DeviceGray")
+        return self._values[source]
+
+    def _add(self, span: int, *, after: bool, length: int, replacement: bytes) -> None:
+        target = self._page.spans[span]
+        offset = target.offset + target.length if after else target.offset
+        raw = b"" if length == 0 else self._raw_range(span, length)
+        self.edits.append(
+            _Edit(
+                self._occurrence[span],
+                _ref(target),
+                offset,
+                len(raw),
+                hashlib.sha256(raw).hexdigest(),
+                replacement,
+                len(self.edits),
+            )
+        )
+
+    def _raw_range(self, first: int, count: int) -> bytes:
+        return b"".join(span.raw for span in self._page.spans[first : first + count])
+
+    def _insert(self, span: int, instruction: bytes, *, after: bool) -> None:
+        self._tally.insertions += 1
+        self._add(span, after=after, length=0, replacement=_wrap(instruction))
+
+    def _space_dependents(self, channel: Channel, source: int) -> bool:
+        return any(
+            op.target == channel and op.space_source == source and op.op in _COMPONENT_OPERATORS
+            for op in self._page.color_ops
+        )
+
+    def _same_stream(self, first: int, last: int) -> bool:
+        return len({self._occurrence[i] for i in range(first, last + 1)}) == 1
+
+    def _edit_source(
+        self, channel: Channel, source: int, value: ColorValue, target: ColorValue
+    ) -> None:
+        family_changes = target.family != value.family
+        if source == _INITIAL:
+            if family_changes and self._space_dependents(channel, _INITIAL):
+                self._block(
+                    RejectionCode.UNSUPPORTED_COLOR_CHANGE, None, "initial color space is reused"
+                )
+                return
+            self._insert(0, _setter(channel, target), after=False)
+            return
+        op = self._page.color_ops[source]
+        if family_changes and self._space_dependents(channel, source):
+            self._block(
+                RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                op.operator_span,
+                "replacement changes a color space that later components use",
+            )
+            return
+        if op.op in _RESET_OPERATORS:
+            setter = (
+                _setter(channel, target)
+                if family_changes
+                else target.operands() + (b" SC" if channel == "stroke" else b" sc")
+            )
+            self._insert(op.operator_span, setter, after=True)
+            return
+        if not family_changes:
+            self._replace_operands(op, target)
+            return
+        if op.op in _COMPONENT_OPERATORS or not self._same_stream(op.first_span, op.operator_span):
+            self._block(
+                RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                op.operator_span,
+                "replacement needs a color space change this instruction cannot express",
+            )
+            return
+        self._tally.instructions_replaced += 1
+        self._add(
+            op.first_span,
+            after=False,
+            length=op.operator_span - op.first_span + 1,
+            replacement=_setter(channel, target),
+        )
+
+    def _replace_operands(self, op: NativeColorOp, target: ColorValue) -> None:
+        for span, component in zip(op.operand_spans, target.components, strict=True):
+            if parse_number(self._page.spans[span].raw) == component:
+                continue
+            self._tally.operands_changed += 1
+            self._add(span, after=False, length=1, replacement=format_number(component))
+
+    def _restore(self, channel: Channel, source: int) -> bytes:
+        if source == _INITIAL:
+            return _setter(channel, ColorValue.black("DeviceGray"))
+        op = self._page.color_ops[source]
+        text = _instruction_text(self._page.spans, op)
+        if op.op not in _COMPONENT_OPERATORS:
+            return text
+        if op.space_source == _INITIAL:
+            space = _setter(channel, ColorValue.black("DeviceGray"))
+        else:
+            space = _instruction_text(self._page.spans, self._page.color_ops[op.space_source])
+        return space + b" " + text
+
+    def _channels(self, paint: NativePaint) -> list[tuple[Channel, int]]:
+        channels: list[tuple[Channel, int]] = []
+        if paint.uses_fill:
+            channels.append(("fill", paint.fill_source))
+        if paint.uses_stroke:
+            channels.append(("stroke", paint.stroke_source))
+        return channels
+
+    def _collect(
+        self,
+    ) -> tuple[dict[_UseKey, list[tuple[int, bool]]], dict[_UseKey, tuple[ColorValue, ColorValue]]]:
+        """Group paint uses by their defining color and find the colors that change."""
+        groups: dict[_UseKey, list[tuple[int, bool]]] = defaultdict(list)
+        changes: dict[_UseKey, tuple[ColorValue, ColorValue]] = {}
+        changed_paints: set[int] = set()
+        for index, paint in enumerate(self._page.paints):
+            self._tally.paints += 1
+            selected = self._selector.selects(paint.kind)
+            self._tally.paints_selected += selected
+            for key in self._channels(paint):
+                groups[key].append((index, selected))
+                value = self._source_value(key[1])
+                if not selected or value is None:
+                    continue
+                self._tally.families.add(value.family)
+                target = self._operation.apply(value)
+                if target != value:
+                    changes[key] = (value, target)
+                    changed_paints.add(index)
+        self._tally.paints_changed += len(changed_paints)
+        return groups, changes
+
+    def plan(self) -> None:
+        """Plan source edits first, then local set and restore pairs in content order."""
+        groups, changes = self._collect()
+        local: dict[int, list[tuple[Channel, int, ColorValue]]] = defaultdict(list)
+        for (channel, source), (value, target) in changes.items():
+            uses = groups[(channel, source)]
+            if all(selected for _, selected in uses):
+                self._edit_source(channel, source, value, target)
+                continue
+            for index, selected in uses:
+                if selected:
+                    local[index].append((channel, source, target))
+        for index in sorted(local):
+            self._local_edit(self._page.paints[index], local[index])
+
+    def _local_edit(
+        self, paint: NativePaint, changes: list[tuple[Channel, int, ColorValue]]
+    ) -> None:
+        setters = b" ".join(_setter(channel, target) for channel, _, target in changes)
+        restores = b" ".join(self._restore(channel, source) for channel, source, _ in changes)
+        self._insert(paint.start_span, setters, after=False)
+        self._insert(paint.operator_span, restores, after=True)
+
+
+def _page_blockers(page: NativePage) -> list[PlanBlocker]:
+    blockers = []
+    for blocker in page.blockers:
+        span = page.spans[blocker.span] if blocker.span >= 0 else None
+        blockers.append(
+            PlanBlocker(
+                RejectionCode(blocker.code),
+                page.page_index,
+                _ref(span) if span is not None else None,
+                span.offset if span is not None else None,
+                blocker.message,
+            )
+        )
+    return blockers
+
+
+def _appearance_blockers(
+    source: bytes, inventory: DocumentInventory, policy: TransformPolicy
+) -> list[PlanBlocker]:
+    appearances = [
+        (page_index, use.stream)
+        for page_index, page in enumerate(inventory.page_annotations)
+        for annotation in page.annotations
+        for use in annotation.appearances
+    ]
+    if not appearances:
+        return []
+    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+    return [
+        PlanBlocker(
+            RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE,
+            page_index,
+            stream,
+            None,
+            "annotation appearance paints content",
+        )
+        for page_index, stream in appearances
+        if decoder.decode_stream(stream).strip()
+    ]
+
+
+def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> list[PlanBlocker]:
+    blockers = []
+    if inventory.signed:
+        blockers.append(
+            PlanBlocker(
+                RejectionCode.SIGNED_INPUT, None, None, None, "signed input is inspect-only"
+            )
+        )
+    if inventory.encrypted and policy.inspection.password:
+        blockers.append(
+            PlanBlocker(
+                RejectionCode.UNSUPPORTED_ENCRYPTION,
+                None,
+                None,
+                None,
+                "native interpretation does not open password-protected input",
+            )
+        )
+    return blockers
+
+
+@dataclass(slots=True)
+class _StreamEdits:
+    decoded: dict[int, bytes] = field(default_factory=dict)
+    patch_sets: dict[tuple[int, int], frozenset[_PatchKey]] = field(default_factory=dict)
+
+
+def _merge(edits: list[_Edit]) -> tuple[_PatchKey, ...]:
+    """Combine insertions and a replacement that share an offset into one patch."""
+    by_offset: dict[int, list[_Edit]] = defaultdict(list)
+    for edit in sorted(edits, key=lambda item: (item.offset, item.length != 0, item.sequence)):
+        by_offset[edit.offset].append(edit)
+    patches = []
+    for offset, group in sorted(by_offset.items()):
+        replacements = [edit for edit in group if edit.length]
+        if len(replacements) > 1:
+            raise InspectionError(RejectionCode.INVALID_PLAN, "overlapping planned replacements")
+        replacement = replacements[0] if replacements else None
+        text = b"".join(edit.replacement for edit in group)
+        length = replacement.length if replacement else 0
+        sha = replacement.source_sha256 if replacement else _EMPTY_SHA256
+        patches.append((offset, length, sha, text))
+    return tuple(patches)
+
+
+def _collect_streams(
+    pages: tuple[NativePage, ...], planned: dict[int, list[_Edit]]
+) -> dict[ObjectRef, _StreamEdits]:
+    streams: dict[ObjectRef, _StreamEdits] = defaultdict(_StreamEdits)
+    for page in pages:
+        occurrences = _occurrences(page.spans)
+        contents: dict[int, tuple[ObjectRef, bytearray]] = {}
+        for span, occurrence in zip(page.spans, occurrences, strict=True):
+            contents.setdefault(occurrence, (_ref(span), bytearray()))[1].extend(span.raw)
+        edits_by_occurrence: dict[int, list[_Edit]] = defaultdict(list)
+        for edit in planned.get(page.page_index, []):
+            edits_by_occurrence[edit.occurrence].append(edit)
+        for occurrence, (ref, decoded) in contents.items():
+            stream = streams[ref]
+            stream.decoded[occurrence] = bytes(decoded)
+            stream.patch_sets[(page.page_index, occurrence)] = frozenset(
+                _merge(edits_by_occurrence[occurrence])
+            )
+    return streams
+
+
+def _revisions(
+    streams: dict[ObjectRef, _StreamEdits], inventory: DocumentInventory
+) -> tuple[list[ContentRevision], list[PlanBlocker], set[ObjectRef]]:
+    shared = {item.stream for item in inventory.resource_streams} | {
+        use.stream
+        for page in inventory.page_annotations
+        for annotation in page.annotations
+        for use in annotation.appearances
+    }
+    revisions = []
+    blockers = []
+    changed = set()
+    for ref in sorted(streams, key=lambda item: (item.number, item.generation)):
+        stream = streams[ref]
+        variants = set(stream.patch_sets.values())
+        if variants == {frozenset()}:
+            continue
+        if len(variants) > 1 or ref in shared:
+            blockers.append(
+                PlanBlocker(
+                    RejectionCode.UNSAFE_RESOURCE_ISOLATION,
+                    None,
+                    ref,
+                    None,
+                    "content stream is shared by uses that need different edits",
+                )
+            )
+            continue
+        decoded = next(iter(stream.decoded.values()))
+        (patch_set,) = variants
+        patches = tuple(
+            ContentPatch(SourceSpan(ref, offset, length, "color", sha), replacement)
+            for offset, length, sha, replacement in sorted(patch_set)
+        )
+        revisions.append(ContentRevision(ref, hashlib.sha256(decoded).hexdigest(), patches))
+        changed.add(ref)
+    return revisions, blockers, changed
+
+
+def _read_source(source: Path, policy: TransformPolicy) -> bytes:
+    limit = policy.inspection.max_input_bytes
+    try:
+        with source.open("rb") as stream:
+            data = stream.read(limit + 1)
+    except OSError as error:
+        raise InspectionError(RejectionCode.INPUT_IO, "cannot read input") from error
+    if len(data) > limit:
+        raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
+    return data
+
+
+def plan_transform(
+    source: Path, operation: ColorOperation, policy: TransformPolicy | None = None
+) -> TransformPlan:
+    """Plan a color transformation of a PDF file without writing output."""
+    selected = policy or TransformPolicy()
+    return plan_bytes(_read_source(source, selected), operation, selected)
+
+
+def plan_bytes(
+    source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
+) -> TransformPlan:
+    """Plan a color transformation of an immutable PDF snapshot."""
+    policy = policy or TransformPolicy()
+    inventory = inspect_bytes(source, policy.inspection)
+    tally = _Tally()
+    blockers = _input_blockers(inventory, policy)
+    qpdf_version, lcms_version = "", 0
+    revisions: list[ContentRevision] = []
+    affected: set[int] = set()
+    if not blockers:
+        native = interpret_document(source, inventory, policy)
+        qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
+        blockers.extend(_appearance_blockers(source, inventory, policy))
+        planned: dict[int, list[_Edit]] = {}
+        for page in native.pages:
+            tally.images_skipped += page.images_skipped
+            page_blockers = _page_blockers(page)
+            planner = _PagePlanner(page, operation, policy.selector, tally)
+            if not page_blockers:
+                planner.plan()
+            blockers.extend(page_blockers)
+            blockers.extend(planner.blockers)
+            planned[page.page_index] = planner.edits
+        streams = _collect_streams(native.pages, planned)
+        revisions, stream_blockers, changed = _revisions(streams, inventory)
+        blockers.extend(stream_blockers)
+        affected = {
+            index
+            for index, contents in enumerate(inventory.page_contents)
+            if changed.intersection(contents.streams)
+        }
+    if blockers:
+        revisions, affected = [], set()
+        logger.info("transformation plan rejected with %d blockers", len(blockers))
+    return TransformPlan(
+        schema_version=PLAN_SCHEMA_VERSION,
+        input_sha256=inventory.input_sha256,
+        operation=operation,
+        selector=policy.selector,
+        assumptions=tuple(_ASSUMPTIONS[family] for family in sorted(tally.families)),
+        qpdf_version=qpdf_version,
+        lcms_version=lcms_version,
+        revisions=tuple(revisions),
+        affected_pages=tuple(sorted(affected)),
+        counts=PlanCounts(
+            paints=tally.paints,
+            paints_selected=tally.paints_selected,
+            paints_changed=tally.paints_changed,
+            operands_changed=tally.operands_changed,
+            instructions_replaced=tally.instructions_replaced,
+            insertions=tally.insertions,
+            images_skipped=tally.images_skipped,
+        ),
+        blockers=tuple(blockers),
+    )

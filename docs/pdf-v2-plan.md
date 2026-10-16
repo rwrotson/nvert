@@ -2142,6 +2142,30 @@ source-based coverage of the engine and passes under ASan and UBSan; 119 Python 
 tests cover the bindings and the worker protocol. Planning, color resolution, the contract
 verifier, publication, and render qualification are not implemented yet.
 
+Further progress (2026-10-16): `plan_transform` and `plan_bytes` build an immutable
+`TransformPlan` for `Invert` and `Replace` (8-bit match with per-channel tolerance). Exact
+`Decimal` arithmetic resolves DeviceGray and DeviceRGB colors, quantizes with
+`floor(255 * clamp(c) + 0.5)`, and writes complements without rounding. When every use of a color
+instruction is selected, the planner rewrites only the changed numeric operand tokens; it inserts
+an explicit setter for the initial black and after a `cs`/`CS` reset. A replacement that changes a
+gray setter to RGB replaces that one instruction and is rejected as `UNSUPPORTED_COLOR_CHANGE`
+when later components rely on its color space. When a `PaintSelector` selects only some uses of a
+color, the planner inserts a setter before the path object or text-show instruction and restores
+the original lexical color instruction after it, without `q`/`Q`. A content stream whose
+occurrences need different edits, or that is also a Form or annotation appearance, is rejected as
+`UNSAFE_RESOURCE_ISOLATION`; signed input, password-protected input, and annotation appearances
+with painting content are rejected before planning. `nvert.services.pdf_v2.native` is the only
+module that imports `nvert_native`, enforced by import-linter.
+
+The native scanner now tokenizes each `Contents` stream separately, because PDFium, MuPDF, and
+Poppler treat a stream boundary as whitespace; the Stage 1 scanner rejected valid content such as
+`0.2 g` followed by a stream starting with `0`. On the local books, inversion planning accepts
+APIs (335 pages, 29,747 paint uses, 394 stream revisions, 15 s) and rejects Mastering
+(`MISSING_SOURCE_PROFILE`, CMYK), Test (`UNSUPPORTED_COLOR_SPACE`), and Test2 and DDD
+(`UNSUPPORTED_FORM_CONTEXT`). `uv run poe check` passes with 974 tests and 99.79% branch
+coverage, including 100% for the new planner, color, operation, and native-adapter modules. The
+contract verifier, publication, and render qualification are not implemented yet.
+
 Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
 
 ### Stage 3: text and resource contexts

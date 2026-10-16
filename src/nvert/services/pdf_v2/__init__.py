@@ -1,7 +1,22 @@
+from nvert.services.pdf_v2.colors import ColorValue
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import PdfV2Error, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert.services.pdf_v2.lexical import validate_decoded_page_spans, validate_page_spans
+from nvert.services.pdf_v2.operations import (
+    ColorOperation,
+    Invert,
+    PaintSelector,
+    Replace,
+    TransformPolicy,
+)
+from nvert.services.pdf_v2.planner import (
+    PlanBlocker,
+    PlanCounts,
+    TransformPlan,
+    plan_bytes,
+    plan_transform,
+)
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
     AppearanceUse,
@@ -19,18 +34,29 @@ __all__ = [
     "AnnotationInventory",
     "AppearanceUse",
     "CatalogFeatures",
+    "ColorOperation",
+    "ColorValue",
     "DocumentInventory",
     "IndependentContentDecoder",
     "InspectionPolicy",
+    "Invert",
     "ObjectRef",
     "PageAnnotations",
     "PageContents",
     "PageResources",
+    "PaintSelector",
     "PdfV2Error",
+    "PlanBlocker",
+    "PlanCounts",
     "RejectionCode",
+    "Replace",
     "ResourceBinding",
+    "TransformPlan",
+    "TransformPolicy",
     "inspect_bytes",
     "inspect_document",
+    "plan_bytes",
+    "plan_transform",
     "validate_decoded_page_spans",
     "validate_page_spans",
 ]

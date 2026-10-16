@@ -1,0 +1,98 @@
+import logging
+from dataclasses import dataclass
+
+from nvert_native import InterpretPolicy, ScanPolicy
+from nvert_native.isolated import (
+    IsolatedColorOp,
+    IsolatedPage,
+    IsolatedPaint,
+    IsolatedSpan,
+    NativeWorkerError,
+    WorkerPolicy,
+    open_isolated_document,
+)
+
+from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
+from nvert.services.pdf_v2.lexical import validate_page_spans
+from nvert.services.pdf_v2.operations import TransformPolicy
+from nvert.services.pdf_v2.types import DocumentInventory
+
+logger = logging.getLogger(__name__)
+
+# The planner reads native records through these aliases; only this module imports nvert_native.
+type NativeSpan = IsolatedSpan
+type NativeColorOp = IsolatedColorOp
+type NativePaint = IsolatedPaint
+type NativePage = IsolatedPage
+
+_PASSTHROUGH_CODES = {
+    "INPUT_IO": RejectionCode.INPUT_IO,
+    "MALFORMED_INPUT": RejectionCode.MALFORMED_INPUT,
+    "RESOURCE_LIMIT": RejectionCode.RESOURCE_LIMIT,
+    "SOURCE_CHANGED": RejectionCode.SOURCE_CHANGED,
+    "UNSUPPORTED_FILTER": RejectionCode.UNSUPPORTED_FILTER,
+}
+_LIMIT_CODES = frozenset(
+    {
+        "RESULT_LIMIT",
+        "WORKER_CPU_LIMIT",
+        "WORKER_MEMORY_LIMIT",
+        "WORKER_RSS_LIMIT",
+        "WORKER_TIMEOUT",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class NativeInterpretation:
+    """Validated native page interpretations and the engine versions that produced them."""
+
+    pages: tuple[NativePage, ...]
+    qpdf_version: str
+    lcms_version: int
+
+
+def rejection_code(native_code: str) -> RejectionCode:
+    """Map a native worker failure code to a stable V2 rejection code."""
+    if native_code in _PASSTHROUGH_CODES:
+        return _PASSTHROUGH_CODES[native_code]
+    if native_code in _LIMIT_CODES:
+        return RejectionCode.RESOURCE_LIMIT
+    return RejectionCode.NATIVE_WORKER_FAILED
+
+
+def _worker_policy(policy: TransformPolicy) -> WorkerPolicy:
+    limits = policy.inspection
+    scan = ScanPolicy(
+        max_decoded_bytes=limits.max_page_content_bytes, max_streams=limits.max_page_streams
+    )
+    return WorkerPolicy(
+        scan=scan,
+        interpret=InterpretPolicy(scan=scan),
+        max_input_bytes=limits.max_input_bytes,
+        max_pages_per_worker=policy.max_pages_per_worker,
+    )
+
+
+def interpret_document(
+    source: bytes, inventory: DocumentInventory, policy: TransformPolicy
+) -> NativeInterpretation:
+    """Interpret every page natively and check span ownership against the inventory."""
+    try:
+        with open_isolated_document(source, _worker_policy(policy)) as document:
+            if document.input_sha256 != inventory.input_sha256:
+                raise InspectionError(
+                    RejectionCode.SOURCE_CHANGED, "native input differs from inventory"
+                )
+            summary = document.inspect()
+            if summary.page_count != inventory.page_count:
+                raise InspectionError(
+                    RejectionCode.PARSER_DISAGREEMENT, "native page count differs"
+                )
+            pages = document.interpret_pages(range(inventory.page_count))
+    except NativeWorkerError as error:
+        logger.info("native interpretation rejected: %s", error.code)
+        raise InspectionError(rejection_code(error.code), str(error)) from error
+    for page in pages:
+        validate_page_spans(inventory, page.page_index, inventory.input_sha256, page.spans)
+    return NativeInterpretation(pages, summary.qpdf_version, summary.lcms_version)

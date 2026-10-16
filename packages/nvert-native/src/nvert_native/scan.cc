@@ -3,12 +3,10 @@
 
 #include "nvert_native/scan.h"
 
-#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <qpdf/BufferInputSource.hh>
@@ -88,58 +86,59 @@ std::string TokenKind(QPDFTokenizer::token_type_e type) {
   throw std::runtime_error("MALFORMED_INPUT: unexpected token type");
 }
 
-// Splits token byte ranges into spans owned by content stream segments.
-class SpanBuilder {
- public:
-  SpanBuilder(const std::string& decoded,
-              const std::vector<StreamSegment>& segments,
-              std::size_t max_tokens)
-      : decoded_(decoded), segments_(segments), max_tokens_(max_tokens) {}
-
-  // Adds one token. Only whitespace may continue into the next stream.
-  void Add(std::size_t start, std::size_t end, const std::string& kind,
-           bool splittable) {
-    SkipEndedSegments(start);
-    std::size_t cursor = start;
-    while (cursor < end) {
-      if (segment_ == segments_.size()) {
-        throw std::runtime_error("MALFORMED_INPUT: token has no owning stream");
-      }
-      const StreamSegment& segment = segments_[segment_];
-      const std::size_t piece_end = std::min(end, segment.end);
-      if (piece_end < end && !splittable) {
-        throw std::runtime_error(
-            "MALFORMED_INPUT: token crosses content stream boundary");
-      }
-      if (spans_.size() >= max_tokens_) {
-        throw std::runtime_error("RESOURCE_LIMIT: content tokens");
-      }
-      spans_.push_back({.object_number = segment.object_number,
-                        .generation = segment.generation,
-                        .offset = cursor - segment.start,
-                        .length = piece_end - cursor,
-                        .kind = kind,
-                        .raw = decoded_.substr(cursor, piece_end - cursor)});
-      cursor = piece_end;
-      SkipEndedSegments(cursor);
+// Tokenizes one content stream on its own: viewers treat the boundary between
+// the streams of a Contents array as whitespace. Returns true after an inline
+// image's BI operator when stop_at_inline_image is set.
+bool ScanSegment(const std::string& decoded, const StreamSegment& segment,
+                 std::size_t max_tokens, bool stop_at_inline_image,
+                 std::vector<LexicalSpan>* spans) {
+  const std::string content =
+      decoded.substr(segment.start, segment.end - segment.start);
+  BufferInputSource input("content stream", content);
+  QPDFTokenizer tokenizer;
+  tokenizer.allowEOF();
+  tokenizer.includeIgnorable();
+  std::size_t previous_end = 0;
+  while (true) {
+    const QPDFTokenizer::Token token =
+        tokenizer.readToken(input, "content stream", true);
+    const QPDFTokenizer::token_type_e type = token.getType();
+    if (type == QPDFTokenizer::tt_eof) {
+      break;
+    }
+    if (type == QPDFTokenizer::tt_bad) {
+      throw std::runtime_error("MALFORMED_INPUT: invalid content token");
+    }
+    const bool inline_image =
+        type == QPDFTokenizer::tt_word && token.getValue() == "BI";
+    if (inline_image && !stop_at_inline_image) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: lexical scan");
+    }
+    const auto start = static_cast<std::size_t>(input.getLastOffset());
+    const auto end = static_cast<std::size_t>(input.tell());
+    if (start != previous_end || end < start || end > content.size()) {
+      throw std::runtime_error(
+          "MALFORMED_INPUT: token offsets are inconsistent");
+    }
+    if (spans->size() >= max_tokens) {
+      throw std::runtime_error("RESOURCE_LIMIT: content tokens");
+    }
+    spans->push_back({.object_number = segment.object_number,
+                      .generation = segment.generation,
+                      .offset = start,
+                      .length = end - start,
+                      .kind = TokenKind(type),
+                      .raw = content.substr(start, end - start)});
+    previous_end = end;
+    if (inline_image) {
+      return true;
     }
   }
-
-  std::vector<LexicalSpan> Release() { return std::move(spans_); }
-
- private:
-  void SkipEndedSegments(std::size_t position) {
-    while (segment_ < segments_.size() && position >= segments_[segment_].end) {
-      ++segment_;
-    }
+  if (previous_end != content.size()) {
+    throw std::runtime_error("MALFORMED_INPUT: unscanned content bytes");
   }
-
-  const std::string& decoded_;
-  const std::vector<StreamSegment>& segments_;
-  std::size_t max_tokens_;
-  std::size_t segment_ = 0;
-  std::vector<LexicalSpan> spans_;
-};
+  return false;
+}
 
 }  // namespace
 
@@ -211,47 +210,30 @@ std::vector<LexicalSpan> ScanDecoded(const std::string& decoded,
                                      const std::vector<StreamSegment>& segments,
                                      std::size_t max_tokens,
                                      bool* stopped_at_inline_image) {
-  BufferInputSource input("content stream", decoded);
-  QPDFTokenizer tokenizer;
-  tokenizer.allowEOF();
-  tokenizer.includeIgnorable();
-  SpanBuilder builder(decoded, segments, max_tokens);
-  std::size_t previous_end = 0;
-  if (stopped_at_inline_image != nullptr) {
-    *stopped_at_inline_image = false;
-  }
-  while (true) {
-    const QPDFTokenizer::Token token =
-        tokenizer.readToken(input, "content stream", true);
-    const QPDFTokenizer::token_type_e type = token.getType();
-    if (type == QPDFTokenizer::tt_eof) {
+  std::size_t covered = 0;
+  for (const StreamSegment& segment : segments) {
+    if (segment.start != covered || segment.end < segment.start) {
       break;
     }
-    if (type == QPDFTokenizer::tt_bad) {
-      throw std::runtime_error("MALFORMED_INPUT: invalid content token");
-    }
-    const bool inline_image =
-        type == QPDFTokenizer::tt_word && token.getValue() == "BI";
-    if (inline_image && stopped_at_inline_image == nullptr) {
-      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: lexical scan");
-    }
-    const auto start = static_cast<std::size_t>(input.getLastOffset());
-    const auto end = static_cast<std::size_t>(input.tell());
-    if (start != previous_end || end < start || end > decoded.size()) {
-      throw std::runtime_error(
-          "MALFORMED_INPUT: token offsets are inconsistent");
-    }
-    builder.Add(start, end, TokenKind(type), type == QPDFTokenizer::tt_space);
-    previous_end = end;
-    if (inline_image) {
-      *stopped_at_inline_image = true;
-      return builder.Release();
-    }
+    covered = segment.end;
   }
-  if (previous_end != decoded.size()) {
-    throw std::runtime_error("MALFORMED_INPUT: unscanned content bytes");
+  if (covered != decoded.size() ||
+      (!segments.empty() && segments.back().end != covered)) {
+    throw std::runtime_error(
+        "MALFORMED_INPUT: content streams do not cover decoded bytes");
   }
-  return builder.Release();
+  const bool stop_at_inline_image = stopped_at_inline_image != nullptr;
+  bool stopped = false;
+  std::vector<LexicalSpan> spans;
+  for (const StreamSegment& segment : segments) {
+    stopped =
+        ScanSegment(decoded, segment, max_tokens, stop_at_inline_image, &spans);
+    if (stopped) break;
+  }
+  if (stop_at_inline_image) {
+    *stopped_at_inline_image = stopped;
+  }
+  return spans;
 }
 
 }  // namespace nvert_native

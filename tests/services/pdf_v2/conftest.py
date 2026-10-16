@@ -76,3 +76,31 @@ def dropped_trailer_entry_pdf() -> Callable[[bytes, bytes], bytes]:
         )
 
     return factory
+
+
+type ResourceBuilder = Callable[[pikepdf.Pdf], pikepdf.Dictionary]
+
+
+@pytest.fixture
+def content_pdf() -> Callable[..., bytes]:
+    """Build PDF bytes whose pages have the given Contents streams and resources."""
+
+    def factory(
+        *contents: bytes,
+        pages: tuple[tuple[bytes, ...], ...] | None = None,
+        resources: ResourceBuilder | None = None,
+    ) -> bytes:
+        pdf = pikepdf.new()
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica
+        )
+        shared = resources(pdf) if resources is not None else pikepdf.Dictionary(Font={"/F1": font})
+        for page_contents in pages if pages is not None else (contents,):
+            page = pdf.add_blank_page(page_size=(100, 100))
+            page.obj.Resources = shared
+            page.obj.Contents = pikepdf.Array([pdf.make_stream(item) for item in page_contents])
+        output = BytesIO()
+        pdf.save(output)
+        return output.getvalue()
+
+    return factory

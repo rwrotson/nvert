@@ -82,18 +82,33 @@ TEST(ScanTest, SkipsLeadingEmptyStreams) {
   EXPECT_EQ(spans[0].object_number, 5);
 }
 
+TEST(ScanTest, TreatsStreamBoundariesAsTokenBoundaries) {
+  const std::vector<LexicalSpan> spans =
+      ScanDecoded("0.2 g0 0 m", {{4, 0, 0, 5}, {5, 0, 5, 10}}, 100);
+
+  std::vector<std::string> tokens;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind != "space") tokens.push_back(span.raw);
+  }
+  EXPECT_EQ(tokens, std::vector<std::string>({"0.2", "g", "0", "0", "m"}));
+  EXPECT_EQ(spans[3].object_number, 5);
+  EXPECT_EQ(spans[3].offset, 0);
+}
+
 TEST(ScanTest, RejectsMalformedAndOversizedInput) {
   EXPECT_EQ(ErrorMessage([] { ScanOne(")"); }),
             "MALFORMED_INPUT: invalid content token");
-  EXPECT_EQ(ErrorMessage(
-                [] { ScanDecoded("12 g", {{4, 0, 0, 1}, {5, 0, 1, 4}}, 100); }),
-            "MALFORMED_INPUT: token crosses content stream boundary");
-  EXPECT_EQ(ErrorMessage([] { ScanDecoded("1 g", {{4, 0, 0, 1}}, 100); }),
-            "MALFORMED_INPUT: token has no owning stream");
-  EXPECT_EQ(ErrorMessage([] { ScanDecoded("1", {}, 100); }),
-            "MALFORMED_INPUT: token has no owning stream");
-  EXPECT_EQ(ErrorMessage([] { ScanDecoded("1  ", {{4, 0, 0, 2}}, 100); }),
-            "MALFORMED_INPUT: token has no owning stream");
+  EXPECT_EQ(ErrorMessage([] { ScanOne("(open", 100); }),
+            "MALFORMED_INPUT: invalid content token");
+  for (const std::vector<StreamSegment>& segments :
+       std::vector<std::vector<StreamSegment>>{{},
+                                               {{4, 0, 0, 1}},
+                                               {{4, 0, 1, 3}},
+                                               {{4, 0, 0, 2}, {5, 0, 1, 3}},
+                                               {{4, 0, 0, 3}, {5, 0, 3, 2}}}) {
+    EXPECT_EQ(ErrorMessage([&] { ScanDecoded("1 g", segments, 100); }),
+              "MALFORMED_INPUT: content streams do not cover decoded bytes");
+  }
   EXPECT_EQ(ErrorMessage([] { ScanOne("1 2 3", 2); }),
             "RESOURCE_LIMIT: content tokens");
 }
