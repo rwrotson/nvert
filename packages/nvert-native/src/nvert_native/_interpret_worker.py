@@ -73,10 +73,6 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
         "blocker_count": page.blocker_count,
         "images_skipped": page.images_skipped,
         "graphics_state_uses": page.graphics_state_uses,
-        "mask_forms": [
-            {"object_number": mask.object_number, "generation": mask.generation}
-            for mask in page.mask_forms
-        ],
     }
 
 

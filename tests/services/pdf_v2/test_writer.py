@@ -43,12 +43,24 @@ from nvert.services.pdf_v2.verify import (
 from nvert.services.pdf_v2.writer import (
     _has_negative_zero_in_dictionary,
     _PreservationWriter,
+    _raw_dictionary_entries,
     _replacement_stream,
     _validate_source_layout,
     append_comment_revision,
     append_content_batch_revision,
     append_content_patch_revision,
 )
+
+
+def _stream_with(original: generic.StreamObject, data: bytes) -> generic.StreamObject:
+    """Rebuild a stream from pyHanko's parsed entries to forge a revision in a test."""
+    entries = []
+    for key in original:
+        name, value = BytesIO(), BytesIO()
+        generic.NameObject(key).write_to_stream(name)
+        original.raw_get(key).write_to_stream(value)
+        entries.append((name.getvalue(), value.getvalue()))
+    return _replacement_stream(tuple(entries), data)
 
 
 def _content_ref(source: bytes) -> ObjectRef:
@@ -649,7 +661,7 @@ def test_verifier_rejects_identical_protected_object_rewrite(
         ref.number, ref.generation, reader
     ).get_object()
     assert isinstance(content, generic.StreamObject)
-    writer.objects[(ref.generation, ref.number)] = _replacement_stream(
+    writer.objects[(ref.generation, ref.number)] = _stream_with(
         content, content.data + b"\n% nvert preservation probe\n"
     )
     page_ref = PdfReader(BytesIO(source), strict=True).pages[0].indirect_reference
@@ -1295,7 +1307,7 @@ def test_verifier_rejects_protected_object_change_in_same_revision(
     content = generic.IndirectObject(  # type: ignore[no-untyped-call]
         content_ref.number, content_ref.generation, reader
     ).get_object()
-    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+    writer.objects[(content_ref.generation, content_ref.number)] = _stream_with(
         content, content.data + b"\n% nvert preservation probe\n"
     )
     protected = generic.IndirectObject(  # type: ignore[no-untyped-call]
@@ -1339,7 +1351,7 @@ def test_verifier_rejects_text_or_geometry_change_in_same_revision(
         content_ref.number, content_ref.generation, reader
     ).get_object()
     changed_content = original_content.replace(original_token, mutated_token)
-    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+    writer.objects[(content_ref.generation, content_ref.number)] = _stream_with(
         content, changed_content + b"\n% nvert preservation probe\n"
     )
     output_stream = BytesIO()
@@ -1380,7 +1392,7 @@ def test_verifier_rejects_unselected_resource_reference_swap(make_pdf: Callable[
     content = generic.IndirectObject(  # type: ignore[no-untyped-call]
         content_ref.number, content_ref.generation, reader
     ).get_object()
-    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+    writer.objects[(content_ref.generation, content_ref.number)] = _stream_with(
         content, content.data + b"\n% nvert preservation probe\n"
     )
     page = generic.IndirectObject(  # type: ignore[no-untyped-call]
@@ -1442,14 +1454,14 @@ def test_verifier_rejects_protected_paint_property_in_same_revision(
     content = generic.IndirectObject(  # type: ignore[no-untyped-call]
         content_ref.number, content_ref.generation, reader
     ).get_object()
-    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+    writer.objects[(content_ref.generation, content_ref.number)] = _stream_with(
         content, content.data + b"\n% nvert preservation probe\n"
     )
     if property_name == "mask_sample":
         mask = generic.IndirectObject(  # type: ignore[no-untyped-call]
             mask_ref.number, mask_ref.generation, reader
         ).get_object()
-        writer.objects[(mask_ref.generation, mask_ref.number)] = _replacement_stream(mask, b"\x40")
+        writer.objects[(mask_ref.generation, mask_ref.number)] = _stream_with(mask, b"\x40")
     else:
         state = generic.IndirectObject(  # type: ignore[no-untyped-call]
             state_ref.number, state_ref.generation, reader
@@ -1521,13 +1533,13 @@ def test_verifier_rejects_font_program_change_in_same_revision(
     content = generic.IndirectObject(  # type: ignore[no-untyped-call]
         content_ref.number, content_ref.generation, reader
     ).get_object()
-    writer.objects[(content_ref.generation, content_ref.number)] = _replacement_stream(
+    writer.objects[(content_ref.generation, content_ref.number)] = _stream_with(
         content, content.data + b"\n% nvert preservation probe\n"
     )
     program = generic.IndirectObject(  # type: ignore[no-untyped-call]
         program_ref.number, program_ref.generation, reader
     ).get_object()
-    writer.objects[(program_ref.generation, program_ref.number)] = _replacement_stream(
+    writer.objects[(program_ref.generation, program_ref.number)] = _stream_with(
         program, changed_program
     )
     output_stream = BytesIO()
@@ -1613,7 +1625,7 @@ def test_comment_revision_rejects_changed_source(make_pdf: Callable[..., Path]) 
 def test_comment_revision_rejects_non_content_stream(make_pdf: Callable[..., Path]) -> None:
     source = make_pdf().read_bytes()
 
-    with pytest.raises(WriterError, match="not a page content stream"):
+    with pytest.raises(WriterError, match="not a content stream"):
         append_comment_revision(source, ObjectRef(1, 0), hashlib.sha256(source).hexdigest())
 
 
@@ -1727,3 +1739,50 @@ def test_comment_revision_edits_stream_with_eol_counted_in_length() -> None:
     candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
 
     verify_comment_candidate(source, candidate, ref)
+
+
+def test_raw_dictionary_entries_keep_exact_value_bytes() -> None:
+    data = (
+        b"7 0 obj % note\n<< /A [0.0 [1] (x]) <<>>] /B << /C <6162> >> /D 12 0 R /E /N#20x"
+        b" /F .5 /G (a\\)b) % tail\n>> stream"
+    )
+
+    assert _raw_dictionary_entries(data, 0) == (
+        (b"/A", b"[0.0 [1] (x]) <<>>]"),
+        (b"/B", b"<< /C <6162> >>"),
+        (b"/D", b"12 0 R"),
+        (b"/E", b"/N#20x"),
+        (b"/F", b".5"),
+        (b"/G", b"(a\\)b)"),
+    )
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (b"stream", "header"),
+        (b"7 0 obj [1]", "dictionary is missing"),
+        (b"7 0 obj << 1 2 >>", "not a name"),
+        (b"7 0 obj << /A [1 2", "unterminated"),
+        (b"7 0 obj << /A 1 %", "not a name"),
+    ],
+)
+def test_raw_dictionary_entries_reject_malformed_dictionaries(data: bytes, message: str) -> None:
+    with pytest.raises(WriterError, match=message):
+        _raw_dictionary_entries(data, 0)
+
+
+def test_writer_rejects_dictionaries_that_parsers_read_differently(
+    make_pdf: Callable[..., Path],
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n").read_bytes()
+    ref = _content_ref(source)
+    header = b"%d %d obj" % (ref.number, ref.generation)
+    start = source.index(header) + len(header)
+    opening = source.index(b"<<", start)
+    duplicated = source[: opening + 2] + b" /Z 1 /Z 2" + source[opening + 2 :]
+
+    with pytest.raises(WriterError) as error:
+        append_comment_revision(duplicated, ref, hashlib.sha256(duplicated).hexdigest())
+
+    assert error.value.code in {RejectionCode.PARSER_DISAGREEMENT, RejectionCode.MALFORMED_INPUT}

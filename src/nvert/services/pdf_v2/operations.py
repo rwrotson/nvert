@@ -49,7 +49,21 @@ class Replace:
         return ColorValue.from_rgb8(self.target, value.family)
 
 
-type ColorOperation = Invert | Replace
+@dataclass(frozen=True, slots=True)
+class SetColor:
+    """Assign one 8-bit sRGB color to every selected paint."""
+
+    target: RGB8
+
+    def __post_init__(self) -> None:
+        _check_rgb8(self.target)
+
+    def apply(self, value: ColorValue) -> ColorValue:
+        """Return the target color in the paint's own family when it can express it."""
+        return ColorValue.from_rgb8(self.target, value.family)
+
+
+type ColorOperation = Invert | Replace | SetColor
 
 
 @dataclass(frozen=True, slots=True)

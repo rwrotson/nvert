@@ -9,20 +9,29 @@ from pypdf import PdfReader
 from pypdf.generic import (
     ArrayObject,
     BooleanObject,
+    ByteStringObject,
     ContentStream,
     DictionaryObject,
+    IndirectObject,
     NameObject,
     NumberObject,
     PdfObject,
+    StreamObject,
+    TextStringObject,
     read_object,
 )
 
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert.services.pdf_v2.operations import Invert, PaintSelector, Replace
+from nvert.services.pdf_v2.operations import ColorOperation, Invert, PaintSelector, SetColor
 from nvert.services.pdf_v2.planner import TransformPlan
-from nvert.services.pdf_v2.types import InspectionPolicy, VerificationReport
+from nvert.services.pdf_v2.types import (
+    DocumentInventory,
+    InspectionPolicy,
+    ObjectRef,
+    VerificationReport,
+)
 from nvert.services.pdf_v2.verify import verify_content_batch_candidate
 
 # pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
@@ -34,10 +43,18 @@ _COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3}
 _COLOR_OPERATORS = frozenset(
     {b"g", b"G", b"rg", b"RG", b"k", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"}
 )
-_STROKE_PAINTS = frozenset({b"S", b"s"})
-_FILL_PAINTS = frozenset({b"f", b"F", b"f*"})
-_BOTH_PAINTS = frozenset({b"B", b"B*", b"b", b"b*"})
+# Path-painting operators: paint kind, uses fill, uses stroke.
+_PATH_PAINTS = {
+    **dict.fromkeys((b"S", b"s"), ("path_stroke", False, True)),
+    **dict.fromkeys((b"f", b"F", b"f*"), ("path_fill", True, False)),
+    **dict.fromkeys((b"B", b"B*", b"b", b"b*"), ("path_fill_stroke", True, True)),
+}
 _TEXT_SHOWS = frozenset({b"Tj", b"TJ", b"'", b'"'})
+_FILL_MODES = frozenset({0, 2, 4, 6})
+_STROKE_MODES = frozenset({1, 2, 5, 6})
+# Nested Form, soft-mask, and glyph executions; deeper content is not verified.
+_MAX_DEPTH = 12
+_MAX_CODE = 255
 
 type _Operation = tuple[list[PdfObject], bytes]
 type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
@@ -50,6 +67,8 @@ class _Color:
 
 
 _BLACK = _Color("DeviceGray", (Decimal(0),))
+# The color of the text that shows a Type 3 glyph, inside the glyph description.
+_INHERITED = _Color("Inherited", ())
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,15 +83,31 @@ class _State:
     fill: _Color = _BLACK
     stroke: _Color = _BLACK
     render_mode: int = 0
+    # The selected font when it is a Type 3 font.
+    font: DictionaryObject | None = None
+
+    def copy(self) -> _State:
+        return _State(self.fill, self.stroke, self.render_mode, self.font)
 
 
 @dataclass(slots=True)
-class _Page:
-    """Collect the non-color instructions and paint colors of one page."""
+class _GlyphUse:
+    """Record which text colors a glyph description paints with."""
+
+    fill: bool = False
+    stroke: bool = False
+
+
+@dataclass(slots=True)
+class _Scope:
+    """Describe one executed content stream."""
 
     resources: DictionaryObject
-    instructions: list[_Operation] = field(default_factory=list)
-    paints: list[_Paint] = field(default_factory=list)
+    glyph: bool = False
+    uncolored: bool = False
+    # Soft-mask content defines coverage: its streams are compared, not its paints.
+    protected: bool = False
+    uses: _GlyphUse = field(default_factory=_GlyphUse)
 
 
 def _fail(message: str) -> VerificationError:
@@ -119,7 +154,7 @@ def _space(resources: DictionaryObject, name: PdfObject) -> str:
 
 def _set_color(
     state: _State,
-    page: _Page,
+    resources: DictionaryObject,
     operands: list[PdfObject],
     operator: bytes,
     raw: tuple[Decimal | None, ...] | None,
@@ -134,9 +169,11 @@ def _set_color(
     elif lower == b"cs":
         if len(operands) != 1:
             raise _fail("color space operator has invalid operands")
-        family = _space(page.resources, operands[0])
+        family = _space(resources, operands[0])
         color = _Color(family, (Decimal(0),) * _COMPONENTS[family])
     elif lower in {b"sc", b"scn"}:
+        if current.family not in _COMPONENTS:
+            raise _fail("glyph color uses the text color space")
         color = _Color(current.family, _numbers(operands, _COMPONENTS[current.family], raw))
     else:
         raise _fail("verified page uses DeviceCMYK")
@@ -144,33 +181,6 @@ def _set_color(
         state.stroke = color
     else:
         state.fill = color
-
-
-def _is_stencil(resources: DictionaryObject, operands: list[PdfObject]) -> bool:
-    if len(operands) != 1:
-        return False
-    xobject = _resource(resources, "/XObject", operands[0])
-    if not isinstance(xobject, DictionaryObject) or xobject.get("/Subtype") != "/Image":
-        return False
-    mask = xobject.get("/ImageMask")
-    return isinstance(mask, BooleanObject) and bool(mask)
-
-
-def _paint(state: _State, operands: list[PdfObject], operator: bytes, page: _Page) -> None:
-    if operator in _STROKE_PAINTS:
-        page.paints.append(_Paint("path_stroke", None, state.stroke))
-    elif operator in _FILL_PAINTS:
-        page.paints.append(_Paint("path_fill", state.fill, None))
-    elif operator in _BOTH_PAINTS:
-        page.paints.append(_Paint("path_fill_stroke", state.fill, state.stroke))
-    elif operator in _TEXT_SHOWS:
-        mode = state.render_mode
-        fill = state.fill if mode in {0, 2, 4, 6} else None
-        stroke = state.stroke if mode in {1, 2, 5, 6} else None
-        if fill is not None or stroke is not None:
-            page.paints.append(_Paint("text", fill, stroke))
-    elif operator == b"Do" and _is_stencil(page.resources, operands):
-        page.paints.append(_Paint("stencil_mask", state.fill, None))
 
 
 def _exact_operands(
@@ -183,34 +193,229 @@ def _exact_operands(
     return raw_colors[index][1]
 
 
-def _interpret(
-    operations: list[_Operation],
-    resources: DictionaryObject,
-    raw_colors: list[_RawColorOp] | None = None,
-) -> _Page:
-    """Model color state independently of the native interpreter."""
-    page = _Page(resources)
-    state = _State()
-    stack: list[_State] = []
-    color_index = 0
-    for operands, operator in operations:
-        if operator in _COLOR_OPERATORS:
-            raw = _exact_operands(raw_colors, color_index, operator)
-            color_index += 1
-            _set_color(state, page, operands, operator, raw)
-            continue
-        page.instructions.append((operands, operator))
-        if operator == b"q":
-            stack.append(_State(state.fill, state.stroke, state.render_mode))
-        elif operator == b"Q" and stack:
-            state = stack.pop()
-        elif operator == b"Tr" and len(operands) == 1 and isinstance(operands[0], NumberObject):
+def _type3_font(value: PdfObject | None) -> DictionaryObject | None:
+    font = _dictionary(value)
+    return font if font is not None and font.get("/Subtype") == "/Type3" else None
+
+
+def _string_bytes(value: PdfObject) -> bytes:
+    if isinstance(value, TextStringObject):
+        return value.original_bytes
+    if isinstance(value, ByteStringObject):
+        return bytes(value)
+    raise _fail("text operand is not a string")
+
+
+def _shown_codes(operands: list[PdfObject], operator: bytes) -> bytes:
+    if operator == b"TJ":
+        if len(operands) != 1 or not isinstance(operands[0], ArrayObject):
+            raise _fail("text array operand is invalid")
+        return b"".join(
+            _string_bytes(item)
+            for item in operands[0]
+            if isinstance(item, (TextStringObject, ByteStringObject))
+        )
+    if not operands:
+        raise _fail("text operand is missing")
+    return _string_bytes(operands[-1])
+
+
+def _difference_names(font: DictionaryObject) -> dict[int, str]:
+    encoding = _dictionary(font.get("/Encoding"))
+    differences = encoding.get("/Differences") if encoding is not None else None
+    names: dict[int, str] = {}
+    code = -1
+    for item in differences if isinstance(differences, ArrayObject) else ():
+        if isinstance(item, NumberObject):
+            code = int(item)
+        elif isinstance(item, NameObject) and 0 <= code <= _MAX_CODE:
+            names[code] = str(item)
+            code += 1
+    return names
+
+
+def _indirect_entry(dictionary: DictionaryObject | None, key: str) -> IndirectObject:
+    entry = dictionary.raw_get(key) if dictionary is not None and key in dictionary else None
+    if not isinstance(entry, IndirectObject):
+        raise _fail("invoked content is not an indirect stream")
+    return entry
+
+
+def _ref(entry: IndirectObject) -> ObjectRef:
+    return ObjectRef(entry.idnum, entry.generation)
+
+
+def _stencil(xobject: StreamObject) -> bool:
+    mask = xobject.get("/ImageMask")
+    # pypdf's BooleanObject is truthy even when false; compare its value.
+    return isinstance(mask, BooleanObject) and mask.value is True
+
+
+class _PageModel:
+    """Model one page and every Form, soft mask, and glyph it executes, without native records."""
+
+    def __init__(self, decoder: IndependentContentDecoder, *, exact: bool) -> None:
+        self._decoder = decoder
+        self._exact = exact
+        self.instructions: list[_Operation] = []
+        self.paints: list[_Paint] = []
+        self.streams: set[ObjectRef] = set()
+        self.protected: set[ObjectRef] = set()
+        self._active: list[ObjectRef] = []
+        self._glyphs: dict[tuple[ObjectRef, bool], _GlyphUse] = {}
+        self._masks: set[ObjectRef] = set()
+
+    def run_page(self, inventory: DocumentInventory, page_index: int) -> None:
+        """Model the page Contents and everything they execute."""
+        reader = self._decoder.reader
+        resources = _dictionary(reader.pages[page_index].get("/Resources")) or DictionaryObject()
+        self.streams.update(inventory.page_contents[page_index].streams)
+        operations, decoded = _page_operations(reader, self._decoder, page_index)
+        self._run(operations, decoded, _Scope(resources), _State())
+
+    def _enter(self, ref: ObjectRef, scope: _Scope, state: _State) -> None:
+        if ref in self._active or len(self._active) >= _MAX_DEPTH:
+            raise _fail("content invocation is recursive or too deep")
+        (self.protected if scope.protected else self.streams).add(ref)
+        decoded = self._decoder.decode_stream(ref)
+        content = ContentStream(None, self._decoder.reader)
+        content.set_data(decoded)
+        self._active.append(ref)
+        self._run(content.operations, decoded, scope, state)
+        self._active.pop()
+
+    def _run(
+        self, operations: list[_Operation], decoded: bytes, scope: _Scope, state: _State
+    ) -> None:
+        raw_colors = _raw_color_ops(decoded) if self._exact else None
+        stack: list[_State] = []
+        color_index = 0
+        for operands, operator in operations:
+            if operator in _COLOR_OPERATORS:
+                raw = _exact_operands(raw_colors, color_index, operator)
+                color_index += 1
+                if scope.uncolored:
+                    raise _fail("uncolored glyph sets a color")
+                _set_color(state, scope.resources, operands, operator, raw)
+                continue
+            if not scope.protected:
+                self.instructions.append((operands, operator))
+            if operator == b"q":
+                stack.append(state.copy())
+            elif operator == b"Q" and stack:
+                state = stack.pop()
+            else:
+                self._execute(scope, state, operands, operator)
+        if raw_colors is not None and color_index != len(raw_colors):
+            raise _fail("raw color operators differ from parsed operations")
+
+    def _execute(
+        self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+    ) -> None:
+        if operator == b"Tr" and len(operands) == 1 and isinstance(operands[0], NumberObject):
             state.render_mode = int(operands[0])
-        else:
-            _paint(state, operands, operator, page)
-    if raw_colors is not None and color_index != len(raw_colors):
-        raise _fail("raw color operators differ from parsed operations")
-    return page
+        elif operator == b"Tf" and operands:
+            state.font = _type3_font(_resource(scope.resources, "/Font", operands[0]))
+        elif operator == b"gs" and len(operands) == 1:
+            self._graphics_state(scope, state, operands[0])
+        elif operator == b"d1" and scope.glyph:
+            scope.uncolored = True
+        elif operator == b"Do":
+            self._xobject(scope, state, operands)
+        elif operator in _TEXT_SHOWS:
+            self._show(scope, state, operands, operator)
+        elif operator in _PATH_PAINTS:
+            kind, fill, stroke = _PATH_PAINTS[operator]
+            self._add(scope, kind, state.fill if fill else None, state.stroke if stroke else None)
+
+    def _add(self, scope: _Scope, kind: str, fill: _Color | None, stroke: _Color | None) -> None:
+        """Record a paint; a glyph's channels that use the text colors belong to the text."""
+        if fill == _INHERITED:
+            scope.uses.fill = True
+            fill = None
+        if stroke == _INHERITED:
+            scope.uses.stroke = True
+            stroke = None
+        if scope.protected or (fill is None and stroke is None):
+            return
+        self.paints.append(_Paint("text" if scope.glyph else kind, fill, stroke))
+
+    def _graphics_state(self, scope: _Scope, state: _State, name: PdfObject) -> None:
+        graphics = _dictionary(_resource(scope.resources, "/ExtGState", name))
+        if graphics is None:
+            raise _fail("missing graphics state")
+        font = graphics.get("/Font")
+        if isinstance(font, ArrayObject) and font:
+            state.font = _type3_font(font[0])
+        mask = _dictionary(graphics.get("/SMask"))
+        if mask is None:
+            return
+        if scope.glyph:
+            raise _fail("soft mask inside a Type 3 glyph")
+        entry = _indirect_entry(mask, "/G")
+        ref = _ref(entry)
+        if ref in self._masks or ref in self._active:
+            return
+        self._masks.add(ref)
+        group = _dictionary(entry) or DictionaryObject()
+        resources = _dictionary(group.get("/Resources")) or scope.resources
+        self._enter(ref, _Scope(resources, protected=True), _State())
+
+    def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
+        if len(operands) != 1 or not isinstance(operands[0], NameObject):
+            raise _fail("XObject operand is invalid")
+        entry = _indirect_entry(_dictionary(scope.resources.get("/XObject")), operands[0])
+        xobject = entry.get_object()
+        if not isinstance(xobject, StreamObject):
+            raise _fail("XObject is not a stream")
+        if xobject.get("/Subtype") == "/Image":
+            if _stencil(xobject):
+                self._add(scope, "stencil_mask", state.fill, None)
+            elif scope.uncolored:
+                raise _fail("image in an uncolored glyph")
+            return
+        if xobject.get("/Subtype") != "/Form" or scope.glyph:
+            raise _fail("unsupported XObject invocation")
+        resources = _dictionary(xobject.get("/Resources")) or scope.resources
+        self._enter(_ref(entry), _Scope(resources, protected=scope.protected), state.copy())
+
+    def _show(
+        self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+    ) -> None:
+        if scope.glyph:
+            raise _fail("text inside a Type 3 glyph")
+        if state.font is None:
+            mode = state.render_mode
+            fill = state.fill if mode in _FILL_MODES else None
+            stroke = state.stroke if mode in _STROKE_MODES else None
+            self._add(scope, "text", fill, stroke)
+            return
+        if state.render_mode != 0:
+            raise _fail("Type 3 text uses an unqualified rendering mode")
+        uses = _GlyphUse()
+        for code in dict.fromkeys(_shown_codes(operands, operator)):
+            glyph = self._glyph(scope, state.font, code)
+            uses.fill = uses.fill or glyph.fill
+            uses.stroke = uses.stroke or glyph.stroke
+        self._add(
+            scope,
+            "text",
+            state.fill if uses.fill else None,
+            state.stroke if uses.stroke else None,
+        )
+
+    def _glyph(self, scope: _Scope, font: DictionaryObject, code: int) -> _GlyphUse:
+        name = _difference_names(font).get(code)
+        if name is None:
+            raise _fail("Type 3 code has no glyph name")
+        entry = _indirect_entry(_dictionary(font.get("/CharProcs")), name)
+        key = (_ref(entry), scope.protected)
+        if key not in self._glyphs:
+            resources = _dictionary(font.get("/Resources")) or scope.resources
+            glyph = _Scope(resources, glyph=True, protected=scope.protected)
+            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED))
+            self._glyphs[key] = glyph.uses
+        return self._glyphs[key]
 
 
 def _quantize(value: Decimal) -> int:
@@ -223,8 +428,15 @@ def _srgb8(color: _Color) -> tuple[int, ...]:
     return channels * 3 if color.family == "DeviceGray" else channels
 
 
+def _target(color: _Color, target: tuple[int, int, int]) -> _Color:
+    red, green, blue = target
+    if color.family == "DeviceGray" and red == green == blue:
+        return _Color("DeviceGray", (Decimal(red) / 255,))
+    return _Color("DeviceRGB", tuple(Decimal(item) / 255 for item in (red, green, blue)))
+
+
 def _expected(
-    color: _Color, kind: str, operation: Invert | Replace, selector: PaintSelector
+    color: _Color, kind: str, operation: ColorOperation, selector: PaintSelector
 ) -> _Color:
     if not selector.selects(kind):
         return color
@@ -233,13 +445,12 @@ def _expected(
             color.family,
             tuple(Decimal(1) - min(max(item, Decimal(0)), Decimal(1)) for item in color.components),
         )
+    if isinstance(operation, SetColor):
+        return _target(color, operation.target)
     actual = _srgb8(color)
     if any(abs(a - b) > operation.tolerance for a, b in zip(actual, operation.source, strict=True)):
         return color
-    red, green, blue = operation.target
-    if color.family == "DeviceGray" and red == green == blue:
-        return _Color("DeviceGray", (Decimal(red) / 255,))
-    return _Color("DeviceRGB", tuple(Decimal(item) / 255 for item in (red, green, blue)))
+    return _target(color, operation.target)
 
 
 def _same_color(actual: _Color | None, expected: _Color | None) -> bool:
@@ -300,7 +511,7 @@ def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
     return colors
 
 
-def _compare_page(original: _Page, candidate: _Page, plan: TransformPlan) -> None:
+def _compare_page(original: _PageModel, candidate: _PageModel, plan: TransformPlan) -> None:
     if candidate.instructions != original.instructions:
         raise _fail("non-color instructions differ")
     # Equal non-color instructions over unchanged resources yield the same paint uses.
@@ -315,29 +526,39 @@ def _compare_page(original: _Page, candidate: _Page, plan: TransformPlan) -> Non
                 raise _fail("paint color differs from the requested operation")
 
 
+def _compare_protected(
+    original: _PageModel,
+    candidate: _PageModel,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    if original.protected != candidate.protected:
+        raise _fail("soft-mask content references differ")
+    for ref in sorted(original.protected, key=lambda item: (item.number, item.generation)):
+        if decoders[0].decode_stream(ref) != decoders[1].decode_stream(ref):
+            raise _fail("soft-mask content changed")
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
-    original_inventory = inspect_bytes(source, policy)
-    candidate_inventory = inspect_bytes(candidate, policy)
-    original = IndependentContentDecoder(source, original_inventory, policy=policy)
-    edited = IndependentContentDecoder(candidate, candidate_inventory, policy=policy)
-    for page_index in range(original_inventory.page_count):
-        pages = []
-        for source_page, decoder in enumerate((original, edited)):
-            reader = decoder.reader
-            resources = _dictionary(reader.pages[page_index].get("/Resources"))
-            operations, decoded = _page_operations(reader, decoder, page_index)
-            raw_colors = _raw_color_ops(decoded) if source_page == 0 else None
-            pages.append(_interpret(operations, resources or DictionaryObject(), raw_colors))
-        _compare_page(pages[0], pages[1], plan)
-    changed = {revision.stream for revision in plan.revisions}
-    affected = tuple(
-        index
-        for index, contents in enumerate(original_inventory.page_contents)
-        if changed.intersection(contents.streams)
+    inventories = (inspect_bytes(source, policy), inspect_bytes(candidate, policy))
+    decoders = (
+        IndependentContentDecoder(source, inventories[0], policy=policy),
+        IndependentContentDecoder(candidate, inventories[1], policy=policy),
     )
-    if plan.affected_pages != affected:
+    changed = {revision.stream for revision in plan.revisions}
+    affected = []
+    for page_index in range(inventories[0].page_count):
+        models = []
+        for exact, inventory, decoder in zip((True, False), inventories, decoders, strict=True):
+            model = _PageModel(decoder, exact=exact)
+            model.run_page(inventory, page_index)
+            models.append(model)
+        _compare_page(models[0], models[1], plan)
+        _compare_protected(models[0], models[1], decoders)
+        if changed & (models[0].streams | models[0].protected):
+            affected.append(page_index)
+    if plan.affected_pages != tuple(affected):
         raise _fail("affected page metadata differs from revised streams")
 
 

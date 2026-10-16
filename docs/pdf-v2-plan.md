@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, and 2 complete; Stage 3 in progress (native invocations done).
+- Status: Stages 1, 1b, 1c, and 2 complete; Stage 3 in progress (edits inside Forms and glyphs done; clones remain).
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -2295,6 +2295,36 @@ both are rejected only for the Form context. APIs plans unchanged (29,747 paints
 suite has 62 tests with 98.8% line, 96.0% branch, and 100% function coverage and passes under ASan
 and UBSan; 159 native Python tests, `uv run poe check` (1,025 tests, 99.67% branch coverage), and
 `uv run --group qa poe qa-check` (75 tests) pass.
+
+Progress (2026-10-16), edits inside Forms and glyphs: soft-mask groups now run as protected
+`soft_mask` invocations instead of a separate mask list. They and everything they invoke record
+spans but no color ops, paints, or blockers, so a stream reached both visibly and through a mask
+receives an empty and a non-empty patch variant and is rejected; this replaces the planned inventory
+of stream referrers. The planner numbers occurrences per invocation, selects glyph paints as text,
+leaves glyph channels that use the text colors to the `type3_text` paint, and edits Form and
+`CharProc` streams in place when every occurrence needs the same patches. A local restore that
+would name a color-space resource of another invocation is `UNSAFE_RESOURCE_ISOLATION`. Tiling
+patterns and annotation appearances stay unedited. `SetColor` assigns a target sRGB color. The
+inventory (schema 10) lists Type 3 glyph streams, and the writer accepts page, Form, and glyph
+streams. The writer now copies every kept stream dictionary entry byte for byte: pyHanko
+re-serialized `/BBox [0.0 -8.0 …]` as `[0 -8 …]`, which the byte-level verifier rejected on DDD.
+The contract verifier models Forms, soft masks, and Type 3 glyphs independently with pypdf: it
+compares non-color instructions of every executed stream, including `d0`/`d1` operands, expects the
+operation's color at every paint, requires soft-mask content to stay byte-identical, and derives
+affected pages from every executed stream. Review found that pypdf's `BooleanObject(False)` is
+truthy, so the Stage 2 verifier treated an explicit `/ImageMask false` image as a stencil and would
+reject such valid inversions; it now compares the value. Mutation tests forge a coordinate change
+inside a Form, changed `d0` metrics, a wrong glyph color, a dropped restore inside a Form, and an
+edited soft mask; each passes the byte-level check and is rejected by the contract layer.
+
+Inversion now plans, writes, verifies, and publishes Test2 (6,719 paints, 14 Form revisions, 2 s)
+and DDD (21,167 paints, 563 stream revisions, 26 s); APIs is unchanged (394 revisions, 44 s). Each
+output keeps its input as an exact prefix and passes `qpdf --check` apart from the APIs input's
+existing name-tree warning. A PDFium render of the outputs over a black backdrop shows inverted
+Form text and borders with unchanged geometry and preserved photographs. `uv run poe check`
+(1,069 tests, 99.65% branch coverage; 64 GoogleTest tests at 98.8% line, 96.2% branch, and 100%
+function coverage under ASan and UBSan), 159 native Python tests, and `uv run --group qa poe
+qa-check` (75 tests) pass. Copy-on-write clones and the corpus smoke run remain.
 
 ### Stage 4: background operations
 

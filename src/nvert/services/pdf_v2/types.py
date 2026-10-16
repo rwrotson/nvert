@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, fields
 from typing import Literal
 
-INVENTORY_SCHEMA_VERSION = 9
+INVENTORY_SCHEMA_VERSION = 10
 # Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
 _DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
@@ -180,6 +180,8 @@ class DocumentInventory:
     page_refs: tuple[ObjectRef, ...]
     page_resources: tuple[PageResources, ...]
     resource_streams: tuple[ResourceStream, ...]
+    # Glyph description streams of reachable Type 3 fonts.
+    glyph_streams: tuple[ObjectRef, ...]
     page_contents: tuple[PageContents, ...]
     page_annotations: tuple[PageAnnotations, ...]
     reachable_refs: tuple[ObjectRef, ...]

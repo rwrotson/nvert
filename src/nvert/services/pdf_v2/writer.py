@@ -22,6 +22,7 @@ from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.layout import (
     OBJECT_HEADER,
     PDF_DELIMITERS,
+    PDF_WHITESPACE,
     body_end,
     final_startxref,
 )
@@ -37,7 +38,8 @@ from nvert.services.pdf_v2.types import (
     SourceSpan,
 )
 
-type _Edit = tuple[ObjectRef, generic.StreamObject, bytes]
+type _RawEntries = tuple[tuple[bytes, bytes], ...]
+type _Edit = tuple[ObjectRef, _RawEntries, bytes]
 # Entries the writer sets for each new revision, plus pyHanko's xref stream entries.
 _REVISION_TRAILER_KEYS = frozenset({"/Prev", "/Size", "/ID"}) | TrailerDictionary.non_trailer_keys
 
@@ -97,6 +99,120 @@ def _after_pdf_word(data: bytes, cursor: int) -> int:
     while cursor < len(data) and data[cursor] not in PDF_DELIMITERS:
         cursor += 1
     return cursor
+
+
+_REFERENCE = re.compile(
+    rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R(?=[\x00\t\n\x0c\r ()<>\[\]{}/%]|\Z)"
+)
+_NAME_ESCAPE = re.compile(rb"#([0-9A-Fa-f]{2})")
+# Entries the writer sets for the re-encoded stream data.
+_ENCODING_KEYS = frozenset({b"/Length", b"/Filter", b"/DecodeParms"})
+
+
+def _skip_space(data: bytes, cursor: int) -> int:
+    while cursor < len(data):
+        if data[cursor] in PDF_WHITESPACE:
+            cursor += 1
+        elif data[cursor] == ord("%"):
+            cursor = _after_ignored_token(data, cursor) or cursor + 1
+        else:
+            break
+    return cursor
+
+
+def _after_composite(data: bytes, cursor: int, opening: bytes, closing: bytes) -> int:
+    depth = 0
+    while cursor < len(data):
+        ignored = _after_ignored_token(data, cursor) if not data.startswith(b"<<", cursor) else None
+        if ignored is not None:
+            cursor = ignored
+        elif data.startswith(opening, cursor):
+            depth += 1
+            cursor += len(opening)
+        elif data.startswith(closing, cursor):
+            depth -= 1
+            cursor += len(closing)
+            if depth == 0:
+                return cursor
+        else:
+            cursor += 1
+    raise _malformed("unterminated dictionary or array")
+
+
+def _after_value(data: bytes, cursor: int) -> int:
+    if data.startswith(b"<<", cursor):
+        return _after_composite(data, cursor, b"<<", b">>")
+    if data.startswith(b"[", cursor):
+        return _after_composite(data, cursor, b"[", b"]")
+    ignored = _after_ignored_token(data, cursor)
+    if ignored is not None:
+        return ignored
+    reference = _REFERENCE.match(data, cursor)
+    return reference.end() if reference is not None else _after_pdf_word(data, cursor)
+
+
+def _raw_dictionary_entries(data: bytes, offset: int) -> _RawEntries:
+    """Return the exact key and value bytes of the stream dictionary of an object at offset."""
+    header = OBJECT_HEADER.match(data, offset)
+    if header is None:
+        raise _malformed("stream object header is missing")
+    cursor = _skip_space(data, header.end())
+    if not data.startswith(b"<<", cursor):
+        raise _malformed("stream dictionary is missing")
+    cursor += 2
+    entries: list[tuple[bytes, bytes]] = []
+    while True:
+        cursor = _skip_space(data, cursor)
+        if data.startswith(b">>", cursor):
+            return tuple(entries)
+        if cursor >= len(data) or data[cursor] != ord("/"):
+            raise _malformed("stream dictionary key is not a name")
+        key_end = _after_pdf_word(data, cursor)
+        value_start = _skip_space(data, key_end)
+        value_end = _after_value(data, value_start)
+        entries.append((data[cursor:key_end], data[value_start:value_end]))
+        cursor = value_end
+
+
+def _name_text(raw: bytes) -> str:
+    return _NAME_ESCAPE.sub(lambda match: bytes.fromhex(match.group(1).decode()), raw).decode(
+        "latin-1"
+    )
+
+
+class _RawName(generic.NameObject):
+    """Write a dictionary key with its original spelling."""
+
+    raw: bytes
+
+    def write_to_stream(
+        self,
+        stream: BinaryIO,
+        handler: object = None,  # noqa: ARG002 - pyHanko's write interface
+        container_ref: object = None,  # noqa: ARG002 - pyHanko's write interface
+    ) -> None:
+        stream.write(self.raw)
+
+
+class _RawValue(generic.PdfObject):
+    """Write a dictionary value with its original bytes, keeping number spellings exact."""
+
+    def __init__(self, raw: bytes) -> None:
+        self.raw = raw
+
+    def write_to_stream(
+        self,
+        stream: BinaryIO,
+        handler: object = None,  # noqa: ARG002 - pyHanko's write interface
+        container_ref: object = None,  # noqa: ARG002 - pyHanko's write interface
+    ) -> None:
+        stream.write(self.raw)
+
+
+def _raw_name(raw: bytes) -> _RawName:
+    name = _RawName(_name_text(raw))
+    name.raw = raw
+    return name
 
 
 def _has_negative_zero_in_dictionary(data: bytes) -> bool:
@@ -180,7 +296,8 @@ class _SourceSnapshot:
     next_number: int
     decoder: IndependentContentDecoder
     inventory: DocumentInventory
-    page_streams: frozenset[ObjectRef]
+    # Page Contents, Form XObject, and Type 3 glyph streams: the content a plan may edit.
+    content_streams: frozenset[ObjectRef]
     policy: InspectionPolicy
 
 
@@ -210,16 +327,18 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         next_number=next_number,
         decoder=decoder,
         inventory=inventory,
-        page_streams=frozenset(
-            ref for contents in inventory.page_contents for ref in contents.streams
+        content_streams=frozenset(
+            {ref for contents in inventory.page_contents for ref in contents.streams}
+            | {item.stream for item in inventory.resource_streams if item.kind == "form"}
+            | set(inventory.glyph_streams)
         ),
         policy=policy,
     )
 
 
-def _read_content(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[generic.StreamObject, bytes]:
-    if ref not in snapshot.page_streams:
-        raise WriterError(RejectionCode.INVALID_PLAN, "target is not a page content stream")
+def _read_content(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[_RawEntries, bytes]:
+    if ref not in snapshot.content_streams:
+        raise WriterError(RejectionCode.INVALID_PLAN, "target is not a content stream")
     # pyHanko leaves these PDF object and writer methods untyped.
     obj_ref = generic.IndirectObject(  # type: ignore[no-untyped-call]
         ref.number, ref.generation, snapshot.reader
@@ -233,11 +352,14 @@ def _read_content(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[generic.St
             RejectionCode.UNSUPPORTED_SERIALIZATION,
             "unsupported negative-zero serialization in stream dictionary",
         )
+    entries = _raw_dictionary_entries(snapshot.data, xref_offset)
+    if len(entries) != len(original):
+        raise WriterError(RejectionCode.PARSER_DISAGREEMENT, "stream dictionary entries differ")
     try:
         decoded = snapshot.decoder.decode_stream(ref)
     except InspectionError as error:
         raise WriterError(error.code, str(error)) from error
-    return original, decoded
+    return entries, decoded
 
 
 def _check_page_output(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> None:
@@ -253,12 +375,13 @@ def _check_page_output(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> Non
         raise WriterError(error.code, str(error)) from error
 
 
-def _replacement_stream(original: generic.StreamObject, updated: bytes) -> generic.StreamObject:
+def _replacement_stream(entries: _RawEntries, updated: bytes) -> generic.StreamObject:
+    # The object keeps its number, so even encrypted string values stay valid byte for byte.
     replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
         {
-            key: original.raw_get(key)
-            for key in original
-            if key not in ("/Length", "/Filter", "/DecodeParms")
+            _raw_name(key): _RawValue(value)
+            for key, value in entries
+            if _name_text(key).encode("latin-1") not in _ENCODING_KEYS
         }
     )
     replacement = generic.StreamObject(dict_data=replacement_dict, stream_data=updated)
@@ -268,8 +391,8 @@ def _replacement_stream(original: generic.StreamObject, updated: bytes) -> gener
 
 def _write_revision(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> bytes:
     writer = _PreservationWriter(snapshot.stream, snapshot.reader, snapshot.next_number)
-    for ref, original, updated in edits:
-        writer.objects[(ref.generation, ref.number)] = _replacement_stream(original, updated)
+    for ref, entries, updated in edits:
+        writer.objects[(ref.generation, ref.number)] = _replacement_stream(entries, updated)
     output_stream = _BoundedRevisionOutput(snapshot.policy.max_output_bytes)
     writer.write(output_stream)  # type: ignore[no-untyped-call]
     return output_stream.getvalue()
@@ -310,7 +433,7 @@ def append_content_batch_revision(
         snapshot = _open_source(source, expected_sha256, policy or InspectionPolicy())
         edits = []
         for revision in revisions:
-            original, decoded = _read_content(snapshot, revision.stream)
+            entries, decoded = _read_content(snapshot, revision.stream)
             updated = apply_content_patches(
                 decoded,
                 revision.stream,
@@ -319,7 +442,7 @@ def append_content_batch_revision(
                 policy=snapshot.policy,
             )
             if updated != decoded:
-                edits.append((revision.stream, original, updated))
+                edits.append((revision.stream, entries, updated))
         if not edits:
             return source
         _check_page_output(snapshot, edits)
@@ -336,7 +459,7 @@ def append_comment_revision(
     """Append a diagnostic content comment in a new PDF revision."""
     with parser_errors_as(_malformed):
         snapshot = _open_source(source, expected_sha256, policy or InspectionPolicy())
-        original, decoded = _read_content(snapshot, ref)
+        entries, decoded = _read_content(snapshot, ref)
         insertion = ContentPatch(
             source=SourceSpan(
                 stream=ref,
@@ -350,6 +473,6 @@ def append_comment_revision(
         updated = apply_content_patches(
             decoded, ref, hashlib.sha256(decoded).hexdigest(), (insertion,), policy=snapshot.policy
         )
-        edits = ((ref, original, updated),)
+        edits = ((ref, entries, updated),)
         _check_page_output(snapshot, edits)
         return _write_revision(snapshot, edits)

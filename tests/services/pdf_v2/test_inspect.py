@@ -74,7 +74,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 9
+    assert result.schema_version == 10
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed

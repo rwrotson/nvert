@@ -354,7 +354,7 @@ def _make_invocation_pdf(path: Path) -> bytes:
         CharProcs=pikepdf.Dictionary(a=glyph),
         Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([97, pikepdf.Name.a])),
     )
-    mask = pdf.make_stream(b"", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+    mask = pdf.make_stream(b"0 0 1 1 re f", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
     page = pdf.add_blank_page(page_size=(10, 10))
     page.obj.Resources = pikepdf.Dictionary(
         XObject=pikepdf.Dictionary(Fm=form),
@@ -387,10 +387,14 @@ def test_isolated_interpretation_reports_invocations(tmp_path: Path) -> None:
 
     assert [(item.kind, item.parent, item.resource, item.depth) for item in page.invocations] == [
         ("page", -1, b"", 0),
+        ("soft_mask", 0, b"", 1),
         ("form", 0, b"/Fm", 1),
         ("type3_glyph", 0, b"/a", 1),
     ]
-    form, glyph = page.invocations[1:]
+    mask, form, glyph = page.invocations[1:]
+    assert mask.protected
+    assert not form.protected
+    assert page.spans[mask.caller_span].raw == b"gs"
     assert page.spans[form.caller_span].raw == b"Do"
     assert page.spans[glyph.caller_span].raw == b"Tj"
     assert all(form.owns(paint.operator_span) for paint in page.paints[:1])
@@ -398,17 +402,16 @@ def test_isolated_interpretation_reports_invocations(tmp_path: Path) -> None:
         (paint.kind, paint.invocation, paint.fill_source, paint.stroke_source)
         for paint in page.paints
     ] == [
-        ("path_fill", 1, 0, -1),
-        ("path_fill", 2, 2, -2),
-        ("path_fill_stroke", 2, 2, -2),
+        ("path_fill", 2, 0, -1),
+        ("path_fill", 3, 2, -2),
+        ("path_fill_stroke", 3, 2, -2),
         ("type3_text", 0, 0, 1),
     ]
     assert page.paints[3].uses_stroke
     assert not page.paints[3].uses_fill
-    assert len(page.mask_forms) == 1
 
 
-def _set_invocation(field: str, value: object, index: int = 1) -> Mutation:
+def _set_invocation(field: str, value: object, index: int = 2) -> Mutation:
     return _set("invocations", field, value, index)
 
 
@@ -431,8 +434,9 @@ def _move_paint(index: int, invocation: int) -> Mutation:
         _set_invocation("resource", 1),
         _set_invocation("first_span", 1, index=0),
         _set_invocation("kind", "page"),
-        _set_invocation("parent", 1),
-        _set_invocation("parent", 2, index=2),
+        _set_invocation("parent", 2),
+        _set_invocation("parent", 3, index=3),
+        _set_invocation("kind", "form", index=1),
         _set_invocation("object_number", 0),
         _set_invocation("generation", -1),
         _set_invocation("caller_span", 0),
@@ -443,13 +447,12 @@ def _move_paint(index: int, invocation: int) -> Mutation:
         _set_invocation("depth", 2),
         _set_invocation("kind", "type3_glyph"),
         _set_invocation("object_number", 999),
-        _set_page("mask_forms", [{"object_number": 0, "generation": 0}]),
-        _set_page("mask_forms", [{"object_number": 9, "generation": 0}] * 2),
-        _set("color_ops", "invocation", 1),
+        _set("color_ops", "invocation", 2),
         _set("color_ops", "invocation", 9),
         _set("color_ops", "space_source", -1, index=2),
-        _set("paints", "invocation", 2),
+        _set("paints", "invocation", 3),
         _set("paints", "invocation", 0),
+        _set("paints", "invocation", 1),
         _set("paints", "fill_source", -2),
         _set("paints", "fill_source", -1, index=1),
         _set("paints", "fill_source", 3),
@@ -458,7 +461,7 @@ def _move_paint(index: int, invocation: int) -> Mutation:
         _set("paints", "render_mode", 1, index=3),
         _set("paints", "uses_stroke", value=False, index=3),
         _set("paints", "kind", "text", index=1),
-        _move_paint(3, 2),
+        _move_paint(3, 3),
     ],
 )
 def test_protocol_rejects_inconsistent_invocations(
@@ -478,8 +481,9 @@ def test_protocol_accepts_invocation_records(
 ) -> None:
     (page,) = _read(tmp_path, copy.deepcopy(invocation_response))
 
-    assert page.invocations[2].end_span == len(page.spans)
-    assert page.color_ops[2].invocation == 2
+    assert page.invocations[3].end_span == len(page.spans)
+    assert page.color_ops[2].invocation == 3
+    assert page.invocations[1].protected
 
 
 def test_protocol_rejects_nested_invocations_of_glyphs(
@@ -487,12 +491,12 @@ def test_protocol_rejects_nested_invocations_of_glyphs(
 ) -> None:
     response = copy.deepcopy(invocation_response)
     invocations = _records(response, "invocations")
-    glyph = dict(invocations[2])
+    glyph = dict(invocations[3])
     first, count = glyph["first_span"], glyph["span_count"]
     assert isinstance(first, int)
     assert isinstance(count, int)
     invocations.append(
-        {**glyph, "parent": 2, "depth": 2, "first_span": first + count, "span_count": 0}
+        {**glyph, "parent": 3, "depth": 2, "first_span": first + count, "span_count": 0}
     )
 
     with pytest.raises(NativeWorkerError, match="glyph invokes"):

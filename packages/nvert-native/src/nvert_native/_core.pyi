@@ -49,10 +49,6 @@ class Invocation:
     span_count: int
     depth: int
 
-class ObjectId:
-    object_number: int
-    generation: int
-
 class Blocker:
     code: str
     span: int
@@ -68,7 +64,6 @@ class PageInterpretation:
     blocker_count: int
     images_skipped: int
     graphics_state_uses: int
-    mask_forms: list[ObjectId]
 
 def inspect_file(path: str) -> ReaderSummary: ...
 def scan_stream(

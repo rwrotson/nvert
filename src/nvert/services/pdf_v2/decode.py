@@ -495,6 +495,7 @@ def check_decoded_page_output(
     policy: InspectionPolicy,
 ) -> None:
     """Reject edited inventoried pages whose decoded output exceeds the policy limit."""
+    # Patch application bounds each invoked stream; the native interpreter bounds whole pages.
     for page_index, contents in enumerate(inventory.page_contents):
         if not edited.intersection(contents.streams):
             continue

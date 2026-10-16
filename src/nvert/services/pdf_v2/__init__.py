@@ -8,6 +8,7 @@ from nvert.services.pdf_v2.operations import (
     Invert,
     PaintSelector,
     Replace,
+    SetColor,
     TransformPolicy,
 )
 from nvert.services.pdf_v2.planner import (
@@ -60,6 +61,7 @@ __all__ = [
     "RejectionCode",
     "Replace",
     "ResourceBinding",
+    "SetColor",
     "TransformPlan",
     "TransformPolicy",
     "TransformResult",

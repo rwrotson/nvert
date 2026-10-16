@@ -83,10 +83,10 @@ def _validate_invocations(inventory: DocumentInventory, page: NativePage) -> Non
         inventory, page.page_index, inventory.input_sha256, page.spans[: root.span_count]
     )
     forms = {item.stream for item in inventory.resource_streams if item.kind == "form"}
-    reachable = set(inventory.reachable_refs)
+    glyphs = set(inventory.glyph_streams)
     for invocation in page.invocations[1:]:
         ref = ObjectRef(invocation.object_number, invocation.generation)
-        if ref not in (forms if invocation.kind == "form" else reachable):
+        if ref not in (glyphs if invocation.kind == "type3_glyph" else forms):
             raise InspectionError(
                 RejectionCode.PARSER_DISAGREEMENT, "native invocation stream is not inventoried"
             )

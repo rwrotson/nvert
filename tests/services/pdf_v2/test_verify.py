@@ -257,13 +257,15 @@ def test_verifier_rejects_changed_non_utf8_edited_dictionary(probe_extra: bytes)
     assert _rejected_check(caught) == "edited_stream"
 
 
-def test_verifier_rejects_writer_reencoded_edited_key() -> None:
-    # pypdf decodes /X#e9 as latin-1 "/X\u00e9" and writes it back as UTF-8 /X#C3#A9.
-    source = _pdf(o9=_content_stream(b"/X#e9 1 ", b"0 0 10 10 re f\n"))
+def test_writer_keeps_escaped_keys_and_real_spellings_of_edited_streams() -> None:
+    # pyHanko would write /X#e9 back as UTF-8 /X#C3#A9 and the real 0.0 as 0.
+    source = _pdf(o9=_content_stream(b"/X#e9 1 /BBox [0.0 -8.0 .5] ", b"0 0 10 10 re f\n"))
     candidate = append_comment_revision(source, _CONTENT, hashlib.sha256(source).hexdigest())
 
-    with pytest.raises(VerificationError, match="edited stream dictionary changed"):
-        verify_comment_candidate(source, candidate, _CONTENT)
+    verify_comment_candidate(source, candidate, _CONTENT)
+    appended = candidate[len(source) :]
+    assert b"/X#e9 1" in appended
+    assert b"/BBox [0.0 -8.0 .5]" in appended
 
 
 def test_verifier_rejects_plan_for_non_stream_target() -> None:

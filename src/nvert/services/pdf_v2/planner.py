@@ -30,7 +30,9 @@ logger = logging.getLogger(__name__)
 PLAN_SCHEMA_VERSION = 1
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+_INHERITED = -2
 _RESET_OPERATORS = frozenset({"cs", "CS"})
+_DEVICE_SPACE_NAMES = frozenset({b"/DeviceGray", b"/DeviceRGB"})
 _COMPONENT_OPERATORS = frozenset({"sc", "SC", "scn", "SCN"})
 _FAMILIES: dict[str, ColorFamily] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
 _ASSUMPTIONS: dict[ColorFamily, str] = {
@@ -123,17 +125,18 @@ def _ref(span: NativeSpan) -> ObjectRef:
     return ObjectRef(span.object_number, span.generation)
 
 
-def _occurrences(spans: tuple[NativeSpan, ...]) -> list[int]:
-    """Number each content stream occurrence, restarting when a repeated stream restarts."""
+def _occurrences(page: NativePage) -> list[int]:
+    """Number each executed stream: every page Contents stream, then every invocation."""
     result = []
     occurrence = -1
-    previous: tuple[ObjectRef, int] | None = None
-    for span in spans:
-        ref = _ref(span)
-        if previous is None or ref != previous[0] or (span.offset == 0 and previous[1] != 0):
-            occurrence += 1
-        result.append(occurrence)
-        previous = (ref, span.offset + span.length)
+    for invocation in page.invocations:
+        previous: tuple[ObjectRef, int] | None = None
+        for span in page.spans[invocation.first_span : invocation.end_span]:
+            ref = _ref(span)
+            if previous is None or ref != previous[0] or (span.offset == 0 and previous[1] != 0):
+                occurrence += 1
+            result.append(occurrence)
+            previous = (ref, span.offset + span.length)
     return result
 
 
@@ -165,7 +168,7 @@ class _PagePlanner:
         self._operation = operation
         self._selector = selector
         self._tally = tally
-        self._occurrence = _occurrences(page.spans)
+        self._occurrence = _occurrences(page)
         self.edits: list[_Edit] = []
         self.blockers: list[PlanBlocker] = []
         self._values = [self._value(op) for op in page.color_ops]
@@ -299,12 +302,19 @@ class _PagePlanner:
         return space + b" " + text
 
     def _channels(self, paint: NativePaint) -> list[tuple[Channel, int]]:
+        # A glyph channel that uses the showing text's color belongs to its type3_text paint.
         channels: list[tuple[Channel, int]] = []
-        if paint.uses_fill:
+        if paint.uses_fill and paint.fill_source != _INHERITED:
             channels.append(("fill", paint.fill_source))
-        if paint.uses_stroke:
+        if paint.uses_stroke and paint.stroke_source != _INHERITED:
             channels.append(("stroke", paint.stroke_source))
         return channels
+
+    def _role(self, paint: NativePaint) -> str:
+        """Return the paint kind that selection uses; glyph paints are text."""
+        if self._page.invocations[paint.invocation].kind == "type3_glyph":
+            return "text"
+        return paint.kind
 
     def _collect(
         self,
@@ -315,7 +325,7 @@ class _PagePlanner:
         changed_paints: set[int] = set()
         for index, paint in enumerate(self._page.paints):
             self._tally.paints += 1
-            selected = self._selector.selects(paint.kind)
+            selected = self._selector.selects(self._role(paint))
             self._tally.paints_selected += selected
             for key in self._channels(paint):
                 groups[key].append((index, selected))
@@ -345,9 +355,29 @@ class _PagePlanner:
         for index in sorted(local):
             self._local_edit(self._page.paints[index], local[index])
 
+    def _named_restore(self, source: int) -> bool:
+        """Report whether restoring a color op names a color-space resource."""
+        if source == _INITIAL:
+            return False
+        op = self._page.color_ops[source]
+        if op.op in _COMPONENT_OPERATORS and op.space_source != _INITIAL:
+            op = self._page.color_ops[op.space_source]
+        return op.op in _RESET_OPERATORS and op.resource not in _DEVICE_SPACE_NAMES
+
     def _local_edit(
         self, paint: NativePaint, changes: list[tuple[Channel, int, ColorValue]]
     ) -> None:
+        for _, source, _ in changes:
+            # A resource name can mean another color space in the paint's own resources.
+            if self._named_restore(source) and (
+                self._page.color_ops[source].invocation != paint.invocation
+            ):
+                self._block(
+                    RejectionCode.UNSAFE_RESOURCE_ISOLATION,
+                    paint.operator_span,
+                    "restoring the color would name a resource of another invocation",
+                )
+                return
         setters = b" ".join(_setter(channel, target) for channel, _, target in changes)
         restores = b" ".join(self._restore(channel, source) for channel, source, _ in changes)
         self._insert(paint.start_span, setters, after=False)
@@ -355,11 +385,6 @@ class _PagePlanner:
 
 
 _TEXT_KINDS = frozenset({"text", "type3_text"})
-# Invocations the planner cannot edit yet; Stage 3b plans edits inside them.
-_INVOCATION_BLOCKERS = {
-    "form": (RejectionCode.UNSUPPORTED_FORM_CONTEXT, "Form XObject invocation"),
-    "type3_glyph": (RejectionCode.UNSUPPORTED_TYPE3_FONT, "Type 3 glyph description"),
-}
 
 
 def _text_paints_in_forms(page: NativePage) -> int:
@@ -382,10 +407,6 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
                 blocker.message,
             )
         )
-    for invocation in page.invocations[1:]:
-        code, message = _INVOCATION_BLOCKERS[invocation.kind]
-        span = page.spans[invocation.caller_span]
-        blockers.append(PlanBlocker(code, page.page_index, _ref(span), span.offset, message))
     return blockers
 
 
@@ -464,7 +485,7 @@ def _collect_streams(
 ) -> dict[ObjectRef, _StreamEdits]:
     streams: dict[ObjectRef, _StreamEdits] = defaultdict(_StreamEdits)
     for page in pages:
-        occurrences = _occurrences(page.spans)
+        occurrences = _occurrences(page)
         contents: dict[int, tuple[ObjectRef, bytearray]] = {}
         for span, occurrence in zip(page.spans, occurrences, strict=True):
             contents.setdefault(occurrence, (_ref(span), bytearray()))[1].extend(span.raw)
@@ -483,7 +504,10 @@ def _collect_streams(
 def _revisions(
     streams: dict[ObjectRef, _StreamEdits], inventory: DocumentInventory
 ) -> tuple[list[ContentRevision], list[PlanBlocker], set[ObjectRef]]:
-    shared = {item.stream for item in inventory.resource_streams} | {
+    # Patterns and annotation appearances are not interpreted, so their streams stay unchanged.
+    # A Form or glyph is edited in place only when every occurrence, including protected
+    # soft-mask occurrences that never change, needs the same edit.
+    shared = {item.stream for item in inventory.resource_streams if item.kind != "form"} | {
         use.stream
         for page in inventory.page_annotations
         for annotation in page.annotations
@@ -569,9 +593,9 @@ def plan_bytes(
         revisions, stream_blockers, changed = _revisions(streams, inventory)
         blockers.extend(stream_blockers)
         affected = {
-            index
-            for index, contents in enumerate(inventory.page_contents)
-            if changed.intersection(contents.streams)
+            page.page_index
+            for page in native.pages
+            if changed.intersection(_ref(span) for span in page.spans)
         }
     if blockers:
         revisions, affected = [], set()

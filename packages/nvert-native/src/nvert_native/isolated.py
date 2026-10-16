@@ -236,6 +236,7 @@ _TEXT_KINDS = frozenset({"text", "type3_text"})
 _CALLER_OPERATORS = {
     "form": frozenset({b"Do"}),
     "type3_glyph": frozenset({b"Tj", b"TJ", b"'", b'"'}),
+    "soft_mask": frozenset({b"gs"}),
 }
 _INHERITED_COLOR = -2
 _MAX_OBJECT_NUMBER = 2**31 - 1
@@ -268,7 +269,6 @@ _PAGE_FIELDS = frozenset(
         "blocker_count",
         "images_skipped",
         "graphics_state_uses",
-        "mask_forms",
     }
 )
 _FILL_MODES = frozenset({0, 2, 4, 6})
@@ -309,7 +309,7 @@ class IsolatedPaint:
 
 @dataclass(frozen=True, slots=True)
 class IsolatedInvocation:
-    """Carry one validated content invocation: the page, a Form, or a Type 3 glyph."""
+    """Carry one validated content invocation: the page, a Form, a soft mask, or a glyph."""
 
     kind: str
     parent: int
@@ -320,6 +320,8 @@ class IsolatedInvocation:
     first_span: int
     span_count: int
     depth: int
+    # A soft-mask group and everything it invokes define coverage and are never edited.
+    protected: bool = False
 
     @property
     def end_span(self) -> int:
@@ -353,7 +355,6 @@ class IsolatedPage:
     images_skipped: int
     graphics_state_uses: int
     invocations: tuple[IsolatedInvocation, ...]
-    mask_forms: tuple[tuple[int, int], ...]
 
 
 def _interpret_command(
@@ -489,6 +490,7 @@ def _parse_nested_invocation(
             parent.depth + 1,
             min(parent.depth + 1, policy.interpret.max_form_depth),
         ),
+        protected=parent.protected or kind == "soft_mask",
     )
     caller = spans[invocation.caller_span]
     if caller.kind != "word" or caller.raw not in _CALLER_OPERATORS[kind]:
@@ -565,9 +567,8 @@ def _parse_color_op(
         raise _protocol("invalid worker color op first span")
     after = previous[-1].instruction + 1 if previous else 0
     invocation = _integer(record, "invocation", 0, len(page.invocations) - 1)
-    if not page.invocations[invocation].owns(first_span) or not page.invocations[invocation].owns(
-        operator_span
-    ):
+    owner = page.invocations[invocation]
+    if not owner.owns(first_span) or not owner.owns(operator_span) or owner.protected:
         raise _protocol("worker color op spans belong to another invocation")
     color_op = IsolatedColorOp(
         instruction=_integer(record, "instruction", after, len(spans)),
@@ -668,7 +669,8 @@ def _parse_paint(
     _check_paint_kind(paint, page)
     invocation = page.invocations[paint.invocation]
     if (
-        paint.start_span > paint.operator_span
+        invocation.protected
+        or paint.start_span > paint.operator_span
         or not invocation.owns(paint.start_span)
         or not invocation.owns(paint.operator_span)
         or not _is_operator(spans, paint.operator_span)
@@ -677,19 +679,6 @@ def _parse_paint(
     _check_source(paint.fill_source, "fill", paint, ops, page)
     _check_source(paint.stroke_source, "stroke", paint, ops, page)
     return paint
-
-
-def _parse_mask_forms(value: object, limit: int) -> tuple[tuple[int, int], ...]:
-    masks = tuple(
-        (
-            _integer(record, "object_number", 1, _MAX_OBJECT_NUMBER),
-            _integer(record, "generation", 0, _MAX_GENERATION),
-        )
-        for record in _records(value, "mask_forms", limit)
-    )
-    if len(set(masks)) != len(masks):
-        raise _protocol("worker repeats a mask form")
-    return masks
 
 
 def _parse_blocker(record: dict[str, object], span_count: int) -> IsolatedBlocker:
@@ -732,7 +721,6 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
     blocker_count = _integer(value, "blocker_count", len(blockers), blocker_limit)
     if blocker_count != len(blockers) and len(blockers) != _MAX_RECORDED_BLOCKERS:
         raise _protocol("worker blocker count differs from its records")
-    graphics_state_uses = _integer(value, "graphics_state_uses", 0, len(spans))
     return IsolatedPage(
         page_index=page_index,
         spans=spans,
@@ -741,9 +729,8 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         blockers=blockers,
         blocker_count=blocker_count,
         images_skipped=_integer(value, "images_skipped", 0, len(spans)),
-        graphics_state_uses=graphics_state_uses,
+        graphics_state_uses=_integer(value, "graphics_state_uses", 0, len(spans)),
         invocations=invocations,
-        mask_forms=_parse_mask_forms(value["mask_forms"], graphics_state_uses),
     )
 
 

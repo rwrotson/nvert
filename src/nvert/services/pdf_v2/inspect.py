@@ -311,6 +311,38 @@ def _resource_streams(
     return tuple(streams)
 
 
+def _type3_fonts(value: PdfObject) -> list[DictionaryObject]:
+    """Return Type 3 font dictionaries held directly in a value, without following references."""
+    fonts = []
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, DictionaryObject):
+            if item.get("/Subtype") == "/Type3":
+                fonts.append(item)
+            pending.extend(item.raw_get(key) for key in item)
+        elif isinstance(item, ArrayObject):
+            pending.extend(item)
+    return fonts
+
+
+def _glyph_streams(reader: PdfReader, refs: tuple[ObjectRef, ...]) -> tuple[ObjectRef, ...]:
+    glyphs: set[ObjectRef] = set()
+    for ref in refs:
+        # A stream dictionary, such as a Form's resources, can hold a direct font too.
+        value = _resolve_allocated(reader, IndirectObject(ref.number, ref.generation, reader), ref)
+        for font in _type3_fonts(value):
+            procs = font.get("/CharProcs")
+            if not isinstance(procs, DictionaryObject):
+                continue
+            glyphs.update(
+                ObjectRef(proc.idnum, proc.generation)
+                for proc in (procs.raw_get(name) for name in procs)
+                if isinstance(proc, IndirectObject)
+            )
+    return tuple(sorted(glyphs, key=lambda ref: (ref.number, ref.generation)))
+
+
 def _content_stream_ref(reader: PdfReader, value: PdfObject) -> ObjectRef:
     if not isinstance(value, IndirectObject):
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "page content is not indirect")
@@ -555,6 +587,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             page_refs=page_refs,
             page_resources=page_resources,
             resource_streams=resource_streams,
+            glyph_streams=_glyph_streams(independent, reachable_refs),
             page_contents=page_contents,
             page_annotations=page_annotations,
             reachable_refs=reachable_refs,

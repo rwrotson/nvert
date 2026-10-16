@@ -28,8 +28,10 @@ struct InterpretLimits {
 };
 
 // One executed content stream: the page Contents (invocation 0), a Form
-// XObject, or a Type 3 glyph description. Its spans are the contiguous range
-// [first_span, first_span + span_count) of PageInterpretation::spans.
+// XObject, a soft-mask group, or a Type 3 glyph description. A soft-mask
+// group and everything it invokes are protected: they record spans only. Its
+// spans are the contiguous range [first_span, first_span + span_count) of
+// PageInterpretation::spans.
 struct Invocation {
   std::string kind;
   // Index of the invoking invocation, or -1 for the page.
@@ -44,12 +46,6 @@ struct Invocation {
   std::size_t first_span;
   std::size_t span_count;
   std::size_t depth;
-};
-
-// An indirect object identity.
-struct ObjectId {
-  int object_number;
-  int generation;
 };
 
 // One color-setting instruction. Span fields index PageInterpretation::spans.
@@ -107,9 +103,6 @@ struct PageInterpretation {
   std::size_t blocker_count;
   std::size_t images_skipped;
   std::size_t graphics_state_uses;
-  // Soft-mask group Forms selected by ExtGState; their paints define coverage
-  // and are never visible paint.
-  std::vector<ObjectId> mask_forms;
 };
 
 inline constexpr std::size_t kMaxRecordedBlockers = 64;

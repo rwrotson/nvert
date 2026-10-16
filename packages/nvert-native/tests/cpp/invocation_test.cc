@@ -209,24 +209,67 @@ TEST(InvocationTest, ReportsFormLevelConditionsAtTheCaller) {
   }
 }
 
-TEST(InvocationTest, RecordsSoftMaskGroupsOnce) {
+TEST(InvocationTest, RunsSoftMasksOnceInTheProtectedRole) {
   InvocationPdf pdf;
-  const QPDFObjectHandle group =
-      pdf.Pdf().Stream("0 g 0 0 1 1 re f", "<< /Subtype /Form >>");
+  const QPDFObjectHandle shared = pdf.Form("/Fm", "0 0 1 1 re f");
+  const QPDFObjectHandle group = pdf.Pdf().Stream(
+      "0 g 0 0 1 1 re f /Fm Do /Sh sh foo BT /T 1 Tf (a) Tj ET /M gs",
+      "<< /Subtype /Form >>");
+  pdf.Type3("/T", {{"/a", "0 0 d0 1 g 0 0 1 1 re f"}});
   QPDFObjectHandle states = pdf.Category("/ExtGState");
   states.replaceKey("/M", pdf.Pdf().Parse("<< /SMask << /S /Luminosity >> >>"));
   states.getKey("/M").getKey("/SMask").replaceKey("/G", group);
   states.replaceKey("/None", pdf.Pdf().Parse("<< /SMask /None >>"));
   states.replaceKey("/Bad", pdf.Pdf().Parse("<< /SMask << /S /Alpha >> >>"));
 
-  const PageInterpretation page = pdf.Interpret("/M gs /None gs /M gs /Bad gs");
+  const PageInterpretation page =
+      pdf.Interpret("/M gs /None gs /M gs /Bad gs /Fm Do BT /T 1 Tf (a) Tj ET");
 
   EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
-  ASSERT_EQ(page.mask_forms.size(), 1);
-  EXPECT_EQ(page.mask_forms[0].object_number, group.getObjectID());
-  EXPECT_EQ(page.mask_forms[0].generation, 0);
-  EXPECT_TRUE(page.paints.empty());
-  EXPECT_EQ(page.invocations.size(), 1);
+  std::vector<std::string> kinds;
+  kinds.reserve(page.invocations.size());
+  for (const Invocation& invocation : page.invocations) {
+    kinds.push_back(invocation.kind);
+  }
+  EXPECT_EQ(kinds, Codes({"page", "soft_mask", "form", "type3_glyph", "form",
+                          "type3_glyph"}));
+  EXPECT_EQ(page.invocations[1].object_number, group.getObjectID());
+  EXPECT_EQ(RawOrigin(page, page.invocations[1].caller_span), "gs");
+  EXPECT_EQ(page.invocations[2].parent, 1);
+  EXPECT_EQ(page.invocations[4].object_number, shared.getObjectID());
+  EXPECT_EQ(page.invocations[4].parent, 0);
+  for (const ColorOp& op : page.color_ops) {
+    EXPECT_GE(op.invocation, 4);
+  }
+  ASSERT_EQ(page.paints.size(), 2);
+  EXPECT_EQ(page.paints[0].invocation, 4);
+  EXPECT_EQ(page.paints[1].invocation, 5);
+}
+
+TEST(InvocationTest, RejectsSoftMasksInsideGlyphs) {
+  InvocationPdf pdf;
+  pdf.Type3("/T", {{"/a", "0 0 d0 /M gs"}});
+  QPDFObjectHandle states = pdf.Category("/ExtGState");
+  states.replaceKey("/M", pdf.Pdf().Parse("<< /SMask << /S /Alpha >> >>"));
+  states.getKey("/M").getKey("/SMask").replaceKey(
+      "/G", pdf.Pdf().Stream("", "<< /Subtype /Form >>"));
+
+  EXPECT_EQ(BlockerCodes(pdf.Interpret("BT /T 1 Tf (a) Tj ET")),
+            Codes({"UNSUPPORTED_TYPE3_FONT"}));
+}
+
+TEST(InvocationTest, SoftMaskInsideItsOwnGroupRunsOnce) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle group =
+      pdf.Pdf().Stream("/M gs", "<< /Subtype /Form >>");
+  QPDFObjectHandle states = pdf.Category("/ExtGState");
+  states.replaceKey("/M", pdf.Pdf().Parse("<< /SMask << /S /Alpha >> >>"));
+  states.getKey("/M").getKey("/SMask").replaceKey("/G", group);
+
+  const PageInterpretation page = pdf.Interpret("/M gs");
+
+  EXPECT_TRUE(page.blockers.empty());
+  EXPECT_EQ(page.invocations.size(), 2);
 }
 
 TEST(InvocationTest, LimitsFormDepthInvocationsTokensAndBytes) {

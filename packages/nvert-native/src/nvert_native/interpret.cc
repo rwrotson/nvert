@@ -72,9 +72,11 @@ struct PageContext {
   std::size_t decoded_bytes = 0;
   // Forms being executed, outermost first, to detect recursion.
   std::vector<QPDFObjGen> active_forms;
-  // Glyph descriptions run once per page: their own colors do not depend on
-  // the text that shows them.
-  std::map<QPDFObjGen, GlyphUse> glyphs;
+  // Glyph descriptions run once per page and role: their own colors do not
+  // depend on the text that shows them.
+  std::map<std::pair<QPDFObjGen, bool>, GlyphUse> glyphs;
+  // Soft-mask groups run once per page.
+  std::set<QPDFObjGen> soft_masks;
 };
 
 // The family of a color space and the blocker it raises, if any.
@@ -191,15 +193,19 @@ std::string StringValue(const std::string& raw) {
 // Interprets the instructions of one invocation in content order.
 class ContentInterpreter {
  public:
+  // A protected interpreter runs soft-mask content: it records the streams
+  // the mask reaches but no color ops, paints, blockers, or skipped images,
+  // because mask paints define coverage and are never edited.
   ContentInterpreter(PageContext* context, QPDFObjectHandle resources,
                      std::size_t invocation, ContentKind kind,
-                     GraphicsState initial)
+                     GraphicsState initial, bool protected_role)
       : context_(context),
         result_(context->result),
         limits_(*context->limits),
         resources_(std::move(resources)),
         invocation_(invocation),
         kind_(kind),
+        protected_(protected_role),
         current_(std::move(initial)) {}
 
   void Run() {
@@ -364,6 +370,7 @@ class ContentInterpreter {
 
   void AddBlocker(const std::string& code, std::int64_t span,
                   const std::string& message) {
+    if (protected_) return;
     ++result_->blocker_count;
     if (result_->blockers.size() < kMaxRecordedBlockers) {
       result_->blockers.push_back(
@@ -452,6 +459,7 @@ class ContentInterpreter {
   void AddColorOp(const std::string& target, const std::string& op,
                   const ColorState& state, const std::string& resource,
                   std::size_t operator_span) {
+    if (protected_) return;
     std::vector<std::size_t> operand_spans;
     operand_spans.reserve(operands_.size());
     for (const Operand& operand : operands_) {
@@ -480,7 +488,8 @@ class ContentInterpreter {
         uses_stroke && current_.stroke.color_source == kInheritedColor;
     glyph_use_.inherits_fill = glyph_use_.inherits_fill || inherited_fill;
     glyph_use_.inherits_stroke = glyph_use_.inherits_stroke || inherited_stroke;
-    if ((!uses_fill || inherited_fill) && (!uses_stroke || inherited_stroke)) {
+    if (protected_ || ((!uses_fill || inherited_fill) &&
+                       (!uses_stroke || inherited_stroke))) {
       return;
     }
     const bool text = kind == "text" || kind == "type3_text";
@@ -782,17 +791,17 @@ class ContentInterpreter {
 
   GlyphUse RunGlyph(const QPDFObjectHandle& proc, const std::string& name,
                     const QPDFObjectHandle& font, std::size_t operator_span) {
-    const QPDFObjGen id = proc.getObjGen();
-    const auto cached = context_->glyphs.find(id);
+    const std::pair<QPDFObjGen, bool> key{proc.getObjGen(), protected_};
+    const auto cached = context_->glyphs.find(key);
     if (cached != context_->glyphs.end()) return cached->second;
     QPDFObjectHandle resources = font.getKey("/Resources");
     if (!resources.isDictionary()) resources = resources_;
     const std::size_t invocation =
         BeginInvocation("type3_glyph", proc, name, operator_span);
     ContentInterpreter glyph(context_, resources, invocation,
-                             ContentKind::kGlyph, GlyphState());
+                             ContentKind::kGlyph, GlyphState(), protected_);
     glyph.Run();
-    context_->glyphs.emplace(id, glyph.Glyph());
+    context_->glyphs.emplace(key, glyph.Glyph());
     return glyph.Glyph();
   }
 
@@ -868,7 +877,7 @@ class ContentInterpreter {
     } else if (glyph_mode_ == GlyphMode::kUncolored) {
       Block("UNSUPPORTED_TYPE3_FONT", operator_span,
             "image in an uncolored glyph");
-    } else {
+    } else if (!protected_) {
       ++result_->images_skipped;
     }
   }
@@ -888,18 +897,23 @@ class ContentInterpreter {
       Block("INVALID_CONTENT", operator_span, "recursive Form invocation");
       return;
     }
-    const QPDFObjectHandle dictionary = form.getDict();
-    if (!IsSupportedGroupSpace(dictionary.getKey("/Group"))) {
+    if (!IsSupportedGroupSpace(form.getDict().getKey("/Group"))) {
       Block("UNSUPPORTED_COLOR_SPACE", operator_span,
             "transparency group color space");
     }
-    QPDFObjectHandle resources = dictionary.getKey("/Resources");
+    RunForm("form", name, form, operator_span, current_, protected_);
+  }
+
+  void RunForm(const std::string& kind, const std::string& name,
+               const QPDFObjectHandle& form, std::size_t operator_span,
+               const GraphicsState& initial, bool protected_role) {
+    QPDFObjectHandle resources = form.getDict().getKey("/Resources");
     if (!resources.isDictionary()) resources = resources_;
     const std::size_t invocation =
-        BeginInvocation("form", form, name, operator_span);
-    context_->active_forms.push_back(id);
+        BeginInvocation(kind, form, name, operator_span);
+    context_->active_forms.push_back(form.getObjGen());
     ContentInterpreter(context_, resources, invocation, ContentKind::kForm,
-                       current_)
+                       initial, protected_role)
         .Run();
     context_->active_forms.pop_back();
   }
@@ -912,19 +926,9 @@ class ContentInterpreter {
            space.isNameAndEquals("/DeviceGray");
   }
 
-  void RecordMask(const QPDFObjGen& id) {
-    std::vector<ObjectId>& masks = result_->mask_forms;
-    const bool known = std::ranges::any_of(masks, [&id](const ObjectId& mask) {
-      return mask.object_number == id.getObj() &&
-             mask.generation == id.getGen();
-    });
-    if (!known) {
-      masks.push_back(
-          {.object_number = id.getObj(), .generation = id.getGen()});
-    }
-  }
-
-  void CheckSoftMask(const QPDFObjectHandle& state, std::size_t operator_span) {
+  // Runs a soft-mask group once per page in the protected role, so that the
+  // streams it reaches keep their original bytes.
+  void RunSoftMask(const QPDFObjectHandle& state, std::size_t operator_span) {
     const QPDFObjectHandle mask = state.getKey("/SMask");
     if (!mask.isDictionary()) return;
     const QPDFObjectHandle group = mask.getKey("/G");
@@ -932,7 +936,18 @@ class ContentInterpreter {
       Block("INVALID_CONTENT", operator_span, "soft mask has no group");
       return;
     }
-    RecordMask(group.getObjGen());
+    if (kind_ == ContentKind::kGlyph) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "soft mask inside a Type 3 glyph");
+      return;
+    }
+    const QPDFObjGen id = group.getObjGen();
+    if (std::ranges::find(context_->active_forms, id) !=
+            context_->active_forms.end() ||
+        !context_->soft_masks.insert(id).second) {
+      return;
+    }
+    RunForm("soft_mask", "", group, operator_span, GraphicsState{}, true);
   }
 
   void ExecuteGraphicsState(const std::string& /*op*/,
@@ -950,7 +965,7 @@ class ContentInterpreter {
       Block("UNSUPPORTED_BLEND_MODE", operator_span,
             "non-normal blend mode is not qualified");
     }
-    CheckSoftMask(state, operator_span);
+    RunSoftMask(state, operator_span);
     if (state.hasKey("/Font")) {
       const QPDFObjectHandle font = state.getKey("/Font");
       if (!font.isArray() || font.getArrayNItems() != 2 ||
@@ -1005,6 +1020,7 @@ class ContentInterpreter {
   QPDFObjectHandle resources_;
   std::size_t invocation_;
   ContentKind kind_;
+  bool protected_;
   GraphicsState current_;
   std::vector<GraphicsState> stack_;
   std::vector<Operand> operands_;
@@ -1067,7 +1083,7 @@ std::vector<PageInterpretation> InterpretPages(
                         .result = &result,
                         .decoded_bytes = decoded.decoded.size()};
     ContentInterpreter(&context, resources, 0, ContentKind::kPage,
-                       GraphicsState{})
+                       GraphicsState{}, false)
         .Run();
     results.push_back(std::move(result));
   }

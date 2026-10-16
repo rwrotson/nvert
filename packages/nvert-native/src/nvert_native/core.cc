@@ -110,7 +110,6 @@ NB_MODULE(_core, module) {
   using nvert_native::ColorOp;
   using nvert_native::Invocation;
   using nvert_native::LexicalSpan;
-  using nvert_native::ObjectId;
   using nvert_native::PageInterpretation;
   using nvert_native::PaintUse;
   using nvert_native::ReaderSummary;
@@ -171,9 +170,6 @@ NB_MODULE(_core, module) {
       .def_ro("first_span", &Invocation::first_span)
       .def_ro("span_count", &Invocation::span_count)
       .def_ro("depth", &Invocation::depth);
-  nb::class_<ObjectId>(module, "ObjectId")
-      .def_ro("object_number", &ObjectId::object_number)
-      .def_ro("generation", &ObjectId::generation);
   nb::class_<Blocker>(module, "Blocker")
       .def_ro("code", &Blocker::code)
       .def_ro("span", &Blocker::span)
@@ -187,8 +183,7 @@ NB_MODULE(_core, module) {
       .def_ro("blockers", &PageInterpretation::blockers)
       .def_ro("blocker_count", &PageInterpretation::blocker_count)
       .def_ro("images_skipped", &PageInterpretation::images_skipped)
-      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses)
-      .def_ro("mask_forms", &PageInterpretation::mask_forms);
+      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses);
   module.def("inspect_file", &nvert_native::InspectFile, nb::arg("path"));
   module.def("scan_stream", &nvert_native::ScanStream, nb::arg("path"),
              nb::arg("object_number"), nb::arg("generation"),
