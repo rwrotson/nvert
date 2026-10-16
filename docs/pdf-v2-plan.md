@@ -2234,6 +2234,14 @@ no `FAIL` or `CRASH`. `uv run poe check`, the C++ checks (48 GoogleTest tests, 9
 color-space change for components in a named gray space, Forms, Type 3 text, annotation
 appearances, inline images, and non-normal blend modes remain explicit rejections for later stages.
 
+Post-acceptance review (2026-10-16): the contract verifier now checks every page, including
+byte-identical plans, and derives affected pages from the revised streams instead of trusting plan
+metadata. The native interpreter tracks `/Font` selected through `ExtGState`, so Type 3 text
+selected that way is rejected. Replacement matching uses exact decimal operands at quantization
+boundaries in both planning and independent verification; inversion retains the full decimal
+precision of source operands. Regression tests cover omitted edits, forged affected-page metadata,
+graphics-state font restoration, and long decimal operands.
+
 Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
 
 ### Stage 3: text and resource contexts

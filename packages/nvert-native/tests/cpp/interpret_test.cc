@@ -322,6 +322,28 @@ TEST(InterpretTest, RejectsNonNormalBlendModes) {
   EXPECT_EQ(Raw(page, static_cast<std::size_t>(page.blockers[0].span)), "gs");
 }
 
+TEST(InterpretTest, GraphicsStateFontTracksType3AcrossSaveRestore) {
+  const PageInterpretation page = InterpretWithResources(
+      "/T gs q /N gs BT (a) Tj ET Q BT (b) Tj ET",
+      "<< /ExtGState << /T << /Font [<< /Subtype /Type3 >> 12] >> "
+      "/N << /Font [<< /Subtype /Type1 >> 12] >> >> >>");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_TYPE3_FONT"}));
+  ASSERT_EQ(page.paints.size(), 1);
+  EXPECT_EQ(page.paints[0].kind, "text");
+}
+
+TEST(InterpretTest, RejectsInvalidGraphicsStateFonts) {
+  const PageInterpretation page = InterpretWithResources(
+      "/A gs /B gs /C gs /D gs",
+      "<< /ExtGState << /A << /Font [] >> /B << /Font [1 12] >> "
+      "/C << /Font [<< /Subtype /Type1 >> /Big] >> "
+      "/D << /Font 1 >> >> >>");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT", "INVALID_CONTENT",
+                                       "INVALID_CONTENT", "INVALID_CONTENT"}));
+}
+
 TEST(InterpretTest, RejectsUnsupportedColorSpaces) {
   const std::string resources =
       "<< /ColorSpace << /Icc [/ICCBased 5 0 R] /Pat [/Pattern /DeviceRGB] "

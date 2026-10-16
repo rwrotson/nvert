@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass
-from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
+from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 from typing import Literal
 
 type RGB8 = tuple[int, int, int]
@@ -30,12 +30,17 @@ def clamp(value: Decimal) -> Decimal:
 
 def complement(value: Decimal) -> Decimal:
     """Return the encoded complement of a clamped component."""
-    return _ONE - clamp(value)
+    bounded = clamp(value)
+    parts = bounded.as_tuple()
+    with localcontext() as context:
+        context.prec = max(context.prec, len(parts.digits) - int(parts.exponent) + 1)
+        return _ONE - bounded
 
 
 def quantize(value: Decimal) -> int:
     """Map a component to 8 bits with floor(255 * clamp(c) + 0.5)."""
-    return int((_CHANNEL_MAX * clamp(value) + Decimal("0.5")).to_integral_value(ROUND_FLOOR))
+    numerator, denominator = clamp(value).as_integer_ratio()
+    return (2 * 255 * numerator + denominator) // (2 * denominator)
 
 
 def channel(value: int) -> Decimal:

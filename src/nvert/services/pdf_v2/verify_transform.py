@@ -1,7 +1,9 @@
 import hashlib
-import math
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from decimal import Decimal
+from io import BytesIO
 
 from pypdf import PdfReader
 from pypdf.generic import (
@@ -12,6 +14,7 @@ from pypdf.generic import (
     NameObject,
     NumberObject,
     PdfObject,
+    read_object,
 )
 
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
@@ -22,9 +25,11 @@ from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.types import InspectionPolicy, VerificationReport
 from nvert.services.pdf_v2.verify import verify_content_batch_candidate
 
-# Independent of the planner's exact Decimal arithmetic: pypdf parses reals as floats, and the
-# planner writes 8-bit targets with six decimal places.
+# pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
 _TOLERANCE = 1e-6
+_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
+_WHITESPACE = b"\x00\t\n\f\r "
+_DELIMITERS = _WHITESPACE + b"()<>[]{}/%"
 _COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3}
 _COLOR_OPERATORS = frozenset(
     {b"g", b"G", b"rg", b"RG", b"k", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"}
@@ -35,15 +40,16 @@ _BOTH_PAINTS = frozenset({b"B", b"B*", b"b", b"b*"})
 _TEXT_SHOWS = frozenset({b"Tj", b"TJ", b"'", b'"'})
 
 type _Operation = tuple[list[PdfObject], bytes]
+type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
 
 
 @dataclass(frozen=True, slots=True)
 class _Color:
     family: str
-    components: tuple[float, ...]
+    components: tuple[Decimal, ...]
 
 
-_BLACK = _Color("DeviceGray", (0.0,))
+_BLACK = _Color("DeviceGray", (Decimal(0),))
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,12 +79,18 @@ def _fail(message: str) -> VerificationError:
     return VerificationError(message, check="paint_contract")
 
 
-def _numbers(operands: Sequence[PdfObject], count: int) -> tuple[float, ...]:
+def _numbers(
+    operands: Sequence[PdfObject], count: int, raw: tuple[Decimal | None, ...] | None
+) -> tuple[Decimal, ...]:
     if len(operands) != count or not all(
         isinstance(item, (int, float)) and not isinstance(item, bool) for item in operands
     ):
         raise _fail("color operator has invalid operands")
-    return tuple(float(item) for item in operands)  # type: ignore[arg-type]
+    if raw is not None:
+        if len(raw) != count or any(item is None for item in raw):
+            raise _fail("raw color operands differ from parsed operations")
+        return tuple(item for item in raw if item is not None)
+    return tuple(Decimal(str(item)) for item in operands)
 
 
 def _dictionary(value: object) -> DictionaryObject | None:
@@ -105,21 +117,27 @@ def _space(resources: DictionaryObject, name: PdfObject) -> str:
     raise _fail("verified page uses an unsupported color space")
 
 
-def _set_color(state: _State, page: _Page, operands: list[PdfObject], operator: bytes) -> None:
+def _set_color(
+    state: _State,
+    page: _Page,
+    operands: list[PdfObject],
+    operator: bytes,
+    raw: tuple[Decimal | None, ...] | None,
+) -> None:
     stroke = operator[:1].isupper()
     current = state.stroke if stroke else state.fill
     lower = operator.lower()
     if lower == b"g":
-        color = _Color("DeviceGray", _numbers(operands, 1))
+        color = _Color("DeviceGray", _numbers(operands, 1, raw))
     elif lower == b"rg":
-        color = _Color("DeviceRGB", _numbers(operands, 3))
+        color = _Color("DeviceRGB", _numbers(operands, 3, raw))
     elif lower == b"cs":
         if len(operands) != 1:
             raise _fail("color space operator has invalid operands")
         family = _space(page.resources, operands[0])
-        color = _Color(family, (0.0,) * _COMPONENTS[family])
+        color = _Color(family, (Decimal(0),) * _COMPONENTS[family])
     elif lower in {b"sc", b"scn"}:
-        color = _Color(current.family, _numbers(operands, _COMPONENTS[current.family]))
+        color = _Color(current.family, _numbers(operands, _COMPONENTS[current.family], raw))
     else:
         raise _fail("verified page uses DeviceCMYK")
     if stroke:
@@ -155,14 +173,31 @@ def _paint(state: _State, operands: list[PdfObject], operator: bytes, page: _Pag
         page.paints.append(_Paint("stencil_mask", state.fill, None))
 
 
-def _interpret(operations: list[_Operation], resources: DictionaryObject) -> _Page:
+def _exact_operands(
+    raw_colors: list[_RawColorOp] | None, index: int, operator: bytes
+) -> tuple[Decimal | None, ...] | None:
+    if raw_colors is None:
+        return None
+    if index >= len(raw_colors) or raw_colors[index][0] != operator:
+        raise _fail("raw color operators differ from parsed operations")
+    return raw_colors[index][1]
+
+
+def _interpret(
+    operations: list[_Operation],
+    resources: DictionaryObject,
+    raw_colors: list[_RawColorOp] | None = None,
+) -> _Page:
     """Model color state independently of the native interpreter."""
     page = _Page(resources)
     state = _State()
     stack: list[_State] = []
+    color_index = 0
     for operands, operator in operations:
         if operator in _COLOR_OPERATORS:
-            _set_color(state, page, operands, operator)
+            raw = _exact_operands(raw_colors, color_index, operator)
+            color_index += 1
+            _set_color(state, page, operands, operator, raw)
             continue
         page.instructions.append((operands, operator))
         if operator == b"q":
@@ -173,11 +208,14 @@ def _interpret(operations: list[_Operation], resources: DictionaryObject) -> _Pa
             state.render_mode = int(operands[0])
         else:
             _paint(state, operands, operator, page)
+    if raw_colors is not None and color_index != len(raw_colors):
+        raise _fail("raw color operators differ from parsed operations")
     return page
 
 
-def _quantize(value: float) -> int:
-    return math.floor(255 * min(max(value, 0.0), 1.0) + 0.5)
+def _quantize(value: Decimal) -> int:
+    numerator, denominator = min(max(value, Decimal(0)), Decimal(1)).as_integer_ratio()
+    return (510 * numerator + denominator) // (2 * denominator)
 
 
 def _srgb8(color: _Color) -> tuple[int, ...]:
@@ -192,32 +230,74 @@ def _expected(
         return color
     if isinstance(operation, Invert):
         return _Color(
-            color.family, tuple(1.0 - min(max(item, 0.0), 1.0) for item in color.components)
+            color.family,
+            tuple(Decimal(1) - min(max(item, Decimal(0)), Decimal(1)) for item in color.components),
         )
     actual = _srgb8(color)
     if any(abs(a - b) > operation.tolerance for a, b in zip(actual, operation.source, strict=True)):
         return color
     red, green, blue = operation.target
     if color.family == "DeviceGray" and red == green == blue:
-        return _Color("DeviceGray", (red / 255,))
-    return _Color("DeviceRGB", (red / 255, green / 255, blue / 255))
+        return _Color("DeviceGray", (Decimal(red) / 255,))
+    return _Color("DeviceRGB", tuple(Decimal(item) / 255 for item in (red, green, blue)))
 
 
 def _same_color(actual: _Color | None, expected: _Color | None) -> bool:
     if actual is None or expected is None:
         return actual is expected
     return actual.family == expected.family and all(
-        abs(a - b) <= _TOLERANCE
+        abs(float(a) - float(b)) <= _TOLERANCE
         for a, b in zip(actual.components, expected.components, strict=True)
     )
 
 
 def _page_operations(
     reader: PdfReader, decoder: IndependentContentDecoder, page_index: int
-) -> list[_Operation]:
+) -> tuple[list[_Operation], bytes]:
     content = ContentStream(None, reader)
-    content.set_data(b"\n".join(decoder.decode_page(page_index)))
-    return content.operations
+    decoded = b"\n".join(decoder.decode_page(page_index))
+    content.set_data(decoded)
+    return content.operations, decoded
+
+
+def _skip_comment(stream: BytesIO) -> None:
+    while stream.read(1) not in (b"", b"\r", b"\n"):
+        pass
+
+
+def _read_word(stream: BytesIO, first: bytes) -> bytes:
+    word = bytearray(first)
+    while character := stream.read(1):
+        if character[0] in _DELIMITERS:
+            stream.seek(-1, 1)
+            break
+        word.extend(character)
+    return bytes(word)
+
+
+def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
+    """Read exact numeric operands while pypdf independently parses the instructions."""
+    stream = BytesIO(decoded)
+    operands: list[Decimal | None] = []
+    colors: list[_RawColorOp] = []
+    while token := stream.read(1):
+        if token[0] in _WHITESPACE:
+            continue
+        if token == b"%":
+            _skip_comment(stream)
+            continue
+        if token.isalpha() or token in (b"'", b'"'):
+            operator = _read_word(stream, token)
+            if operator in _COLOR_OPERATORS:
+                colors.append((operator, tuple(operands)))
+            operands.clear()
+            continue
+        stream.seek(-1, 1)
+        start = stream.tell()
+        read_object(stream, None)
+        raw = decoded[start : stream.tell()]
+        operands.append(Decimal(raw.decode("ascii")) if _NUMBER.fullmatch(raw) else None)
+    return colors
 
 
 def _compare_page(original: _Page, candidate: _Page, plan: TransformPlan) -> None:
@@ -242,14 +322,23 @@ def _check_contract(
     candidate_inventory = inspect_bytes(candidate, policy)
     original = IndependentContentDecoder(source, original_inventory, policy=policy)
     edited = IndependentContentDecoder(candidate, candidate_inventory, policy=policy)
-    for page_index in plan.affected_pages:
+    for page_index in range(original_inventory.page_count):
         pages = []
-        for decoder in (original, edited):
+        for source_page, decoder in enumerate((original, edited)):
             reader = decoder.reader
             resources = _dictionary(reader.pages[page_index].get("/Resources"))
-            operations = _page_operations(reader, decoder, page_index)
-            pages.append(_interpret(operations, resources or DictionaryObject()))
+            operations, decoded = _page_operations(reader, decoder, page_index)
+            raw_colors = _raw_color_ops(decoded) if source_page == 0 else None
+            pages.append(_interpret(operations, resources or DictionaryObject(), raw_colors))
         _compare_page(pages[0], pages[1], plan)
+    changed = {revision.stream for revision in plan.revisions}
+    affected = tuple(
+        index
+        for index, contents in enumerate(original_inventory.page_contents)
+        if changed.intersection(contents.streams)
+    )
+    if plan.affected_pages != affected:
+        raise _fail("affected page metadata differs from revised streams")
 
 
 def verify_transform(
@@ -263,12 +352,15 @@ def verify_transform(
     policy = policy or InspectionPolicy()
     if plan.rejected:
         raise VerificationError("a rejected plan cannot be verified", check="plan")
+    digest = hashlib.sha256(source).hexdigest()
+    if plan.input_sha256 != digest:
+        raise VerificationError("plan input hash differs from source", check="plan")
     if not plan.revisions:
         if candidate != source:
             raise VerificationError("an unchanged plan requires identical bytes", check="plan")
-        digest = hashlib.sha256(source).hexdigest()
-        return VerificationReport(digest, digest, (), original_prefix=True)
-    report = verify_content_batch_candidate(source, candidate, plan.revisions, policy=policy)
+        report = VerificationReport(digest, digest, (), original_prefix=True)
+    else:
+        report = verify_content_batch_candidate(source, candidate, plan.revisions, policy=policy)
     try:
         with parser_errors_as(_fail):
             _check_contract(source, candidate, plan, policy)

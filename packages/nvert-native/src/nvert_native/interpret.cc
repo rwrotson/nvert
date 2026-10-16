@@ -619,6 +619,17 @@ class PageInterpreter {
       Block("UNSUPPORTED_BLEND_MODE", operator_span,
             "non-normal blend mode is not qualified");
     }
+    if (state.hasKey("/Font")) {
+      const QPDFObjectHandle font = state.getKey("/Font");
+      if (!font.isArray() || font.getArrayNItems() != 2 ||
+          !font.getArrayItem(0).isDictionary() ||
+          !font.getArrayItem(1).isNumber()) {
+        Block("INVALID_CONTENT", operator_span, "invalid ExtGState font");
+        return;
+      }
+      current_.type3_font =
+          font.getArrayItem(0).getKey("/Subtype").isNameAndEquals("/Type3");
+    }
   }
 
   static bool IsNormalBlendName(const QPDFObjectHandle& name) {

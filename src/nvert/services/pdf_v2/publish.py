@@ -306,6 +306,7 @@ def apply_transform(
 
     def produce(original: bytes, digest: str) -> bytes:
         if plan.unchanged:
+            verify_transform(original, original, plan, policy=limits)
             return original
         candidate = append_content_batch_revision(original, digest, plan.revisions, policy=limits)
         verify_transform(original, candidate, plan, policy=limits)

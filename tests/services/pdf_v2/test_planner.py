@@ -146,6 +146,15 @@ def test_replace_quantizes_at_the_half_level_boundary(content_pdf: Build) -> Non
     assert _stream(source, plan) == b"1 g 0 0 1 1 re f 0.498 g 0 0 1 1 re f"
 
 
+def test_replace_matches_a_long_fraction_below_the_boundary(content_pdf: Build) -> None:
+    source = content_pdf(b"0.0019607843137254901960784313725 g 0 0 1 1 re f")
+
+    plan = plan_bytes(source, Replace((0, 0, 0), (255, 255, 255)))
+
+    assert not plan.rejected
+    assert _stream(source, plan) == b"1 g 0 0 1 1 re f"
+
+
 def test_replace_switches_gray_setters_to_rgb_when_needed(content_pdf: Build) -> None:
     source = content_pdf(b"0 g 0 0 1 1 re f /DeviceGray cs 0 0 1 1 re f 0 0 m 1 1 l S")
 
@@ -200,6 +209,17 @@ def _type3(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
     )
 
 
+def _graphics_state_fonts(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    return pikepdf.Dictionary(
+        T=pikepdf.Dictionary(
+            Font=pikepdf.Array([pikepdf.Dictionary(Subtype=pikepdf.Name.Type3), 12])
+        ),
+        N=pikepdf.Dictionary(
+            Font=pikepdf.Array([pikepdf.Dictionary(Subtype=pikepdf.Name.Type1), 12])
+        ),
+    )
+
+
 def _multiply(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
     return pikepdf.Dictionary(GS0=pikepdf.Dictionary(BM=pikepdf.Name.Multiply))
 
@@ -239,6 +259,18 @@ def test_unsupported_features_reject_the_whole_request(
     assert plan.blockers[0].page_index == 1
     assert plan.revisions == ()
     assert plan.affected_pages == ()
+
+
+def test_graphics_state_type3_font_is_rejected(content_pdf: Build) -> None:
+    source = content_pdf(
+        b"/T gs q /N gs BT (a) Tj ET Q BT (b) Tj ET",
+        resources=_resources_with(ExtGState=_graphics_state_fonts),
+    )
+
+    plan = plan_bytes(source, Invert())
+
+    assert _codes(plan) == [RejectionCode.UNSUPPORTED_TYPE3_FONT]
+    assert plan.revisions == ()
 
 
 def test_blockers_report_stream_locations(content_pdf: Build) -> None:

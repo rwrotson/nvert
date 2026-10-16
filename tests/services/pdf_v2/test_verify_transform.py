@@ -82,6 +82,20 @@ def test_valid_inversion_passes_both_verification_layers(content_pdf: Build) -> 
     assert report.changed_objects == (plan.revisions[0].stream,)
 
 
+def test_exact_match_at_a_long_fraction_boundary_verifies(content_pdf: Build) -> None:
+    source = content_pdf(
+        b"BT /F1 9 Tf (0.1 g) Tj ET % 0.2 g\n0.0019607843137254901960784313725 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(
+        source,
+        Replace((0, 0, 0), (255, 255, 255)),
+        TransformPolicy(selector=PaintSelector(text=False)),
+    )
+
+    assert plan.revisions
+    verify_transform(source, _candidate(source, plan), plan)
+
+
 @pytest.mark.parametrize(
     ("content", "operation", "selector"),
     [
@@ -136,6 +150,49 @@ def test_unchanged_plan_requires_identical_bytes(content_pdf: Build) -> None:
     assert report.changed_objects == ()
     with pytest.raises(VerificationError, match="identical bytes"):
         verify_transform(source, source + b"\n", plan)
+
+
+def test_unchanged_plan_must_satisfy_color_contract(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert())
+    omitted = replace(plan, revisions=(), affected_pages=())
+
+    with pytest.raises(VerificationError, match="paint color differs"):
+        verify_transform(source, source, omitted)
+
+
+def test_plan_cannot_hide_an_edited_page(content_pdf: Build) -> None:
+    source = content_pdf(_CONTENT)
+    plan = plan_bytes(source, Invert())
+    faulty = replace(_rewrite(plan, b"0.8", b"0.7"), affected_pages=())
+
+    with pytest.raises(VerificationError, match="paint color differs"):
+        verify_transform(source, _candidate(source, faulty), faulty)
+
+
+def test_affected_page_metadata_must_match_revisions(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert())
+
+    with pytest.raises(VerificationError, match="affected page metadata"):
+        verify_transform(source, _candidate(source, plan), replace(plan, affected_pages=()))
+
+
+def test_plan_cannot_omit_another_page(content_pdf: Build) -> None:
+    source = content_pdf(pages=((b"0.2 g 0 0 1 1 re f",), (b"0.3 g 0 0 1 1 re f",)))
+    plan = plan_bytes(source, Invert())
+    first = replace(plan, revisions=plan.revisions[:1], affected_pages=(0,))
+
+    with pytest.raises(VerificationError, match="paint color differs"):
+        verify_transform(source, _candidate(source, first), first)
+
+
+def test_unchanged_plan_checks_source_hash(content_pdf: Build) -> None:
+    source = content_pdf(b"0 1 0 rg 0 0 1 1 re f")
+    plan = plan_bytes(source, Replace((255, 0, 0), (0, 0, 255)))
+
+    with pytest.raises(VerificationError, match="input hash"):
+        verify_transform(source, source, replace(plan, input_sha256="0" * 64))
 
 
 def test_rejected_plan_cannot_be_verified(content_pdf: Build) -> None:
@@ -252,6 +309,21 @@ def test_apply_transform_copies_an_unchanged_plan(content_pdf: Build, tmp_path: 
 
     assert result.status == "unchanged"
     assert (tmp_path / "output.pdf").read_bytes() == source.read_bytes()
+
+
+def test_apply_transform_rejects_an_incomplete_unchanged_plan(
+    content_pdf: Build, tmp_path: Path
+) -> None:
+    source = tmp_path / "input.pdf"
+    source.write_bytes(content_pdf(b"0.2 g 0 0 1 1 re f"))
+    plan = plan_bytes(source.read_bytes(), Invert())
+
+    with pytest.raises(VerificationError, match="paint color differs"):
+        apply_transform(
+            source, replace(plan, revisions=(), affected_pages=()), tmp_path / "out.pdf"
+        )
+
+    assert not (tmp_path / "out.pdf").exists()
 
 
 def test_apply_transform_writes_nothing_for_a_rejected_plan(

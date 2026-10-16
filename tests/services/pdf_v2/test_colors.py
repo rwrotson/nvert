@@ -58,6 +58,15 @@ def test_quantization_boundary_between_two_levels() -> None:
     assert quantize(boundary - Decimal("1e-12")) == 127
 
 
+def test_long_fraction_stays_below_the_first_quantization_boundary() -> None:
+    below = Decimal("0.0019607843137254901960784313725")
+    above = Decimal("0.001960784313725490196078431373")
+
+    assert quantize(below) == 0
+    assert quantize(above) == 1
+    assert complement(below) == Decimal("0.9980392156862745098039215686275")
+
+
 def test_clamp_and_complement_follow_device_ranges() -> None:
     assert clamp(Decimal("-0.1")) == 0
     assert clamp(Decimal("1.2")) == 1
