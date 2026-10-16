@@ -184,6 +184,7 @@ class DocumentInventory:
     page_annotations: tuple[PageAnnotations, ...]
     reachable_refs: tuple[ObjectRef, ...]
     null_refs: tuple[ObjectRef, ...]
+    self_declared_xref_generations: tuple[ObjectRef, ...]
     trailing_bytes: int
     catalog_features: CatalogFeatures
     revision_count: int

@@ -1914,7 +1914,7 @@ the final `startxref`, xref-stream size, and Flate termination. Reduce each cand
 synthetic regression fixture; keep the Books files, paths, contents, and passwords out of Git and
 CI. Record only aggregate outcomes and failure families in this document.
 
-Progress (2026-10-16): The same unchanged Books selection now verifies 98 of 99 comment
+Progress (2026-10-16): The same unchanged Books selection now verifies all 99 comment
 revisions (baseline 82; 81 before a verifier regression was fixed). The families and their
 qualified handling:
 
@@ -1952,11 +1952,22 @@ qualified handling:
   with 1.27 GB peak RSS (about 5x input) and 422 bytes of output growth. pypdf separately rejects
   a single stream declared above its own length limit as `RESOURCE_LIMIT`.
 
-The remaining file has a PDFTron xref stream that declares itself with generation 1; strict pyHanko
-rejects the orphaned generation, and relaxing that check requires its private API, so it remains
-`MALFORMED_INPUT`. Each family has synthetic fixtures. All 17 newly accepted files pass no-op and
-comment publication with T0, T1, and T3 at 72 and 144 DPI on their first 20 pages in both engines
-(4,488 page checks, no failure or unstable page).
+- Self-declared xref-stream generation (1 file, PDFTron PDFNet 9). The xref stream is written as
+  `N 1 obj` and lists itself under generation 1 without a preceding free entry; strict pyHanko
+  rejects that orphaned generation in a consistency check that runs after every xref section was
+  parsed strictly. `readers.strict_pyhanko_reader` reopens such a file without that check only when
+  every higher-generation entry, read by strict pypdf, is an `/XRef` stream at a `startxref` offset
+  and the error names one of them; it then restores `strict` so object reads stay strict.
+  Inspection rejects the file as `PARSER_DISAGREEMENT` if any such object number is referenced and
+  records the entries as `self_declared_xref_generations`. The residual is that pyHanko's free-list
+  and size-monotonicity checks are skipped for these files; strict pypdf, qpdf, and the verifier's
+  revision checks still apply. In the smoke pool, 9 files raise the same pyHanko error: two pdf.js
+  fixtures have exactly this shape and now pass structure and render checks (48 page checks); the
+  other seven carry the orphaned generation on ordinary objects and remain `MALFORMED_INPUT`.
+
+Each family has synthetic fixtures. All 18 newly accepted Books files pass no-op and comment
+publication with T0, T1, and T3 at 72 and 144 DPI on their first 20 pages in both engines (4,512
+page checks, no failure or unstable page).
 
 Only admit an input form when the original bytes remain a prefix of the incremental output, the
 independent verifier proves the intended revision and protected-object equality, and Stage 1b T0

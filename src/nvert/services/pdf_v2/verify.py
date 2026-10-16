@@ -6,7 +6,6 @@ from io import BytesIO
 
 import pikepdf
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
-from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
@@ -29,7 +28,7 @@ from nvert.services.pdf_v2.layout import (
     body_end,
     final_startxref,
 )
-from nvert.services.pdf_v2.readers import strict_pypdf_reader
+from nvert.services.pdf_v2.readers import strict_pyhanko_reader, strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
     DIAGNOSTIC_COMMENT,
     ContentPatch,
@@ -350,9 +349,9 @@ def _check_xref_objects(
             raise VerificationError(f"object changed: {ref}", check="xref_objects")
 
 
-def _check_new_xref_frees(candidate: bytes) -> None:
+def _check_new_xref_frees(candidate: bytes, password: str) -> None:
     try:
-        reader = PdfFileReader(BytesIO(candidate), strict=True)
+        reader, _ = strict_pyhanko_reader(BytesIO(candidate), password)
         freed = reader.xrefs.refs_freed_in_revision(reader.total_revisions - 1)
     except (ValueError, KeyError, TypeError, PyHankoReadError) as error:
         raise VerificationError(
@@ -499,7 +498,7 @@ def _verify_candidate(
             len(source),
             candidate_layout,
         )
-        _check_new_xref_frees(candidate)
+        _check_new_xref_frees(candidate, policy.password)
         _check_object_zero_xref(candidate, candidate_layout, candidate_reader)
         _check_trailer(source_layout, candidate_layout, original, updated)
         _check_revision_link(source_layout, candidate_layout, candidate_reader, updated)

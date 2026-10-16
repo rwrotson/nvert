@@ -19,7 +19,7 @@ from pypdf.generic import (
 from nvert.services.pdf_v2.crypt import authenticate
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
 from nvert.services.pdf_v2.layout import body_end
-from nvert.services.pdf_v2.readers import strict_pypdf_reader
+from nvert.services.pdf_v2.readers import strict_pyhanko_reader, strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
     INVENTORY_SCHEMA_VERSION,
     AnnotationInventory,
@@ -495,7 +495,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
                 RejectionCode.MALFORMED_INPUT, "missing %%EOF or unsafe bytes after it"
             )
         stream.seek(0)
-        primary = PdfFileReader(stream, strict=True)
+        primary, self_declared = strict_pyhanko_reader(stream, policy.password)
         encryption = authenticate(primary, policy.password)
         _check_catalog_version(primary)
         version = ".".join(map(str, primary.input_version))
@@ -518,6 +518,11 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             sum(len(resources.bindings) for resources in page_resources),
         )
         catalog_features = _catalog_features(primary, independent)
+        referenced = {ref.number for ref in (*reachable_refs, *null_refs)}
+        if any(ref.number in referenced for ref in self_declared):
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "self-declared xref stream is referenced"
+            )
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page count differs")
@@ -535,6 +540,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             page_annotations=page_annotations,
             reachable_refs=reachable_refs,
             null_refs=null_refs,
+            self_declared_xref_generations=self_declared,
             trailing_bytes=size - end,
             catalog_features=catalog_features,
             revision_count=revisions,

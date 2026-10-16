@@ -25,6 +25,7 @@ from nvert.services.pdf_v2.layout import (
     final_startxref,
 )
 from nvert.services.pdf_v2.patches import apply_content_patches
+from nvert.services.pdf_v2.readers import strict_pyhanko_reader
 from nvert.services.pdf_v2.types import (
     DIAGNOSTIC_COMMENT,
     ContentPatch,
@@ -177,7 +178,7 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError(RejectionCode.SOURCE_CHANGED, "source hash changed")
     input_stream = BytesIO(source)
-    reader = PdfFileReader(input_stream, strict=True)
+    reader, _ = strict_pyhanko_reader(input_stream, policy.password)
     # A document that opens with the policy password is edited like an unencrypted one;
     # pyHanko encrypts the new revision with the document's key.
     try:
