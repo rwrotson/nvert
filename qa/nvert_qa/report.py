@@ -79,7 +79,19 @@ def build_report(run_path: Path, previous_path: Path | None = None) -> dict[str,
     counts = Counter(str(item.get("status")) for item in pages)
     tier_counts = Counter(f"{item.get('tier')}:{item.get('status')}" for item in pages)
     rejections = Counter(
-        str(item.get("code")) for item in records if item.get("status") == "REJECTED"
+        str(item.get("code"))
+        for item in records
+        if item.get("kind") != "file_end" and item.get("status") == "REJECTED"
+    )
+    documents = [item for item in records if item.get("kind") == "document"]
+    document_counts = Counter(f"{item.get('check')}:{item.get('status')}" for item in documents)
+    document_rejections = Counter(
+        f"{item.get('check')}:{item.get('code')}"
+        for item in documents
+        if item.get("status") == "REJECTED"
+    )
+    file_counts = Counter(
+        str(item.get("status")) for item in records if item.get("kind") == "file_end"
     )
     identities = {
         canonical_json(item["engine_identity"]): item["engine_identity"]
@@ -107,6 +119,9 @@ def build_report(run_path: Path, previous_path: Path | None = None) -> dict[str,
         "counts": dict(sorted(counts.items())),
         "tier_counts": dict(sorted(tier_counts.items())),
         "rejections": dict(sorted(rejections.items())),
+        "files": dict(sorted(file_counts.items())),
+        "documents": dict(sorted(document_counts.items())),
+        "document_rejections": dict(sorted(document_rejections.items())),
         "engine_identities": [identities[key] for key in sorted(identities)],
         "pages": {name: len(keys) for name, keys in listed.items()},
         "new_failures": len(new_failures),

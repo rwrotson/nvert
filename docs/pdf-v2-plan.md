@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: research and design complete; Stage 1 implementation in progress.
+- Status: Stages 1, 1b, and 1c complete; Stage 2 not started.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -1014,7 +1014,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 0 | Complete | Research, accepted contract, and this handoff document. |
 | 1 | Complete | Reader inventory, preservation verifier foundation, qualified incremental writer. |
 | 1b | Complete | Local external corpus tooling and render-diff harness. |
-| 1c | In progress | Qualified compatibility expansion for rejected local PDFs. |
+| 1c | Complete | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
@@ -2027,6 +2027,21 @@ The 2,591 real-world files (govdocs1, Common Crawl, arXiv) account for 211 rejec
 | 6 | `RESOURCE_LIMIT` | Page content above the decoder byte or stream limit |
 | 3 | `PRESERVATION_CHECK_FAILED` | Verifier cannot encode text strings containing lone surrogates |
 | 20 | various | Other syntax damage, at most 5 files per family |
+
+Stage 1c acceptance review (2026-10-16): `corpus-report` summaries now count file outcomes
+(`files`), document checks (`documents`, as `check:status`), and rejections by check and code
+(`document_rejections`), alongside the existing render tier counts. Rejection codes count only
+check records, not file-end records. Re-running `corpus-select --tier smoke --seed 0` on the Books
+pool reproduces the lock byte for byte (SHA-256 `4cbb5fc9…`, the run's `lock_sha256`), and every
+object is hash-verified on read. The rebuilt Books summary reports 99 of 99 files passing
+inventory, no-op, and comment publication, no rejection, and 160,804 passing page checks with no
+`FAIL`, `CRASH`, or unstable page. The rebuilt 5,000-file summary separates 503 structure,
+85 comment, and 47 page-count rejections. Its 32 T3 failures and six worker crashes are the harness
+and inspection defects listed above, fixed after that run; the 298-minute run was not repeated.
+`uv run poe check` passes with 603 tests and 99.75% branch coverage, the native suite with
+65 tests, `uv run --group qa poe qa-check` with 63 tests, and the strict documentation build.
+Stage 1c is complete. The hard process-memory production gate remains open, and the real-world
+rejection families above remain explicit rejections.
 
 Only admit an input form when the original bytes remain a prefix of the incremental output, the
 independent verifier proves the intended revision and protected-object equality, and Stage 1b T0

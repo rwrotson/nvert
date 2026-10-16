@@ -77,6 +77,8 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     summary = build_report(path, path)
     assert summary["new_failures"] == 0
     assert summary["counts"] == {"PASS": len(pages)}
+    assert summary["documents"] == {"comment:PASS": 1, "inventory:PASS": 1, "noop:PASS": 1}
+    assert summary["files"] == {"PASS": 1}
     assert summary["lock_sha256"] == records[0]["lock_sha256"]
     assert summary["pages"] == {"UNSTABLE": 0, "FONT_SUBSTITUTION": 0, "DPI_REDUCED": 0}
     identities = summary["engine_identities"]
@@ -206,12 +208,24 @@ def test_report_lists_unstable_and_flagged_pages(tmp_path: Path) -> None:
             {**base, "tier": "T0", "status": "PASS", "flags": ["FONT_SUBSTITUTION", "DPI_REDUCED"]}
         )
         + canonical_json(
-            {"file_sha256": "d" * 64, "kind": "document", "status": "REJECTED", "code": "ENCRYPTED"}
+            {
+                "file_sha256": "d" * 64,
+                "kind": "document",
+                "check": "structure",
+                "status": "REJECTED",
+                "code": "ENCRYPTED",
+            }
+        )
+        + canonical_json(
+            {"file_sha256": "d" * 64, "kind": "file_end", "check": "complete", "status": "REJECTED"}
         )
     )
     summary = build_report(path)
     assert summary["pages"] == {"UNSTABLE": 1, "FONT_SUBSTITUTION": 1, "DPI_REDUCED": 1}
     assert summary["rejections"] == {"ENCRYPTED": 1}
+    assert summary["files"] == {"REJECTED": 1}
+    assert summary["documents"] == {"structure:REJECTED": 1}
+    assert summary["document_rejections"] == {"structure:ENCRYPTED": 1}
     assert summary["tier_counts"] == {"T0:PASS": 1, "T0:UNSTABLE": 1}
     text = path.with_suffix(".html").read_text()
     assert "UNSTABLE (1)" in text
