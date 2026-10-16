@@ -17,6 +17,12 @@ from nvert.services.pdf_v2.planner import (
     plan_bytes,
     plan_transform,
 )
+from nvert.services.pdf_v2.publish import (
+    PublicationOptions,
+    PublicationResult,
+    TransformResult,
+    apply_transform,
+)
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
     AppearanceUse,
@@ -29,6 +35,7 @@ from nvert.services.pdf_v2.types import (
     PageResources,
     ResourceBinding,
 )
+from nvert.services.pdf_v2.verify_transform import verify_transform
 
 __all__ = [
     "AnnotationInventory",
@@ -48,15 +55,20 @@ __all__ = [
     "PdfV2Error",
     "PlanBlocker",
     "PlanCounts",
+    "PublicationOptions",
+    "PublicationResult",
     "RejectionCode",
     "Replace",
     "ResourceBinding",
     "TransformPlan",
     "TransformPolicy",
+    "TransformResult",
+    "apply_transform",
     "inspect_bytes",
     "inspect_document",
     "plan_bytes",
     "plan_transform",
     "validate_decoded_page_spans",
     "validate_page_spans",
+    "verify_transform",
 ]

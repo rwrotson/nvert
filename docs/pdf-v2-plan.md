@@ -2166,6 +2166,24 @@ APIs (335 pages, 29,747 paint uses, 394 stream revisions, 15 s) and rejects Mast
 coverage, including 100% for the new planner, color, operation, and native-adapter modules. The
 contract verifier, publication, and render qualification are not implemented yet.
 
+Further progress (2026-10-16): `apply_transform` writes a plan's revision, verifies it, and
+publishes it atomically; a rejected plan publishes nothing and an unchanged plan publishes a
+byte-identical copy. `verify_transform` adds an operation-contract layer to the existing byte-level
+check. It parses the original and candidate pages with pypdf, independently of the native
+interpreter and qpdf, models fill and stroke color through `q`/`Q`, `cs`, `sc`, `Tr`, and image
+masks, and requires identical non-color instructions plus, at every paint use, the color the
+operation and selector demand: the complement for inversion, the target for matching
+replacements, and the original color otherwise. Reals are compared within 1e-6 because pypdf
+parses them as floats; exact bytes are already enforced by the patch check. Eighteen mutation
+tests build self-consistent faulty plans (wrong color or target, changed coordinate or glyph
+string, extra operator or paint, inserted `q`, dropped restore, edited unselected paint, CMYK or
+unknown color spaces); each passes the byte-level check alone and is rejected by the contract
+layer. Inverting the local APIs book plans, writes, verifies, and publishes in 38 s; the output
+keeps the input as an exact prefix, and `qpdf --check` reports only the input's existing unsorted
+name-tree warning. Replacing its black with red is rejected as `UNSUPPORTED_COLOR_CHANGE` because
+gray components in a named gray space would need a color-space change; this remains a Stage 2
+limitation.
+
 Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
 
 ### Stage 3: text and resource contexts

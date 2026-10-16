@@ -67,6 +67,7 @@ type VerificationCheck = Literal[
     "document",
     "edited_stream",
     "existing_objects",
+    "paint_contract",
     "plan",
     "revision_bookkeeping",
     "revision_layout",

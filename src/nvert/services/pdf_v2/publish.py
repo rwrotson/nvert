@@ -6,12 +6,14 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
 from nvert.services.pdf_v2.errors import PublicationError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.types import ContentRevision, InspectionPolicy, ObjectRef
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_batch_candidate
+from nvert.services.pdf_v2.verify_transform import verify_transform
 from nvert.services.pdf_v2.writer import append_comment_revision, append_content_batch_revision
 
 
@@ -278,3 +280,36 @@ def publish_content_batch_revision(
         return candidate
 
     return _publish_verified(source, destination, expected_sha256, produce, selected)
+
+
+@dataclass(frozen=True, slots=True)
+class TransformResult:
+    """Report whether a plan was published, unchanged, or rejected without output."""
+
+    status: Literal["complete", "unchanged", "rejected"]
+    plan: TransformPlan
+    publication: PublicationResult | None
+
+
+def apply_transform(
+    source: Path,
+    plan: TransformPlan,
+    destination: Path,
+    *,
+    options: PublicationOptions | None = None,
+) -> TransformResult:
+    """Write, verify, and atomically publish a planned transformation."""
+    if plan.rejected:
+        return TransformResult("rejected", plan, None)
+    selected = options or PublicationOptions()
+    limits = selected.policy
+
+    def produce(original: bytes, digest: str) -> bytes:
+        if plan.unchanged:
+            return original
+        candidate = append_content_batch_revision(original, digest, plan.revisions, policy=limits)
+        verify_transform(original, candidate, plan, policy=limits)
+        return candidate
+
+    publication = _publish_verified(source, destination, plan.input_sha256, produce, selected)
+    return TransformResult("unchanged" if publication.unchanged else "complete", plan, publication)
