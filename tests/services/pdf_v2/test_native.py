@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from dataclasses import replace
 
+import pikepdf
 import pytest
 
 from nvert.services.pdf_v2 import RejectionCode, TransformPolicy, inspect_bytes, native
@@ -70,4 +71,22 @@ def test_interpretation_rejects_page_count_disagreement(content_pdf: Build) -> N
     with pytest.raises(InspectionError) as error:
         native.interpret_document(source, wrong, TransformPolicy())
 
+    assert error.value.code == RejectionCode.PARSER_DISAGREEMENT
+
+
+def test_interpretation_rejects_uninventoried_invocations(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(b"0 g", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    inventory = inspect_bytes(source)
+
+    result = native.interpret_document(source, inventory, TransformPolicy())
+    with pytest.raises(InspectionError) as error:
+        native.interpret_document(
+            source, replace(inventory, resource_streams=()), TransformPolicy()
+        )
+
+    assert [item.kind for item in result.pages[0].invocations] == ["page", "form"]
     assert error.value.code == RejectionCode.PARSER_DISAGREEMENT

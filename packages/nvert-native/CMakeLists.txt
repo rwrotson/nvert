@@ -65,6 +65,7 @@ if(NVERT_NATIVE_TESTS)
   enable_testing()
   add_executable(nvert_native_tests
     tests/cpp/interpret_test.cc
+    tests/cpp/invocation_test.cc
     tests/cpp/scan_test.cc
     tests/cpp/test_pdf.cc
   )

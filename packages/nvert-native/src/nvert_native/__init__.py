@@ -3,7 +3,9 @@ from dataclasses import dataclass
 from nvert_native._core import (
     Blocker,
     ColorOp,
+    Invocation,
     LexicalSpan,
+    ObjectId,
     PageInterpretation,
     PaintUse,
     ReaderSummary,
@@ -29,14 +31,17 @@ class ScanPolicy:
 
 @dataclass(frozen=True, slots=True)
 class InterpretPolicy:
-    """Bound one page interpretation: its scan, graphics stack, and operand stack."""
+    """Bound one page interpretation: its scan, stacks, and Form and glyph invocations."""
 
     scan: ScanPolicy = ScanPolicy()
     max_stack_depth: int = 256
     max_operands: int = 4_096
+    max_form_depth: int = 12
+    max_invocations: int = 4_096
 
     def __post_init__(self) -> None:
-        if min(self.max_stack_depth, self.max_operands) <= 0:
+        limits = (self.max_stack_depth, self.max_operands, self.max_form_depth)
+        if min(*limits, self.max_invocations) <= 0:
             raise ValueError("interpretation limits must be positive")
 
 
@@ -72,6 +77,8 @@ def interpret_document_pages(
         limits.scan.max_streams,
         limits.max_stack_depth,
         limits.max_operands,
+        limits.max_form_depth,
+        limits.max_invocations,
     )
 
 
@@ -79,7 +86,9 @@ __all__ = [
     "Blocker",
     "ColorOp",
     "InterpretPolicy",
+    "Invocation",
     "LexicalSpan",
+    "ObjectId",
     "PageInterpretation",
     "PaintUse",
     "ReaderSummary",

@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, and 2 complete; Stage 3 not started.
+- Status: Stages 1, 1b, 1c, and 2 complete; Stage 3 in progress (native invocations done).
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -1027,7 +1027,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 1b | Complete | Local external corpus tooling and render-diff harness. |
 | 1c | Complete | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
-| 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
+| 3 | In progress | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
 | 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
@@ -2258,6 +2258,43 @@ Acceptance:
 - Unsafe tagging/resource clones are rejected with a minimal explanatory fixture.
 
 Suggested handoff: `feat(pdf): isolate text recoloring across shared resource contexts`.
+
+Accepted Stage 3 decisions (2026-10-16): Type 3 support covers uncolored (`d1`) glyphs, painted
+with the showing text's colors, and colored (`d0`) glyphs, whose own color instructions in the
+`CharProc` may change under the Section 1.2 font-program exception while `d0`/`d1` metrics stay
+unchanged. A `SetColor` operation assigns a target sRGB color to selected paints. An isolation
+clone is routed by rebinding the existing resource name in a copy-on-write resource dictionary;
+`Do` operands and other content bytes never change, and a scope that needs two variants under one
+name is rejected. The work proceeds in three parts: native invocations, edits inside Forms and
+glyphs, and copy-on-write clones.
+
+Progress (2026-10-16), native invocations: the interpreter executes Form XObjects and Type 3
+glyph descriptions as invocations of one page. Each `PageInterpretation` lists its invocations
+(the page `Contents`, a Form, or a glyph) with the parent, the invoking `Do` or text-show span,
+the resource name, the stream identity, the contiguous span range, and the depth; every color op
+and paint names its invocation. A Form runs with the caller's graphics state inside an implicit
+`q`/`Q`, uses the caller's resources when it has none, and records its own spans once per
+invocation, so a paint inside a Form can name a color op of an ancestor. Recursion is
+`INVALID_CONTENT`; Form depth (12), invocations per page (4,096), and the page-wide decoded byte
+and token budgets are `RESOURCE_LIMIT`; a transparency group whose `/CS` is not DeviceRGB or
+DeviceGray is `UNSUPPORTED_COLOR_SPACE`. Soft-mask groups selected by `gs` are recorded as
+protected `mask_forms` and never interpreted as visible paint. Type 3 text maps each code through
+`/Differences` to its `CharProc`, which runs once per page with the showing text's colors marked as
+inherited (`-2`): a `d1` glyph with color operators or non-mask images, a `d0` glyph whose
+components rely on the text color space, text or Forms inside a glyph, `Tr` other than 0, and
+codes without a `/Differences` name are `UNSUPPORTED_TYPE3_FONT`. Glyph paints with their own
+colors belong to the glyph invocation; the channels that use the text colors become one
+`type3_text` paint at the text-show operator. `nvert_native.isolated` validates invocation order,
+parents, caller operators, span ownership, and that every color source is visible from the paint's
+invocation (a glyph sees only itself). The services adapter checks the page spans and every
+invoked stream against the independent inventory; until edits inside invocations are planned,
+the planner rejects a page with Form or glyph invocations as `UNSUPPORTED_FORM_CONTEXT` or
+`UNSUPPORTED_TYPE3_FONT` at the invoking operator and reports `text_paints_in_forms`. Test2 now
+reaches planning with 6,664 text paints inside its 14 Forms and DDD with 6,081 inside 319 Forms;
+both are rejected only for the Form context. APIs plans unchanged (29,747 paints). The GoogleTest
+suite has 62 tests with 98.8% line, 96.0% branch, and 100% function coverage and passes under ASan
+and UBSan; 159 native Python tests, `uv run poe check` (1,025 tests, 99.67% branch coverage), and
+`uv run --group qa poe qa-check` (75 tests) pass.
 
 ### Stage 4: background operations
 

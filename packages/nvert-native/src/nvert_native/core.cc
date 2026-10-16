@@ -88,13 +88,16 @@ std::vector<PageInterpretation> InterpretPagesBinding(
     const std::string& path, const std::vector<std::size_t>& page_indexes,
     std::size_t max_decoded_bytes, std::size_t max_tokens,
     std::size_t max_streams, std::size_t max_stack_depth,
-    std::size_t max_operands) {
+    std::size_t max_operands, std::size_t max_form_depth,
+    std::size_t max_invocations) {
   return InterpretPages(path, page_indexes,
                         {.max_decoded_bytes = max_decoded_bytes,
                          .max_tokens = max_tokens,
                          .max_streams = max_streams,
                          .max_stack_depth = max_stack_depth,
-                         .max_operands = max_operands});
+                         .max_operands = max_operands,
+                         .max_form_depth = max_form_depth,
+                         .max_invocations = max_invocations});
 }
 
 }  // namespace
@@ -105,7 +108,9 @@ std::vector<PageInterpretation> InterpretPagesBinding(
 NB_MODULE(_core, module) {
   using nvert_native::Blocker;
   using nvert_native::ColorOp;
+  using nvert_native::Invocation;
   using nvert_native::LexicalSpan;
+  using nvert_native::ObjectId;
   using nvert_native::PageInterpretation;
   using nvert_native::PaintUse;
   using nvert_native::ReaderSummary;
@@ -139,7 +144,8 @@ NB_MODULE(_core, module) {
       .def_ro("operand_spans", &ColorOp::operand_spans)
       .def_ro("first_span", &ColorOp::first_span)
       .def_ro("operator_span", &ColorOp::operator_span)
-      .def_ro("space_source", &ColorOp::space_source);
+      .def_ro("space_source", &ColorOp::space_source)
+      .def_ro("invocation", &ColorOp::invocation);
   nb::class_<PaintUse>(module, "PaintUse")
       .def_ro("instruction", &PaintUse::instruction)
       .def_ro("kind", &PaintUse::kind)
@@ -149,7 +155,25 @@ NB_MODULE(_core, module) {
       .def_ro("fill_source", &PaintUse::fill_source)
       .def_ro("stroke_source", &PaintUse::stroke_source)
       .def_ro("start_span", &PaintUse::start_span)
-      .def_ro("operator_span", &PaintUse::operator_span);
+      .def_ro("operator_span", &PaintUse::operator_span)
+      .def_ro("invocation", &PaintUse::invocation);
+  nb::class_<Invocation>(module, "Invocation")
+      .def_ro("kind", &Invocation::kind)
+      .def_ro("parent", &Invocation::parent)
+      .def_ro("object_number", &Invocation::object_number)
+      .def_ro("generation", &Invocation::generation)
+      .def_prop_ro("resource",
+                   [](const Invocation& invocation) {
+                     return nb::bytes(invocation.resource.data(),
+                                      invocation.resource.size());
+                   })
+      .def_ro("caller_span", &Invocation::caller_span)
+      .def_ro("first_span", &Invocation::first_span)
+      .def_ro("span_count", &Invocation::span_count)
+      .def_ro("depth", &Invocation::depth);
+  nb::class_<ObjectId>(module, "ObjectId")
+      .def_ro("object_number", &ObjectId::object_number)
+      .def_ro("generation", &ObjectId::generation);
   nb::class_<Blocker>(module, "Blocker")
       .def_ro("code", &Blocker::code)
       .def_ro("span", &Blocker::span)
@@ -157,12 +181,14 @@ NB_MODULE(_core, module) {
   nb::class_<PageInterpretation>(module, "PageInterpretation")
       .def_ro("page_index", &PageInterpretation::page_index)
       .def_ro("spans", &PageInterpretation::spans)
+      .def_ro("invocations", &PageInterpretation::invocations)
       .def_ro("color_ops", &PageInterpretation::color_ops)
       .def_ro("paints", &PageInterpretation::paints)
       .def_ro("blockers", &PageInterpretation::blockers)
       .def_ro("blocker_count", &PageInterpretation::blocker_count)
       .def_ro("images_skipped", &PageInterpretation::images_skipped)
-      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses);
+      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses)
+      .def_ro("mask_forms", &PageInterpretation::mask_forms);
   module.def("inspect_file", &nvert_native::InspectFile, nb::arg("path"));
   module.def("scan_stream", &nvert_native::ScanStream, nb::arg("path"),
              nb::arg("object_number"), nb::arg("generation"),
@@ -175,5 +201,6 @@ NB_MODULE(_core, module) {
              nb::arg("path"), nb::arg("page_indexes"),
              nb::arg("max_decoded_bytes"), nb::arg("max_tokens"),
              nb::arg("max_streams"), nb::arg("max_stack_depth"),
-             nb::arg("max_operands"));
+             nb::arg("max_operands"), nb::arg("max_form_depth"),
+             nb::arg("max_invocations"));
 }

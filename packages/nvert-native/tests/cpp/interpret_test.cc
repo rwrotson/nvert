@@ -293,10 +293,11 @@ TEST(InterpretTest, ClassifiesXObjectInvocations) {
   EXPECT_EQ(page.paints[0].kind, "stencil_mask");
   EXPECT_EQ(page.paints[0].fill_source, 0);
   EXPECT_EQ(Raw(page, page.paints[0].start_span), "/Mask");
+  EXPECT_EQ(page.invocations.size(), 2);
+  EXPECT_EQ(page.invocations[1].kind, "form");
   EXPECT_EQ(BlockerCodes(page),
-            Codes({"UNSUPPORTED_FORM_CONTEXT", "UNSUPPORTED_FORM_CONTEXT",
-                   "MISSING_RESOURCE", "MISSING_RESOURCE", "INVALID_CONTENT",
-                   "INVALID_CONTENT"}));
+            Codes({"UNSUPPORTED_FORM_CONTEXT", "MISSING_RESOURCE",
+                   "MISSING_RESOURCE", "INVALID_CONTENT", "INVALID_CONTENT"}));
 }
 
 TEST(InterpretTest, CountsGraphicsStatesAndRejectsMissingOnes) {
@@ -508,7 +509,8 @@ TEST(InterpretTest, EnforcesLimits) {
   for (std::size_t InterpretLimits::* const field :
        {&InterpretLimits::max_decoded_bytes, &InterpretLimits::max_tokens,
         &InterpretLimits::max_streams, &InterpretLimits::max_stack_depth,
-        &InterpretLimits::max_operands}) {
+        &InterpretLimits::max_operands, &InterpretLimits::max_form_depth,
+        &InterpretLimits::max_invocations}) {
     InterpretLimits invalid = DefaultLimits();
     invalid.*field = 0;
     EXPECT_THROW(pdf.Interpret(invalid, 0), std::invalid_argument);

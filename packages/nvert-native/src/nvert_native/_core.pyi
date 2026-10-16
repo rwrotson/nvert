@@ -24,6 +24,7 @@ class ColorOp:
     first_span: int
     operator_span: int
     space_source: int
+    invocation: int
 
 class PaintUse:
     instruction: int
@@ -35,6 +36,22 @@ class PaintUse:
     stroke_source: int
     start_span: int
     operator_span: int
+    invocation: int
+
+class Invocation:
+    kind: str
+    parent: int
+    object_number: int
+    generation: int
+    resource: bytes
+    caller_span: int
+    first_span: int
+    span_count: int
+    depth: int
+
+class ObjectId:
+    object_number: int
+    generation: int
 
 class Blocker:
     code: str
@@ -44,12 +61,14 @@ class Blocker:
 class PageInterpretation:
     page_index: int
     spans: list[LexicalSpan]
+    invocations: list[Invocation]
     color_ops: list[ColorOp]
     paints: list[PaintUse]
     blockers: list[Blocker]
     blocker_count: int
     images_skipped: int
     graphics_state_uses: int
+    mask_forms: list[ObjectId]
 
 def inspect_file(path: str) -> ReaderSummary: ...
 def scan_stream(
@@ -74,4 +93,6 @@ def interpret_pages(
     max_streams: int,
     max_stack_depth: int,
     max_operands: int,
+    max_form_depth: int,
+    max_invocations: int,
 ) -> list[PageInterpretation]: ...

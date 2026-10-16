@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from nvert_native import InterpretPolicy, ScanPolicy
 from nvert_native.isolated import (
     IsolatedColorOp,
+    IsolatedInvocation,
     IsolatedPage,
     IsolatedPaint,
     IsolatedSpan,
@@ -15,13 +16,14 @@ from nvert_native.isolated import (
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.lexical import validate_page_spans
 from nvert.services.pdf_v2.operations import TransformPolicy
-from nvert.services.pdf_v2.types import DocumentInventory
+from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
 logger = logging.getLogger(__name__)
 
 # The planner reads native records through these aliases; only this module imports nvert_native.
 type NativeSpan = IsolatedSpan
 type NativeColorOp = IsolatedColorOp
+type NativeInvocation = IsolatedInvocation
 type NativePaint = IsolatedPaint
 type NativePage = IsolatedPage
 
@@ -74,6 +76,22 @@ def _worker_policy(policy: TransformPolicy) -> WorkerPolicy:
     )
 
 
+def _validate_invocations(inventory: DocumentInventory, page: NativePage) -> None:
+    """Check page spans and every invoked stream against the independent inventory."""
+    root = page.invocations[0]
+    validate_page_spans(
+        inventory, page.page_index, inventory.input_sha256, page.spans[: root.span_count]
+    )
+    forms = {item.stream for item in inventory.resource_streams if item.kind == "form"}
+    reachable = set(inventory.reachable_refs)
+    for invocation in page.invocations[1:]:
+        ref = ObjectRef(invocation.object_number, invocation.generation)
+        if ref not in (forms if invocation.kind == "form" else reachable):
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "native invocation stream is not inventoried"
+            )
+
+
 def interpret_document(
     source: bytes, inventory: DocumentInventory, policy: TransformPolicy
 ) -> NativeInterpretation:
@@ -94,5 +112,5 @@ def interpret_document(
         logger.info("native interpretation rejected: %s", error.code)
         raise InspectionError(rejection_code(error.code), str(error)) from error
     for page in pages:
-        validate_page_spans(inventory, page.page_index, inventory.input_sha256, page.spans)
+        _validate_invocations(inventory, page)
     return NativeInterpretation(pages, summary.qpdf_version, summary.lcms_version)

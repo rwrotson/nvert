@@ -152,7 +152,7 @@ def test_interpret_worker_main_writes_bounded_result(
     _make_pdf(source, pages=2)
     result = tmp_path / "result.json"
     digest = hashlib.sha256(source.read_bytes()).hexdigest()
-    limits = ["4096", "1000", "4", "8", "32", "30", "0", str(64 * 1024 * 1024)]
+    limits = ["4096", "1000", "4", "8", "32", "4", "16", "30", "0", str(64 * 1024 * 1024)]
     monkeypatch.setattr(sys, "argv", ["worker", str(source), "1,0", *limits, digest, str(result)])
     monkeypatch.setattr("nvert_native._worker._apply_cpu_limit", lambda _seconds: None)
 
@@ -177,6 +177,10 @@ def test_interpret_policy_rejects_nonpositive_limits() -> None:
         InterpretPolicy(max_stack_depth=0)
     with pytest.raises(ValueError, match="positive"):
         InterpretPolicy(max_operands=0)
+    with pytest.raises(ValueError, match="positive"):
+        InterpretPolicy(max_form_depth=0)
+    with pytest.raises(ValueError, match="positive"):
+        InterpretPolicy(max_invocations=0)
 
 
 @pytest.fixture(scope="module")
@@ -334,6 +338,162 @@ def test_protocol_accepts_truncated_blocker_records(tmp_path: Path) -> None:
 
     assert isolated_page.blocker_count == 70
     assert len(isolated_page.blockers) == 64
-    _page(response)["blocker_count"] = len(page.spans) + 5
+    _page(response)["blocker_count"] = 8 * (len(page.spans) + 1) + 1
     with pytest.raises(NativeWorkerError, match="blocker_count"):
+        _read(tmp_path, response)
+
+
+def _make_invocation_pdf(path: Path) -> bytes:
+    """Write a page that invokes a Form, a colored Type 3 glyph, and a soft mask."""
+    pdf = pikepdf.new()
+    form = pdf.make_stream(b"0 0 1 1 re f", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+    glyph = pdf.make_stream(b"1 0 d0 0 0 1 rg 0 0 1 1 re f 0 0 1 1 re B")
+    font = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font,
+        Subtype=pikepdf.Name.Type3,
+        CharProcs=pikepdf.Dictionary(a=glyph),
+        Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([97, pikepdf.Name.a])),
+    )
+    mask = pdf.make_stream(b"", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+    page = pdf.add_blank_page(page_size=(10, 10))
+    page.obj.Resources = pikepdf.Dictionary(
+        XObject=pikepdf.Dictionary(Fm=form),
+        Font=pikepdf.Dictionary(T=font),
+        ExtGState=pikepdf.Dictionary(
+            M=pikepdf.Dictionary(SMask=pikepdf.Dictionary(S=pikepdf.Name.Alpha, G=mask))
+        ),
+    )
+    page.obj.Contents = pdf.make_stream(b"1 0 0 rg /M gs /Fm Do 0 0 1 RG BT /T 1 Tf (a) Tj ET")
+    pdf.save(path)
+    return path.read_bytes()
+
+
+@pytest.fixture(scope="module")
+def invocation_response(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    path = tmp_path_factory.mktemp("invocations") / "input.pdf"
+    _make_invocation_pdf(path)
+    (page,) = interpret_document_pages(str(path), [0])
+    return {
+        "status": "interpreted",
+        "input_sha256": "0" * 64,
+        "pages": [_interpret_worker._page_record(page)],
+    }
+
+
+def test_isolated_interpretation_reports_invocations(tmp_path: Path) -> None:
+    source = _make_invocation_pdf(tmp_path / "input.pdf")
+
+    (page,) = _interpret_isolated(source, [0])
+
+    assert [(item.kind, item.parent, item.resource, item.depth) for item in page.invocations] == [
+        ("page", -1, b"", 0),
+        ("form", 0, b"/Fm", 1),
+        ("type3_glyph", 0, b"/a", 1),
+    ]
+    form, glyph = page.invocations[1:]
+    assert page.spans[form.caller_span].raw == b"Do"
+    assert page.spans[glyph.caller_span].raw == b"Tj"
+    assert all(form.owns(paint.operator_span) for paint in page.paints[:1])
+    assert [
+        (paint.kind, paint.invocation, paint.fill_source, paint.stroke_source)
+        for paint in page.paints
+    ] == [
+        ("path_fill", 1, 0, -1),
+        ("path_fill", 2, 2, -2),
+        ("path_fill_stroke", 2, 2, -2),
+        ("type3_text", 0, 0, 1),
+    ]
+    assert page.paints[3].uses_stroke
+    assert not page.paints[3].uses_fill
+    assert len(page.mask_forms) == 1
+
+
+def _set_invocation(field: str, value: object, index: int = 1) -> Mutation:
+    return _set("invocations", field, value, index)
+
+
+def _move_paint(index: int, invocation: int) -> Mutation:
+    def mutate(response: dict[str, object]) -> None:
+        _records(response, "paints")[index]["invocation"] = invocation
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _set_page("invocations", []),
+        _set_page("invocations", "x"),
+        _set_invocation("kind", "form", index=0),
+        _set_invocation("parent", 0, index=0),
+        _set_invocation("resource", "QUFB", index=0),
+        _set_invocation("resource", "*"),
+        _set_invocation("resource", 1),
+        _set_invocation("first_span", 1, index=0),
+        _set_invocation("kind", "page"),
+        _set_invocation("parent", 1),
+        _set_invocation("parent", 2, index=2),
+        _set_invocation("object_number", 0),
+        _set_invocation("generation", -1),
+        _set_invocation("caller_span", 0),
+        _set_invocation("caller_span", 10_000),
+        _set_invocation("first_span", 0),
+        _set_invocation("span_count", 1),
+        _set_invocation("span_count", 10_000),
+        _set_invocation("depth", 2),
+        _set_invocation("kind", "type3_glyph"),
+        _set_invocation("object_number", 999),
+        _set_page("mask_forms", [{"object_number": 0, "generation": 0}]),
+        _set_page("mask_forms", [{"object_number": 9, "generation": 0}] * 2),
+        _set("color_ops", "invocation", 1),
+        _set("color_ops", "invocation", 9),
+        _set("color_ops", "space_source", -1, index=2),
+        _set("paints", "invocation", 2),
+        _set("paints", "invocation", 0),
+        _set("paints", "fill_source", -2),
+        _set("paints", "fill_source", -1, index=1),
+        _set("paints", "fill_source", 3),
+        _set("paints", "fill_source", -2, index=1),
+        _set("paints", "fill_source", 0, index=1),
+        _set("paints", "render_mode", 1, index=3),
+        _set("paints", "uses_stroke", value=False, index=3),
+        _set("paints", "kind", "text", index=1),
+        _move_paint(3, 2),
+    ],
+)
+def test_protocol_rejects_inconsistent_invocations(
+    tmp_path: Path, invocation_response: dict[str, object], mutate: Mutation
+) -> None:
+    response = copy.deepcopy(invocation_response)
+    mutate(response)
+
+    with pytest.raises(NativeWorkerError) as error:
+        _read(tmp_path, response)
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+def test_protocol_accepts_invocation_records(
+    tmp_path: Path, invocation_response: dict[str, object]
+) -> None:
+    (page,) = _read(tmp_path, copy.deepcopy(invocation_response))
+
+    assert page.invocations[2].end_span == len(page.spans)
+    assert page.color_ops[2].invocation == 2
+
+
+def test_protocol_rejects_nested_invocations_of_glyphs(
+    tmp_path: Path, invocation_response: dict[str, object]
+) -> None:
+    response = copy.deepcopy(invocation_response)
+    invocations = _records(response, "invocations")
+    glyph = dict(invocations[2])
+    first, count = glyph["first_span"], glyph["span_count"]
+    assert isinstance(first, int)
+    assert isinstance(count, int)
+    invocations.append(
+        {**glyph, "parent": 2, "depth": 2, "first_span": first + count, "span_count": 0}
+    )
+
+    with pytest.raises(NativeWorkerError, match="glyph invokes"):
         _read(tmp_path, response)

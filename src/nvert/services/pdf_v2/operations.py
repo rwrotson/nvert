@@ -4,6 +4,7 @@ from nvert.services.pdf_v2.colors import RGB8, ColorValue
 from nvert.services.pdf_v2.types import InspectionPolicy
 
 _PATH_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke"})
+_TEXT_KINDS = frozenset({"text", "type3_text"})
 
 
 def _check_rgb8(value: RGB8) -> None:
@@ -63,7 +64,7 @@ class PaintSelector:
         """Report whether a native paint kind is selected."""
         if kind in _PATH_KINDS:
             return self.paths
-        if kind == "text":
+        if kind in _TEXT_KINDS:
             return self.text
         return self.stencils
 

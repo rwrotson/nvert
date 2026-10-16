@@ -1,0 +1,433 @@
+// Copyright 2026 Igor Lashkov
+// SPDX-License-Identifier: MIT
+
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+#include <qpdf/QPDFObjectHandle.hh>
+
+#include "nvert_native/interpret.h"
+#include "tests/cpp/test_pdf.h"
+
+namespace nvert_native {
+namespace {
+
+using ::nvert_native::testing::BlockerCodes;
+using ::nvert_native::testing::DefaultLimits;
+using ::nvert_native::testing::Raw;
+using ::nvert_native::testing::TestPdf;
+
+using Codes = std::vector<std::string>;
+
+// Builds a page whose resources name Forms, fonts, and other resources.
+class InvocationPdf {
+ public:
+  InvocationPdf() : resources_(pdf_.Parse("<< >>")) {}
+
+  TestPdf& Pdf() { return pdf_; }
+
+  QPDFObjectHandle Form(const std::string& name, const std::string& content,
+                        const std::string& dictionary = "<< >>") {
+    QPDFObjectHandle form = pdf_.Stream(content, dictionary);
+    form.getDict().replaceKey("/Subtype", QPDFObjectHandle::newName("/Form"));
+    Category("/XObject").replaceKey(name, form);
+    return form;
+  }
+
+  // Adds a Type 3 font whose Differences map each glyph name, in order,
+  // from code 97 ("a").
+  QPDFObjectHandle Type3(
+      const std::string& name,
+      const std::vector<std::pair<std::string, std::string>>& glyphs) {
+    QPDFObjectHandle font = pdf_.Parse(
+        "<< /Type /Font /Subtype /Type3 /CharProcs << >> "
+        "/Encoding << /Differences [97] >> >>");
+    QPDFObjectHandle procs = font.getKey("/CharProcs");
+    QPDFObjectHandle differences =
+        font.getKey("/Encoding").getKey("/Differences");
+    for (const auto& [glyph, content] : glyphs) {
+      procs.replaceKey(glyph, pdf_.Stream(content));
+      differences.appendItem(QPDFObjectHandle::newName(glyph));
+    }
+    Category("/Font").replaceKey(name, font);
+    return font;
+  }
+
+  QPDFObjectHandle Category(const std::string& category) {
+    if (!resources_.hasKey(category)) {
+      resources_.replaceKey(category, QPDFObjectHandle::newDictionary());
+    }
+    return resources_.getKey(category);
+  }
+
+  PageInterpretation Interpret(const std::string& content) {
+    pdf_.AddPage({content}, resources_);
+    return pdf_.Interpret();
+  }
+
+  PageInterpretation Interpret(const std::string& content,
+                               const InterpretLimits& limits) {
+    pdf_.AddPage({content}, resources_);
+    return pdf_.Interpret(limits);
+  }
+
+ private:
+  TestPdf pdf_;
+  QPDFObjectHandle resources_;
+};
+
+std::string RawOrigin(const PageInterpretation& page, std::int64_t span) {
+  return Raw(page, static_cast<std::size_t>(span));
+}
+
+TEST(InvocationTest, FormInheritsCallerColorAndLeavesItUnchanged) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle form =
+      pdf.Form("/Fm", "0 0 1 1 re f 0 g 0 0 1 1 re f /Im Do",
+               "<< /Resources << /XObject << >> >> >>");
+  form.getDict()
+      .getKey("/Resources")
+      .getKey("/XObject")
+      .replaceKey("/Im", pdf.Pdf().Stream("x", "<< /Subtype /Image >>"));
+
+  const PageInterpretation page = pdf.Interpret("1 0 0 rg /Fm Do 0 0 1 1 re f");
+
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.invocations.size(), 2);
+  const Invocation& page_level = page.invocations[0];
+  EXPECT_EQ(page_level.kind, "page");
+  EXPECT_EQ(page_level.parent, -1);
+  EXPECT_EQ(page_level.caller_span, -1);
+  const Invocation& nested = page.invocations[1];
+  EXPECT_EQ(nested.kind, "form");
+  EXPECT_EQ(nested.parent, 0);
+  EXPECT_EQ(nested.resource, "/Fm");
+  EXPECT_EQ(nested.depth, 1);
+  EXPECT_EQ(nested.object_number, form.getObjectID());
+  EXPECT_EQ(RawOrigin(page, nested.caller_span), "Do");
+  EXPECT_EQ(nested.first_span, page_level.span_count);
+  EXPECT_EQ(nested.first_span + nested.span_count, page.spans.size());
+  EXPECT_EQ(page.spans[nested.first_span].object_number, form.getObjectID());
+  EXPECT_EQ(page.spans[nested.first_span].offset, 0);
+  EXPECT_EQ(page.images_skipped, 1);
+
+  ASSERT_EQ(page.color_ops.size(), 2);
+  EXPECT_EQ(page.color_ops[0].invocation, 0);
+  EXPECT_EQ(page.color_ops[1].invocation, 1);
+  EXPECT_LT(page.color_ops[0].instruction, page.color_ops[1].instruction);
+  ASSERT_EQ(page.paints.size(), 3);
+  EXPECT_EQ(page.paints[0].invocation, 1);
+  EXPECT_EQ(page.paints[0].fill_source, 0);
+  EXPECT_EQ(page.paints[1].invocation, 1);
+  EXPECT_EQ(page.paints[1].fill_source, 1);
+  EXPECT_EQ(page.paints[2].invocation, 0);
+  EXPECT_EQ(page.paints[2].fill_source, 0);
+}
+
+TEST(InvocationTest, FormWithoutResourcesUsesTheCallerResources) {
+  InvocationPdf pdf;
+  pdf.Category("/ColorSpace")
+      .replaceKey("/CS0", pdf.Pdf().Parse("[/DeviceRGB]"));
+  pdf.Form("/Inherit", "/CS0 cs 1 0 0 sc 0 0 1 1 re f");
+  pdf.Form("/Own", "/CS0 cs", "<< /Resources << >> >>");
+
+  const PageInterpretation page = pdf.Interpret("/Inherit Do /Own Do");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"MISSING_RESOURCE"}));
+  ASSERT_EQ(page.paints.size(), 1);
+  EXPECT_EQ(page.color_ops[page.paints[0].fill_source].family, "DeviceRGB");
+}
+
+TEST(InvocationTest, NestedFormsRecordTheirParentsAndDepth) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle inner =
+      pdf.Pdf().Stream("0 0 1 1 re S", "<< /Subtype /Form /Resources << >> >>");
+  const QPDFObjectHandle outer = pdf.Form(
+      "/Outer", "0.5 G /Inner Do",
+      "<< /Resources << /XObject << >> >> /Group << /S /Transparency >> >>");
+  outer.getDict()
+      .getKey("/Resources")
+      .getKey("/XObject")
+      .replaceKey("/Inner", inner);
+
+  const PageInterpretation page = pdf.Interpret("/Outer Do /Outer Do");
+
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.invocations.size(), 5);
+  EXPECT_EQ(page.invocations[2].parent, 1);
+  EXPECT_EQ(page.invocations[2].depth, 2);
+  EXPECT_EQ(page.invocations[2].resource, "/Inner");
+  EXPECT_EQ(page.invocations[3].parent, 0);
+  EXPECT_EQ(page.invocations[4].parent, 3);
+  ASSERT_EQ(page.paints.size(), 2);
+  EXPECT_EQ(page.paints[0].invocation, 2);
+  EXPECT_EQ(page.color_ops[page.paints[0].stroke_source].invocation, 1);
+  EXPECT_EQ(page.color_ops[page.paints[1].stroke_source].invocation, 3);
+}
+
+TEST(InvocationTest, RejectsRecursiveForms) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle first =
+      pdf.Form("/A", "/B Do", "<< /Resources << /XObject << >> >> >>");
+  const QPDFObjectHandle second = pdf.Pdf().Stream(
+      "/A Do", "<< /Subtype /Form /Resources << /XObject << >> >> >>");
+  first.getDict()
+      .getKey("/Resources")
+      .getKey("/XObject")
+      .replaceKey("/B", second);
+  second.getDict()
+      .getKey("/Resources")
+      .getKey("/XObject")
+      .replaceKey("/A", first);
+
+  const PageInterpretation page = pdf.Interpret("/A Do");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
+  EXPECT_EQ(page.invocations.size(), 3);
+}
+
+TEST(InvocationTest, ReportsFormLevelConditionsAtTheCaller) {
+  InvocationPdf pdf;
+  pdf.Form("/Fm", "1 2",
+           "<< /Resources << /ColorSpace << /DefaultRGB /DeviceRGB >> >> "
+           "/Group << /S /Transparency /CS /DeviceCMYK >> >>");
+  pdf.Form("/Gray", "", "<< /Group << /S /Transparency /CS /DeviceGray >> >>");
+  pdf.Form("/Rgb", "", "<< /Group << /S /Transparency /CS /DeviceRGB >> >>");
+
+  const PageInterpretation page = pdf.Interpret("/Fm Do /Gray Do /Rgb Do");
+
+  EXPECT_EQ(BlockerCodes(page),
+            Codes({"UNSUPPORTED_COLOR_SPACE", "UNSUPPORTED_COLOR_SPACE",
+                   "INVALID_CONTENT"}));
+  for (const Blocker& blocker : page.blockers) {
+    EXPECT_EQ(RawOrigin(page, blocker.span), "Do");
+  }
+}
+
+TEST(InvocationTest, RecordsSoftMaskGroupsOnce) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle group =
+      pdf.Pdf().Stream("0 g 0 0 1 1 re f", "<< /Subtype /Form >>");
+  QPDFObjectHandle states = pdf.Category("/ExtGState");
+  states.replaceKey("/M", pdf.Pdf().Parse("<< /SMask << /S /Luminosity >> >>"));
+  states.getKey("/M").getKey("/SMask").replaceKey("/G", group);
+  states.replaceKey("/None", pdf.Pdf().Parse("<< /SMask /None >>"));
+  states.replaceKey("/Bad", pdf.Pdf().Parse("<< /SMask << /S /Alpha >> >>"));
+
+  const PageInterpretation page = pdf.Interpret("/M gs /None gs /M gs /Bad gs");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
+  ASSERT_EQ(page.mask_forms.size(), 1);
+  EXPECT_EQ(page.mask_forms[0].object_number, group.getObjectID());
+  EXPECT_EQ(page.mask_forms[0].generation, 0);
+  EXPECT_TRUE(page.paints.empty());
+  EXPECT_EQ(page.invocations.size(), 1);
+}
+
+TEST(InvocationTest, LimitsFormDepthInvocationsTokensAndBytes) {
+  InvocationPdf deep;
+  QPDFObjectHandle caller =
+      deep.Form("/F0", "/F1 Do", "<< /Resources << /XObject << >> >> >>");
+  for (int level = 1; level <= 5; ++level) {
+    const QPDFObjectHandle next = deep.Pdf().Stream(
+        "/F" + std::to_string(level + 1) + " Do",
+        "<< /Subtype /Form /Resources << /XObject << >> >> >>");
+    caller.getDict()
+        .getKey("/Resources")
+        .getKey("/XObject")
+        .replaceKey("/F" + std::to_string(level), next);
+    caller = next;
+  }
+  EXPECT_THROW(
+      {
+        try {
+          deep.Interpret("/F0 Do");
+        } catch (const std::runtime_error& error) {
+          EXPECT_STREQ(error.what(), "RESOURCE_LIMIT: Form nesting");
+          throw;
+        }
+      },
+      std::runtime_error);
+
+  InvocationPdf wide;
+  wide.Form("/Fm", "");
+  std::string content;
+  for (int index = 0; index < 16; ++index) content += "/Fm Do ";
+  EXPECT_THROW(wide.Interpret(content), std::runtime_error);
+
+  InterpretLimits limits = DefaultLimits();
+  limits.max_tokens = 4;
+  InvocationPdf tokens;
+  tokens.Form("/Fm", "1 g");
+  EXPECT_THROW(tokens.Interpret("/Fm Do", limits), std::runtime_error);
+  InvocationPdf full;
+  full.Form("/Fm", "1 g");
+  EXPECT_THROW(full.Interpret("/Fm Do ", limits), std::runtime_error);
+
+  limits = DefaultLimits();
+  limits.max_decoded_bytes = 8;
+  InvocationPdf bytes;
+  bytes.Form("/Fm", "0 0 1 1 re f");
+  EXPECT_THROW(bytes.Interpret("/Fm Do", limits), std::runtime_error);
+}
+
+TEST(InvocationTest, UncoloredGlyphsPaintWithTheTextColors) {
+  InvocationPdf pdf;
+  pdf.Category("/XObject")
+      .replaceKey("/Mask", pdf.Pdf().Stream(
+                               "x", "<< /Subtype /Image /ImageMask true >>"));
+  pdf.Type3("/T", {{"/a", "1 0 0 0 1 1 d1 0 0 1 1 re f"},
+                   {"/b", "1 0 0 0 1 1 d1 0 0 1 1 re S /Mask Do"},
+                   {"/c", ""}});
+
+  const PageInterpretation page = pdf.Interpret(
+      "1 0 0 rg 0 0 1 RG BT /T 12 Tf (aa) Tj [(b) 10 (c)] TJ (a) ' "
+      "1 2 (c) \" ET");
+
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.invocations.size(), 4);
+  EXPECT_EQ(page.invocations[1].kind, "type3_glyph");
+  EXPECT_EQ(page.invocations[1].resource, "/a");
+  EXPECT_EQ(RawOrigin(page, page.invocations[1].caller_span), "Tj");
+  EXPECT_EQ(page.invocations[3].span_count, 0);
+  ASSERT_EQ(page.paints.size(), 3);
+  EXPECT_EQ(page.paints[0].kind, "type3_text");
+  EXPECT_EQ(page.paints[0].render_mode, 0);
+  EXPECT_TRUE(page.paints[0].uses_fill);
+  EXPECT_FALSE(page.paints[0].uses_stroke);
+  EXPECT_EQ(page.paints[0].fill_source, 0);
+  EXPECT_EQ(page.paints[0].invocation, 0);
+  EXPECT_TRUE(page.paints[1].uses_fill);
+  EXPECT_TRUE(page.paints[1].uses_stroke);
+  EXPECT_EQ(page.paints[1].stroke_source, 1);
+  EXPECT_EQ(Raw(page, page.paints[1].start_span), "[");
+  EXPECT_EQ(
+      RawOrigin(page, static_cast<std::int64_t>(page.paints[2].operator_span)),
+      "'");
+}
+
+TEST(InvocationTest, ColoredGlyphsKeepTheirOwnPaints) {
+  InvocationPdf pdf;
+  pdf.Type3("/T", {{"/a",
+                    "1 0 d0 0 0 1 rg 0 0 1 1 re f 0 0 1 1 re B "
+                    "0 0 1 1 re S /CS0 cs 0.5 sc 0 0 1 1 re f"}});
+  pdf.Category("/ColorSpace")
+      .replaceKey("/CS0", pdf.Pdf().Parse("/DeviceGray"));
+
+  const PageInterpretation page =
+      pdf.Interpret("0 1 0 RG BT /T 12 Tf (a) Tj (a) Tj ET");
+
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.invocations.size(), 2);
+  ASSERT_EQ(page.paints.size(), 5);
+  EXPECT_EQ(page.paints[0].invocation, 1);
+  EXPECT_EQ(page.paints[0].kind, "path_fill");
+  EXPECT_EQ(page.color_ops[page.paints[0].fill_source].invocation, 1);
+  EXPECT_EQ(page.paints[1].kind, "path_fill_stroke");
+  EXPECT_EQ(page.paints[1].stroke_source, kInheritedColor);
+  EXPECT_EQ(page.paints[2].kind, "path_fill");
+  EXPECT_EQ(page.color_ops[page.paints[2].fill_source].op, "sc");
+  EXPECT_EQ(page.paints[3].kind, "type3_text");
+  EXPECT_FALSE(page.paints[3].uses_fill);
+  EXPECT_TRUE(page.paints[3].uses_stroke);
+  EXPECT_EQ(page.paints[3].stroke_source, 0);
+  EXPECT_EQ(page.paints[4].kind, "type3_text");
+}
+
+TEST(InvocationTest, GlyphsUseFontResourcesBeforeCallerResources) {
+  InvocationPdf pdf;
+  QPDFObjectHandle font = pdf.Type3("/T", {{"/a", "0 0 d0 /CS0 cs"}});
+  font.replaceKey("/Resources", pdf.Pdf().Parse("<< >>"));
+  pdf.Category("/ColorSpace")
+      .replaceKey("/CS0", pdf.Pdf().Parse("/DeviceGray"));
+
+  EXPECT_EQ(BlockerCodes(pdf.Interpret("BT /T 1 Tf (a) Tj ET")),
+            Codes({"MISSING_RESOURCE"}));
+}
+
+TEST(InvocationTest, RejectsUnqualifiedType3Use) {
+  struct Case {
+    std::string glyph;
+    std::string content;
+    Codes codes;
+  };
+  const std::vector<Case> cases = {
+      {.glyph = "0 0 d0",
+       .content = "1 Tr (a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 d0",
+       .content = "(z) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 d0", .content = "(b) Tj", .codes = {"MISSING_RESOURCE"}},
+      {.glyph = "0 0 d0", .content = "1 Tj", .codes = {"INVALID_CONTENT"}},
+      {.glyph = "0 0 d0", .content = "(a) TJ", .codes = {"INVALID_CONTENT"}},
+      {.glyph = "0 0 1 1 re f",
+       .content = "(a) Tj",
+       .codes = {"INVALID_CONTENT"}},
+      {.glyph = "0 d0", .content = "(a) Tj", .codes = {"INVALID_CONTENT"}},
+      {.glyph = "0 0 d0 0 0 d0",
+       .content = "(a) Tj",
+       .codes = {"INVALID_CONTENT"}},
+      {.glyph = "0 0 0 0 1 1 d1 1 g",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 0 0 1 1 d1 /CS0 cs",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 0 0 1 1 d1 1 sc",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 0 0 1 1 d1 /Im Do",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 d0 /Im Do", .content = "(a) Tj", .codes = {}},
+      {.glyph = "0 0 d0 /Fm Do",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 d0 BT (a) Tj ET",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 d0 0.5 sc",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+  };
+  for (const Case& test : cases) {
+    InvocationPdf pdf;
+    const QPDFObjectHandle font = pdf.Type3("/T", {{"/a", test.glyph}});
+    font.getKey("/Encoding")
+        .getKey("/Differences")
+        .appendItem(QPDFObjectHandle::newName("/b"));
+    pdf.Form("/Fm", "");
+    pdf.Category("/XObject")
+        .replaceKey("/Im", pdf.Pdf().Stream("x", "<< /Subtype /Image >>"));
+    pdf.Category("/ColorSpace")
+        .replaceKey("/CS0", pdf.Pdf().Parse("/DeviceGray"));
+
+    const PageInterpretation page =
+        pdf.Interpret("BT /T 1 Tf " + test.content + " ET");
+
+    EXPECT_EQ(BlockerCodes(page), test.codes)
+        << test.glyph << " | " << test.content;
+  }
+}
+
+TEST(InvocationTest, GraphicsStateFontSelectsType3Glyphs) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle font = pdf.Type3("/T", {{"/a", "0 0 d0"}});
+  const QPDFObjectHandle state = pdf.Pdf().Parse("<< /Font [null 12] >>");
+  state.getKey("/Font").setArrayItem(0, font);
+  pdf.Category("/ExtGState").replaceKey("/G", state);
+
+  const PageInterpretation page = pdf.Interpret("/G gs BT (a) Tj ET");
+
+  EXPECT_TRUE(page.blockers.empty());
+  EXPECT_EQ(page.invocations.size(), 2);
+}
+
+}  // namespace
+}  // namespace nvert_native

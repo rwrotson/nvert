@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pikepdf
 import pytest
-from nvert_native.isolated import IsolatedColorOp, IsolatedPage, IsolatedSpan
+from nvert_native.isolated import IsolatedColorOp, IsolatedInvocation, IsolatedPage, IsolatedSpan
 
 from nvert.services.pdf_v2 import (
     DocumentInventory,
@@ -526,8 +526,9 @@ def _span(raw: bytes, kind: str, offset: int) -> IsolatedSpan:
 
 def test_planner_blocks_operands_that_are_not_pdf_numbers() -> None:
     spans = (_span(b"1e5", "real", 0), _span(b" ", "space", 3), _span(b"g", "word", 4))
-    op = IsolatedColorOp(0, "fill", "g", "DeviceGray", b"", (0,), 0, 2, 0)
-    page = IsolatedPage(0, spans, (op,), (), (), 0, 0, 0)
+    op = IsolatedColorOp(0, "fill", "g", "DeviceGray", b"", (0,), 0, 2, 0, 0)
+    root = IsolatedInvocation("page", -1, 0, 0, b"", -1, 0, len(spans), 0)
+    page = IsolatedPage(0, spans, (op,), (), (), 0, 0, 0, (root,), ())
     tally = planner._Tally()
 
     page_planner = planner._PagePlanner(page, Invert(), PaintSelector(), tally)
@@ -544,3 +545,42 @@ def test_planner_rejects_overlapping_replacements() -> None:
         planner._merge(edits)
 
     assert error.value.code == RejectionCode.INVALID_PLAN
+
+
+def _text_form(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    form = pdf.make_stream(
+        b"BT /F1 1 Tf (a) Tj 3 Tr (b) Tj ET 0 0 1 1 re f",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+    )
+    return pikepdf.Dictionary(Fm0=form)
+
+
+def _helvetica(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    return pikepdf.Dictionary(
+        F1=pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1)
+    )
+
+
+def test_text_inside_forms_is_inventoried_and_blocked_at_the_caller(content_pdf: Build) -> None:
+    source = content_pdf(
+        b"0.5 g /Fm0 Do", resources=_resources_with(XObject=_text_form, Font=_helvetica)
+    )
+
+    plan = plan_bytes(source, Invert())
+
+    assert _codes(plan) == [RejectionCode.UNSUPPORTED_FORM_CONTEXT]
+    assert plan.blockers[0].offset == len(b"0.5 g /Fm0 ")
+    # Invisible text (Tr 3) paints nothing.
+    assert plan.counts.text_paints_in_forms == 1
+
+
+_TEST2 = Path(__file__).resolve().parents[3] / "test_files" / "test2.pdf"
+
+
+@pytest.mark.skipif(not _TEST2.is_file(), reason="local Test2 book is not available")
+def test_local_test2_contains_text_through_forms() -> None:
+    plan = plan_transform(_TEST2, Invert())
+
+    assert plan.counts.text_paints_in_forms > 0
+    assert set(_codes(plan)) == {RejectionCode.UNSUPPORTED_FORM_CONTEXT}

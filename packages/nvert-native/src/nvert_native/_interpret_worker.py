@@ -22,6 +22,20 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
             }
             for span in page.spans
         ],
+        "invocations": [
+            {
+                "kind": invocation.kind,
+                "parent": invocation.parent,
+                "object_number": invocation.object_number,
+                "generation": invocation.generation,
+                "resource": base64.b64encode(invocation.resource).decode("ascii"),
+                "caller_span": invocation.caller_span,
+                "first_span": invocation.first_span,
+                "span_count": invocation.span_count,
+                "depth": invocation.depth,
+            }
+            for invocation in page.invocations
+        ],
         "color_ops": [
             {
                 "instruction": op.instruction,
@@ -33,6 +47,7 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "first_span": op.first_span,
                 "operator_span": op.operator_span,
                 "space_source": op.space_source,
+                "invocation": op.invocation,
             }
             for op in page.color_ops
         ],
@@ -47,6 +62,7 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "stroke_source": paint.stroke_source,
                 "start_span": paint.start_span,
                 "operator_span": paint.operator_span,
+                "invocation": paint.invocation,
             }
             for paint in page.paints
         ],
@@ -57,6 +73,10 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
         "blocker_count": page.blocker_count,
         "images_skipped": page.images_skipped,
         "graphics_state_uses": page.graphics_state_uses,
+        "mask_forms": [
+            {"object_number": mask.object_number, "generation": mask.generation}
+            for mask in page.mask_forms
+        ],
     }
 
 
@@ -89,6 +109,8 @@ def main() -> None:
         streams,
         stack_depth,
         operands,
+        form_depth,
+        invocations,
         cpu_limit,
         memory_limit,
         result_limit,
@@ -97,7 +119,11 @@ def main() -> None:
     ) = sys.argv[1:]
     page_indexes = [int(page) for page in pages.split(",")]
     policy = InterpretPolicy(
-        ScanPolicy(int(decoded), int(tokens), int(streams)), int(stack_depth), int(operands)
+        ScanPolicy(int(decoded), int(tokens), int(streams)),
+        int(stack_depth),
+        int(operands),
+        int(form_depth),
+        int(invocations),
     )
     run_bounded(
         path,

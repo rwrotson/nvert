@@ -7,6 +7,9 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -14,6 +17,7 @@
 #include <vector>
 
 #include <qpdf/QPDF.hh>
+#include <qpdf/QPDFObjGen.hh>
 #include <qpdf/QPDFObjectHandle.hh>
 #include <qpdf/QPDFPageObjectHelper.hh>
 
@@ -45,6 +49,32 @@ struct GraphicsState {
   ColorState stroke;
   int render_mode = 0;
   bool type3_font = false;
+  // The selected Type 3 font dictionary when type3_font is set.
+  QPDFObjectHandle font;
+};
+
+// The colors of the showing text that one Type 3 glyph description paints.
+struct GlyphUse {
+  bool inherits_fill = false;
+  bool inherits_stroke = false;
+};
+
+enum class ContentKind : std::uint8_t { kPage, kForm, kGlyph };
+
+// A glyph description declares its color behavior with its first operator.
+enum class GlyphMode : std::uint8_t { kUnknown, kColored, kUncolored };
+
+// State shared by every invocation that one page executes.
+struct PageContext {
+  const InterpretLimits* limits;
+  PageInterpretation* result;
+  std::size_t instruction = 0;
+  std::size_t decoded_bytes = 0;
+  // Forms being executed, outermost first, to detect recursion.
+  std::vector<QPDFObjGen> active_forms;
+  // Glyph descriptions run once per page: their own colors do not depend on
+  // the text that shows them.
+  std::map<QPDFObjGen, GlyphUse> glyphs;
 };
 
 // The family of a color space and the blocker it raises, if any.
@@ -122,144 +152,193 @@ std::string Lowercase(std::string text) {
   return text;
 }
 
-// Interprets the instructions of one page in content order.
-class PageInterpreter {
+// The initial state of a glyph description: the showing text's colors.
+GraphicsState GlyphState() {
+  GraphicsState state;
+  for (ColorState* color : {&state.fill, &state.stroke}) {
+    *color = {.family = "Inherited",
+              .components = 0,
+              .supported = false,
+              .space_source = kInheritedColor,
+              .color_source = kInheritedColor};
+  }
+  return state;
+}
+
+// Maps single-byte codes to glyph names through a Differences array.
+std::map<int, std::string> DifferenceNames(const QPDFObjectHandle& font) {
+  std::map<int, std::string> names;
+  const QPDFObjectHandle differences =
+      font.getKeyIfDict("/Encoding").getKeyIfDict("/Differences");
+  if (!differences.isArray()) return names;
+  int code = -1;
+  for (const QPDFObjectHandle& item : differences.getArrayAsVector()) {
+    if (item.isInteger()) {
+      code = item.getIntValueAsInt();
+    } else if (item.isName() && code >= 0 && code <= 255) {
+      names[code] = item.getName();
+      ++code;
+    }
+  }
+  return names;
+}
+
+// Decodes a string token that the scanner already validated.
+std::string StringValue(const std::string& raw) {
+  return QPDFObjectHandle::parse(raw).getStringValue();
+}
+
+// Interprets the instructions of one invocation in content order.
+class ContentInterpreter {
  public:
-  PageInterpreter(QPDFObjectHandle resources, const InterpretLimits& limits,
-                  PageInterpretation* result)
-      : resources_(std::move(resources)), limits_(limits), result_(result) {}
+  ContentInterpreter(PageContext* context, QPDFObjectHandle resources,
+                     std::size_t invocation, ContentKind kind,
+                     GraphicsState initial)
+      : context_(context),
+        result_(context->result),
+        limits_(*context->limits),
+        resources_(std::move(resources)),
+        invocation_(invocation),
+        kind_(kind),
+        current_(std::move(initial)) {}
 
   void Run() {
     CheckDefaultSpaces();
-    const std::vector<LexicalSpan>& spans = result_->spans;
-    for (std::size_t index = 0; index < spans.size(); ++index) {
-      const LexicalSpan& span = spans[index];
-      if (span.kind == "space" || span.kind == "comment") continue;
-      if (!ReadToken(index, span)) return;
+    const Invocation& invocation = result_->invocations[invocation_];
+    const std::size_t first = invocation.first_span;
+    const std::size_t end = first + invocation.span_count;
+    for (std::size_t index = first; index < end; ++index) {
+      const std::string& kind = result_->spans[index].kind;
+      if (kind == "space" || kind == "comment") continue;
+      if (!ReadToken(index)) return;
     }
     if (!operands_.empty() || depth_ != 0) {
-      AddBlocker("INVALID_CONTENT", kInitial,
+      AddBlocker("INVALID_CONTENT", LevelSpan(),
                  "content ends with unused operands");
     }
   }
 
+  [[nodiscard]] GlyphUse Glyph() const { return glyph_use_; }
+
  private:
-  using Handler = void (PageInterpreter::*)(const std::string&, std::size_t);
+  using Handler = void (ContentInterpreter::*)(const std::string&, std::size_t);
 
   static const std::unordered_map<std::string, Handler>& Handlers() {
     static const auto* const kHandlers =
         new std::unordered_map<std::string, Handler>{
-            {"m", &PageInterpreter::ExecutePathConstruction},
-            {"l", &PageInterpreter::ExecutePathConstruction},
-            {"c", &PageInterpreter::ExecutePathConstruction},
-            {"v", &PageInterpreter::ExecutePathConstruction},
-            {"y", &PageInterpreter::ExecutePathConstruction},
-            {"h", &PageInterpreter::ExecutePathConstruction},
-            {"re", &PageInterpreter::ExecutePathConstruction},
-            {"S", &PageInterpreter::ExecutePaint},
-            {"s", &PageInterpreter::ExecutePaint},
-            {"f", &PageInterpreter::ExecutePaint},
-            {"F", &PageInterpreter::ExecutePaint},
-            {"f*", &PageInterpreter::ExecutePaint},
-            {"B", &PageInterpreter::ExecutePaint},
-            {"B*", &PageInterpreter::ExecutePaint},
-            {"b", &PageInterpreter::ExecutePaint},
-            {"b*", &PageInterpreter::ExecutePaint},
-            {"n", &PageInterpreter::ExecutePaint},
-            {"g", &PageInterpreter::ExecuteDeviceColor},
-            {"G", &PageInterpreter::ExecuteDeviceColor},
-            {"rg", &PageInterpreter::ExecuteDeviceColor},
-            {"RG", &PageInterpreter::ExecuteDeviceColor},
-            {"k", &PageInterpreter::ExecuteDeviceColor},
-            {"K", &PageInterpreter::ExecuteDeviceColor},
-            {"cs", &PageInterpreter::ExecuteColorSpace},
-            {"CS", &PageInterpreter::ExecuteColorSpace},
-            {"sc", &PageInterpreter::ExecuteColorComponents},
-            {"SC", &PageInterpreter::ExecuteColorComponents},
-            {"scn", &PageInterpreter::ExecuteColorComponents},
-            {"SCN", &PageInterpreter::ExecuteColorComponents},
-            {"q", &PageInterpreter::ExecuteSave},
-            {"Q", &PageInterpreter::ExecuteRestore},
-            {"BT", &PageInterpreter::ExecuteTextObject},
-            {"ET", &PageInterpreter::ExecuteTextObject},
-            {"Tf", &PageInterpreter::ExecuteFont},
-            {"Tr", &PageInterpreter::ExecuteRenderMode},
-            {"Tj", &PageInterpreter::ExecuteShowText},
-            {"TJ", &PageInterpreter::ExecuteShowText},
-            {"'", &PageInterpreter::ExecuteShowText},
-            {"\"", &PageInterpreter::ExecuteShowText},
-            {"Do", &PageInterpreter::ExecuteXObject},
-            {"gs", &PageInterpreter::ExecuteGraphicsState},
-            {"sh", &PageInterpreter::ExecuteUnsupported},
-            {"BI", &PageInterpreter::ExecuteUnsupported},
-            {"BX", &PageInterpreter::ExecuteCompatibility},
-            {"EX", &PageInterpreter::ExecuteCompatibility},
-            {"d0", &PageInterpreter::ExecuteInvalid},
-            {"d1", &PageInterpreter::ExecuteInvalid},
-            {"ID", &PageInterpreter::ExecuteInvalid},
-            {"EI", &PageInterpreter::ExecuteInvalid},
-            {"w", &PageInterpreter::ExecuteStateOnly},
-            {"J", &PageInterpreter::ExecuteStateOnly},
-            {"j", &PageInterpreter::ExecuteStateOnly},
-            {"M", &PageInterpreter::ExecuteStateOnly},
-            {"d", &PageInterpreter::ExecuteStateOnly},
-            {"ri", &PageInterpreter::ExecuteStateOnly},
-            {"i", &PageInterpreter::ExecuteStateOnly},
-            {"cm", &PageInterpreter::ExecuteStateOnly},
-            {"Tc", &PageInterpreter::ExecuteStateOnly},
-            {"Tw", &PageInterpreter::ExecuteStateOnly},
-            {"Tz", &PageInterpreter::ExecuteStateOnly},
-            {"TL", &PageInterpreter::ExecuteStateOnly},
-            {"Ts", &PageInterpreter::ExecuteStateOnly},
-            {"Td", &PageInterpreter::ExecuteStateOnly},
-            {"TD", &PageInterpreter::ExecuteStateOnly},
-            {"Tm", &PageInterpreter::ExecuteStateOnly},
-            {"T*", &PageInterpreter::ExecuteStateOnly},
-            {"W", &PageInterpreter::ExecuteStateOnly},
-            {"W*", &PageInterpreter::ExecuteStateOnly},
-            {"MP", &PageInterpreter::ExecuteStateOnly},
-            {"DP", &PageInterpreter::ExecuteStateOnly},
-            {"BMC", &PageInterpreter::ExecuteStateOnly},
-            {"BDC", &PageInterpreter::ExecuteStateOnly},
-            {"EMC", &PageInterpreter::ExecuteStateOnly},
+            {"m", &ContentInterpreter::ExecutePathConstruction},
+            {"l", &ContentInterpreter::ExecutePathConstruction},
+            {"c", &ContentInterpreter::ExecutePathConstruction},
+            {"v", &ContentInterpreter::ExecutePathConstruction},
+            {"y", &ContentInterpreter::ExecutePathConstruction},
+            {"h", &ContentInterpreter::ExecutePathConstruction},
+            {"re", &ContentInterpreter::ExecutePathConstruction},
+            {"S", &ContentInterpreter::ExecutePaint},
+            {"s", &ContentInterpreter::ExecutePaint},
+            {"f", &ContentInterpreter::ExecutePaint},
+            {"F", &ContentInterpreter::ExecutePaint},
+            {"f*", &ContentInterpreter::ExecutePaint},
+            {"B", &ContentInterpreter::ExecutePaint},
+            {"B*", &ContentInterpreter::ExecutePaint},
+            {"b", &ContentInterpreter::ExecutePaint},
+            {"b*", &ContentInterpreter::ExecutePaint},
+            {"n", &ContentInterpreter::ExecutePaint},
+            {"g", &ContentInterpreter::ExecuteDeviceColor},
+            {"G", &ContentInterpreter::ExecuteDeviceColor},
+            {"rg", &ContentInterpreter::ExecuteDeviceColor},
+            {"RG", &ContentInterpreter::ExecuteDeviceColor},
+            {"k", &ContentInterpreter::ExecuteDeviceColor},
+            {"K", &ContentInterpreter::ExecuteDeviceColor},
+            {"cs", &ContentInterpreter::ExecuteColorSpace},
+            {"CS", &ContentInterpreter::ExecuteColorSpace},
+            {"sc", &ContentInterpreter::ExecuteColorComponents},
+            {"SC", &ContentInterpreter::ExecuteColorComponents},
+            {"scn", &ContentInterpreter::ExecuteColorComponents},
+            {"SCN", &ContentInterpreter::ExecuteColorComponents},
+            {"q", &ContentInterpreter::ExecuteSave},
+            {"Q", &ContentInterpreter::ExecuteRestore},
+            {"BT", &ContentInterpreter::ExecuteTextObject},
+            {"ET", &ContentInterpreter::ExecuteTextObject},
+            {"Tf", &ContentInterpreter::ExecuteFont},
+            {"Tr", &ContentInterpreter::ExecuteRenderMode},
+            {"Tj", &ContentInterpreter::ExecuteShowText},
+            {"TJ", &ContentInterpreter::ExecuteShowText},
+            {"'", &ContentInterpreter::ExecuteShowText},
+            {"\"", &ContentInterpreter::ExecuteShowText},
+            {"Do", &ContentInterpreter::ExecuteXObject},
+            {"gs", &ContentInterpreter::ExecuteGraphicsState},
+            {"sh", &ContentInterpreter::ExecuteUnsupported},
+            {"BI", &ContentInterpreter::ExecuteUnsupported},
+            {"BX", &ContentInterpreter::ExecuteCompatibility},
+            {"EX", &ContentInterpreter::ExecuteCompatibility},
+            {"d0", &ContentInterpreter::ExecuteInvalid},
+            {"d1", &ContentInterpreter::ExecuteInvalid},
+            {"ID", &ContentInterpreter::ExecuteInvalid},
+            {"EI", &ContentInterpreter::ExecuteInvalid},
+            {"w", &ContentInterpreter::ExecuteStateOnly},
+            {"J", &ContentInterpreter::ExecuteStateOnly},
+            {"j", &ContentInterpreter::ExecuteStateOnly},
+            {"M", &ContentInterpreter::ExecuteStateOnly},
+            {"d", &ContentInterpreter::ExecuteStateOnly},
+            {"ri", &ContentInterpreter::ExecuteStateOnly},
+            {"i", &ContentInterpreter::ExecuteStateOnly},
+            {"cm", &ContentInterpreter::ExecuteStateOnly},
+            {"Tc", &ContentInterpreter::ExecuteStateOnly},
+            {"Tw", &ContentInterpreter::ExecuteStateOnly},
+            {"Tz", &ContentInterpreter::ExecuteStateOnly},
+            {"TL", &ContentInterpreter::ExecuteStateOnly},
+            {"Ts", &ContentInterpreter::ExecuteStateOnly},
+            {"Td", &ContentInterpreter::ExecuteStateOnly},
+            {"TD", &ContentInterpreter::ExecuteStateOnly},
+            {"Tm", &ContentInterpreter::ExecuteStateOnly},
+            {"T*", &ContentInterpreter::ExecuteStateOnly},
+            {"W", &ContentInterpreter::ExecuteStateOnly},
+            {"W*", &ContentInterpreter::ExecuteStateOnly},
+            {"MP", &ContentInterpreter::ExecuteStateOnly},
+            {"DP", &ContentInterpreter::ExecuteStateOnly},
+            {"BMC", &ContentInterpreter::ExecuteStateOnly},
+            {"BDC", &ContentInterpreter::ExecuteStateOnly},
+            {"EMC", &ContentInterpreter::ExecuteStateOnly},
     };
     return *kHandlers;
   }
 
-  // Returns false when interpretation cannot continue past this token.
-  bool ReadToken(std::size_t index, const LexicalSpan& span) {
-    if (span.kind == "array_open" || span.kind == "dict_open") {
+  // Returns false when interpretation cannot continue past this token. Nested
+  // invocations append spans, so span references do not outlive Execute.
+  bool ReadToken(std::size_t index) {
+    const std::string kind = result_->spans[index].kind;
+    if (kind == "array_open" || kind == "dict_open") {
       if (depth_ == 0) composite_first_ = index;
       if (++depth_ > limits_.max_stack_depth) {
         throw std::runtime_error("RESOURCE_LIMIT: content operand nesting");
       }
       return true;
     }
-    if (span.kind == "array_close" || span.kind == "dict_close") {
-      return CloseComposite(index, span.kind);
+    if (kind == "array_close" || kind == "dict_close") {
+      return CloseComposite(index, kind);
     }
-    if (span.kind == "brace_open" || span.kind == "brace_close") {
+    if (kind == "brace_open" || kind == "brace_close") {
       Block("INVALID_CONTENT", index, "braces are not valid page content");
       return false;
     }
     if (depth_ > 0) {
-      if (span.kind == "word") {
+      if (kind == "word") {
         Block("INVALID_CONTENT", index,
               "operator inside an operand array or dictionary");
         return false;
       }
       return true;
     }
-    if (span.kind != "word") {
-      PushOperand(
-          {.kind = span.kind,
-           .first_span = index,
-           .value = span.kind == "name" ? NormalizeName(span.raw) : span.raw});
+    const std::string raw = result_->spans[index].raw;
+    if (kind != "word") {
+      PushOperand({.kind = kind,
+                   .first_span = index,
+                   .value = kind == "name" ? NormalizeName(raw) : raw});
       return true;
     }
-    Execute(span.raw, index);
+    instruction_ = context_->instruction++;
+    Execute(raw, index);
     operands_.clear();
-    ++instruction_;
     return true;
   }
 
@@ -297,6 +376,12 @@ class PageInterpreter {
     AddBlocker(code, static_cast<std::int64_t>(span), message);
   }
 
+  // The span that locates a condition of the whole invocation: the Do or
+  // text-show operator that invoked it, or none for the page.
+  [[nodiscard]] std::int64_t LevelSpan() const {
+    return result_->invocations[invocation_].caller_span;
+  }
+
   [[nodiscard]] QPDFObjectHandle Lookup(const std::string& category,
                                         const std::string& name) const {
     const QPDFObjectHandle dictionary = resources_.getKeyIfDict(category);
@@ -321,7 +406,7 @@ class PageInterpreter {
     if (!spaces.isDictionary()) return;
     for (const char* key : {"/DefaultGray", "/DefaultRGB", "/DefaultCMYK"}) {
       if (spaces.hasKey(key)) {
-        AddBlocker("UNSUPPORTED_COLOR_SPACE", kInitial,
+        AddBlocker("UNSUPPORTED_COLOR_SPACE", LevelSpan(),
                    "default color space remaps device colors");
       }
     }
@@ -380,24 +465,47 @@ class PageInterpreter {
                                   .operand_spans = std::move(operand_spans),
                                   .first_span = FirstSpan(operator_span),
                                   .operator_span = operator_span,
-                                  .space_source = state.space_source});
+                                  .space_source = state.space_source,
+                                  .invocation = invocation_});
   }
 
+  // Records a paint. Inside a glyph, channels that use the showing text's
+  // colors belong to the text paint, and a paint with no other channel is
+  // recorded only there.
   void AddPaint(const std::string& kind, bool uses_fill, bool uses_stroke,
                 std::size_t start_span, std::size_t operator_span) {
-    result_->paints.push_back(
-        {.instruction = instruction_,
-         .kind = kind,
-         .render_mode = kind == "text" ? current_.render_mode : -1,
-         .uses_fill = uses_fill,
-         .uses_stroke = uses_stroke,
-         .fill_source = current_.fill.color_source,
-         .stroke_source = current_.stroke.color_source,
-         .start_span = start_span,
-         .operator_span = operator_span});
+    const bool inherited_fill =
+        uses_fill && current_.fill.color_source == kInheritedColor;
+    const bool inherited_stroke =
+        uses_stroke && current_.stroke.color_source == kInheritedColor;
+    glyph_use_.inherits_fill = glyph_use_.inherits_fill || inherited_fill;
+    glyph_use_.inherits_stroke = glyph_use_.inherits_stroke || inherited_stroke;
+    if ((!uses_fill || inherited_fill) && (!uses_stroke || inherited_stroke)) {
+      return;
+    }
+    const bool text = kind == "text" || kind == "type3_text";
+    result_->paints.push_back({.instruction = instruction_,
+                               .kind = kind,
+                               .render_mode = text ? current_.render_mode : -1,
+                               .uses_fill = uses_fill,
+                               .uses_stroke = uses_stroke,
+                               .fill_source = current_.fill.color_source,
+                               .stroke_source = current_.stroke.color_source,
+                               .start_span = start_span,
+                               .operator_span = operator_span,
+                               .invocation = invocation_});
   }
 
   void Execute(const std::string& op, std::size_t operator_span) {
+    if (kind_ == ContentKind::kGlyph && glyph_mode_ == GlyphMode::kUnknown) {
+      if (op == "d0" || op == "d1") {
+        ExecuteGlyphMetrics(op, operator_span);
+        return;
+      }
+      glyph_mode_ = GlyphMode::kColored;
+      Block("INVALID_CONTENT", operator_span,
+            "glyph description does not start with d0 or d1");
+    }
     const auto& handlers = Handlers();
     const auto handler = handlers.find(op);
     if (handler != handlers.end()) {
@@ -409,6 +517,23 @@ class PageInterpreter {
 
   void ExecuteStateOnly(const std::string& /*op*/,
                         std::size_t /*operator_span*/) {}
+
+  // Applies d0 (colored glyph) or d1 (uncolored glyph) metrics.
+  void ExecuteGlyphMetrics(const std::string& op, std::size_t operator_span) {
+    const bool colored = op == "d0";
+    glyph_mode_ = colored ? GlyphMode::kColored : GlyphMode::kUncolored;
+    if (!HasNumbers(colored ? 2 : 6)) {
+      Block("INVALID_CONTENT", operator_span, "invalid glyph metrics");
+    }
+  }
+
+  // Returns true after blocking a color operator that the glyph cannot use.
+  bool BlockGlyphColor(std::size_t operator_span) {
+    if (glyph_mode_ != GlyphMode::kUncolored) return false;
+    Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+          "color operator in an uncolored glyph");
+    return true;
+  }
 
   void ExecutePathConstruction(const std::string& /*op*/,
                                std::size_t operator_span) {
@@ -454,6 +579,7 @@ class PageInterpreter {
   // Applies g, rg, k, and their stroking forms.
   void ExecuteDeviceColor(const std::string& op, std::size_t operator_span) {
     BlockColorInPath(operator_span);
+    if (BlockGlyphColor(operator_span)) return;
     const SpaceInfo space = DeviceOperatorSpace(Lowercase(op));
     if (!HasNumbers(space.components)) {
       Block("INVALID_CONTENT", operator_span, "invalid color operands");
@@ -475,6 +601,7 @@ class PageInterpreter {
   // Applies cs and CS, which also reset the color to the space's initial one.
   void ExecuteColorSpace(const std::string& op, std::size_t operator_span) {
     BlockColorInPath(operator_span);
+    if (BlockGlyphColor(operator_span)) return;
     const std::string name =
         NameOperand(operator_span, "invalid color space operand");
     if (name.empty()) return;
@@ -497,11 +624,17 @@ class PageInterpreter {
   void ExecuteColorComponents(const std::string& op,
                               std::size_t operator_span) {
     BlockColorInPath(operator_span);
+    if (BlockGlyphColor(operator_span)) return;
     if (!operands_.empty() && operands_.back().kind == "name") {
       Block("UNSUPPORTED_PATTERN", operator_span, "pattern color");
       return;
     }
     ColorState& state = TargetState(op);
+    if (state.space_source == kInheritedColor) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "glyph color uses the text color space");
+      return;
+    }
     if (state.supported && !HasNumbers(state.components)) {
       Block("INVALID_CONTENT", operator_span, "invalid color operands");
       return;
@@ -544,10 +677,16 @@ class PageInterpreter {
     const QPDFObjectHandle font = Lookup("/Font", operands_[0].value);
     if (!font.isDictionary()) {
       Block("MISSING_RESOURCE", operator_span, "missing font resource");
-      current_.type3_font = false;
+      SelectFont(QPDFObjectHandle::newNull());
       return;
     }
-    current_.type3_font = font.getKey("/Subtype").isNameAndEquals("/Type3");
+    SelectFont(font);
+  }
+
+  void SelectFont(const QPDFObjectHandle& font) {
+    current_.type3_font = font.isDictionary() &&
+                          font.getKey("/Subtype").isNameAndEquals("/Type3");
+    current_.font = font;
   }
 
   void ExecuteRenderMode(const std::string& /*op*/, std::size_t operator_span) {
@@ -562,12 +701,17 @@ class PageInterpreter {
     current_.render_mode = operands_[0].value[0] - '0';
   }
 
-  void ExecuteShowText(const std::string& /*op*/, std::size_t operator_span) {
+  void ExecuteShowText(const std::string& op, std::size_t operator_span) {
+    if (kind_ == ContentKind::kGlyph) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "text inside a Type 3 glyph");
+      return;
+    }
     if (!in_text_) {
       Block("INVALID_CONTENT", operator_span, "text shown outside BT/ET");
     }
     if (current_.type3_font) {
-      Block("UNSUPPORTED_TYPE3_FONT", operator_span, "Type 3 font text");
+      ShowType3(op, operator_span);
       return;
     }
     const int mode = current_.render_mode;
@@ -576,6 +720,125 @@ class PageInterpreter {
     if (fill || stroke) {
       AddPaint("text", fill, stroke, FirstSpan(operator_span), operator_span);
     }
+  }
+
+  // The single-byte codes that a text-show operator shows, or false after
+  // blocking invalid operands.
+  bool ShownCodes(const std::string& op, std::size_t operator_span,
+                  std::string* codes) {
+    const bool spaced = op == "\"";
+    const std::size_t count = spaced ? 3 : 1;
+    const std::string kind = op == "TJ" ? "array" : "string";
+    if (operands_.size() != count || operands_.back().kind != kind) {
+      Block("INVALID_CONTENT", operator_span, "invalid text operands");
+      return false;
+    }
+    for (std::size_t index = operands_.back().first_span; index < operator_span;
+         ++index) {
+      const LexicalSpan& span = result_->spans[index];
+      if (span.kind == "string") codes->append(StringValue(span.raw));
+    }
+    return true;
+  }
+
+  // Runs the glyph descriptions a Type 3 text-show uses, then records the
+  // text paint for the glyph paints that use the text's colors.
+  void ShowType3(const std::string& op, std::size_t operator_span) {
+    if (current_.render_mode != 0) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "Type 3 text rendering mode is not qualified");
+      return;
+    }
+    std::string codes;
+    if (!ShownCodes(op, operator_span, &codes)) return;
+    const QPDFObjectHandle font = current_.font;
+    const std::map<int, std::string> names = DifferenceNames(font);
+    const QPDFObjectHandle procs = font.getKeyIfDict("/CharProcs");
+    GlyphUse use;
+    std::set<unsigned char> seen;
+    for (const char character : codes) {
+      const auto code = static_cast<unsigned char>(character);
+      if (!seen.insert(code).second) continue;
+      const auto name = names.find(code);
+      if (name == names.end()) {
+        Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+              "glyph code has no Differences name");
+        return;
+      }
+      const QPDFObjectHandle proc = procs.getKeyIfDict(name->second);
+      if (!proc.isStream()) {
+        Block("MISSING_RESOURCE", operator_span, "missing Type 3 glyph");
+        return;
+      }
+      const GlyphUse glyph = RunGlyph(proc, name->second, font, operator_span);
+      use.inherits_fill = use.inherits_fill || glyph.inherits_fill;
+      use.inherits_stroke = use.inherits_stroke || glyph.inherits_stroke;
+    }
+    if (use.inherits_fill || use.inherits_stroke) {
+      AddPaint("type3_text", use.inherits_fill, use.inherits_stroke,
+               FirstSpan(operator_span), operator_span);
+    }
+  }
+
+  GlyphUse RunGlyph(const QPDFObjectHandle& proc, const std::string& name,
+                    const QPDFObjectHandle& font, std::size_t operator_span) {
+    const QPDFObjGen id = proc.getObjGen();
+    const auto cached = context_->glyphs.find(id);
+    if (cached != context_->glyphs.end()) return cached->second;
+    QPDFObjectHandle resources = font.getKey("/Resources");
+    if (!resources.isDictionary()) resources = resources_;
+    const std::size_t invocation =
+        BeginInvocation("type3_glyph", proc, name, operator_span);
+    ContentInterpreter glyph(context_, resources, invocation,
+                             ContentKind::kGlyph, GlyphState());
+    glyph.Run();
+    context_->glyphs.emplace(id, glyph.Glyph());
+    return glyph.Glyph();
+  }
+
+  // Decodes and scans an invoked stream into a new invocation record.
+  std::size_t BeginInvocation(const std::string& kind,
+                              const QPDFObjectHandle& stream,
+                              const std::string& name,
+                              std::size_t operator_span) {
+    const std::size_t depth = result_->invocations[invocation_].depth + 1;
+    if (depth > limits_.max_form_depth) {
+      throw std::runtime_error("RESOURCE_LIMIT: Form nesting");
+    }
+    if (result_->invocations.size() >= limits_.max_invocations) {
+      throw std::runtime_error("RESOURCE_LIMIT: content invocations");
+    }
+    const std::string decoded = DecodeStream(
+        stream, limits_.max_decoded_bytes - context_->decoded_bytes);
+    context_->decoded_bytes += decoded.size();
+    const std::size_t first = result_->spans.size();
+    if (first >= limits_.max_tokens) {
+      throw std::runtime_error("RESOURCE_LIMIT: content tokens");
+    }
+    const QPDFObjGen id = stream.getObjGen();
+    bool stopped = false;
+    std::vector<LexicalSpan> spans =
+        ScanDecoded(decoded,
+                    {{.object_number = id.getObj(),
+                      .generation = id.getGen(),
+                      .start = 0,
+                      .end = decoded.size()}},
+                    limits_.max_tokens - first, &stopped);
+    const std::size_t count = spans.size();
+    result_->spans.insert(result_->spans.end(),
+                          std::make_move_iterator(spans.begin()),
+                          std::make_move_iterator(spans.end()));
+    result_->invocations.push_back(
+        {.kind = kind,
+         .parent = static_cast<std::int64_t>(invocation_),
+         .object_number = id.getObj(),
+         .generation = id.getGen(),
+         .resource = name,
+         .caller_span = static_cast<std::int64_t>(operator_span),
+         .first_span = first,
+         .span_count = count,
+         .depth = depth});
+    return result_->invocations.size() - 1;
   }
 
   void ExecuteXObject(const std::string& /*op*/, std::size_t operator_span) {
@@ -589,19 +852,87 @@ class PageInterpreter {
     }
     const QPDFObjectHandle dictionary = xobject.getDict();
     const QPDFObjectHandle subtype = dictionary.getKey("/Subtype");
+    if (subtype.isNameAndEquals("/Form")) {
+      ExecuteForm(name, xobject, operator_span);
+      return;
+    }
     if (!subtype.isNameAndEquals("/Image")) {
       Block("UNSUPPORTED_FORM_CONTEXT", operator_span,
-            subtype.isNameAndEquals("/Form") ? "Form XObject invocation"
-                                             : "unsupported XObject subtype");
+            "unsupported XObject subtype");
       return;
     }
     const QPDFObjectHandle mask = dictionary.getKey("/ImageMask");
     if (mask.isBool() && mask.getBoolValue()) {
       AddPaint("stencil_mask", true, false, FirstSpan(operator_span),
                operator_span);
+    } else if (glyph_mode_ == GlyphMode::kUncolored) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "image in an uncolored glyph");
     } else {
       ++result_->images_skipped;
     }
+  }
+
+  // Executes a Form with the current state; its implicit q/Q leaves the
+  // caller's state unchanged.
+  void ExecuteForm(const std::string& name, const QPDFObjectHandle& form,
+                   std::size_t operator_span) {
+    if (kind_ == ContentKind::kGlyph) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "Form inside a Type 3 glyph");
+      return;
+    }
+    const QPDFObjGen id = form.getObjGen();
+    if (std::ranges::find(context_->active_forms, id) !=
+        context_->active_forms.end()) {
+      Block("INVALID_CONTENT", operator_span, "recursive Form invocation");
+      return;
+    }
+    const QPDFObjectHandle dictionary = form.getDict();
+    if (!IsSupportedGroupSpace(dictionary.getKey("/Group"))) {
+      Block("UNSUPPORTED_COLOR_SPACE", operator_span,
+            "transparency group color space");
+    }
+    QPDFObjectHandle resources = dictionary.getKey("/Resources");
+    if (!resources.isDictionary()) resources = resources_;
+    const std::size_t invocation =
+        BeginInvocation("form", form, name, operator_span);
+    context_->active_forms.push_back(id);
+    ContentInterpreter(context_, resources, invocation, ContentKind::kForm,
+                       current_)
+        .Run();
+    context_->active_forms.pop_back();
+  }
+
+  // Groups composite in their own space; only the screen device spaces are
+  // qualified.
+  static bool IsSupportedGroupSpace(const QPDFObjectHandle& group) {
+    const QPDFObjectHandle space = group.getKeyIfDict("/CS");
+    return space.isNull() || space.isNameAndEquals("/DeviceRGB") ||
+           space.isNameAndEquals("/DeviceGray");
+  }
+
+  void RecordMask(const QPDFObjGen& id) {
+    std::vector<ObjectId>& masks = result_->mask_forms;
+    const bool known = std::ranges::any_of(masks, [&id](const ObjectId& mask) {
+      return mask.object_number == id.getObj() &&
+             mask.generation == id.getGen();
+    });
+    if (!known) {
+      masks.push_back(
+          {.object_number = id.getObj(), .generation = id.getGen()});
+    }
+  }
+
+  void CheckSoftMask(const QPDFObjectHandle& state, std::size_t operator_span) {
+    const QPDFObjectHandle mask = state.getKey("/SMask");
+    if (!mask.isDictionary()) return;
+    const QPDFObjectHandle group = mask.getKey("/G");
+    if (!group.isStream()) {
+      Block("INVALID_CONTENT", operator_span, "soft mask has no group");
+      return;
+    }
+    RecordMask(group.getObjGen());
   }
 
   void ExecuteGraphicsState(const std::string& /*op*/,
@@ -619,6 +950,7 @@ class PageInterpreter {
       Block("UNSUPPORTED_BLEND_MODE", operator_span,
             "non-normal blend mode is not qualified");
     }
+    CheckSoftMask(state, operator_span);
     if (state.hasKey("/Font")) {
       const QPDFObjectHandle font = state.getKey("/Font");
       if (!font.isArray() || font.getArrayNItems() != 2 ||
@@ -627,8 +959,7 @@ class PageInterpreter {
         Block("INVALID_CONTENT", operator_span, "invalid ExtGState font");
         return;
       }
-      current_.type3_font =
-          font.getArrayItem(0).getKey("/Subtype").isNameAndEquals("/Type3");
+      SelectFont(font.getArrayItem(0));
     }
   }
 
@@ -668,12 +999,17 @@ class PageInterpreter {
     Block("INVALID_CONTENT", operator_span, "operator invalid in page content");
   }
 
-  QPDFObjectHandle resources_;
-  const InterpretLimits& limits_;
+  PageContext* context_;
   PageInterpretation* result_;
+  const InterpretLimits& limits_;
+  QPDFObjectHandle resources_;
+  std::size_t invocation_;
+  ContentKind kind_;
   GraphicsState current_;
   std::vector<GraphicsState> stack_;
   std::vector<Operand> operands_;
+  GlyphUse glyph_use_;
+  GlyphMode glyph_mode_ = GlyphMode::kUnknown;
   std::size_t instruction_ = 0;
   std::size_t depth_ = 0;
   std::size_t composite_first_ = 0;
@@ -686,7 +1022,8 @@ class PageInterpreter {
 void CheckLimits(const InterpretLimits& limits) {
   if (limits.max_decoded_bytes == 0 || limits.max_tokens == 0 ||
       limits.max_streams == 0 || limits.max_stack_depth == 0 ||
-      limits.max_operands == 0) {
+      limits.max_operands == 0 || limits.max_form_depth == 0 ||
+      limits.max_invocations == 0) {
     throw std::invalid_argument("interpretation limits must be positive");
   }
 }
@@ -712,12 +1049,26 @@ std::vector<PageInterpretation> InterpretPages(
     bool stopped = false;
     result.spans = ScanDecoded(decoded.decoded, decoded.segments,
                                limits.max_tokens, &stopped);
+    result.invocations.push_back({.kind = "page",
+                                  .parent = -1,
+                                  .object_number = 0,
+                                  .generation = 0,
+                                  .resource = "",
+                                  .caller_span = -1,
+                                  .first_span = 0,
+                                  .span_count = result.spans.size(),
+                                  .depth = 0});
     QPDFObjectHandle resources =
         QPDFPageObjectHelper(page).getAttribute("/Resources", false);
     if (!resources.isDictionary()) {
       resources = QPDFObjectHandle::newDictionary();
     }
-    PageInterpreter(resources, limits, &result).Run();
+    PageContext context{.limits = &limits,
+                        .result = &result,
+                        .decoded_bytes = decoded.decoded.size()};
+    ContentInterpreter(&context, resources, 0, ContentKind::kPage,
+                       GraphicsState{})
+        .Run();
     results.push_back(std::move(result));
   }
   return results;

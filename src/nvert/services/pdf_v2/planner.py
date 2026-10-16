@@ -65,6 +65,7 @@ class PlanCounts:
     instructions_replaced: int = 0
     insertions: int = 0
     images_skipped: int = 0
+    text_paints_in_forms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +115,7 @@ class _Tally:
     instructions_replaced: int = 0
     insertions: int = 0
     images_skipped: int = 0
+    text_paints_in_forms: int = 0
     families: set[ColorFamily] = field(default_factory=set)
 
 
@@ -352,6 +354,21 @@ class _PagePlanner:
         self._insert(paint.operator_span, restores, after=True)
 
 
+_TEXT_KINDS = frozenset({"text", "type3_text"})
+# Invocations the planner cannot edit yet; Stage 3b plans edits inside them.
+_INVOCATION_BLOCKERS = {
+    "form": (RejectionCode.UNSUPPORTED_FORM_CONTEXT, "Form XObject invocation"),
+    "type3_glyph": (RejectionCode.UNSUPPORTED_TYPE3_FONT, "Type 3 glyph description"),
+}
+
+
+def _text_paints_in_forms(page: NativePage) -> int:
+    return sum(
+        paint.kind in _TEXT_KINDS and page.invocations[paint.invocation].kind == "form"
+        for paint in page.paints
+    )
+
+
 def _page_blockers(page: NativePage) -> list[PlanBlocker]:
     blockers = []
     for blocker in page.blockers:
@@ -365,6 +382,10 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
                 blocker.message,
             )
         )
+    for invocation in page.invocations[1:]:
+        code, message = _INVOCATION_BLOCKERS[invocation.kind]
+        span = page.spans[invocation.caller_span]
+        blockers.append(PlanBlocker(code, page.page_index, _ref(span), span.offset, message))
     return blockers
 
 
@@ -536,6 +557,7 @@ def plan_bytes(
         planned: dict[int, list[_Edit]] = {}
         for page in native.pages:
             tally.images_skipped += page.images_skipped
+            tally.text_paints_in_forms += _text_paints_in_forms(page)
             page_blockers = _page_blockers(page)
             planner = _PagePlanner(page, operation, policy.selector, tally)
             if not page_blockers:
@@ -572,6 +594,7 @@ def plan_bytes(
             instructions_replaced=tally.instructions_replaced,
             insertions=tally.insertions,
             images_skipped=tally.images_skipped,
+            text_paints_in_forms=tally.text_paints_in_forms,
         ),
         blockers=tuple(blockers),
     )

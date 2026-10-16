@@ -229,7 +229,17 @@ def _check_span_sequence(spans: tuple[IsolatedSpan, ...], max_streams: int) -> N
 
 
 _COLOR_OPERATORS = frozenset({"g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"})
-_PAINT_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke", "text", "stencil_mask"})
+_PAINT_KINDS = frozenset(
+    {"path_fill", "path_stroke", "path_fill_stroke", "text", "type3_text", "stencil_mask"}
+)
+_TEXT_KINDS = frozenset({"text", "type3_text"})
+_CALLER_OPERATORS = {
+    "form": frozenset({b"Do"}),
+    "type3_glyph": frozenset({b"Tj", b"TJ", b"'", b'"'}),
+}
+_INHERITED_COLOR = -2
+_MAX_OBJECT_NUMBER = 2**31 - 1
+_MAX_GENERATION = 65_535
 _BLOCKER_CODES = frozenset(
     {
         "INVALID_CONTENT",
@@ -251,12 +261,14 @@ _PAGE_FIELDS = frozenset(
     {
         "page_index",
         "spans",
+        "invocations",
         "color_ops",
         "paints",
         "blockers",
         "blocker_count",
         "images_skipped",
         "graphics_state_uses",
+        "mask_forms",
     }
 )
 _FILL_MODES = frozenset({0, 2, 4, 6})
@@ -276,6 +288,7 @@ class IsolatedColorOp:
     first_span: int
     operator_span: int
     space_source: int
+    invocation: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,6 +304,31 @@ class IsolatedPaint:
     stroke_source: int
     start_span: int
     operator_span: int
+    invocation: int
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedInvocation:
+    """Carry one validated content invocation: the page, a Form, or a Type 3 glyph."""
+
+    kind: str
+    parent: int
+    object_number: int
+    generation: int
+    resource: bytes
+    caller_span: int
+    first_span: int
+    span_count: int
+    depth: int
+
+    @property
+    def end_span(self) -> int:
+        """Return the index after the invocation's last span."""
+        return self.first_span + self.span_count
+
+    def owns(self, span: int) -> bool:
+        """Report whether a page span index belongs to this invocation."""
+        return self.first_span <= span < self.end_span
 
 
 @dataclass(frozen=True, slots=True)
@@ -314,6 +352,8 @@ class IsolatedPage:
     blocker_count: int
     images_skipped: int
     graphics_state_uses: int
+    invocations: tuple[IsolatedInvocation, ...]
+    mask_forms: tuple[tuple[int, int], ...]
 
 
 def _interpret_command(
@@ -331,6 +371,8 @@ def _interpret_command(
         str(limits.scan.max_streams),
         str(limits.max_stack_depth),
         str(limits.max_operands),
+        str(limits.max_form_depth),
+        str(limits.max_invocations),
         str(policy.max_cpu_seconds),
         str(policy.max_memory_bytes or 0),
         str(policy.max_result_bytes),
@@ -389,27 +431,129 @@ def _is_operator(spans: tuple[IsolatedSpan, ...], index: int, op: str | None = N
     return span.kind == "word" and (op is None or span.raw == op.encode("ascii"))
 
 
+def _resource(record: dict[str, object], name: str) -> bytes:
+    text = _field(record, name)
+    if not isinstance(text, str):
+        raise _protocol(f"invalid worker {name}")
+    try:
+        value = base64.b64decode(text, validate=True)
+    except binascii.Error as error:
+        raise _protocol(f"invalid worker {name}") from error
+    if len(value) > _MAX_LABEL_LENGTH:
+        raise _protocol(f"invalid worker {name}")
+    return value
+
+
+def _parse_page_invocation(record: dict[str, object], span_count: int) -> IsolatedInvocation:
+    invocation = IsolatedInvocation(
+        kind=_label(record, "kind", frozenset({"page"})),
+        parent=_integer(record, "parent", -1, -1),
+        object_number=_integer(record, "object_number", 0, 0),
+        generation=_integer(record, "generation", 0, 0),
+        resource=_resource(record, "resource"),
+        caller_span=_integer(record, "caller_span", -1, -1),
+        first_span=_integer(record, "first_span", 0, 0),
+        span_count=_integer(record, "span_count", 0, span_count),
+        depth=_integer(record, "depth", 0, 0),
+    )
+    if invocation.resource:
+        raise _protocol("worker page invocation has a resource name")
+    return invocation
+
+
+def _parse_nested_invocation(
+    record: dict[str, object],
+    index: int,
+    previous: list[IsolatedInvocation],
+    spans: tuple[IsolatedSpan, ...],
+    policy: WorkerPolicy,
+) -> IsolatedInvocation:
+    kind = _label(record, "kind", frozenset(_CALLER_OPERATORS))
+    parent_index = _integer(record, "parent", 0, index - 1)
+    parent = previous[parent_index]
+    if parent.kind == "type3_glyph":
+        raise _protocol("worker glyph invokes content")
+    cursor = previous[-1].end_span
+    invocation = IsolatedInvocation(
+        kind=kind,
+        parent=parent_index,
+        object_number=_integer(record, "object_number", 1, _MAX_OBJECT_NUMBER),
+        generation=_integer(record, "generation", 0, _MAX_GENERATION),
+        resource=_resource(record, "resource"),
+        caller_span=_integer(record, "caller_span", parent.first_span, parent.end_span - 1),
+        first_span=_integer(record, "first_span", cursor, cursor),
+        span_count=_integer(record, "span_count", 0, len(spans) - cursor),
+        depth=_integer(
+            record,
+            "depth",
+            parent.depth + 1,
+            min(parent.depth + 1, policy.interpret.max_form_depth),
+        ),
+    )
+    caller = spans[invocation.caller_span]
+    if caller.kind != "word" or caller.raw not in _CALLER_OPERATORS[kind]:
+        raise _protocol("worker invocation caller is not an invoking operator")
+    ref = (invocation.object_number, invocation.generation)
+    owned = spans[invocation.first_span : invocation.end_span]
+    if any((span.object_number, span.generation) != ref for span in owned):
+        raise _protocol("worker invocation spans belong to another stream")
+    _check_span_sequence(owned, 1)
+    return invocation
+
+
+def _parse_invocations(
+    value: object, spans: tuple[IsolatedSpan, ...], policy: WorkerPolicy
+) -> tuple[IsolatedInvocation, ...]:
+    records = _records(value, "invocations", policy.interpret.max_invocations)
+    if not records:
+        raise _protocol("worker page has no invocations")
+    invocations = [_parse_page_invocation(records[0], len(spans))]
+    _check_span_sequence(spans[: invocations[0].span_count], policy.interpret.scan.max_streams)
+    for index, record in enumerate(records[1:], start=1):
+        invocations.append(_parse_nested_invocation(record, index, invocations, spans, policy))
+    if invocations[-1].end_span != len(spans):
+        raise _protocol("worker invocations do not cover the spans")
+    return tuple(invocations)
+
+
+def _visible_invocations(invocations: tuple[IsolatedInvocation, ...]) -> list[frozenset[int]]:
+    """Return the invocations whose color state each invocation can inherit."""
+    visible: list[frozenset[int]] = []
+    for index, invocation in enumerate(invocations):
+        if invocation.kind == "type3_glyph":
+            # A glyph runs once per page; the colors of the text that shows it are -2.
+            visible.append(frozenset({index}))
+        elif invocation.parent < 0:
+            visible.append(frozenset({index}))
+        else:
+            visible.append(visible[invocation.parent] | {index})
+    return visible
+
+
+@dataclass(frozen=True, slots=True)
+class _PageRecords:
+    spans: tuple[IsolatedSpan, ...]
+    invocations: tuple[IsolatedInvocation, ...]
+    visible: list[frozenset[int]]
+
+
 def _parse_color_op(
-    record: dict[str, object], index: int, spans: tuple[IsolatedSpan, ...], previous: int
+    record: dict[str, object], index: int, page: _PageRecords, previous: list[IsolatedColorOp]
 ) -> IsolatedColorOp:
+    spans = page.spans
     last_span = len(spans) - 1
     op = _label(record, "op", _COLOR_OPERATORS)
     target = _label(record, "target", frozenset({"fill", "stroke"}))
     if (target == "stroke") != op[0].isupper():
         raise _protocol("worker color op target differs from its operator")
-    resource_text = _field(record, "resource")
+    resource = _resource(record, "resource")
     operand_values = _field(record, "operand_spans")
-    if not isinstance(resource_text, str) or not isinstance(operand_values, list):
+    if not isinstance(operand_values, list):
         raise _protocol("invalid worker color op")
-    try:
-        resource = base64.b64decode(resource_text, validate=True)
-    except binascii.Error as error:
-        raise _protocol("invalid worker color op resource") from error
     operator_span = _integer(record, "operator_span", 0, last_span)
     operand_spans = tuple(operand_values)
     if (
-        len(resource) > _MAX_LABEL_LENGTH
-        or not all(type(item) is int for item in operand_spans)
+        not all(type(item) is int for item in operand_spans)
         or list(operand_spans) != sorted(set(operand_spans))
         or any(not 0 <= item < operator_span for item in operand_spans)
         or any(spans[item].kind in {"space", "comment"} for item in operand_spans)
@@ -419,9 +563,14 @@ def _parse_color_op(
     first_span = _integer(record, "first_span", 0, operator_span)
     if first_span != (operand_spans[0] if operand_spans else operator_span):
         raise _protocol("invalid worker color op first span")
-    instruction = _integer(record, "instruction", previous + 1, len(spans))
-    return IsolatedColorOp(
-        instruction=instruction,
+    after = previous[-1].instruction + 1 if previous else 0
+    invocation = _integer(record, "invocation", 0, len(page.invocations) - 1)
+    if not page.invocations[invocation].owns(first_span) or not page.invocations[invocation].owns(
+        operator_span
+    ):
+        raise _protocol("worker color op spans belong to another invocation")
+    color_op = IsolatedColorOp(
+        instruction=_integer(record, "instruction", after, len(spans)),
         target=target,
         op=op,
         family=_label(record, "family"),
@@ -430,15 +579,49 @@ def _parse_color_op(
         first_span=first_span,
         operator_span=operator_span,
         space_source=_integer(record, "space_source", -1, index),
+        invocation=invocation,
     )
+    _check_space_source(color_op, index, page, previous)
+    return color_op
 
 
-def _check_source(source: int, target: str, ops: tuple[IsolatedColorOp, ...]) -> None:
-    if source >= 0 and ops[source].target != target:
+def _check_space_source(
+    color_op: IsolatedColorOp, index: int, page: _PageRecords, previous: list[IsolatedColorOp]
+) -> None:
+    source = color_op.space_source
+    if source == index:
+        return
+    if source < 0:
+        if page.invocations[color_op.invocation].kind == "type3_glyph":
+            raise _protocol("worker glyph color op uses the initial color space")
+    elif previous[source].invocation not in page.visible[color_op.invocation]:
+        raise _protocol("worker color space source is not visible to its invocation")
+
+
+def _check_source(
+    source: int,
+    target: str,
+    paint: IsolatedPaint,
+    ops: tuple[IsolatedColorOp, ...],
+    page: _PageRecords,
+) -> None:
+    glyph = page.invocations[paint.invocation].kind == "type3_glyph"
+    if source == _INHERITED_COLOR:
+        if not glyph:
+            raise _protocol("worker paint inherits text color outside a glyph")
+        return
+    if source < 0:
+        if glyph:
+            raise _protocol("worker glyph paint uses the initial color")
+        return
+    if source >= len(ops) or ops[source].target != target:
         raise _protocol("worker paint source has the wrong target")
+    if ops[source].invocation not in page.visible[paint.invocation]:
+        raise _protocol("worker paint source is not visible to its invocation")
 
 
 def _expected_uses(kind: str, render_mode: int) -> tuple[bool, bool]:
+    # A Type 3 text paint carries the text colors its glyph descriptions use.
     if kind == "text":
         return render_mode in _FILL_MODES, render_mode in _STROKE_MODES
     if kind == "path_fill_stroke":
@@ -446,12 +629,29 @@ def _expected_uses(kind: str, render_mode: int) -> tuple[bool, bool]:
     return kind != "path_stroke", kind == "path_stroke"
 
 
+def _check_paint_kind(paint: IsolatedPaint, page: _PageRecords) -> None:
+    glyph = page.invocations[paint.invocation].kind == "type3_glyph"
+    uses = (paint.uses_fill, paint.uses_stroke)
+    if paint.kind == "type3_text":
+        if paint.render_mode != 0 or uses == (False, False) or glyph:
+            raise _protocol("invalid worker Type 3 text paint")
+    elif uses != _expected_uses(paint.kind, paint.render_mode):
+        raise _protocol("worker paint uses differ from its kind")
+    elif glyph and paint.kind == "text":
+        raise _protocol("worker glyph paints text")
+    own_fill = paint.uses_fill and paint.fill_source != _INHERITED_COLOR
+    own_stroke = paint.uses_stroke and paint.stroke_source != _INHERITED_COLOR
+    if glyph and not own_fill and not own_stroke:
+        raise _protocol("worker glyph paint uses only the text color")
+
+
 def _parse_paint(
-    record: dict[str, object], spans: tuple[IsolatedSpan, ...], ops: tuple[IsolatedColorOp, ...]
+    record: dict[str, object], page: _PageRecords, ops: tuple[IsolatedColorOp, ...]
 ) -> IsolatedPaint:
+    spans = page.spans
     kind = _label(record, "kind", _PAINT_KINDS)
     render_mode = _integer(record, "render_mode", -1, 7)
-    if (render_mode >= 0) != (kind == "text"):
+    if (render_mode >= 0) != (kind in _TEXT_KINDS):
         raise _protocol("invalid worker paint render mode")
     paint = IsolatedPaint(
         instruction=_integer(record, "instruction", 0, len(spans)),
@@ -459,18 +659,37 @@ def _parse_paint(
         render_mode=render_mode,
         uses_fill=_boolean(record, "uses_fill"),
         uses_stroke=_boolean(record, "uses_stroke"),
-        fill_source=_integer(record, "fill_source", -1, len(ops) - 1),
-        stroke_source=_integer(record, "stroke_source", -1, len(ops) - 1),
+        fill_source=_integer(record, "fill_source", _INHERITED_COLOR, len(ops) - 1),
+        stroke_source=_integer(record, "stroke_source", _INHERITED_COLOR, len(ops) - 1),
         start_span=_integer(record, "start_span", 0, len(spans) - 1),
         operator_span=_integer(record, "operator_span", 0, len(spans) - 1),
+        invocation=_integer(record, "invocation", 0, len(page.invocations) - 1),
     )
-    if (paint.uses_fill, paint.uses_stroke) != _expected_uses(kind, render_mode):
-        raise _protocol("worker paint uses differ from its kind")
-    if paint.start_span > paint.operator_span or not _is_operator(spans, paint.operator_span):
+    _check_paint_kind(paint, page)
+    invocation = page.invocations[paint.invocation]
+    if (
+        paint.start_span > paint.operator_span
+        or not invocation.owns(paint.start_span)
+        or not invocation.owns(paint.operator_span)
+        or not _is_operator(spans, paint.operator_span)
+    ):
         raise _protocol("invalid worker paint spans")
-    _check_source(paint.fill_source, "fill", ops)
-    _check_source(paint.stroke_source, "stroke", ops)
+    _check_source(paint.fill_source, "fill", paint, ops, page)
+    _check_source(paint.stroke_source, "stroke", paint, ops, page)
     return paint
+
+
+def _parse_mask_forms(value: object, limit: int) -> tuple[tuple[int, int], ...]:
+    masks = tuple(
+        (
+            _integer(record, "object_number", 1, _MAX_OBJECT_NUMBER),
+            _integer(record, "generation", 0, _MAX_GENERATION),
+        )
+        for record in _records(value, "mask_forms", limit)
+    )
+    if len(set(masks)) != len(masks):
+        raise _protocol("worker repeats a mask form")
+    return masks
 
 
 def _parse_blocker(record: dict[str, object], span_count: int) -> IsolatedBlocker:
@@ -494,24 +713,26 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         remaining -= span.length
         span_list.append(span)
     spans = tuple(span_list)
-    _check_span_sequence(spans, scan.max_streams)
+    invocations = _parse_invocations(value["invocations"], spans, policy)
+    page = _PageRecords(spans, invocations, _visible_invocations(invocations))
     op_list: list[IsolatedColorOp] = []
     for index, record in enumerate(_records(value["color_ops"], "color_ops", len(spans))):
-        previous = op_list[-1].instruction if op_list else -1
-        op_list.append(_parse_color_op(record, index, spans, previous))
+        op_list.append(_parse_color_op(record, index, page, op_list))
     ops = tuple(op_list)
     paints = tuple(
-        _parse_paint(record, spans, ops)
+        _parse_paint(record, page, ops)
         for record in _records(value["paints"], "paints", len(spans))
     )
     blockers = tuple(
         _parse_blocker(record, len(spans))
         for record in _records(value["blockers"], "blockers", _MAX_RECORDED_BLOCKERS)
     )
-    # Each blocker names an operator span, or is one of at most four page-level conditions.
-    blocker_count = _integer(value, "blocker_count", len(blockers), len(spans) + 4)
+    # An operator reports a few conditions; an invocation reports its own at its caller.
+    blocker_limit = 8 * (len(spans) + len(invocations))
+    blocker_count = _integer(value, "blocker_count", len(blockers), blocker_limit)
     if blocker_count != len(blockers) and len(blockers) != _MAX_RECORDED_BLOCKERS:
         raise _protocol("worker blocker count differs from its records")
+    graphics_state_uses = _integer(value, "graphics_state_uses", 0, len(spans))
     return IsolatedPage(
         page_index=page_index,
         spans=spans,
@@ -520,7 +741,9 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         blockers=blockers,
         blocker_count=blocker_count,
         images_skipped=_integer(value, "images_skipped", 0, len(spans)),
-        graphics_state_uses=_integer(value, "graphics_state_uses", 0, len(spans)),
+        graphics_state_uses=graphics_state_uses,
+        invocations=invocations,
+        mask_forms=_parse_mask_forms(value["mask_forms"], graphics_state_uses),
     )
 
 

@@ -67,7 +67,9 @@ InterpretLimits DefaultLimits() {
           .max_tokens = 10'000,
           .max_streams = 8,
           .max_stack_depth = 16,
-          .max_operands = 32};
+          .max_operands = 32,
+          .max_form_depth = 4,
+          .max_invocations = 16};
 }
 
 std::string Raw(const PageInterpretation& page, std::size_t span) {
