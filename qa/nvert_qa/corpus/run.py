@@ -163,6 +163,7 @@ _PASSING = frozenset({"PASS", "SKIPPED"})
 _PIKEPDF_OPEN_ERRORS = (pikepdf.PdfError, pikepdf.PasswordError)
 # A comparison between renders of different identities is a broken run, not a pass.
 _FAILING = frozenset({"FAIL", "CRASH", "ENGINE_MISMATCH"})
+DEFAULT_JOBS = 6
 
 type _Renders = dict[str, list[RenderResult]]
 
@@ -639,7 +640,7 @@ def run_corpus(
     *,
     tier: str,
     checks: tuple[str, ...],
-    jobs: int = 2,
+    jobs: int = DEFAULT_JOBS,
     max_pages_per_file: int | None = None,
 ) -> Path:
     """Run resumable structural and render checks on a selected corpus."""
@@ -662,7 +663,11 @@ def run_corpus(
     path = root / "runs" / f"{run_sha256}.jsonl"
     options = RunOptions(checks, dpis, max_pages_per_file, run_sha256, lock_sha256, path.parent)
     completed = _existing_records(path, run_sha256)
-    pending = [item for item in entries if item.sha256 not in completed]
+    # Largest files first, so a huge file does not start last and form the tail of the run.
+    pending = sorted(
+        (item for item in entries if item.sha256 not in completed),
+        key=lambda item: (-item.size, item.sha256),
+    )
     if not pending:
         return path
     suspects = _run_pool(pending, root, options, path, jobs)
@@ -679,7 +684,7 @@ def main() -> None:
     parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument("--tier", choices=CORPUS_TIERS, default="smoke")
     parser.add_argument("--checks", default="structure,render")
-    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
     parser.add_argument("--max-pages-per-file", type=int)
     args = parser.parse_args()
     try:

@@ -304,6 +304,27 @@ def test_broken_pool_files_are_retried_alone(
     assert records[0]["code"] == "BrokenProcessPool"
 
 
+def test_pending_files_run_largest_first_with_six_workers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    entries = tuple(
+        Candidate(name, "fixture", digit * 64, size, "test", "fixture", (), "local")
+        for name, digit, size in (("small", "a", 1), ("tie-b", "c", 5), ("tie-a", "b", 5))
+    )
+    calls: list[tuple[list[str], int]] = []
+
+    def fake_pool(
+        pending: list[Candidate], root_arg: Path, options: run.RunOptions, path: Path, jobs: int
+    ) -> list[Candidate]:
+        calls.append(([item.id for item in pending], jobs))
+        return []
+
+    monkeypatch.setattr(run, "_load_lock", lambda root, tier: (b"lock", entries))
+    monkeypatch.setattr(run, "_run_pool", fake_pool)
+    run_corpus(tmp_path, tier="smoke", checks=("structure",))
+    assert calls == [(["tie-a", "tie-b", "small"], 6)]
+
+
 def test_report_counts_engine_mismatch_as_failure(tmp_path: Path) -> None:
     path = tmp_path / "run.jsonl"
     record = {"file_sha256": "e" * 64, "kind": "page", "page": 0, "check": "noop"}

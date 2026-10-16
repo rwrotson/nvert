@@ -959,8 +959,9 @@ is always an explicit command.
 `corpus-run --tier … --checks structure,render`, `corpus-report`, and
 `corpus-minimize <id> <page>`.
 
-The runner parallelizes by file in processes, is resumable, and stores JSONL results keyed by file
-hash, git revision, and `EngineIdentity`. Statuses are `PASS`; `REJECTED(code)`, an acceptable
+The runner parallelizes by file in processes (`--jobs`, default 6; largest files are submitted
+first), is resumable, and stores JSONL results keyed by file hash, git revision, and
+`EngineIdentity`. Statuses are `PASS`; `REJECTED(code)`, an acceptable
 outcome for unsupported features whose per-feature counts are a product metric; and
 `FAIL(tier)`, `CRASH`, `TIMEOUT`, or `UNSTABLE`. The report highlights failures new since the
 previous local run.

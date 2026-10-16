@@ -45,7 +45,7 @@ uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check # local renderer checks; never in CI
 uv run --group qa poe corpus-fetch --tier smoke --seed 0 --local-dir test_files # add --max-gib N to cap
 uv run --group qa poe corpus-select --tier smoke --seed 0
-uv run --group qa poe corpus-run --tier smoke --checks structure,render
+uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6)
 uv run --group qa poe corpus-report ~/.cache/nvert-corpus/runs/<run>.jsonl [--previous <run>.jsonl]
 uv run --group qa poe corpus-minimize <sha256> <page> --check noop --tier T0 --engine pdfium --dpi 72
 
