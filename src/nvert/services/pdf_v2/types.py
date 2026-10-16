@@ -1,7 +1,7 @@
 from dataclasses import dataclass, field, fields
 from typing import Literal
 
-INVENTORY_SCHEMA_VERSION = 10
+INVENTORY_SCHEMA_VERSION = 11
 # Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
 _DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
@@ -42,6 +42,56 @@ class ContentRevision:
     stream: ObjectRef
     decoded_sha256: str
     patches: tuple[ContentPatch, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StreamClone:
+    """Copy a content stream to a new object, optionally patched and with other resources."""
+
+    source: ObjectRef
+    new: ObjectRef
+    decoded_sha256: str
+    patches: tuple[ContentPatch, ...]
+    # Replaces the source's /Resources entry when set.
+    resources: ObjectRef | None
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceCopy:
+    """Copy an owner's effective resources to a new dictionary with rebound XObject names."""
+
+    new: ObjectRef
+    # A page, whose resources may be inherited, or a Form stream with its own resources.
+    owner: ObjectRef
+    bindings: tuple[tuple[str, ObjectRef], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceUpdate:
+    """Point one page's /Resources entry at a resource copy."""
+
+    page: ObjectRef
+    resources: ObjectRef
+
+
+@dataclass(frozen=True, slots=True)
+class ResourceIsolation:
+    """Route selected invocations to new objects without changing other uses."""
+
+    clones: tuple[StreamClone, ...] = ()
+    copies: tuple[ResourceCopy, ...] = ()
+    updates: tuple[ResourceUpdate, ...] = ()
+
+    @property
+    def empty(self) -> bool:
+        """Report whether the isolation adds or changes no object."""
+        return not (self.clones or self.copies or self.updates)
+
+    @property
+    def new_refs(self) -> tuple[ObjectRef, ...]:
+        """Return every object the isolation adds, in allocation order."""
+        refs = [item.new for item in self.clones] + [item.new for item in self.copies]
+        return tuple(sorted(refs, key=lambda ref: (ref.number, ref.generation)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,6 +167,8 @@ class ResourceStream:
     dictionary: ObjectRef | None
     categories: tuple[str, ...]
     bindings: tuple[ResourceBinding, ...]
+    # The stream dictionary has /StructParent or /StructParents.
+    struct_parent: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -193,6 +245,8 @@ class DocumentInventory:
     has_xref_stream: bool
     encryption: EncryptionInventory | None
     signed: bool
+    # The first object number a new revision may allocate.
+    next_object_number: int
 
     @property
     def encrypted(self) -> bool:

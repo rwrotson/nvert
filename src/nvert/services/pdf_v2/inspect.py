@@ -23,7 +23,7 @@ from nvert.services.pdf_v2.errors import (
     RejectionCode,
     require_parser_failure,
 )
-from nvert.services.pdf_v2.layout import body_end
+from nvert.services.pdf_v2.layout import body_end, first_free_object_number
 from nvert.services.pdf_v2.readers import (
     latest_trailer,
     strict_pyhanko_reader,
@@ -306,6 +306,7 @@ def _resource_streams(
                 dictionary=dictionary_ref,
                 categories=categories,
                 bindings=bindings,
+                struct_parent="/StructParent" in value or "/StructParents" in value,
             )
         )
     return tuple(streams)
@@ -577,6 +578,14 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         page_count = len(page_refs)
         if page_count != int(primary.root["/Pages"]["/Count"]):
             raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page count differs")
+        declared_size = int(primary.trailer["/Size"])
+        try:
+            next_number = first_free_object_number(
+                stream.getvalue(), declared_size, policy.max_trailing_bytes
+            )
+        except ValueError:
+            # The writer rejects such a layout; planning still numbers from the declared size.
+            next_number = declared_size
         return DocumentInventory(
             schema_version=INVENTORY_SCHEMA_VERSION,
             input_sha256=digest,
@@ -599,6 +608,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             has_xref_stream=has_xref_stream,
             encryption=encryption,
             signed=signed,
+            next_object_number=next_number,
         )
     except InspectionError:
         raise

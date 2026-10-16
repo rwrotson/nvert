@@ -285,30 +285,6 @@ def test_soft_mask_content_is_never_edited() -> None:
     assert "soft-mask content changed" in str(error)
 
 
-def test_form_used_as_soft_mask_and_visible_content_is_rejected() -> None:
-    document = _Document()
-    form = document.form("/Fm", b"0.2 g 0 0 1 1 re f")
-    document.soft_mask("/M", form)
-    document.page(b"/M gs /Fm Do")
-    source = document.save()
-
-    plan = plan_bytes(source, Invert())
-
-    assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
-    assert plan.blockers[0].stream == _saved_ref(source, form.read_bytes())
-
-
-def test_shared_form_needing_different_edits_is_rejected() -> None:
-    document = _Document()
-    document.form("/Fm", b"BT /F1 1 Tf (a) Tj ET")
-    document.page(b"0.2 g 0 0 1 1 re f /Fm Do")
-    document.page(b"0.4 g 0 0 1 1 re f /Fm Do")
-
-    plan = plan_bytes(document.save(), Invert(), _TEXT_ONLY)
-
-    assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
-
-
 @pytest.mark.parametrize(("space", "rejected"), [(b"/CS0", True), (b"/DeviceRGB", False)])
 def test_restoring_a_named_space_inside_a_form_is_rejected(space: bytes, rejected: bool) -> None:
     document = _Document()

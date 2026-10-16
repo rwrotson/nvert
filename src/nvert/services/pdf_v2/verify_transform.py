@@ -547,6 +547,7 @@ def _check_contract(
         IndependentContentDecoder(candidate, inventories[1], policy=policy),
     )
     changed = {revision.stream for revision in plan.revisions}
+    rebound = {update.page for update in plan.isolation.updates}
     affected = []
     for page_index in range(inventories[0].page_count):
         models = []
@@ -556,7 +557,8 @@ def _check_contract(
             models.append(model)
         _compare_page(models[0], models[1], plan)
         _compare_protected(models[0], models[1], decoders)
-        if changed & (models[0].streams | models[0].protected):
+        page = inventories[0].page_refs[page_index]
+        if page in rebound or changed & (models[0].streams | models[0].protected):
             affected.append(page_index)
     if plan.affected_pages != tuple(affected):
         raise _fail("affected page metadata differs from revised streams")
@@ -576,12 +578,14 @@ def verify_transform(
     digest = hashlib.sha256(source).hexdigest()
     if plan.input_sha256 != digest:
         raise VerificationError("plan input hash differs from source", check="plan")
-    if not plan.revisions:
+    if plan.unchanged:
         if candidate != source:
             raise VerificationError("an unchanged plan requires identical bytes", check="plan")
         report = VerificationReport(digest, digest, (), original_prefix=True)
     else:
-        report = verify_content_batch_candidate(source, candidate, plan.revisions, policy=policy)
+        report = verify_content_batch_candidate(
+            source, candidate, plan.revisions, policy=policy, isolation=plan.isolation
+        )
     try:
         with parser_errors_as(_fail):
             _check_contract(source, candidate, plan, policy)

@@ -74,7 +74,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 10
+    assert result.schema_version == 11
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -252,6 +252,7 @@ def test_inventory_records_named_resource_bindings(
             dictionary=None,
             categories=(),
             bindings=(),
+            struct_parent=False,
         ),
     )
 
@@ -315,6 +316,7 @@ def test_inventory_records_nested_form_and_tiling_pattern_resources(
                 ResourceBinding(category="/Pattern", name="/P1", target=pattern_ref),
                 ResourceBinding(category="/XObject", name="/Inner", target=inner_ref),
             ),
+            struct_parent=False,
         ),
         ResourceStream(
             stream=inner_ref,
@@ -323,6 +325,7 @@ def test_inventory_records_nested_form_and_tiling_pattern_resources(
             dictionary=inner_resources_ref,
             categories=("/ColorSpace",),
             bindings=(ResourceBinding(category="/ColorSpace", name="/CS1", target=None),),
+            struct_parent=False,
         ),
         ResourceStream(
             stream=pattern_ref,
@@ -331,6 +334,7 @@ def test_inventory_records_nested_form_and_tiling_pattern_resources(
             dictionary=None,
             categories=("/ExtGState",),
             bindings=(ResourceBinding(category="/ExtGState", name="/GS1", target=inner_ref),),
+            struct_parent=False,
         ),
     }
     with pytest.raises(InspectionError, match="resource-binding limit") as error:

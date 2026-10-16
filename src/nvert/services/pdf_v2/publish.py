@@ -308,7 +308,9 @@ def apply_transform(
         if plan.unchanged:
             verify_transform(original, original, plan, policy=limits)
             return original
-        candidate = append_content_batch_revision(original, digest, plan.revisions, policy=limits)
+        candidate = append_content_batch_revision(
+            original, digest, plan.revisions, policy=limits, isolation=plan.isolation
+        )
         verify_transform(original, candidate, plan, policy=limits)
         return candidate
 

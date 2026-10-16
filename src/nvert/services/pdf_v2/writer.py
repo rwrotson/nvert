@@ -1,6 +1,6 @@
 import hashlib
 import re
-from collections.abc import Buffer, Sequence
+from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from typing import BinaryIO
@@ -9,6 +9,7 @@ from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.pdf_utils.xref import TrailerDictionary
+from pypdf.generic import NumberObject, StreamObject
 
 from nvert.services.pdf_v2.crypt import authenticate
 from nvert.services.pdf_v2.decode import IndependentContentDecoder, check_decoded_page_output
@@ -23,8 +24,7 @@ from nvert.services.pdf_v2.layout import (
     OBJECT_HEADER,
     PDF_DELIMITERS,
     PDF_WHITESPACE,
-    body_end,
-    final_startxref,
+    first_free_object_number,
 )
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.readers import latest_trailer, strict_pyhanko_reader
@@ -35,7 +35,10 @@ from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    ResourceCopy,
+    ResourceIsolation,
     SourceSpan,
+    StreamClone,
 )
 
 type _RawEntries = tuple[tuple[bytes, bytes], ...]
@@ -156,9 +159,14 @@ def _raw_dictionary_entries(data: bytes, offset: int) -> _RawEntries:
     header = OBJECT_HEADER.match(data, offset)
     if header is None:
         raise _malformed("stream object header is missing")
-    cursor = _skip_space(data, header.end())
+    return _raw_entries_at(data, header.end())
+
+
+def _raw_entries_at(data: bytes, cursor: int) -> _RawEntries:
+    """Return the exact key and value bytes of the dictionary that starts at cursor."""
+    cursor = _skip_space(data, cursor)
     if not data.startswith(b"<<", cursor):
-        raise _malformed("stream dictionary is missing")
+        raise _malformed("dictionary is missing")
     cursor += 2
     entries: list[tuple[bytes, bytes]] = []
     while True:
@@ -271,17 +279,10 @@ class _PreservationWriter(IncrementalPdfFileWriter):
 
 def _validate_source_layout(source: bytes, declared_size: int, policy: InspectionPolicy) -> int:
     """Return the first object number free for a new revision."""
-    end = body_end(source, policy.max_trailing_bytes)
-    xref_offset = None if end is None else final_startxref(source, end)
-    if xref_offset is None:
-        raise WriterError(RejectionCode.MALFORMED_INPUT, "final startxref is missing")
-    if source.startswith(b"xref", xref_offset):
-        return declared_size
-    header = OBJECT_HEADER.match(source, xref_offset)
-    if header is None or int(header.group(1)) > declared_size:
-        raise WriterError(RejectionCode.MALFORMED_INPUT, "xref stream exceeds trailer size")
-    # Quartz append mode numbers its xref stream /Size; skip it so the new one cannot reuse it.
-    return max(declared_size, int(header.group(1)) + 1)
+    try:
+        return first_free_object_number(source, declared_size, policy.max_trailing_bytes)
+    except ValueError as error:
+        raise WriterError(RejectionCode.MALFORMED_INPUT, str(error)) from error
 
 
 def _malformed(message: str) -> WriterError:
@@ -375,24 +376,208 @@ def _check_page_output(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> Non
         raise WriterError(error.code, str(error)) from error
 
 
-def _replacement_stream(entries: _RawEntries, updated: bytes) -> generic.StreamObject:
-    # The object keeps its number, so even encrypted string values stay valid byte for byte.
-    replacement_dict = generic.DictionaryObject(  # type: ignore[no-untyped-call]
-        {
-            _raw_name(key): _RawValue(value)
-            for key, value in entries
-            if _name_text(key).encode("latin-1") not in _ENCODING_KEYS
-        }
+def _reference(ref: ObjectRef) -> _RawValue:
+    return _RawValue(b"%d %d R" % (ref.number, ref.generation))
+
+
+def _raw_dictionary(
+    entries: _RawEntries, replaced: Mapping[str, generic.PdfObject] | None = None
+) -> generic.DictionaryObject:
+    """Copy raw entries, replacing or adding the named ones."""
+    replaced = replaced or {}
+    result: dict[generic.NameObject, generic.PdfObject] = {
+        _raw_name(key): replaced.get(_name_text(key), _RawValue(value))
+        for key, value in entries
+        if _name_text(key).encode("latin-1") not in _ENCODING_KEYS
+    }
+    present = {_name_text(key) for key, _ in entries}
+    for name, value in replaced.items():
+        if name not in present:
+            result[generic.NameObject(name)] = value
+    return generic.DictionaryObject(result)  # type: ignore[no-untyped-call]
+
+
+def _replacement_stream(
+    entries: _RawEntries, updated: bytes, replaced: Mapping[str, generic.PdfObject] | None = None
+) -> generic.StreamObject:
+    # A replacement keeps its number, so even encrypted string values stay valid byte for byte;
+    # the planner never clones objects of an encrypted document.
+    replacement = generic.StreamObject(
+        dict_data=_raw_dictionary(entries, replaced), stream_data=updated
     )
-    replacement = generic.StreamObject(dict_data=replacement_dict, stream_data=updated)
     replacement.compress()  # type: ignore[no-untyped-call]
     return replacement
 
 
-def _write_revision(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> bytes:
+_REFERENCE_VALUE = re.compile(rb"(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R\Z")
+
+
+def _object_stream_offset(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[bytes, int]:
+    container, index = snapshot.decoder.reader.xref_objStm[ref.number]
+    stream = snapshot.decoder.reader.get_object(container)
+    if not isinstance(stream, StreamObject):
+        raise _malformed("object stream is not a stream")
+    first_value = stream.get("/First")
+    if not isinstance(first_value, NumberObject):
+        raise _malformed("object stream has no /First")
+    data = stream.get_data()
+    first = int(first_value)
+    header = data[:first].split()
+    if len(header) < 2 * index + 2 or int(header[2 * index]) != ref.number:
+        raise _malformed("object stream index differs")
+    return data, first + int(header[2 * index + 1])
+
+
+def _raw_object(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[bytes, int]:
+    """Return the bytes that hold an object's value and where the value starts."""
+    if ref.generation == 0 and ref.number in snapshot.decoder.reader.xref_objStm:
+        return _object_stream_offset(snapshot, ref)
+    offset = snapshot.decoder.reader.xref.get(ref.generation, {}).get(ref.number)
+    header = None if offset is None else OBJECT_HEADER.match(snapshot.data, offset)
+    if header is None or (int(header.group(1)), int(header.group(2))) != (
+        ref.number,
+        ref.generation,
+    ):
+        raise _malformed("object header is missing")
+    return snapshot.data, header.end()
+
+
+def _dictionary_entries(snapshot: _SourceSnapshot, data: bytes, cursor: int) -> _RawEntries:
+    """Return raw entries of a direct dictionary at cursor or of the dictionary it references."""
+    cursor = _skip_space(data, cursor)
+    reference = _REFERENCE.match(data, cursor)
+    if reference is not None:
+        target = _REFERENCE_VALUE.match(reference.group())
+        if target is None:  # pragma: no cover - _REFERENCE guarantees the shape
+            raise _malformed("reference is malformed")
+        data, cursor = _raw_object(snapshot, ObjectRef(int(target.group(1)), int(target.group(2))))
+        cursor = _skip_space(data, cursor)
+    if _has_negative_zero_in_dictionary(data[cursor:]):
+        raise WriterError(
+            RejectionCode.UNSUPPORTED_SERIALIZATION,
+            "unsupported negative-zero serialization in a copied dictionary",
+        )
+    return _raw_entries_at(data, cursor)
+
+
+def _entry(entries: _RawEntries, name: str) -> bytes | None:
+    return next((value for key, value in entries if _name_text(key) == name), None)
+
+
+def _object_entries(snapshot: _SourceSnapshot, ref: ObjectRef) -> _RawEntries:
+    return _dictionary_entries(snapshot, *_raw_object(snapshot, ref))
+
+
+def _inherited_resources(snapshot: _SourceSnapshot, page: ObjectRef) -> bytes | None:
+    """Return the raw /Resources value a page has or inherits through /Parent."""
+    node, seen = page, set()
+    while node not in seen:
+        seen.add(node)
+        entries = _object_entries(snapshot, node)
+        resources = _entry(entries, "/Resources")
+        if resources is not None:
+            return resources
+        parent = _entry(entries, "/Parent")
+        target = None if parent is None else _REFERENCE_VALUE.match(parent)
+        if target is None:
+            return None
+        node = ObjectRef(int(target.group(1)), int(target.group(2)))
+    return None
+
+
+def _owner_resources(snapshot: _SourceSnapshot, owner: ObjectRef) -> _RawEntries:
+    """Return the raw entries of a page's effective or a Form's own resource dictionary."""
+    forms = {item.stream for item in snapshot.inventory.resource_streams if item.kind == "form"}
+    if owner in forms:
+        resources = _entry(_object_entries(snapshot, owner), "/Resources")
+    elif owner in snapshot.inventory.page_refs:
+        resources = _inherited_resources(snapshot, owner)
+    else:
+        raise WriterError(RejectionCode.INVALID_PLAN, "resource owner is not a page or Form")
+    if resources is None:
+        raise WriterError(RejectionCode.INVALID_PLAN, "resource owner has no resources")
+    return _dictionary_entries(snapshot, resources, 0)
+
+
+def _resource_copy(snapshot: _SourceSnapshot, copy: ResourceCopy) -> generic.DictionaryObject:
+    entries = _owner_resources(snapshot, copy.owner)
+    xobjects = _entry(entries, "/XObject")
+    if xobjects is None:
+        raise WriterError(RejectionCode.INVALID_PLAN, "resource copy has no XObject names")
+    names = _dictionary_entries(snapshot, xobjects, 0)
+    rebound = dict(copy.bindings)
+    if len(rebound) != len(copy.bindings) or not rebound.keys() <= {
+        _name_text(key) for key, _ in names
+    }:
+        raise WriterError(RejectionCode.INVALID_PLAN, "resource copy rebinds an unknown name")
+    category = _raw_dictionary(names, {name: _reference(ref) for name, ref in rebound.items()})
+    return _raw_dictionary(entries, {"/XObject": category})
+
+
+type _Objects = list[tuple[ObjectRef, generic.PdfObject]]
+
+
+def _clone_stream(snapshot: _SourceSnapshot, clone: StreamClone) -> generic.StreamObject:
+    forms = {item.stream for item in snapshot.inventory.resource_streams if item.kind == "form"}
+    if clone.source not in forms:
+        raise WriterError(RejectionCode.INVALID_PLAN, "clone source is not a Form")
+    entries, decoded = _read_content(snapshot, clone.source)
+    updated = apply_content_patches(
+        decoded, clone.source, clone.decoded_sha256, clone.patches, policy=snapshot.policy
+    )
+    replaced = {"/Resources": _reference(clone.resources)} if clone.resources else None
+    return _replacement_stream(entries, updated, replaced)
+
+
+def _page_updates(snapshot: _SourceSnapshot, isolation: ResourceIsolation) -> _Objects:
+    copies = {copy.new for copy in isolation.copies}
+    pages: _Objects = []
+    for update in isolation.updates:
+        if update.page not in snapshot.inventory.page_refs or update.resources not in copies:
+            raise WriterError(RejectionCode.INVALID_PLAN, "resource update is not a planned page")
+        entries = _object_entries(snapshot, update.page)
+        pages.append(
+            (update.page, _raw_dictionary(entries, {"/Resources": _reference(update.resources)}))
+        )
+    if len({page for page, _ in pages}) != len(pages):
+        raise WriterError(RejectionCode.INVALID_PLAN, "resource update repeats a page")
+    return pages
+
+
+def _isolation_objects(
+    snapshot: _SourceSnapshot, isolation: ResourceIsolation
+) -> tuple[_Objects, _Objects]:
+    """Build the new objects in allocation order and the updated page dictionaries."""
+    if isolation.empty:
+        return [], []
+    if snapshot.inventory.encrypted:
+        raise WriterError(RejectionCode.INVALID_PLAN, "isolation in an encrypted document")
+    expected = [ObjectRef(snapshot.next_number + i, 0) for i in range(len(isolation.new_refs))]
+    if list(isolation.new_refs) != expected:
+        raise WriterError(RejectionCode.INVALID_PLAN, "new object numbers differ from the plan")
+    created: dict[ObjectRef, generic.PdfObject] = {}
+    for clone in isolation.clones:
+        created[clone.new] = _clone_stream(snapshot, clone)
+    for copy in isolation.copies:
+        created[copy.new] = _resource_copy(snapshot, copy)
+    return [(ref, created[ref]) for ref in isolation.new_refs], _page_updates(snapshot, isolation)
+
+
+def _write_revision(
+    snapshot: _SourceSnapshot,
+    edits: Sequence[_Edit],
+    added: Sequence[tuple[ObjectRef, generic.PdfObject]] = (),
+    replaced: Sequence[tuple[ObjectRef, generic.PdfObject]] = (),
+) -> bytes:
     writer = _PreservationWriter(snapshot.stream, snapshot.reader, snapshot.next_number)
     for ref, entries, updated in edits:
         writer.objects[(ref.generation, ref.number)] = _replacement_stream(entries, updated)
+    for ref, value in replaced:
+        writer.objects[(ref.generation, ref.number)] = value
+    for ref, value in added:
+        reference = writer.add_object(value)
+        if (reference.idnum, reference.generation) != (ref.number, ref.generation):
+            raise WriterError(RejectionCode.INVALID_PLAN, "new object number differs")
     output_stream = _BoundedRevisionOutput(snapshot.policy.max_output_bytes)
     writer.write(output_stream)  # type: ignore[no-untyped-call]
     return output_stream.getvalue()
@@ -416,10 +601,12 @@ def append_content_batch_revision(
     revisions: Sequence[ContentRevision],
     *,
     policy: InspectionPolicy | None = None,
+    isolation: ResourceIsolation | None = None,
 ) -> bytes:
-    """Replace changed page-content streams in one revision, or keep source bytes."""
+    """Replace changed content streams and add planned clones in one revision."""
+    isolation = isolation or ResourceIsolation()
     with parser_errors_as(_malformed):
-        if not revisions:
+        if not revisions and isolation.empty:
             raise WriterError(
                 RejectionCode.INVALID_PLAN, "content revision requires at least one stream"
             )
@@ -443,10 +630,11 @@ def append_content_batch_revision(
             )
             if updated != decoded:
                 edits.append((revision.stream, entries, updated))
-        if not edits:
+        added, replaced = _isolation_objects(snapshot, isolation)
+        if not edits and not added:
             return source
         _check_page_output(snapshot, edits)
-        return _write_revision(snapshot, edits)
+        return _write_revision(snapshot, edits, added, replaced)
 
 
 def append_comment_revision(

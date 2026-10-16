@@ -32,3 +32,18 @@ def final_startxref(data: bytes, end: int) -> int | None:
     """Return the offset named by the last startxref before `end`, if it ends the file there."""
     pointer = STARTXREF_TAIL.fullmatch(data, max(data.rfind(b"startxref", 0, end), 0), end)
     return None if pointer is None else int(pointer.group(1))
+
+
+def first_free_object_number(data: bytes, declared_size: int, max_trailing_bytes: int) -> int:
+    """Return the first object number a new revision may allocate."""
+    end = body_end(data, max_trailing_bytes)
+    xref_offset = None if end is None else final_startxref(data, end)
+    if xref_offset is None:
+        raise ValueError("final startxref is missing")
+    if data.startswith(b"xref", xref_offset):
+        return declared_size
+    header = OBJECT_HEADER.match(data, xref_offset)
+    if header is None or int(header.group(1)) > declared_size:
+        raise ValueError("xref stream exceeds trailer size")
+    # Quartz append mode numbers its xref stream /Size; skip it so the new one cannot reuse it.
+    return max(declared_size, int(header.group(1)) + 1)

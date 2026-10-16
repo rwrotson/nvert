@@ -35,6 +35,10 @@ from nvert.services.pdf_v2.types import (
     PageContents,
     PageResources,
     ResourceBinding,
+    ResourceCopy,
+    ResourceIsolation,
+    ResourceUpdate,
+    StreamClone,
 )
 from nvert.services.pdf_v2.verify_transform import verify_transform
 
@@ -61,7 +65,11 @@ __all__ = [
     "RejectionCode",
     "Replace",
     "ResourceBinding",
+    "ResourceCopy",
+    "ResourceIsolation",
+    "ResourceUpdate",
     "SetColor",
+    "StreamClone",
     "TransformPlan",
     "TransformPolicy",
     "TransformResult",

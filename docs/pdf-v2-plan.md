@@ -626,8 +626,8 @@ diagnostics. Do not include document text, image content, or credentials by defa
 
 Initial diagnostic families include `MISSING_SOURCE_PROFILE`, `AMBIGUOUS_BACKGROUND`,
 `UNSUPPORTED_COLOR_FUNCTION`, `UNSUPPORTED_IMAGE_TRANSFORM`, `UNSUPPORTED_DYNAMIC_APPEARANCE`,
-`UNSAFE_RESOURCE_ISOLATION`, `SIGNED_INPUT`, `MALFORMED_INPUT`, `RESOURCE_LIMIT`, and
-`PRESERVATION_CHECK_FAILED`. Diagnostics must explain which selected paint cannot be transformed.
+`UNSAFE_RESOURCE_ISOLATION`, `UNSAFE_TAGGED_CLONE`, `SIGNED_INPUT`, `MALFORMED_INPUT`,
+`RESOURCE_LIMIT`, and `PRESERVATION_CHECK_FAILED`. Diagnostics must explain which selected paint cannot be transformed.
 
 Stage 1 implements the input, writer, and publication codes in
 `nvert.services.pdf_v2.errors.RejectionCode`. Add new diagnostic families to that enumeration.
@@ -1013,6 +1013,12 @@ These are implementation gates, not unanswered product preferences:
    pages instead of widening tolerances.
 10. **Corpus provenance:** external files carry third-party rights and may be malformed or hostile.
     Keep them local, hash-verified, parsed only in isolated workers, and out of Git and CI.
+11. **Clones in encrypted documents:** copied raw string values stay encrypted with the source
+    object's key, so a clone or resource copy under a new object number would carry undecryptable
+    strings. Stage 3 rejects such plans with `UNSAFE_RESOURCE_ISOLATION`. A future extension
+    decrypts each copied string with the source object's key, re-encrypts it under the new number
+    (AESV2/AESV3), and lets the verifier compare the plaintexts independently; an encrypted shared
+    Form is its qualifying fixture.
 
 ## 12. Implementation stages and acceptance criteria
 
@@ -2325,6 +2331,42 @@ Form text and borders with unchanged geometry and preserved photographs. `uv run
 (1,069 tests, 99.65% branch coverage; 64 GoogleTest tests at 98.8% line, 96.2% branch, and 100%
 function coverage under ASan and UBSan), 159 native Python tests, and `uv run --group qa poe
 qa-check` (75 tests) pass. Copy-on-write clones and the corpus smoke run remain.
+
+Progress (2026-10-17), copy-on-write isolation: `routing.py` replaces the blanket
+`UNSAFE_RESOURCE_ISOLATION` for streams whose occurrences need different patches. Each occurrence
+gets a key built bottom-up: its stream, its patches, and the keys of the Forms its own resources
+bind (a Form without `/Resources` binds in its nearest ancestor's scope). The original object stays
+unchanged when any occurrence needs it unchanged, is a soft mask or inside one, or is an annotation
+appearance or pattern stream; otherwise the first variant in document order whose children keep
+their originals is edited in place. Every other variant becomes a `StreamClone` (raw dictionary
+entries, patched content, and a `/Resources` override when its children are rebound). A page or
+cloned Form whose children are cloned gets a `ResourceCopy` of its effective resources with only
+the rebound `/XObject` names changed, written as a direct category dictionary; a page points to its
+copy through a `ResourceUpdate`, so page-tree nodes, `Do` operands, and other content bytes never
+change, and pages that shared one resource dictionary share one copy. New objects are numbered
+from the inventory's `next_object_number` (schema 11) in document order, and the writer refuses
+any other number. Rejections: a scope that needs two variants under one name (including a soft mask
+without resources that shares the page's name), a page content stream or Type 3 glyph description
+that needs different edits, a clone of a Form with `/StructParent(s)` or an `/MCID` in a document
+with a structure tree (`UNSAFE_TAGGED_CLONE`), and any clone or copy in an encrypted document
+(Section 11, item 11). The writer reads raw dictionaries directly or from object streams.
+
+The byte-level verifier checks, independently of the writer, that updated pages differ only by a
+`/Resources` reference to their planned copy, that clones match their source dictionaries and
+expected content under both decoders, that copies match the owner's effective resources except for
+the rebound names, that a shared copy serves only pages with equal resources, and that the revision
+adds exactly the planned objects and grows `/Size` accordingly. The contract verifier follows the
+candidate's resources into clones and counts rebound pages as affected. Mutation tests forge a
+changed clone `/BBox`, a clone without its resource override, different clone content, an extra new
+object, an edited Pages dictionary, changed or missing copy categories, an extra or missing
+rebinding, a stream in place of a copy, a changed page entry, and a binding swapped onto the wrong
+page; each is rejected by the byte or contract layer.
+
+APIs (29,747 paints, 394 revisions, 48 s), Test2 (6,719 paints, 14 revisions, 2 s), and DDD (21,167
+paints, 563 revisions, 30 s) plan exactly as before with no clones, and their outputs keep the
+input as a prefix and pass `qpdf --check` (APIs keeps its existing name-tree warning). `uv run poe
+check` (1,103 tests, 98.95% branch coverage; 64 GoogleTest tests at 98.8% line and 96.2% branch
+coverage under ASan and UBSan), 159 native Python tests, and the strict docs build pass.
 
 ### Stage 4: background operations
 

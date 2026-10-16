@@ -17,17 +17,17 @@ from nvert.services.pdf_v2.native import (
     interpret_document,
 )
 from nvert.services.pdf_v2.operations import ColorOperation, PaintSelector, TransformPolicy
+from nvert.services.pdf_v2.routing import PatchKey, RoutedPage, route_streams
 from nvert.services.pdf_v2.types import (
-    ContentPatch,
     ContentRevision,
     DocumentInventory,
     ObjectRef,
-    SourceSpan,
+    ResourceIsolation,
 )
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 1
+PLAN_SCHEMA_VERSION = 2
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -41,7 +41,6 @@ _ASSUMPTIONS: dict[ColorFamily, str] = {
 }
 
 type Channel = Literal["fill", "stroke"]
-type _PatchKey = tuple[int, int, str, bytes]
 type _UseKey = tuple[Channel, int]
 
 
@@ -68,6 +67,8 @@ class PlanCounts:
     insertions: int = 0
     images_skipped: int = 0
     text_paints_in_forms: int = 0
+    clones: int = 0
+    resource_copies: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,8 @@ class TransformPlan:
     qpdf_version: str
     lcms_version: int
     revisions: tuple[ContentRevision, ...]
+    # Clones and copy-on-write resources that route selected invocations to edited copies.
+    isolation: ResourceIsolation
     affected_pages: tuple[int, ...]
     counts: PlanCounts
     blockers: tuple[PlanBlocker, ...]
@@ -94,7 +97,7 @@ class TransformPlan:
     @property
     def unchanged(self) -> bool:
         """Report whether an accepted plan leaves the document byte-identical."""
-        return not self.blockers and not self.revisions
+        return not self.blockers and not self.revisions and self.isolation.empty
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,13 +459,7 @@ def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> li
     return blockers
 
 
-@dataclass(slots=True)
-class _StreamEdits:
-    decoded: dict[int, bytes] = field(default_factory=dict)
-    patch_sets: dict[tuple[int, int], frozenset[_PatchKey]] = field(default_factory=dict)
-
-
-def _merge(edits: list[_Edit]) -> tuple[_PatchKey, ...]:
+def _merge(edits: list[_Edit]) -> tuple[PatchKey, ...]:
     """Combine insertions and a replacement that share an offset into one patch."""
     by_offset: dict[int, list[_Edit]] = defaultdict(list)
     for edit in sorted(edits, key=lambda item: (item.offset, item.length != 0, item.sequence)):
@@ -480,67 +477,20 @@ def _merge(edits: list[_Edit]) -> tuple[_PatchKey, ...]:
     return tuple(patches)
 
 
-def _collect_streams(
-    pages: tuple[NativePage, ...], planned: dict[int, list[_Edit]]
-) -> dict[ObjectRef, _StreamEdits]:
-    streams: dict[ObjectRef, _StreamEdits] = defaultdict(_StreamEdits)
-    for page in pages:
-        occurrences = _occurrences(page)
-        contents: dict[int, tuple[ObjectRef, bytearray]] = {}
-        for span, occurrence in zip(page.spans, occurrences, strict=True):
-            contents.setdefault(occurrence, (_ref(span), bytearray()))[1].extend(span.raw)
-        edits_by_occurrence: dict[int, list[_Edit]] = defaultdict(list)
-        for edit in planned.get(page.page_index, []):
-            edits_by_occurrence[edit.occurrence].append(edit)
-        for occurrence, (ref, decoded) in contents.items():
-            stream = streams[ref]
-            stream.decoded[occurrence] = bytes(decoded)
-            stream.patch_sets[(page.page_index, occurrence)] = frozenset(
-                _merge(edits_by_occurrence[occurrence])
-            )
-    return streams
-
-
-def _revisions(
-    streams: dict[ObjectRef, _StreamEdits], inventory: DocumentInventory
-) -> tuple[list[ContentRevision], list[PlanBlocker], set[ObjectRef]]:
-    # Patterns and annotation appearances are not interpreted, so their streams stay unchanged.
-    # A Form or glyph is edited in place only when every occurrence, including protected
-    # soft-mask occurrences that never change, needs the same edit.
-    shared = {item.stream for item in inventory.resource_streams if item.kind != "form"} | {
-        use.stream
-        for page in inventory.page_annotations
-        for annotation in page.annotations
-        for use in annotation.appearances
-    }
-    revisions = []
-    blockers = []
-    changed = set()
-    for ref in sorted(streams, key=lambda item: (item.number, item.generation)):
-        stream = streams[ref]
-        variants = set(stream.patch_sets.values())
-        if variants == {frozenset()}:
-            continue
-        if len(variants) > 1 or ref in shared:
-            blockers.append(
-                PlanBlocker(
-                    RejectionCode.UNSAFE_RESOURCE_ISOLATION,
-                    None,
-                    ref,
-                    None,
-                    "content stream is shared by uses that need different edits",
-                )
-            )
-            continue
-        decoded = next(iter(stream.decoded.values()))
-        (patch_set,) = variants
-        patches = tuple(
-            ContentPatch(SourceSpan(ref, offset, length, "color", sha), replacement)
-            for offset, length, sha, replacement in sorted(patch_set)
-        )
-        revisions.append(ContentRevision(ref, hashlib.sha256(decoded).hexdigest(), patches))
-        changed.add(ref)
-    return revisions, blockers, changed
+def _routed_page(page: NativePage, edits: list[_Edit]) -> RoutedPage:
+    occurrences = _occurrences(page)
+    decoded: dict[int, tuple[ObjectRef, bytearray]] = {}
+    for span, occurrence in zip(page.spans, occurrences, strict=True):
+        decoded.setdefault(occurrence, (_ref(span), bytearray()))[1].extend(span.raw)
+    by_occurrence: dict[int, list[_Edit]] = defaultdict(list)
+    for edit in edits:
+        by_occurrence[edit.occurrence].append(edit)
+    return RoutedPage(
+        page,
+        tuple(occurrences),
+        {occurrence: (ref, bytes(data)) for occurrence, (ref, data) in decoded.items()},
+        {occurrence: frozenset(_merge(items)) for occurrence, items in by_occurrence.items()},
+    )
 
 
 def _read_source(source: Path, policy: TransformPolicy) -> bytes:
@@ -572,13 +522,14 @@ def plan_bytes(
     tally = _Tally()
     blockers = _input_blockers(inventory, policy)
     qpdf_version, lcms_version = "", 0
-    revisions: list[ContentRevision] = []
-    affected: set[int] = set()
+    revisions: tuple[ContentRevision, ...] = ()
+    isolation = ResourceIsolation()
+    affected: tuple[int, ...] = ()
     if not blockers:
         native = interpret_document(source, inventory, policy)
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
         blockers.extend(_appearance_blockers(source, inventory, policy))
-        planned: dict[int, list[_Edit]] = {}
+        routed = []
         for page in native.pages:
             tally.images_skipped += page.images_skipped
             tally.text_paints_in_forms += _text_paints_in_forms(page)
@@ -588,17 +539,20 @@ def plan_bytes(
                 planner.plan()
             blockers.extend(page_blockers)
             blockers.extend(planner.blockers)
-            planned[page.page_index] = planner.edits
-        streams = _collect_streams(native.pages, planned)
-        revisions, stream_blockers, changed = _revisions(streams, inventory)
-        blockers.extend(stream_blockers)
-        affected = {
-            page.page_index
-            for page in native.pages
-            if changed.intersection(_ref(span) for span in page.spans)
-        }
+            routed.append(_routed_page(page, planner.edits))
+        if not blockers:
+            routing = route_streams(routed, inventory)
+            blockers.extend(
+                PlanBlocker(code, None, ref, None, message)
+                for code, ref, message in routing.blockers
+            )
+            revisions, isolation, affected = (
+                routing.revisions,
+                routing.isolation,
+                routing.affected_pages,
+            )
     if blockers:
-        revisions, affected = [], set()
+        revisions, isolation, affected = (), ResourceIsolation(), ()
         logger.info("transformation plan rejected with %d blockers", len(blockers))
     return TransformPlan(
         schema_version=PLAN_SCHEMA_VERSION,
@@ -608,8 +562,9 @@ def plan_bytes(
         assumptions=tuple(_ASSUMPTIONS[family] for family in sorted(tally.families)),
         qpdf_version=qpdf_version,
         lcms_version=lcms_version,
-        revisions=tuple(revisions),
-        affected_pages=tuple(sorted(affected)),
+        revisions=revisions,
+        isolation=isolation,
+        affected_pages=affected,
         counts=PlanCounts(
             paints=tally.paints,
             paints_selected=tally.paints_selected,
@@ -619,6 +574,8 @@ def plan_bytes(
             insertions=tally.insertions,
             images_skipped=tally.images_skipped,
             text_paints_in_forms=tally.text_paints_in_forms,
+            clones=len(isolation.clones),
+            resource_copies=len(isolation.copies),
         ),
         blockers=tuple(blockers),
     )

@@ -40,6 +40,7 @@ class RejectionCode(StrEnum):
     UNSUPPORTED_BLEND_MODE = "UNSUPPORTED_BLEND_MODE"
     UNSUPPORTED_ANNOTATION_APPEARANCE = "UNSUPPORTED_ANNOTATION_APPEARANCE"
     UNSAFE_RESOURCE_ISOLATION = "UNSAFE_RESOURCE_ISOLATION"
+    UNSAFE_TAGGED_CLONE = "UNSAFE_TAGGED_CLONE"
     NATIVE_WORKER_FAILED = "NATIVE_WORKER_FAILED"
 
 
@@ -68,6 +69,7 @@ type VerificationCheck = Literal[
     "document",
     "edited_stream",
     "existing_objects",
+    "isolation",
     "paint_contract",
     "plan",
     "revision_bookkeeping",
