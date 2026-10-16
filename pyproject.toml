@@ -27,6 +27,7 @@ license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.14"
 dependencies = [
+    "nvert-native",
     "pikepdf>=10.16.0",
     "platformdirs>=4.12.4",
     "pydantic-settings>=2.15.0",
@@ -39,11 +40,15 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "clang-format==23.1.3",
+    "clang-tidy==22.1.8",
     "commitizen>=4.19.2",
+    "cpplint>=2.0.2",
     "cryptography>=50.0.2",
     "emojis>=0.7.0",
     "import-linter>=2.15",
     "mypy>=2.4.0",
+    "nanobind==2.15.0",
     "poethepoet>=0.48.0",
     "pre-commit>=4.6.2",
     "pytest>=9.1.1",
@@ -63,7 +68,6 @@ docs = [
 ]
 qa = [
     "numpy>=2.3.0",
-    "nvert-native",
     "pillow>=12.0.0",
     "pymupdf>=1.26.0",
     "pypdfium2>=5.1.0",
@@ -122,9 +126,16 @@ fail_under = 95
 # MYPY -------------------------------------------------------------------------
 [tool.mypy]
 python_version = "3.14"
-mypy_path = "src"
+mypy_path = ["src", "packages/nvert-native/src"]
 explicit_package_bases = true
-files = ["src", "tests", "docs"]
+files = [
+    "src",
+    "tests",
+    "docs",
+    "packages/nvert-native/src",
+    "packages/nvert-native/tests",
+    "packages/nvert-native/tools",
+]
 exclude = ["^tests/qa/"]
 exclude_gitignore = true
 strict = true
@@ -304,7 +315,14 @@ typecheck = "mypy"
 test = "pytest --cov"
 test-fast = "pytest"
 docs = "properdocs serve"
-check = ["fmt-check", "lint", "lint-imports", "typecheck", "test"]
+check = ["fmt-check", "lint", "lint-imports", "typecheck", "test", "cpp-check"]
+cpp-fmt = "python packages/nvert-native/tools/cpp_check.py fmt"
+cpp-fmt-check = "python packages/nvert-native/tools/cpp_check.py fmt-check"
+cpp-lint = "python packages/nvert-native/tools/cpp_check.py lint"
+cpp-test = "python packages/nvert-native/tools/cpp_check.py test"
+cpp-coverage = "python packages/nvert-native/tools/cpp_check.py coverage"
+cpp-sanitize = "python packages/nvert-native/tools/cpp_check.py sanitize"
+cpp-check = ["cpp-fmt-check", "cpp-lint", "cpp-coverage", "cpp-sanitize"]
 qa-typecheck = { shell = "MYPYPATH=src:qa mypy --strict qa/nvert_qa tests/qa/*.py" }
 qa-test = "pytest -q -n 0 -o addopts= --timeout=120 tests/qa"
 qa-check = ["qa-typecheck", "qa-test"]

@@ -1,0 +1,4 @@
+InheritParentConfig: true
+# GoogleTest assertion macros inflate cognitive complexity, and positional
+# segment literals keep table-like test inputs readable.
+Checks: -readability-function-cognitive-complexity,-modernize-use-designated-initializers

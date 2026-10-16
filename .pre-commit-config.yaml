@@ -56,6 +56,12 @@ repos:
         language: system
         pass_filenames: false
         types: [python]
+      - id: clang-format
+        name: clang-format
+        entry: uv run --no-sync poe cpp-fmt-check
+        language: system
+        pass_filenames: false
+        types_or: [c++]
       - id: pytest
         name: pytest
         entry: uv run --no-sync pytest -q

@@ -1,0 +1,16 @@
+BasedOnStyle: Google
+Language: Cpp
+Standard: c++20
+# Google include order: related header, C system, C++ standard, other libraries, project.
+IncludeBlocks: Regroup
+IncludeCategories:
+  - Regex: '^<(qpdf|nanobind|gtest)/'
+    Priority: 3
+  - Regex: '^<lcms2\.h>'
+    Priority: 3
+  - Regex: '^<.*\.h>'
+    Priority: 1
+  - Regex: '^<'
+    Priority: 2
+  - Regex: '.*'
+    Priority: 4

@@ -1,6 +1,8 @@
 import base64
 import hashlib
 import json
+import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -462,7 +464,7 @@ def test_isolated_scan_stops_worker_above_rss_limit(
 def test_isolated_scan_rejects_completed_worker_peak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    if not hasattr(isolated.os, "wait4") or sys.platform not in ("darwin", "linux"):
+    if not hasattr(os, "wait4") or sys.platform not in ("darwin", "linux"):
         pytest.skip("per-child peak RSS is unavailable")
     source = tmp_path / "worker-peak.pdf"
     _make_pdf(source)
@@ -504,7 +506,7 @@ def test_isolated_scan_rejects_unavailable_rss_monitor(
 
 
 def test_rss_monitor_rejects_missing_system_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(isolated.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
 
     with pytest.raises(NativeWorkerError) as error:
         isolated._worker_rss_bytes(123)

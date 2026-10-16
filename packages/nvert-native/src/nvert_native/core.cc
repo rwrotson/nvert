@@ -1,0 +1,179 @@
+// Copyright 2026 Igor Lashkov
+// SPDX-License-Identifier: MIT
+
+#include <cstddef>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <lcms2.h>
+#include <nanobind/nanobind.h>
+#include <nanobind/stl/string.h>  // IWYU pragma: keep (std::string casters)
+#include <nanobind/stl/vector.h>  // IWYU pragma: keep (std::vector casters)
+#include <qpdf/QPDF.hh>
+#include <qpdf/QPDFObjectHandle.hh>
+
+#include "nvert_native/interpret.h"
+#include "nvert_native/scan.h"
+
+namespace nb = nanobind;
+
+namespace nvert_native {
+namespace {
+
+// Structural counts and native library versions of one PDF.
+struct ReaderSummary {
+  std::string pdf_version;
+  std::size_t page_count;
+  std::size_t approximate_object_count;
+  bool encrypted;
+  std::string qpdf_version;
+  int lcms_version;
+};
+
+ReaderSummary InspectFile(const std::string& path) {
+  QPDF pdf;
+  pdf.setAttemptRecovery(false);
+  pdf.processFile(path.c_str());
+  return {.pdf_version = pdf.getPDFVersion(),
+          .page_count = pdf.getAllPages().size(),
+          .approximate_object_count = pdf.getObjectCount(),
+          .encrypted = pdf.isEncrypted(),
+          .qpdf_version = QPDF::QPDFVersion(),
+          .lcms_version = cmsGetEncodedCMMversion()};
+}
+
+std::vector<LexicalSpan> ScanStream(const std::string& path, int object_number,
+                                    int generation,
+                                    std::size_t max_decoded_bytes,
+                                    std::size_t max_tokens) {
+  if (object_number <= 0 || generation < 0 || max_decoded_bytes == 0 ||
+      max_tokens == 0) {
+    throw std::invalid_argument("invalid stream reference or scan limit");
+  }
+  QPDF pdf;
+  pdf.setAttemptRecovery(false);
+  pdf.processFile(path.c_str());
+  const std::string decoded =
+      DecodeStream(pdf.getObject(object_number, generation), max_decoded_bytes);
+  return ScanDecoded(decoded,
+                     {{.object_number = object_number,
+                       .generation = generation,
+                       .start = 0,
+                       .end = decoded.size()}},
+                     max_tokens);
+}
+
+std::vector<LexicalSpan> ScanPageContents(const std::string& path,
+                                          std::size_t page_index,
+                                          std::size_t max_decoded_bytes,
+                                          std::size_t max_tokens,
+                                          std::size_t max_streams) {
+  if (max_decoded_bytes == 0 || max_tokens == 0 || max_streams == 0) {
+    throw std::invalid_argument("scan limits must be positive");
+  }
+  QPDF pdf;
+  pdf.setAttemptRecovery(false);
+  pdf.processFile(path.c_str());
+  const std::vector<QPDFObjectHandle>& pages = pdf.getAllPages();
+  if (page_index >= pages.size()) {
+    throw std::invalid_argument("page index is outside the document");
+  }
+  const DecodedPage page =
+      DecodePageContents(pages[page_index], max_decoded_bytes, max_streams);
+  return ScanDecoded(page.decoded, page.segments, max_tokens);
+}
+
+std::vector<PageInterpretation> InterpretPagesBinding(
+    const std::string& path, const std::vector<std::size_t>& page_indexes,
+    std::size_t max_decoded_bytes, std::size_t max_tokens,
+    std::size_t max_streams, std::size_t max_stack_depth,
+    std::size_t max_operands) {
+  return InterpretPages(path, page_indexes,
+                        {.max_decoded_bytes = max_decoded_bytes,
+                         .max_tokens = max_tokens,
+                         .max_streams = max_streams,
+                         .max_stack_depth = max_stack_depth,
+                         .max_operands = max_operands});
+}
+
+}  // namespace
+}  // namespace nvert_native
+
+// The nanobind module macro defines static C entry points that it requires.
+// NOLINTNEXTLINE(misc-use-anonymous-namespace,modernize-avoid-c-arrays)
+NB_MODULE(_core, module) {
+  using nvert_native::Blocker;
+  using nvert_native::ColorOp;
+  using nvert_native::LexicalSpan;
+  using nvert_native::PageInterpretation;
+  using nvert_native::PaintUse;
+  using nvert_native::ReaderSummary;
+
+  nb::class_<ReaderSummary>(module, "ReaderSummary")
+      .def_ro("pdf_version", &ReaderSummary::pdf_version)
+      .def_ro("page_count", &ReaderSummary::page_count)
+      .def_ro("approximate_object_count",
+              &ReaderSummary::approximate_object_count)
+      .def_ro("encrypted", &ReaderSummary::encrypted)
+      .def_ro("qpdf_version", &ReaderSummary::qpdf_version)
+      .def_ro("lcms_version", &ReaderSummary::lcms_version);
+  nb::class_<LexicalSpan>(module, "LexicalSpan")
+      .def_ro("object_number", &LexicalSpan::object_number)
+      .def_ro("generation", &LexicalSpan::generation)
+      .def_ro("offset", &LexicalSpan::offset)
+      .def_ro("length", &LexicalSpan::length)
+      .def_ro("kind", &LexicalSpan::kind)
+      .def_prop_ro("raw", [](const LexicalSpan& span) {
+        return nb::bytes(span.raw.data(), span.raw.size());
+      });
+  nb::class_<ColorOp>(module, "ColorOp")
+      .def_ro("instruction", &ColorOp::instruction)
+      .def_ro("target", &ColorOp::target)
+      .def_ro("op", &ColorOp::op)
+      .def_ro("family", &ColorOp::family)
+      .def_prop_ro("resource",
+                   [](const ColorOp& op) {
+                     return nb::bytes(op.resource.data(), op.resource.size());
+                   })
+      .def_ro("operand_spans", &ColorOp::operand_spans)
+      .def_ro("first_span", &ColorOp::first_span)
+      .def_ro("operator_span", &ColorOp::operator_span)
+      .def_ro("space_source", &ColorOp::space_source);
+  nb::class_<PaintUse>(module, "PaintUse")
+      .def_ro("instruction", &PaintUse::instruction)
+      .def_ro("kind", &PaintUse::kind)
+      .def_ro("render_mode", &PaintUse::render_mode)
+      .def_ro("uses_fill", &PaintUse::uses_fill)
+      .def_ro("uses_stroke", &PaintUse::uses_stroke)
+      .def_ro("fill_source", &PaintUse::fill_source)
+      .def_ro("stroke_source", &PaintUse::stroke_source)
+      .def_ro("start_span", &PaintUse::start_span)
+      .def_ro("operator_span", &PaintUse::operator_span);
+  nb::class_<Blocker>(module, "Blocker")
+      .def_ro("code", &Blocker::code)
+      .def_ro("span", &Blocker::span)
+      .def_ro("message", &Blocker::message);
+  nb::class_<PageInterpretation>(module, "PageInterpretation")
+      .def_ro("page_index", &PageInterpretation::page_index)
+      .def_ro("spans", &PageInterpretation::spans)
+      .def_ro("color_ops", &PageInterpretation::color_ops)
+      .def_ro("paints", &PageInterpretation::paints)
+      .def_ro("blockers", &PageInterpretation::blockers)
+      .def_ro("blocker_count", &PageInterpretation::blocker_count)
+      .def_ro("images_skipped", &PageInterpretation::images_skipped)
+      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses);
+  module.def("inspect_file", &nvert_native::InspectFile, nb::arg("path"));
+  module.def("scan_stream", &nvert_native::ScanStream, nb::arg("path"),
+             nb::arg("object_number"), nb::arg("generation"),
+             nb::arg("max_decoded_bytes"), nb::arg("max_tokens"));
+  module.def("scan_page_contents", &nvert_native::ScanPageContents,
+             nb::arg("path"), nb::arg("page_index"),
+             nb::arg("max_decoded_bytes"), nb::arg("max_tokens"),
+             nb::arg("max_streams"));
+  module.def("interpret_pages", &nvert_native::InterpretPagesBinding,
+             nb::arg("path"), nb::arg("page_indexes"),
+             nb::arg("max_decoded_bytes"), nb::arg("max_tokens"),
+             nb::arg("max_streams"), nb::arg("max_stack_depth"),
+             nb::arg("max_operands"));
+}

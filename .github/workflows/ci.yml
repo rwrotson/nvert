@@ -16,25 +16,29 @@ concurrency:
 
 jobs:
   quality:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
+      - run: brew install qpdf little-cms2 pkgconf cmake ninja
       - run: uv sync --locked --all-groups --no-group qa
       - run: uv run --no-sync poe fmt-check
       - run: uv run --no-sync poe lint
       - run: uv run --no-sync poe lint-imports
       - run: uv run --no-sync poe typecheck
+      - run: uv run --no-sync poe cpp-fmt-check
+      - run: uv run --no-sync poe cpp-lint
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
+      - run: brew install qpdf little-cms2 pkgconf cmake ninja
       - run: uv sync --locked --all-groups --no-group qa
       - run: uv run --no-sync poe test
 
@@ -49,6 +53,8 @@ jobs:
       - run: uv sync --locked --all-groups --no-group qa
       - run: uv build --package nvert-native
       - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --no-sync poe cpp-coverage
+      - run: uv run --no-sync poe cpp-sanitize
       - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
       - run: cat dist/native-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -62,14 +68,17 @@ jobs:
 
   # Verify direct-dependency lower bounds with current transitive dependencies.
   lowest:
-    runs-on: ubuntu-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - run: brew install qpdf little-cms2 pkgconf cmake ninja
       - run: uv venv
       - run: uv pip install --resolution lowest-direct --group dev -e .
       - run: .venv/bin/pytest -W default::DeprecationWarning
 
+  # Packaging, docs, and scans do not import the native engine, so this job
+  # skips building it and keeps the Linux runner.
   build:
     runs-on: ubuntu-latest
     steps:
@@ -77,7 +86,7 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: uv sync --locked --all-groups --no-group qa
+      - run: uv sync --locked --all-groups --no-group qa --no-install-package nvert-native
       - run: uv build
       - run: uv run --no-sync properdocs build --strict
       - run: uv run --no-sync poe audit

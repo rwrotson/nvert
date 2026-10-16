@@ -10,12 +10,12 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from nvert_native import ScanPolicy
+from nvert_native import InterpretPolicy, ScanPolicy
 
 _MIN_RESULT_BYTES = 256
 _SPAN_KINDS = frozenset(
@@ -58,8 +58,12 @@ class WorkerPolicy:
     max_result_bytes: int = 64 * 1024 * 1024
     max_memory_bytes: int | None = None
     max_rss_bytes: int | None = 512 * 1024 * 1024
+    interpret: InterpretPolicy = field(default_factory=InterpretPolicy)
+    max_pages_per_worker: int = 32
 
     def __post_init__(self) -> None:
+        if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:
+            raise ValueError("worker page chunk must be a positive integer")
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ValueError("worker timeout must be finite and positive")
         if type(self.max_cpu_seconds) is not int or self.max_cpu_seconds <= 0:
@@ -203,11 +207,11 @@ def _read_result(
         remaining -= span.length
         spans_list.append(span)
     spans = tuple(spans_list)
-    _check_span_sequence(spans, policy)
+    _check_span_sequence(spans, policy.scan.max_streams)
     return spans
 
 
-def _check_span_sequence(spans: tuple[IsolatedSpan, ...], policy: WorkerPolicy) -> None:
+def _check_span_sequence(spans: tuple[IsolatedSpan, ...], max_streams: int) -> None:
     current_ref: tuple[int, int] | None = None
     expected_offset = 0
     stream_count = 0
@@ -220,8 +224,318 @@ def _check_span_sequence(spans: tuple[IsolatedSpan, ...], policy: WorkerPolicy) 
         if span.offset != expected_offset:
             raise NativeWorkerError("WORKER_PROTOCOL", "worker spans have a gap or overlap")
         expected_offset += span.length
-    if stream_count > policy.scan.max_streams:
+    if stream_count > max_streams:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded stream limit")
+
+
+_COLOR_OPERATORS = frozenset({"g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"})
+_PAINT_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke", "text", "stencil_mask"})
+_BLOCKER_CODES = frozenset(
+    {
+        "INVALID_CONTENT",
+        "MISSING_RESOURCE",
+        "MISSING_SOURCE_PROFILE",
+        "UNSUPPORTED_COLOR_SPACE",
+        "UNSUPPORTED_FORM_CONTEXT",
+        "UNSUPPORTED_INLINE_IMAGE",
+        "UNSUPPORTED_OPERATOR",
+        "UNSUPPORTED_PATTERN",
+        "UNSUPPORTED_SHADING",
+        "UNSUPPORTED_TYPE3_FONT",
+    }
+)
+_MAX_RECORDED_BLOCKERS = 64
+_MAX_LABEL_LENGTH = 256
+_PAGE_FIELDS = frozenset(
+    {
+        "page_index",
+        "spans",
+        "color_ops",
+        "paints",
+        "blockers",
+        "blocker_count",
+        "images_skipped",
+        "graphics_state_uses",
+    }
+)
+_FILL_MODES = frozenset({0, 2, 4, 6})
+_STROKE_MODES = frozenset({1, 2, 5, 6})
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedColorOp:
+    """Carry one validated color-setting instruction across the worker boundary."""
+
+    instruction: int
+    target: str
+    op: str
+    family: str
+    resource: bytes
+    operand_spans: tuple[int, ...]
+    first_span: int
+    operator_span: int
+    space_source: int
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedPaint:
+    """Carry one validated paint use and its defining color ops."""
+
+    instruction: int
+    kind: str
+    render_mode: int
+    uses_fill: bool
+    uses_stroke: bool
+    fill_source: int
+    stroke_source: int
+    start_span: int
+    operator_span: int
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedBlocker:
+    """Carry one validated page blocker."""
+
+    code: str
+    span: int
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedPage:
+    """Carry one validated page interpretation."""
+
+    page_index: int
+    spans: tuple[IsolatedSpan, ...]
+    color_ops: tuple[IsolatedColorOp, ...]
+    paints: tuple[IsolatedPaint, ...]
+    blockers: tuple[IsolatedBlocker, ...]
+    blocker_count: int
+    images_skipped: int
+    graphics_state_uses: int
+
+
+def _interpret_command(
+    path: Path, pages: Sequence[int], policy: WorkerPolicy, result: Path, expected_sha256: str
+) -> list[str]:
+    limits = policy.interpret
+    return [
+        sys.executable,
+        "-m",
+        "nvert_native._interpret_worker",
+        str(path),
+        ",".join(str(page) for page in pages),
+        str(limits.scan.max_decoded_bytes),
+        str(limits.scan.max_tokens),
+        str(limits.scan.max_streams),
+        str(limits.max_stack_depth),
+        str(limits.max_operands),
+        str(policy.max_cpu_seconds),
+        str(policy.max_memory_bytes or 0),
+        str(policy.max_result_bytes),
+        expected_sha256,
+        str(result),
+    ]
+
+
+def _protocol(message: str) -> NativeWorkerError:
+    return NativeWorkerError("WORKER_PROTOCOL", message)
+
+
+def _field(record: dict[str, object], name: str) -> object:
+    try:
+        return record[name]
+    except KeyError as error:
+        raise _protocol(f"worker record has no {name}") from error
+
+
+def _integer(record: dict[str, object], name: str, minimum: int, maximum: int) -> int:
+    value = _field(record, name)
+    if type(value) is not int or not minimum <= value <= maximum:
+        raise _protocol(f"invalid worker {name}")
+    return value
+
+
+def _boolean(record: dict[str, object], name: str) -> bool:
+    value = _field(record, name)
+    if type(value) is not bool:
+        raise _protocol(f"invalid worker {name}")
+    return value
+
+
+def _label(record: dict[str, object], name: str, allowed: frozenset[str] | None = None) -> str:
+    value = _field(record, name)
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > _MAX_LABEL_LENGTH
+        or (allowed is not None and value not in allowed)
+    ):
+        raise _protocol(f"invalid worker {name}")
+    return value
+
+
+def _records(value: object, name: str, limit: int) -> list[dict[str, object]]:
+    if not isinstance(value, list) or len(value) > limit:
+        raise _protocol(f"invalid worker {name}")
+    if not all(isinstance(item, dict) for item in value):
+        raise _protocol(f"invalid worker {name}")
+    return value
+
+
+def _is_operator(spans: tuple[IsolatedSpan, ...], index: int, op: str | None = None) -> bool:
+    span = spans[index]
+    return span.kind == "word" and (op is None or span.raw == op.encode("ascii"))
+
+
+def _parse_color_op(
+    record: dict[str, object], index: int, spans: tuple[IsolatedSpan, ...], previous: int
+) -> IsolatedColorOp:
+    last_span = len(spans) - 1
+    op = _label(record, "op", _COLOR_OPERATORS)
+    target = _label(record, "target", frozenset({"fill", "stroke"}))
+    if (target == "stroke") != op[0].isupper():
+        raise _protocol("worker color op target differs from its operator")
+    resource_text = _field(record, "resource")
+    operand_values = _field(record, "operand_spans")
+    if not isinstance(resource_text, str) or not isinstance(operand_values, list):
+        raise _protocol("invalid worker color op")
+    try:
+        resource = base64.b64decode(resource_text, validate=True)
+    except binascii.Error as error:
+        raise _protocol("invalid worker color op resource") from error
+    operator_span = _integer(record, "operator_span", 0, last_span)
+    operand_spans = tuple(operand_values)
+    if (
+        len(resource) > _MAX_LABEL_LENGTH
+        or not all(type(item) is int for item in operand_spans)
+        or list(operand_spans) != sorted(set(operand_spans))
+        or any(not 0 <= item < operator_span for item in operand_spans)
+        or any(spans[item].kind in {"space", "comment"} for item in operand_spans)
+        or not _is_operator(spans, operator_span, op)
+    ):
+        raise _protocol("invalid worker color op spans")
+    first_span = _integer(record, "first_span", 0, operator_span)
+    if first_span != (operand_spans[0] if operand_spans else operator_span):
+        raise _protocol("invalid worker color op first span")
+    instruction = _integer(record, "instruction", previous + 1, len(spans))
+    return IsolatedColorOp(
+        instruction=instruction,
+        target=target,
+        op=op,
+        family=_label(record, "family"),
+        resource=resource,
+        operand_spans=operand_spans,
+        first_span=first_span,
+        operator_span=operator_span,
+        space_source=_integer(record, "space_source", -1, index),
+    )
+
+
+def _check_source(source: int, target: str, ops: tuple[IsolatedColorOp, ...]) -> None:
+    if source >= 0 and ops[source].target != target:
+        raise _protocol("worker paint source has the wrong target")
+
+
+def _expected_uses(kind: str, render_mode: int) -> tuple[bool, bool]:
+    if kind == "text":
+        return render_mode in _FILL_MODES, render_mode in _STROKE_MODES
+    if kind == "path_fill_stroke":
+        return True, True
+    return kind != "path_stroke", kind == "path_stroke"
+
+
+def _parse_paint(
+    record: dict[str, object], spans: tuple[IsolatedSpan, ...], ops: tuple[IsolatedColorOp, ...]
+) -> IsolatedPaint:
+    kind = _label(record, "kind", _PAINT_KINDS)
+    render_mode = _integer(record, "render_mode", -1, 7)
+    if (render_mode >= 0) != (kind == "text"):
+        raise _protocol("invalid worker paint render mode")
+    paint = IsolatedPaint(
+        instruction=_integer(record, "instruction", 0, len(spans)),
+        kind=kind,
+        render_mode=render_mode,
+        uses_fill=_boolean(record, "uses_fill"),
+        uses_stroke=_boolean(record, "uses_stroke"),
+        fill_source=_integer(record, "fill_source", -1, len(ops) - 1),
+        stroke_source=_integer(record, "stroke_source", -1, len(ops) - 1),
+        start_span=_integer(record, "start_span", 0, len(spans) - 1),
+        operator_span=_integer(record, "operator_span", 0, len(spans) - 1),
+    )
+    if (paint.uses_fill, paint.uses_stroke) != _expected_uses(kind, render_mode):
+        raise _protocol("worker paint uses differ from its kind")
+    if paint.start_span > paint.operator_span or not _is_operator(spans, paint.operator_span):
+        raise _protocol("invalid worker paint spans")
+    _check_source(paint.fill_source, "fill", ops)
+    _check_source(paint.stroke_source, "stroke", ops)
+    return paint
+
+
+def _parse_blocker(record: dict[str, object], span_count: int) -> IsolatedBlocker:
+    return IsolatedBlocker(
+        code=_label(record, "code", _BLOCKER_CODES),
+        span=_integer(record, "span", -1, span_count - 1),
+        message=_label(record, "message"),
+    )
+
+
+def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int) -> IsolatedPage:
+    if set(value) != _PAGE_FIELDS:
+        raise _protocol("worker page has invalid fields")
+    if _integer(value, "page_index", page_index, page_index) != page_index:
+        raise _protocol("worker returned another page")
+    scan = policy.interpret.scan
+    remaining = scan.max_decoded_bytes
+    span_list = []
+    for item in _records(value["spans"], "spans", scan.max_tokens):
+        span = _parse_span(item, remaining)
+        remaining -= span.length
+        span_list.append(span)
+    spans = tuple(span_list)
+    _check_span_sequence(spans, scan.max_streams)
+    op_list: list[IsolatedColorOp] = []
+    for index, record in enumerate(_records(value["color_ops"], "color_ops", len(spans))):
+        previous = op_list[-1].instruction if op_list else -1
+        op_list.append(_parse_color_op(record, index, spans, previous))
+    ops = tuple(op_list)
+    paints = tuple(
+        _parse_paint(record, spans, ops)
+        for record in _records(value["paints"], "paints", len(spans))
+    )
+    blockers = tuple(
+        _parse_blocker(record, len(spans))
+        for record in _records(value["blockers"], "blockers", _MAX_RECORDED_BLOCKERS)
+    )
+    # Each blocker names an operator span, or is one of at most four page-level conditions.
+    blocker_count = _integer(value, "blocker_count", len(blockers), len(spans) + 4)
+    if blocker_count != len(blockers) and len(blockers) != _MAX_RECORDED_BLOCKERS:
+        raise _protocol("worker blocker count differs from its records")
+    return IsolatedPage(
+        page_index=page_index,
+        spans=spans,
+        color_ops=ops,
+        paints=paints,
+        blockers=blockers,
+        blocker_count=blocker_count,
+        images_skipped=_integer(value, "images_skipped", 0, len(spans)),
+        graphics_state_uses=_integer(value, "graphics_state_uses", 0, len(spans)),
+    )
+
+
+def _read_interpretation(
+    path: Path, policy: WorkerPolicy, expected_sha256: str, pages: Sequence[int]
+) -> tuple[IsolatedPage, ...]:
+    response = _read_response(path, policy, expected_sha256)
+    values = response.get("pages")
+    if response.get("status") != "interpreted" or not isinstance(values, list):
+        raise _protocol("worker result has no pages")
+    records = _records(values, "pages", len(pages))
+    if len(records) != len(pages):
+        raise _protocol("worker returned another page count")
+    return tuple(
+        _parse_page(record, policy, page) for record, page in zip(records, pages, strict=True)
+    )
 
 
 def _read_summary(path: Path, policy: WorkerPolicy, expected_sha256: str) -> IsolatedSummary:
@@ -354,9 +668,13 @@ def _wait_worker(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:
 def _start_worker(
     snapshot: Path, result: Path, page_index: int, policy: WorkerPolicy, expected_sha256: str
 ) -> None:
+    _run_worker(_command(snapshot, page_index, policy, result, expected_sha256), policy)
+
+
+def _run_worker(command: list[str], policy: WorkerPolicy) -> None:
     try:
         process = subprocess.Popen(  # noqa: S603 - fixed module argv, no shell
-            _command(snapshot, page_index, policy, result, expected_sha256),
+            command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -395,6 +713,31 @@ class IsolatedDocument:
         """Read bounded PDF structure without loading the native reader in the parent."""
         self._execute(-1)
         return _read_summary(self.result, self.policy, self.input_sha256)
+
+    def interpret_pages(self, page_indexes: Sequence[int]) -> tuple[IsolatedPage, ...]:
+        """Interpret pages in bounded workers of at most max_pages_per_worker pages each."""
+        if any(type(page) is not int or page < 0 for page in page_indexes):
+            raise ValueError("page indexes must be nonnegative integers")
+        chunk = self.policy.max_pages_per_worker
+        pages: list[IsolatedPage] = []
+        for start in range(0, len(page_indexes), chunk):
+            requested = tuple(page_indexes[start : start + chunk])
+            try:
+                self.result.unlink(missing_ok=True)
+            except OSError as error:
+                raise NativeWorkerError(
+                    "WORKER_PROTOCOL", "cannot clear prior worker result"
+                ) from error
+            _run_worker(
+                _interpret_command(
+                    self.snapshot, requested, self.policy, self.result, self.input_sha256
+                ),
+                self.policy,
+            )
+            pages.extend(
+                _read_interpretation(self.result, self.policy, self.input_sha256, requested)
+            )
+        return tuple(pages)
 
     def scan_page(self, page_index: int) -> tuple[IsolatedSpan, ...]:
         """Run one page scan without re-copying the PDF snapshot."""

@@ -9,8 +9,19 @@ logical sequence while keeping each span's original stream reference and offset.
 non-whitespace tokens that cross stream boundaries. `ScanPolicy` supplies default limits of 4 MiB
 decoded content, 250,000 tokens, and 64 content streams per page through `scan_page()` and
 `scan_object_stream()`. The lower-level functions accept explicit limits. Inline images are
-currently rejected because their data requires a separate PDF-aware scanner. Color transformation
-is not implemented in this package yet.
+currently rejected because their data requires a separate PDF-aware scanner.
+
+`interpret_document_pages(path, pages, policy)` interprets each page's graphics state. It returns
+the page's lexical spans, every color-setting instruction (`g`, `rg`, `k`, `cs`, `sc`, `scn`, and
+their stroking forms) with its operand spans and the instruction that selected the current color
+space, every paint use (path fill or stroke, text by rendering mode, image-mask stencil) with the
+color instructions that define its fill and stroke colors, and page blockers with stable codes.
+Index `-1` means the initial DeviceGray black. Blockers cover unsupported color spaces, CMYK
+without a profile, patterns, shadings, inline images, Form XObjects, Type 3 text, unknown operators
+outside `BX`/`EX`, missing resources, and invalid content; at most 64 are recorded per page while
+`blocker_count` counts all of them. `InterpretPolicy` adds a 256-entry graphics-state and operand
+nesting limit and a 4,096-operand stack limit to `ScanPolicy`. `IsolatedDocument.interpret_pages()`
+runs interpretation in workers of at most 32 pages each and validates every returned record.
 
 `nvert_native.isolated.scan_bytes_isolated(source, page_index, policy)` runs a page scan from PDF
 bytes in a separate process and returns validated immutable span records. The path variant,
@@ -42,6 +53,12 @@ previous result before every call. The snapshot is deleted when the context clos
 Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
 and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and
 scikit-build-core 1.1.1.
+
+The C++ sources follow the Google C++ Style Guide. From the repository root, `uv run poe cpp-check`
+checks formatting with clang-format, lints with cpplint and clang-tidy, runs the GoogleTest suite
+in `tests/cpp/` with source-based coverage thresholds (lines 98%, branches 95%, functions 100%),
+and runs it again under AddressSanitizer and UndefinedBehaviorSanitizer. GoogleTest 1.17.0 is
+downloaded by CMake with a pinned SHA-256 only when `NVERT_NATIVE_TESTS` is enabled.
 
 From the repository root, build and test with:
 

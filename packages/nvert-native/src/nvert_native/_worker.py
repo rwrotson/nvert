@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 from nvert_native import ScanPolicy, inspect_file, scan_page
@@ -63,6 +64,42 @@ def _scan_response(
     }
 
 
+def run_bounded(
+    path: str,
+    expected_sha256: str,
+    limits: tuple[int, int, int],
+    result_path: str,
+    compute: Callable[[str], dict[str, object]],
+) -> None:
+    """Apply worker limits, verify the snapshot hash, and write a bounded JSON result."""
+    cpu_limit, memory_limit, result_limit = limits
+    response: dict[str, object]
+    try:
+        _apply_cpu_limit(cpu_limit)
+        if memory_limit:
+            _apply_memory_limit(memory_limit)
+        with Path(path).open("rb") as stream:
+            input_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
+        if input_sha256 != expected_sha256:
+            raise RuntimeError("SOURCE_CHANGED: worker input differs from snapshot")
+        response = compute(input_sha256)
+    except MemoryError:
+        response = {
+            "status": "rejected",
+            "message": "WORKER_MEMORY_LIMIT: worker ran out of memory",
+        }
+    except OSError:
+        response = {"status": "rejected", "message": "INPUT_IO: cannot read worker input"}
+    except (RuntimeError, ValueError) as error:
+        response = {"status": "rejected", "message": str(error)}
+    encoded = json.dumps(response, separators=(",", ":")).encode("utf-8")
+    if len(encoded) > result_limit:
+        encoded = json.dumps(
+            {"status": "rejected", "message": "RESULT_LIMIT: worker result exceeds byte limit"}
+        ).encode("utf-8")
+    Path(result_path).write_bytes(encoded)
+
+
 def main() -> None:
     """Run one bounded scan from positional arguments."""
     (
@@ -78,31 +115,13 @@ def main() -> None:
         result_path,
     ) = sys.argv[1:]
     policy = ScanPolicy(int(decoded), int(tokens), int(streams))
-    response: dict[str, object]
-    try:
-        _apply_cpu_limit(int(cpu_limit))
-        if int(memory_limit):
-            _apply_memory_limit(int(memory_limit))
-        with Path(path).open("rb") as stream:
-            input_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
-        if input_sha256 != expected_sha256:
-            raise RuntimeError("SOURCE_CHANGED: worker input differs from snapshot")
-        response = _scan_response(path, int(page), policy, input_sha256)
-    except MemoryError:
-        response = {
-            "status": "rejected",
-            "message": "WORKER_MEMORY_LIMIT: worker ran out of memory",
-        }
-    except OSError:
-        response = {"status": "rejected", "message": "INPUT_IO: cannot read worker input"}
-    except (RuntimeError, ValueError) as error:
-        response = {"status": "rejected", "message": str(error)}
-    encoded = json.dumps(response, separators=(",", ":")).encode("utf-8")
-    if len(encoded) > int(result_limit):
-        encoded = json.dumps(
-            {"status": "rejected", "message": "RESULT_LIMIT: worker result exceeds byte limit"}
-        ).encode("utf-8")
-    Path(result_path).write_bytes(encoded)
+    run_bounded(
+        path,
+        expected_sha256,
+        (int(cpu_limit), int(memory_limit), int(result_limit)),
+        result_path,
+        lambda digest: _scan_response(path, int(page), policy, digest),
+    )
 
 
 if __name__ == "__main__":

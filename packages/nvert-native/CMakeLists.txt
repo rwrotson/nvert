@@ -1,20 +1,75 @@
 cmake_minimum_required(VERSION 3.27...4.4)
 project(nvert_native LANGUAGES CXX)
 
-find_package(Python 3.14 REQUIRED COMPONENTS Interpreter Development.Module)
-find_package(nanobind CONFIG REQUIRED)
+option(NVERT_NATIVE_PYTHON "Build the Python extension module" ON)
+option(NVERT_NATIVE_TESTS "Build the GoogleTest unit tests" OFF)
+option(NVERT_NATIVE_WERROR "Treat compiler warnings as errors" OFF)
+option(NVERT_NATIVE_COVERAGE "Instrument with clang source-based coverage" OFF)
+set(NVERT_NATIVE_SANITIZERS "" CACHE STRING "Comma-separated -fsanitize list")
+
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(QPDF REQUIRED IMPORTED_TARGET libqpdf=12.4.2)
 pkg_check_modules(LCMS2 REQUIRED IMPORTED_TARGET lcms2=2.19)
 
-nanobind_add_module(_core NB_STATIC src/nvert_native/core.cpp)
-target_compile_features(_core PRIVATE cxx_std_20)
-target_link_libraries(_core PRIVATE PkgConfig::QPDF PkgConfig::LCMS2)
-
+add_library(nvert_native_options INTERFACE)
+target_compile_features(nvert_native_options INTERFACE cxx_std_20)
 if(MSVC)
-  target_compile_options(_core PRIVATE /W4)
+  target_compile_options(nvert_native_options INTERFACE /W4)
 else()
-  target_compile_options(_core PRIVATE -Wall -Wextra -Wpedantic)
+  target_compile_options(nvert_native_options INTERFACE -Wall -Wextra -Wpedantic)
+endif()
+if(NVERT_NATIVE_WERROR)
+  target_compile_options(nvert_native_options INTERFACE $<IF:$<BOOL:${MSVC}>,/WX,-Werror>)
+endif()
+if(NVERT_NATIVE_COVERAGE)
+  target_compile_options(nvert_native_options INTERFACE
+    -fprofile-instr-generate -fcoverage-mapping -O0)
+  target_link_options(nvert_native_options INTERFACE -fprofile-instr-generate)
+endif()
+if(NVERT_NATIVE_SANITIZERS)
+  target_compile_options(nvert_native_options INTERFACE
+    -fsanitize=${NVERT_NATIVE_SANITIZERS} -fno-omit-frame-pointer -fno-sanitize-recover=all)
+  target_link_options(nvert_native_options INTERFACE -fsanitize=${NVERT_NATIVE_SANITIZERS})
 endif()
 
-install(TARGETS _core LIBRARY DESTINATION nvert_native)
+add_library(nvert_native_engine STATIC
+  src/nvert_native/interpret.cc
+  src/nvert_native/scan.cc
+)
+set_target_properties(nvert_native_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(nvert_native_engine PUBLIC src)
+target_link_libraries(nvert_native_engine PUBLIC PkgConfig::QPDF nvert_native_options)
+
+if(NVERT_NATIVE_PYTHON)
+  find_package(Python 3.14 REQUIRED COMPONENTS Interpreter Development.Module)
+  find_package(nanobind CONFIG REQUIRED)
+  nanobind_add_module(_core NB_STATIC src/nvert_native/core.cc)
+  target_link_libraries(_core PRIVATE nvert_native_engine PkgConfig::LCMS2)
+  install(TARGETS _core LIBRARY DESTINATION nvert_native)
+endif()
+
+if(NVERT_NATIVE_TESTS)
+  include(FetchContent)
+  FetchContent_Declare(
+    googletest
+    URL https://github.com/google/googletest/releases/download/v1.17.0/googletest-1.17.0.tar.gz
+    URL_HASH SHA256=65fab701d9829d38cb77c14acdc431d2108bfdbf8979e40eb8ae567edf10b27c
+    DOWNLOAD_EXTRACT_TIMESTAMP TRUE
+  )
+  set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
+  set(BUILD_GMOCK OFF CACHE BOOL "" FORCE)
+  FetchContent_MakeAvailable(googletest)
+
+  enable_testing()
+  add_executable(nvert_native_tests
+    tests/cpp/interpret_test.cc
+    tests/cpp/scan_test.cc
+    tests/cpp/test_pdf.cc
+  )
+  target_include_directories(nvert_native_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+  target_link_libraries(nvert_native_tests PRIVATE nvert_native_engine GTest::gtest_main)
+  include(GoogleTest)
+  gtest_discover_tests(nvert_native_tests)
+endif()

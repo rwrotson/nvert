@@ -1,0 +1,112 @@
+import base64
+import sys
+
+from nvert_native import InterpretPolicy, PageInterpretation, ScanPolicy, interpret_document_pages
+from nvert_native._worker import run_bounded
+
+# Native errors that already start with a stable rejection code.
+_CODED_PREFIXES = ("RESOURCE_LIMIT:", "MALFORMED_INPUT:", "UNSUPPORTED_FILTER:")
+
+
+def _page_record(page: PageInterpretation) -> dict[str, object]:
+    return {
+        "page_index": page.page_index,
+        "spans": [
+            {
+                "object_number": span.object_number,
+                "generation": span.generation,
+                "offset": span.offset,
+                "length": span.length,
+                "kind": span.kind,
+                "raw": base64.b64encode(span.raw).decode("ascii"),
+            }
+            for span in page.spans
+        ],
+        "color_ops": [
+            {
+                "instruction": op.instruction,
+                "target": op.target,
+                "op": op.op,
+                "family": op.family,
+                "resource": base64.b64encode(op.resource).decode("ascii"),
+                "operand_spans": op.operand_spans,
+                "first_span": op.first_span,
+                "operator_span": op.operator_span,
+                "space_source": op.space_source,
+            }
+            for op in page.color_ops
+        ],
+        "paints": [
+            {
+                "instruction": paint.instruction,
+                "kind": paint.kind,
+                "render_mode": paint.render_mode,
+                "uses_fill": paint.uses_fill,
+                "uses_stroke": paint.uses_stroke,
+                "fill_source": paint.fill_source,
+                "stroke_source": paint.stroke_source,
+                "start_span": paint.start_span,
+                "operator_span": paint.operator_span,
+            }
+            for paint in page.paints
+        ],
+        "blockers": [
+            {"code": blocker.code, "span": blocker.span, "message": blocker.message}
+            for blocker in page.blockers
+        ],
+        "blocker_count": page.blocker_count,
+        "images_skipped": page.images_skipped,
+        "graphics_state_uses": page.graphics_state_uses,
+    }
+
+
+def _interpret_response(
+    path: str, pages: list[int], policy: InterpretPolicy, input_sha256: str
+) -> dict[str, object]:
+    try:
+        interpreted = interpret_document_pages(path, pages, policy)
+    except ValueError as error:
+        raise ValueError(f"INVALID_REQUEST: {error}") from error
+    except RuntimeError as error:
+        if str(error).startswith(_CODED_PREFIXES):
+            raise
+        # qpdf reports parse failures with its own message format.
+        raise RuntimeError("MALFORMED_INPUT: native reader rejected the PDF") from error
+    return {
+        "status": "interpreted",
+        "input_sha256": input_sha256,
+        "pages": [_page_record(page) for page in interpreted],
+    }
+
+
+def main() -> None:
+    """Interpret a chunk of pages from positional arguments."""
+    (
+        path,
+        pages,
+        decoded,
+        tokens,
+        streams,
+        stack_depth,
+        operands,
+        cpu_limit,
+        memory_limit,
+        result_limit,
+        expected_sha256,
+        result_path,
+    ) = sys.argv[1:]
+    page_indexes = [int(page) for page in pages.split(",")]
+    policy = InterpretPolicy(
+        ScanPolicy(int(decoded), int(tokens), int(streams)), int(stack_depth), int(operands)
+    )
+    run_bounded(
+        path,
+        expected_sha256,
+        (int(cpu_limit), int(memory_limit), int(result_limit)),
+        result_path,
+        lambda digest: _interpret_response(path, page_indexes, policy, digest),
+    )
+
+
+if __name__ == "__main__":
+    main()

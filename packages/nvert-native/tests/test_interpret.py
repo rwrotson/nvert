@@ -1,0 +1,339 @@
+import copy
+import hashlib
+import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+import pikepdf
+import pytest
+from nvert_native import (
+    InterpretPolicy,
+    ScanPolicy,
+    _interpret_worker,
+    interpret_document_pages,
+    isolated,
+)
+from nvert_native.isolated import (
+    IsolatedPage,
+    NativeWorkerError,
+    WorkerPolicy,
+    open_isolated_document,
+)
+
+_CONTENT = (
+    b"/CS0 cs 1 0 0 sc 0 0 10 10 re f",
+    b" BT /F1 12 Tf 2 Tr (x) Tj ET /Mask Do 0.5 G",
+)
+
+
+def _make_pdf(path: Path, pages: int = 1, contents: tuple[bytes, ...] = _CONTENT) -> bytes:
+    pdf = pikepdf.new()
+    mask = pdf.make_stream(
+        b"\x00",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=1,
+        Height=1,
+        ImageMask=True,
+    )
+    resources = pikepdf.Dictionary(
+        ColorSpace=pikepdf.Dictionary(CS0=pikepdf.Array([pikepdf.Name.DeviceRGB])),
+        Font=pikepdf.Dictionary(F1=pikepdf.Dictionary(Subtype=pikepdf.Name.Type1)),
+        XObject=pikepdf.Dictionary(Mask=mask),
+    )
+    for _ in range(pages):
+        page = pdf.add_blank_page(page_size=(10, 10))
+        page.obj.Resources = resources
+        page.obj.Contents = pikepdf.Array([pdf.make_stream(item) for item in contents])
+    pdf.save(path)
+    return path.read_bytes()
+
+
+def _interpret_isolated(
+    source: bytes, pages: list[int], policy: WorkerPolicy | None = None
+) -> tuple[IsolatedPage, ...]:
+    with open_isolated_document(source, policy) as document:
+        return document.interpret_pages(pages)
+
+
+def test_isolated_interpretation_matches_direct_native_result(tmp_path: Path) -> None:
+    path = tmp_path / "input.pdf"
+    source = _make_pdf(path)
+
+    (direct,) = interpret_document_pages(str(path), [0])
+    (page,) = _interpret_isolated(source, [0])
+
+    assert [(span.offset, span.kind, span.raw) for span in page.spans] == [
+        (span.offset, span.kind, span.raw) for span in direct.spans
+    ]
+    assert [(op.op, op.family, op.resource, op.space_source) for op in page.color_ops] == [
+        ("cs", "DeviceRGB", b"/CS0", 0),
+        ("sc", "DeviceRGB", b"", 0),
+        ("G", "DeviceGray", b"", 2),
+    ]
+    assert [(paint.kind, paint.fill_source, paint.render_mode) for paint in page.paints] == [
+        ("path_fill", 1, -1),
+        ("text", 1, 2),
+        ("stencil_mask", 1, -1),
+    ]
+    assert page.paints[1].uses_stroke
+    assert page.blocker_count == 0
+    assert page.images_skipped == 0
+    assert page.spans[page.paints[1].operator_span].object_number != page.spans[0].object_number
+
+
+def test_isolated_interpretation_splits_pages_into_worker_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = _make_pdf(tmp_path / "input.pdf", pages=3)
+    commands: list[list[str]] = []
+    original = isolated._run_worker
+
+    def record(command: list[str], policy: WorkerPolicy) -> None:
+        commands.append(command)
+        original(command, policy)
+
+    monkeypatch.setattr(isolated, "_run_worker", record)
+
+    pages = _interpret_isolated(source, [2, 0, 1], WorkerPolicy(max_pages_per_worker=2))
+
+    assert [page.page_index for page in pages] == [2, 0, 1]
+    assert [command[4] for command in commands] == ["2,0", "1"]
+    assert _interpret_isolated(source, []) == ()
+
+
+def test_isolated_interpretation_reports_blockers(tmp_path: Path) -> None:
+    source = _make_pdf(tmp_path / "input.pdf", contents=(b"0 0 0 1 k /Sh sh foo",))
+
+    (page,) = _interpret_isolated(source, [0])
+
+    assert [(blocker.code, page.spans[blocker.span].raw) for blocker in page.blockers] == [
+        ("MISSING_SOURCE_PROFILE", b"k"),
+        ("UNSUPPORTED_SHADING", b"sh"),
+        ("UNSUPPORTED_OPERATOR", b"foo"),
+    ]
+
+
+def test_isolated_interpretation_normalizes_native_errors(tmp_path: Path) -> None:
+    source = _make_pdf(tmp_path / "input.pdf")
+
+    with pytest.raises(NativeWorkerError) as malformed:
+        _interpret_isolated(b"%PDF-1.4\nnot a pdf", [0])
+    with pytest.raises(NativeWorkerError) as outside:
+        _interpret_isolated(source, [5])
+    small = WorkerPolicy(interpret=InterpretPolicy(ScanPolicy(max_tokens=3)))
+    with pytest.raises(NativeWorkerError) as limited:
+        _interpret_isolated(source, [0], small)
+    with pytest.raises(ValueError, match="nonnegative"):
+        _interpret_isolated(source, [-1])
+
+    assert malformed.value.code == "MALFORMED_INPUT"
+    assert outside.value.code == "INVALID_REQUEST"
+    assert limited.value.code == "RESOURCE_LIMIT"
+
+
+def test_interpret_worker_passes_through_coded_native_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail(_path: str, _pages: list[int], _policy: InterpretPolicy) -> None:
+        raise RuntimeError("UNSUPPORTED_FILTER: content stream decode failed")
+
+    monkeypatch.setattr(_interpret_worker, "interpret_document_pages", fail)
+
+    with pytest.raises(RuntimeError, match=r"^UNSUPPORTED_FILTER"):
+        _interpret_worker._interpret_response("input.pdf", [0], InterpretPolicy(), "digest")
+
+
+def test_interpret_worker_main_writes_bounded_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "input.pdf"
+    _make_pdf(source, pages=2)
+    result = tmp_path / "result.json"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+    limits = ["4096", "1000", "4", "8", "32", "30", "0", str(64 * 1024 * 1024)]
+    monkeypatch.setattr(sys, "argv", ["worker", str(source), "1,0", *limits, digest, str(result)])
+    monkeypatch.setattr("nvert_native._worker._apply_cpu_limit", lambda _seconds: None)
+
+    _interpret_worker.main()
+
+    response = json.loads(result.read_text())
+    assert response["status"] == "interpreted"
+    assert [page["page_index"] for page in response["pages"]] == [1, 0]
+
+
+@pytest.mark.parametrize(
+    ("max_pages_per_worker", "message"),
+    [(0, "chunk"), (1.5, "chunk")],
+)
+def test_worker_policy_validates_page_chunks(max_pages_per_worker: object, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        WorkerPolicy(max_pages_per_worker=max_pages_per_worker)  # type: ignore[arg-type]
+
+
+def test_interpret_policy_rejects_nonpositive_limits() -> None:
+    with pytest.raises(ValueError, match="positive"):
+        InterpretPolicy(max_stack_depth=0)
+    with pytest.raises(ValueError, match="positive"):
+        InterpretPolicy(max_operands=0)
+
+
+@pytest.fixture(scope="module")
+def valid_response(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    path = tmp_path_factory.mktemp("protocol") / "input.pdf"
+    _make_pdf(path, contents=(b"/CS0 cs 1 0 0 sc 0 0 10 10 re f BT (x) Tj ET foo",))
+    (page,) = interpret_document_pages(str(path), [0])
+    return {
+        "status": "interpreted",
+        "input_sha256": "0" * 64,
+        "pages": [_interpret_worker._page_record(page)],
+    }
+
+
+def _page(response: dict[str, object]) -> dict[str, object]:
+    pages = response["pages"]
+    assert isinstance(pages, list)
+    page = pages[0]
+    assert isinstance(page, dict)
+    return page
+
+
+def _records(response: dict[str, object], name: str) -> list[dict[str, object]]:
+    records = _page(response)[name]
+    assert isinstance(records, list)
+    return records
+
+
+def _read(tmp_path: Path, response: dict[str, object]) -> tuple[IsolatedPage, ...]:
+    result = tmp_path / "result.json"
+    result.write_text(json.dumps(response))
+    return isolated._read_interpretation(result, WorkerPolicy(), "0" * 64, (0,))
+
+
+Mutation = Callable[[dict[str, object]], None]
+
+
+def _set(name: str, field: str, value: object = None, index: int = 0) -> Mutation:
+    def mutate(response: dict[str, object]) -> None:
+        _records(response, name)[index][field] = value
+
+    return mutate
+
+
+def _set_page(field: str, value: object) -> Mutation:
+    def mutate(response: dict[str, object]) -> None:
+        _page(response)[field] = value
+
+    return mutate
+
+
+def _set_response(field: str, value: object) -> Mutation:
+    def mutate(response: dict[str, object]) -> None:
+        response[field] = value
+
+    return mutate
+
+
+def _drop(name: str, field: str) -> Mutation:
+    def mutate(response: dict[str, object]) -> None:
+        del _records(response, name)[0][field]
+
+    return mutate
+
+
+def test_valid_protocol_response_is_accepted(
+    tmp_path: Path, valid_response: dict[str, object]
+) -> None:
+    (page,) = _read(tmp_path, copy.deepcopy(valid_response))
+
+    assert page.color_ops[0].resource == b"/CS0"
+    assert page.blockers[0].code == "UNSUPPORTED_OPERATOR"
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _set_response("status", "ok"),
+        _set_response("pages", []),
+        _set_response("pages", [1]),
+        _set_page("extra", 1),
+        _set_page("page_index", 1),
+        _set_page("spans", "x"),
+        _set_page("blocker_count", 0),
+        _set_page("blocker_count", 2),
+        _set_page("images_skipped", -1),
+        _set("spans", "offset", 3),
+        _set("color_ops", "target", "stroke"),
+        _set("color_ops", "target", "both"),
+        _set("color_ops", "op", "xx"),
+        _set("color_ops", "family", ""),
+        _set("color_ops", "family", 1),
+        _set("color_ops", "resource", "*"),
+        _set("color_ops", "resource", 1),
+        _set("color_ops", "resource", "QUFB" * 100),
+        _set("color_ops", "operand_spans", [1]),
+        _set("color_ops", "operand_spans", [0, 0]),
+        _set("color_ops", "operand_spans", ["0"]),
+        _set("color_ops", "operand_spans", [99]),
+        _set("color_ops", "operator_span", 0),
+        _set("color_ops", "operator_span", 10_000),
+        _set("color_ops", "first_span", 1),
+        _set("color_ops", "instruction", 0, index=1),
+        _set("color_ops", "space_source", 1),
+        _set("color_ops", "space_source", value=True),
+        _drop("color_ops", "space_source"),
+        _set("paints", "kind", "image"),
+        _set("paints", "render_mode", 0),
+        _set("paints", "render_mode", -1, index=1),
+        _set("paints", "uses_stroke", value=True),
+        _set("paints", "uses_fill", 1),
+        _set("paints", "fill_source", 5),
+        _set("paints", "stroke_source", 0),
+        _set("paints", "start_span", 10_000),
+        _set("paints", "operator_span", 0),
+        _set("blockers", "code", "OTHER"),
+        _set("blockers", "span", -2),
+        _set("blockers", "message", ""),
+        _set("blockers", "message", "x" * 1_000),
+    ],
+)
+def test_protocol_rejects_inconsistent_records(
+    tmp_path: Path, valid_response: dict[str, object], mutate: Mutation
+) -> None:
+    response = copy.deepcopy(valid_response)
+    mutate(response)
+
+    with pytest.raises(NativeWorkerError) as error:
+        _read(tmp_path, response)
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+def test_protocol_rejects_wrong_record_container(
+    tmp_path: Path, valid_response: dict[str, object]
+) -> None:
+    response = copy.deepcopy(valid_response)
+    _page(response)["paints"] = [1]
+
+    with pytest.raises(NativeWorkerError, match="paints"):
+        _read(tmp_path, response)
+
+
+def test_protocol_accepts_truncated_blocker_records(tmp_path: Path) -> None:
+    path = tmp_path / "input.pdf"
+    _make_pdf(path, contents=(b"foo " * 70,))
+    (page,) = interpret_document_pages(str(path), [0])
+    response: dict[str, object] = {
+        "status": "interpreted",
+        "input_sha256": "0" * 64,
+        "pages": [_interpret_worker._page_record(page)],
+    }
+
+    (isolated_page,) = _read(tmp_path, response)
+
+    assert isolated_page.blocker_count == 70
+    assert len(isolated_page.blockers) == 64
+    _page(response)["blocker_count"] = len(page.spans) + 5
+    with pytest.raises(NativeWorkerError, match="blocker_count"):
+        _read(tmp_path, response)

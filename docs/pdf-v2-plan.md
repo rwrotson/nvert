@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, and 1c complete; Stage 2 not started.
+- Status: Stages 1, 1b, and 1c complete; Stage 2 in progress.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -192,6 +192,12 @@ See [qpdf licensing](https://qpdf.readthedocs.io/en/stable/license.html),
 ### 3.2 Concrete component choices
 
 - Native engine: C++20, libqpdf, and Little CMS 2 core.
+- Native code style: all C++ follows the
+  [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html): `.h`/`.cc` files,
+  `#define` header guards, the `nvert_native` namespace, and Google naming. Format with
+  `clang-format` using `packages/nvert-native/.clang-format` (`BasedOnStyle: Google`). The one
+  deliberate exception is C++ exceptions: libqpdf throws, and the bindings report failures to
+  Python as exceptions whose messages start with a stable rejection code.
 - Python bridge: nanobind; expose immutable typed records and bounded operations, not arbitrary
   mutable qpdf handles.
 - Packaging: a separate native package in the uv workspace, built using scikit-build-core and
@@ -1015,7 +1021,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 1 | Complete | Reader inventory, preservation verifier foundation, qualified incremental writer. |
 | 1b | Complete | Local external corpus tooling and render-diff harness. |
 | 1c | Complete | Qualified compatibility expansion for rejected local PDFs. |
-| 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
+| 2 | In progress | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
 | 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
@@ -2109,6 +2115,32 @@ Acceptance:
   passes T0, T1, and T3 (plus T2 on simple pages) or is explicitly `REJECTED`.
 - Each later stage adds self-test mutants for its features and moves the corresponding T2 class out
   of `observe` mode once qualified.
+
+Accepted Stage 2 decisions (2026-10-16): the state interpreter is C++ in `nvert-native`, which
+becomes a runtime dependency of `nvert`; CI jobs that build it run on `macos-15` with Homebrew
+libqpdf and Little CMS. Stage 2 transforms DeviceRGB and DeviceGray paints, including named
+color-space resources that resolve to them, under the recorded screen-sRGB assumption. ICCBased,
+CMYK, calibrated, Lab, Indexed, Separation, DeviceN, Pattern, and `Default*` remapping are explicit
+rejections until Stage 5. Inversion and 8-bit replacement are service-level operations; the CLI
+remains unchanged until Stage 7.
+
+Progress (2026-10-16): The native package now separates `scan.cc` (decoding and lexical spans)
+from `interpret.cc` (graphics-state interpretation) and the `core.cc` bindings. The interpreter
+reports each color instruction with its operand spans and the instruction that selected the
+current color space, each paint use (path fill or stroke, text by rendering mode, image-mask
+stencil) with the color instructions that define its fill and stroke colors, the path-object start
+needed for legal insertion before a path, and page blockers with stable codes. Color state follows
+`q`/`Q`, `cs`/`CS` resets, the initial DeviceGray black, and `Contents` arrays as one sequence.
+`nvert_native.isolated` runs interpretation in workers of at most 32 pages and validates every
+record, including span ownership, operator spellings, op and paint index references, fill and
+stroke targets, and blocker counts. Review found and fixed two scanner defects: qpdf passes the
+raw bytes of a stream whose filter it cannot decode (for example `/DCTDecode`) through as decoded
+content, and a bad token raised a qpdf exception without a rejection code. All C++ follows the
+Google C++ Style Guide and is checked by clang-format, cpplint, and clang-tidy with warnings as
+errors. A GoogleTest suite of 46 tests reaches 98.4% line, 96.0% branch, and 100% function
+source-based coverage of the engine and passes under ASan and UBSan; 119 Python binding and worker
+tests cover the bindings and the worker protocol. Planning, color resolution, the contract
+verifier, publication, and render qualification are not implemented yet.
 
 Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
 

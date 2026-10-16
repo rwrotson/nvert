@@ -14,3 +14,7 @@ build-backend = "scikit_build_core.build"
 [tool.scikit-build]
 minimum-version = "0.11"
 wheel.packages = ["src/nvert_native"]
+# Local C++ check builds live in build/; the repository .gitignore is not read here.
+sdist.exclude = ["build/", "**/.DS_Store"]
+# C++ sources and headers are compiled into the extension, not shipped as package data.
+wheel.exclude = ["**.cc", "**.h"]

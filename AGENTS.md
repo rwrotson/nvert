@@ -14,6 +14,10 @@ Distribution name: `nvert` | Python package: `nvert` | Entry point: `nvert`
 
 This project uses [uv](https://docs.astral.sh/uv/) for package management.
 
+`nvert` depends on the `nvert-native` workspace package, so every environment needs a C++20
+compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2, and Little CMS 2.19
+(`brew install qpdf little-cms2 pkgconf cmake ninja` on macOS).
+
 ```bash
 # Install dependencies
 uv sync --all-groups --no-group qa --locked
@@ -22,12 +26,18 @@ uv sync --all-groups --no-group qa --locked
 uv run nvert input.pdf
 
 # Tasks via poethepoet (uv run poe <name>)
-uv run poe check        # fmt-check, lint, lint-imports, typecheck, test
+uv run poe check        # fmt-check, lint, lint-imports, typecheck, test, cpp-check
 uv run poe fmt          # ruff format .
 uv run poe fmt-check    # ruff format --check .
 uv run poe lint         # ruff check .
 uv run poe lint-imports # import-linter layer contracts
-uv run poe typecheck    # mypy (strict: src, tests, docs)
+uv run poe typecheck    # mypy (strict: src, tests, docs, nvert-native)
+uv run poe cpp-check    # cpp-fmt-check, cpp-lint, cpp-coverage, cpp-sanitize
+uv run poe cpp-fmt      # clang-format -i on C++ sources and tests
+uv run poe cpp-lint     # cpplint and clang-tidy, warnings as errors
+uv run poe cpp-test     # GoogleTest suite built with -Werror
+uv run poe cpp-coverage # source-based coverage: lines 98%, branches 95%, functions 100%
+uv run poe cpp-sanitize # GoogleTest suite under ASan and UBSan
 uv run poe test         # pytest (parallel, 95% branch coverage enforced)
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
@@ -93,13 +103,17 @@ uv run --locked --package nvert-native python packages/nvert-native/tools/qualif
 `workflow_call`. Workflow permissions are `contents: read`; actions are pinned to commit SHAs.
 Parallel jobs:
 
-- **`quality`** — `poe fmt-check`, `poe lint`, `poe lint-imports`, `poe typecheck`.
+Jobs that build `nvert-native` run on `macos-15` and install its system libraries with Homebrew.
+
+- **`quality`** — `poe fmt-check`, `poe lint`, `poe lint-imports`, `poe typecheck`,
+  `poe cpp-fmt-check`, `poe cpp-lint`.
 - **`test`** — `poe test` (95% branch coverage).
-- **`native`** — macOS native sdist/wheel build, standalone `nvert-native` tests, and a library-hash qualification artifact.
+- **`native`** — native sdist/wheel build, standalone `nvert-native` tests, `poe cpp-coverage`,
+  `poe cpp-sanitize`, and a library-hash qualification artifact.
 - **`lowest`** — installs the lowest allowed direct dependencies (`--resolution lowest-direct`)
   and runs pytest; it checks the declared lower bounds, which the lock does not.
-- **`build`** — `uv build`, `properdocs build --strict`, `poe audit`, trivy filesystem scan
-  (CRITICAL/HIGH).
+- **`build`** — Ubuntu, without installing `nvert-native`: `uv build`, `properdocs build --strict`,
+  `poe audit`, trivy filesystem scan (CRITICAL/HIGH).
 
 `.github/workflows/release.yml` triggers on version tags (`v*`) and manual `workflow_dispatch`.
 It runs CI first, then:
@@ -154,6 +168,23 @@ The app has one command and no callback, so Typer runs it as the root command; g
 
 Follow the layers in `docs/architecture.md`: commands call use cases in `nvert.services`; services never import Typer, Rich, structlog, settings, `nvert.cli`, or `nvert.utils`, and only services import pikepdf. Services log with stdlib `logging`. Expected failures raise a `ServiceError` subclass with an `exit_code` instead of `typer.Exit`. import-linter contracts in `pyproject.toml` enforce the boundaries (`uv run poe lint-imports`).
 
+### Native engine
+
+`packages/nvert-native` is a scikit-build-core/nanobind package. `scan.cc` decodes page `Contents`
+streams and tokenizes them into exact lexical spans with libqpdf; `interpret.cc` interprets the
+graphics state and reports color instructions, paint uses with their defining color op, and
+page blockers with stable codes; `core.cc` holds only the Python bindings. Production callers use
+`nvert_native.isolated`, which runs scans and interpretations in bounded worker processes and
+validates every returned record. The GoogleTest suite lives in `packages/nvert-native/tests/cpp/`
+and the Python binding and worker tests in `packages/nvert-native/tests/`.
+
+All C++ follows the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html):
+`.h`/`.cc` files, `#define` guards, the `nvert_native` namespace, Google naming, and include paths
+relative to `src/`. `.clang-format`, `.clang-tidy`, and `CPPLINT.cfg` in the package enforce it.
+The one deliberate exception is C++ exceptions: libqpdf throws, and failures reach Python as
+exceptions whose messages start with a stable rejection code. Do not add `NOLINT` without a
+comment that explains why.
+
 ### PDF Inversion
 
 All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
@@ -204,7 +235,8 @@ Tests run in parallel (pytest-xdist) and in random order (pytest-randomly); warn
 
 ### Type Checking
 
-MyPy runs with `strict = true` and the Pydantic plugin over `src/`, `tests/`, and `docs/`. All new code must have complete type annotations. Python 3.14 supports union syntax (`X | Y`), which is preferred over `Optional[X]`.
+MyPy runs with `strict = true` and the Pydantic plugin over `src/`, `tests/`, `docs/`, and the
+`nvert-native` sources, tests, and tools. Native bindings are typed in `nvert_native/_core.pyi`. All new code must have complete type annotations. Python 3.14 supports union syntax (`X | Y`), which is preferred over `Optional[X]`.
 
 ## Commit Handoff
 

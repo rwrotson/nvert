@@ -1,9 +1,14 @@
 from dataclasses import dataclass
 
 from nvert_native._core import (
+    Blocker,
+    ColorOp,
     LexicalSpan,
+    PageInterpretation,
+    PaintUse,
     ReaderSummary,
     inspect_file,
+    interpret_pages,
     scan_page_contents,
     scan_stream,
 )
@@ -20,6 +25,19 @@ class ScanPolicy:
     def __post_init__(self) -> None:
         if min(self.max_decoded_bytes, self.max_tokens, self.max_streams) <= 0:
             raise ValueError("scan limits must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class InterpretPolicy:
+    """Bound one page interpretation: its scan, graphics stack, and operand stack."""
+
+    scan: ScanPolicy = ScanPolicy()
+    max_stack_depth: int = 256
+    max_operands: int = 4_096
+
+    def __post_init__(self) -> None:
+        if min(self.max_stack_depth, self.max_operands) <= 0:
+            raise ValueError("interpretation limits must be positive")
 
 
 def scan_page(path: str, page_index: int, policy: ScanPolicy | None = None) -> list[LexicalSpan]:
@@ -41,11 +59,34 @@ def scan_object_stream(
     return scan_stream(path, object_number, generation, limits.max_decoded_bytes, limits.max_tokens)
 
 
+def interpret_document_pages(
+    path: str, page_indexes: list[int], policy: InterpretPolicy | None = None
+) -> list[PageInterpretation]:
+    """Interpret color state and paint uses of pages with bounded native work."""
+    limits = policy or InterpretPolicy()
+    return interpret_pages(
+        path,
+        page_indexes,
+        limits.scan.max_decoded_bytes,
+        limits.scan.max_tokens,
+        limits.scan.max_streams,
+        limits.max_stack_depth,
+        limits.max_operands,
+    )
+
+
 __all__ = [
+    "Blocker",
+    "ColorOp",
+    "InterpretPolicy",
     "LexicalSpan",
+    "PageInterpretation",
+    "PaintUse",
     "ReaderSummary",
     "ScanPolicy",
     "inspect_file",
+    "interpret_document_pages",
+    "interpret_pages",
     "scan_object_stream",
     "scan_page",
     "scan_page_contents",

@@ -59,7 +59,10 @@ def _distribution_records(extension_hash: str) -> list[dict[str, str]]:
 def _build_requirements() -> list[str]:
     project = Path(__file__).resolve().parents[1] / "pyproject.toml"
     with project.open("rb") as stream:
-        return tomllib.load(stream)["build-system"]["requires"]
+        requires = tomllib.load(stream)["build-system"]["requires"]
+    if not isinstance(requires, list):
+        raise TypeError("build-system requires must be a list")
+    return [str(requirement) for requirement in requires]
 
 
 def main() -> None:
