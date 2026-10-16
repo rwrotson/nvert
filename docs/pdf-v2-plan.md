@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, and 2 complete; Stage 3 in progress (edits inside Forms and glyphs done; clones remain).
+- Status: Stages 1, 1b, 1c, 2, and 3 complete; Stage 4 is next.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -858,7 +858,7 @@ text characters, vector boxes, and engine identity:
 | T1 geometry | Every transformation | (a) The alpha channel of a transparent-background render is byte-identical: coverage does not depend on paint color and masks are protected. The only exception is an authorized background fill, where alpha must be 255 across the page box. (b) `get_bboxlog` yields the same operation types and boxes (±0.01 pt) apart from authorized background insertions. (c) Text characters, order, and boxes (±0.01 pt) match in both engines. |
 | T2 color | Simple pages per the independent classifier | For an affine map `f` such as inversion `255 − x`: `output == f(original composited over white)`. This holds on antialiased edges and over the canvas because `255 − (a·c + (1 − a)·255) = a·(255 − c)`, which equals inverted content over a black background. Until Stage 4 adds a canvas, inversion
 runs T2 without one: each paint's premultiplied color `P` becomes `255·a − P`, so the expectation
-over the white viewer canvas is `255 − a·c` for straight color `c`. Interiors of image boxes not overlapped by vector content must be unchanged while images are preserved. For non-affine replacement, exclude a 2-pixel band around edges. Corpus runs also exclude that band for inversion: both engines round every composited layer to 8 bits, so fully covered pixels where several antialiased edges overlap drift by up to 8 levels (measured on the smoke corpus) in a direction the inversion reverses. The synthetic self-tests keep the full-pixel comparison. Tolerance: ±2 levels per channel. |
+over the white viewer canvas is `255 − a·c` for straight color `c`. Interiors of image boxes not overlapped by vector content must be unchanged while images are preserved. For non-affine replacement, exclude a 2-pixel band around edges. Corpus runs also exclude that band for inversion: both engines round every composited layer to 8 bits, so fully covered pixels where several antialiased edges overlap drift by up to 8 levels (measured on the smoke corpus) in a direction the inversion reverses. Within 2 pixels of an edge that appears only in the output, deviations up to 4 levels are also excluded: MuPDF blends the shared edge of abutting same-color fills toward the backdrop, so the seam is invisible over white and shows once the backdrop is inverted; larger deviations still fail. The synthetic self-tests keep the full-pixel comparison. Tolerance: ±2 levels per channel. |
 | T3 engine drift | Every transformation | Per-pixel `abs(pdfium(output) − mupdf(output))` must not exceed `abs(pdfium(original) − mupdf(original))` by more than the tolerance. Alpha disagreement must not grow at any pixel, because coverage does not depend on paint color. Color is compared only where the engines agreed on the original pixel, all four renders are opaque, and no render has a color edge within the 2-pixel band: where the engines already disagreed (for example, an element only one engine draws), a color change rescales that disagreement without either engine reading the output differently, and engines antialias and composite edges with different rounding. This catches output that one engine interprets differently without an expected image. If the engines already render the original at different pixel dimensions (for example `/UserUnit` or a degenerate `/CropBox`), T3 is `SKIPPED`; an output whose dimensions differ from its own engine's original fails. |
 
 **Independent simple-page classifier.** `classify.py` uses pikepdf and never the planner or the
@@ -1033,7 +1033,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 1b | Complete | Local external corpus tooling and render-diff harness. |
 | 1c | Complete | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
-| 3 | In progress | Text selection, invocation contexts, and safe shared-resource isolation. |
+| 3 | Complete | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
 | 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
@@ -2367,6 +2367,23 @@ paints, 563 revisions, 30 s) plan exactly as before with no clones, and their ou
 input as a prefix and pass `qpdf --check` (APIs keeps its existing name-tree warning). `uv run poe
 check` (1,103 tests, 98.95% branch coverage; 64 GoogleTest tests at 98.8% line and 96.2% branch
 coverage under ASan and UBSan), 159 native Python tests, and the strict docs build pass.
+
+Stage 3 completion (2026-10-17): the local smoke corpus (300 files) ran with `structure,render`
+in 1 h 57 min. Compared with the previous smoke run, `UNSUPPORTED_FORM_CONTEXT` fell from 29 to 0 and
+`UNSUPPORTED_TYPE3_FONT` from 4 to 1, inversion publishes 112 documents instead of 96, and the run
+has no `CRASH`. It reported four T2 `FAIL`s, all on one Common Crawl file whose pages were previously
+rejected for their Forms: 5 to 11 pixels per page, at most 3 levels, MuPDF only, in one pixel column.
+A synthetic page with two abutting cells of gray 0.941 on a white fill reproduces it at 72 and 144
+dpi in MuPDF and not in PDFium: MuPDF blends the shared edge toward the backdrop, which is invisible
+over white and shows once the backdrop is inverted. nvert's output is exact there. T2 now also
+excludes deviations up to 4 levels within 2 pixels of edges that appear only in the output
+(`t2_output_edge_channel`); a wrong color that creates its own edge still fails. With that rule all
+13 pages of the file pass in both engines. The `type3` classifier reason stays a T2 observe reason:
+the one Type 3 file with observed deviations draws RGB images inside colored glyphs, which nvert
+preserves by policy, and the classifier does not yet look for images in Type 3 font resources.
+Render self-tests now include an inherited Form color and a colored glyph off by 3 levels, both of
+which fail T2 in both engines, and the planned inversion of each passes T0 to T3.
+`uv run --group qa poe qa-check` (81 tests) passes.
 
 ### Stage 4: background operations
 

@@ -187,6 +187,21 @@ def test_color_tier_ignores_edges_for_non_affine_maps() -> None:
     assert color_tier(original, output, exclude_edges=True).status == "FAIL"
 
 
+def test_color_tier_ignores_seams_that_appear_only_in_the_output() -> None:
+    pixels = np.full((8, 8, 4), 255, dtype=np.uint8)
+    pixels[..., :3] = 239
+    original = RenderedPage(pixels, _page((0, 0, 0, 0)).identity, (), ())
+    expected = inverted_expectation(original)
+    actual = np.dstack([expected, np.full((8, 8), 255, dtype=np.uint8)])
+    actual[:, 4, :3] = 13
+    output = RenderedPage(actual, original.identity, (), ())
+    assert color_tier(original, output).status == "FAIL"
+    assert color_tier(original, output, exclude_edges=True).status == "PASS"
+    # A wrong color is not a seam, even though it creates an output edge of its own.
+    actual[:, 4, :3] = 40
+    assert color_tier(original, output, exclude_edges=True).status == "FAIL"
+
+
 def test_canvas_inversion_identity_on_antialiased_edge() -> None:
     edge = _page((200, 0, 0, 128))
     expected = inverted_expectation(edge)

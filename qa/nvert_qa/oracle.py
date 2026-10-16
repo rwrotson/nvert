@@ -171,6 +171,24 @@ def edge_mask(rgb: NDArray[np.uint8], radius: int) -> NDArray[np.bool_]:
     return edges
 
 
+def _exclude_edges(
+    original: RenderedPage, actual: NDArray[np.uint8], expected: NDArray[np.uint8]
+) -> None:
+    """Replace edge pixels that the oracle cannot predict with their expectation."""
+    limits = tolerances()
+    # Non-affine maps, and engines that round each composited layer to 8 bits, are only
+    # predictable away from antialiased edges of the original.
+    ignored = edge_mask(composited_over_white(original), limits.t2_edge_erosion_px)
+    # MuPDF blends the shared edge of abutting fills toward the backdrop, which shows only
+    # once inverted; near such output-only edges, small deviations are seams, not defects.
+    deviation = np.abs(actual.astype(np.int16) - expected.astype(np.int16)).max(axis=2)
+    seams = edge_mask(actual, limits.t2_edge_erosion_px) & (
+        deviation <= limits.t2_output_edge_channel
+    )
+    ignored |= seams
+    actual[ignored] = expected[ignored]
+
+
 def color_tier(  # noqa: PLR0913 - each option selects an independent oracle rule
     original: RenderedPage,
     output: RenderedPage,
@@ -191,10 +209,7 @@ def color_tier(  # noqa: PLR0913 - each option selects an independent oracle rul
     actual = composited_over_white(output)
     limit = tolerances().t2_channel if tolerance is None else tolerance
     if exclude_edges and actual.shape == expected.shape:
-        # Non-affine maps, and engines that round each composited layer to 8 bits, are only
-        # predictable away from antialiased edges.
-        ignored = edge_mask(composited_over_white(original), tolerances().t2_edge_erosion_px)
-        actual[ignored] = expected[ignored]
+        _exclude_edges(original, actual, expected)
     result = _compare_pixels("T2", actual, expected, limit)
     if observe and result.status == "FAIL":
         return TierResult(

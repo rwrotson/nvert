@@ -12,6 +12,10 @@ rationale = "Independent compositing rounds alpha twice; inversion of an 8-bit c
 value = 2
 rationale = "Non-affine color maps, and the 8-bit rounding engines apply to each composited layer, differ from the expectation only on antialiased edges, at most two device pixels wide."
 
+[t2_output_edge_channel]
+value = 4
+rationale = "MuPDF blends the shared edge of abutting same-color fills toward the backdrop; once inverted, the seam shows near output-only edges by up to 3 levels on the smoke corpus and 4 in the synthetic two-cell page at 144 dpi."
+
 [t3_channel]
 value = 2
 rationale = "Cross-engine disagreement may grow by rounding alone; larger growth means one engine reads the output differently."

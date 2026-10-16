@@ -315,3 +315,78 @@ def test_off_by_levels_mutants_fail_the_color_tier(make_pdf: Callable[..., Path]
         assert color_tier(before, _render(three_levels, engine), canvas=False).status == "FAIL"
         result = color_tier(before, _render(one_level, engine), canvas=False, tolerance=0)
         assert result.status == "FAIL", engine
+
+
+def _form_page(color: bytes) -> bytes:
+    """A page color that a Form inherits for a rectangle and text."""
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(
+            b"72 72 200 100 re f BT /F1 48 Tf 72 300 Td (Form) Tj ET\n",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, PAGE_WIDTH, PAGE_HEIGHT]),
+        )
+        result = _helvetica(pdf)
+        result.XObject = pikepdf.Dictionary(Fx=form)
+        return result
+
+    return _contents(color + b" rg /Fx Do\n", resources=resources)
+
+
+def _glyph_page(color: bytes) -> bytes:
+    """A colored (d0) Type 3 glyph that paints a square with its own color."""
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        glyph = pdf.make_stream(b"1000 0 d0 " + color + b" rg 0 0 1000 1000 re f\n")
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type3,
+            FontBBox=pikepdf.Array([0, 0, 1000, 1000]),
+            FontMatrix=pikepdf.Array([0.001, 0, 0, 0.001, 0, 0]),
+            CharProcs=pikepdf.Dictionary(sq=glyph),
+            Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([97, pikepdf.Name.sq])),
+            FirstChar=97,
+            LastChar=97,
+            Widths=pikepdf.Array([1000]),
+            Resources=pikepdf.Dictionary(),
+        )
+        return pikepdf.Dictionary(Font=pikepdf.Dictionary(T3=pdf.make_indirect(font)))
+
+    return _contents(b"BT /T3 200 Tf 72 72 Td (a) Tj ET\n", resources=resources)
+
+
+@pytest.mark.parametrize("page", [_form_page, _glyph_page])
+def test_planned_inversion_inside_forms_and_glyphs(
+    tmp_path: Path, page: Callable[[bytes], bytes]
+) -> None:
+    original = page(b"1 0 0")
+
+    _assert_inverted(original, _planned_inversion(original, tmp_path), 72)
+
+
+@pytest.mark.parametrize("page", [_form_page, _glyph_page])
+def test_off_by_levels_mutants_inside_forms_and_glyphs_fail_the_color_tier(
+    page: Callable[[bytes], bytes],
+) -> None:
+    original = page(b"1 0 0")
+    three_levels = page(b"0 0.988235 1")
+    for engine in ENGINES:
+        before = _render(original, engine)
+        assert color_tier(before, _render(three_levels, engine), canvas=False).status == "FAIL"
+
+
+def test_abutting_fills_pass_the_corpus_color_tier(tmp_path: Path) -> None:
+    # Two same-color cells share an edge inside one pixel column, as in table rows.
+    original = _contents(
+        b"1 1 1 rg 0 0 612 792 re f 0.941 g "
+        b"79.798 400 105.0975 14 re f 184.8955 400 219.2 14 re f\n"
+    )
+    inverted = _planned_inversion(original, tmp_path)
+    for engine in ENGINES:
+        before, after = _render(original, engine), _render(inverted, engine)
+        result = color_tier(before, after, canvas=False, exclude_edges=True)
+        assert result.status == "PASS", engine
+    # MuPDF blends the seam toward the inverted backdrop, so full-pixel comparison fails there.
+    mupdf = color_tier(_render(original, "mupdf"), _render(inverted, "mupdf"), canvas=False)
+    assert mupdf.status == "FAIL"

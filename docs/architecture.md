@@ -57,10 +57,13 @@ edits. It is a service-level API; the CLI still runs the V1 processor above.
 2. `native.interpret_document` runs the C++ interpreter of `nvert-native` in bounded worker
    processes. It returns each page's lexical spans, color instructions, paint uses, and blockers;
    it is the only module that imports `nvert_native`.
-3. `plan_transform` resolves DeviceGray and DeviceRGB colors exactly, applies `Invert` or `Replace`
-   to the paint uses a `PaintSelector` chooses, and plans byte patches: changed numeric operands,
+3. `plan_transform` resolves DeviceGray and DeviceRGB colors exactly, applies `Invert`, `Replace`,
+   or `SetColor` to the paint uses a `PaintSelector` chooses, and plans byte patches: changed
+   numeric operands,
    explicit setters for implicit colors, or local set and restore pairs. Any blocker rejects the
-   whole plan with stable codes.
+   whole plan with stable codes. Form XObjects, soft-mask groups, and Type 3 glyphs run as
+   invocations of their page; `routing.py` edits a shared stream in place when its uses agree and
+   otherwise routes a use to a clone through a copy-on-write `/Resources` dictionary.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.

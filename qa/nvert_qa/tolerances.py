@@ -13,6 +13,7 @@ class Tolerances:
     t1_box_pt: float
     t2_channel: int
     t2_edge_erosion_px: int
+    t2_output_edge_channel: int
     t3_channel: int
 
 
@@ -29,5 +30,6 @@ def tolerances() -> Tolerances:
         t1_box_pt=float(payload["t1_box_pt"]["value"]),
         t2_channel=int(payload["t2_channel"]["value"]),
         t2_edge_erosion_px=int(payload["t2_edge_erosion_px"]["value"]),
+        t2_output_edge_channel=int(payload["t2_output_edge_channel"]["value"]),
         t3_channel=int(payload["t3_channel"]["value"]),
     )
