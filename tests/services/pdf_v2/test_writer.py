@@ -17,13 +17,22 @@ from pypdf.generic import IndirectObject, NullObject
 
 from nvert.services.pdf_v2 import inspect_document, readers
 from nvert.services.pdf_v2.errors import (
+    InspectionError,
     PatchError,
+    PdfV2Error,
     RejectionCode,
     VerificationError,
     WriterError,
 )
-from nvert.services.pdf_v2.publish import publish_comment_probe
-from nvert.services.pdf_v2.types import ContentPatch, ContentRevision, ObjectRef, SourceSpan
+from nvert.services.pdf_v2.publish import PublicationOptions, publish_comment_probe
+from nvert.services.pdf_v2.types import (
+    DIAGNOSTIC_COMMENT,
+    ContentPatch,
+    ContentRevision,
+    InspectionPolicy,
+    ObjectRef,
+    SourceSpan,
+)
 from nvert.services.pdf_v2.verify import (
     _check_xref_objects,
     _revision_layout,
@@ -237,23 +246,58 @@ def test_writer_accepts_indirect_scalar_objects(
     verify_comment_candidate(source, candidate, ref)
 
 
-def test_writer_rejects_trailing_nonwhitespace_without_publication(
+def test_writer_keeps_inert_trailing_bytes_before_new_revision(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
     source = make_pdf(b"1 0 0 rg\n")
-    source.write_bytes(source.read_bytes() + b"trailing data")
+    # A download error page appended after %%EOF, without a final newline.
+    source.write_bytes(source.read_bytes() + b"Access denied.")
     snapshot = source.read_bytes()
     destination = tmp_path / "trailing-output.pdf"
 
-    with pytest.raises(WriterError, match="final startxref is missing"):
-        append_comment_revision(
-            snapshot, _content_ref(snapshot), hashlib.sha256(snapshot).hexdigest()
-        )
-    with pytest.raises(WriterError, match="final startxref is missing"):
-        publish_comment_probe(
-            source, destination, hashlib.sha256(snapshot).hexdigest(), _content_ref(snapshot)
-        )
+    assert inspect_document(source).trailing_bytes == len(b"Access denied.")
+    publish_comment_probe(
+        source, destination, hashlib.sha256(snapshot).hexdigest(), _content_ref(snapshot)
+    )
 
+    output = destination.read_bytes()
+    assert output.startswith(snapshot)
+    assert re.match(rb"\n\d+ 0 obj", output[len(snapshot) :])
+    with pikepdf.open(destination) as pdf:
+        assert DIAGNOSTIC_COMMENT in pdf.pages[0].Contents.read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("tail", "policy"),
+    [
+        (b"9 0 obj\n<< >>\nendobj\n", InspectionPolicy()),
+        (b"trailer << /Root 1 0 R >>", InspectionPolicy()),
+        (b"x" * 17, InspectionPolicy(max_trailing_bytes=16)),
+    ],
+)
+def test_writer_rejects_unsafe_trailing_bytes_without_publication(
+    make_pdf: Callable[..., Path], tmp_path: Path, tail: bytes, policy: InspectionPolicy
+) -> None:
+    source = make_pdf(b"1 0 0 rg\n")
+    source.write_bytes(source.read_bytes() + tail)
+    snapshot = source.read_bytes()
+    digest = hashlib.sha256(snapshot).hexdigest()
+    destination = tmp_path / "trailing-output.pdf"
+
+    with pytest.raises(InspectionError, match="unsafe bytes after it") as inspected:
+        inspect_document(source, policy)
+    assert inspected.value.code == RejectionCode.MALFORMED_INPUT
+    with pytest.raises(WriterError, match="final startxref is missing"):
+        _validate_source_layout(snapshot, 1_000, policy)
+    with pytest.raises(PdfV2Error) as published:
+        publish_comment_probe(
+            source,
+            destination,
+            digest,
+            _content_ref(snapshot),
+            options=PublicationOptions(policy=policy),
+        )
+    assert published.value.code == RejectionCode.MALFORMED_INPUT
     assert not destination.exists()
 
 
@@ -1605,7 +1649,7 @@ def test_source_layout_rejects_unusable_xref_pointer(target: bytes) -> None:
     source = b"%PDF-1.7\n" + target + b"\nstartxref\n9\n%%EOF\n"
 
     with pytest.raises(WriterError, match="xref stream exceeds trailer size") as caught:
-        _validate_source_layout(source, 5)
+        _validate_source_layout(source, 5, InspectionPolicy())
     assert caught.value.code == RejectionCode.MALFORMED_INPUT
 
 
@@ -1624,3 +1668,66 @@ def test_comment_revision_checks_only_the_edited_page() -> None:
 
     report = verify_comment_candidate(source, candidate, refs[1])
     assert report.changed_objects == (refs[1],)
+
+
+def _xref_stream_pdf(xref_number: int, size: int) -> bytes:
+    """Build an xref-stream PDF whose stream is object `xref_number` but declares `size`."""
+    content = b"1 0 0 rg 0 0 20 20 re f\n"
+    bodies = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Contents 4 0 R >>",
+        4: b"<< /Length %d >>\nstream\n" % len(content) + content + b"endstream",
+    }
+    data = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
+    rows = bytearray(b"\x00\x00\x00\x00\x00\xff")
+    for number, body in bodies.items():
+        rows += b"\x01" + len(data).to_bytes(4, "big") + b"\x00"
+        data += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(data)
+    data += (
+        b"%d 0 obj\n<< /Type /XRef /Size %d /Index [0 5] /W [1 4 1] /Root 1 0 R /Length %d >>\n"
+        b"stream\n"
+        % (xref_number, size, len(rows))
+        + rows
+        + b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n" % xref
+    )
+    return bytes(data)
+
+
+def test_writer_skips_quartz_xref_stream_number() -> None:
+    # Quartz append mode gives its xref stream the number that /Size declares as next free.
+    source = _xref_stream_pdf(5, 5)
+    ref = ObjectRef(4, 0)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+    assert _revision_layout(candidate).xref_stream == ObjectRef(6, 0)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert int(pdf.trailer.Size) == 7
+
+
+def test_writer_rejects_xref_stream_beyond_declared_size() -> None:
+    source = _xref_stream_pdf(6, 5)
+
+    with pytest.raises(WriterError, match="xref stream exceeds trailer size"):
+        append_comment_revision(source, ObjectRef(4, 0), hashlib.sha256(source).hexdigest())
+
+
+def test_comment_revision_edits_stream_with_eol_counted_in_length() -> None:
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page(page_size=(50, 50))
+    stream = pikepdf.Stream(pdf, b"")
+    stream.write(
+        zlib.compress(b"1 0 0 rg 0 0 20 20 re f\n") + b"\r\n", filter=pikepdf.Name.FlateDecode
+    )
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    ref = _content_ref(source)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)

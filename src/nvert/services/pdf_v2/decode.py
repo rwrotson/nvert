@@ -9,17 +9,18 @@ from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObj
 
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf_v2.layout import PDF_WHITESPACE
 from nvert.services.pdf_v2.lzw import decode_lzw
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
 
 _PREDICTOR_BITS = 8
 _MAX_PREDICTOR_COLORS = 16
-_PDF_WHITESPACE = b"\x00\t\n\x0c\r "
 _RUN_LENGTH_END = 128
 _DOUBLE_FILTER_CHAIN = 2
 _ASCII85_GROUP_LENGTH = 5
 _ASCII85_MAX_VALUE = 0xFFFFFFFF
+_FLATE_TRAILING_EOL = frozenset({b"", b"\n", b"\r", b"\r\n"})
 
 
 def _strict_flate(data: bytes, remaining: int) -> bytes:
@@ -34,7 +35,8 @@ def _strict_flate(data: bytes, remaining: int) -> bytes:
         ) from error
     if len(decoded) > remaining or decoder.unconsumed_tail:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder byte limit")
-    if not decoder.eof or decoder.unused_data:
+    # Some writers (Acrobat Distiller) count the end-of-line before endstream in /Length.
+    if not decoder.eof or decoder.unused_data not in _FLATE_TRAILING_EOL:
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "incomplete or trailing Flate data")
     return decoded
 
@@ -64,10 +66,10 @@ def _strict_ascii_hex(data: bytes, limit: int) -> bytes:
     output = bytearray()
     high_nibble: int | None = None
     for index, byte in enumerate(data):
-        if byte in _PDF_WHITESPACE:
+        if byte in PDF_WHITESPACE:
             continue
         if byte == ord(">"):
-            if any(tail not in _PDF_WHITESPACE for tail in data[index + 1 :]):
+            if any(tail not in PDF_WHITESPACE for tail in data[index + 1 :]):
                 raise InspectionError(RejectionCode.MALFORMED_INPUT, "trailing ASCIIHex data")
             if high_nibble is not None:
                 if len(output) >= limit:
@@ -87,7 +89,7 @@ def _strict_run_length(data: bytes, limit: int) -> bytes:
         control = data[index]
         index += 1
         if control == _RUN_LENGTH_END:
-            if any(tail not in _PDF_WHITESPACE for tail in data[index:]):
+            if any(tail not in PDF_WHITESPACE for tail in data[index:]):
                 raise InspectionError(RejectionCode.MALFORMED_INPUT, "trailing RunLength data")
             return bytes(output)
         length = control + 1 if control < _RUN_LENGTH_END else 257 - control
@@ -118,7 +120,7 @@ def _append_ascii85_group(output: bytearray, digits: list[int], limit: int) -> N
 
 
 def _consume_ascii85_byte(output: bytearray, digits: list[int], byte: int, limit: int) -> None:
-    if byte in _PDF_WHITESPACE:
+    if byte in PDF_WHITESPACE:
         return
     if byte == ord("z"):
         if digits:
@@ -136,7 +138,7 @@ def _consume_ascii85_byte(output: bytearray, digits: list[int], byte: int, limit
 
 
 def _strict_ascii85(data: bytes, limit: int) -> bytes:
-    framed = data.strip(_PDF_WHITESPACE)
+    framed = data.strip(PDF_WHITESPACE)
     if not framed.endswith(b"~>"):
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "missing ASCII85 end marker")
     body = framed[2:-2] if framed.startswith(b"<~") else framed[:-2]
@@ -364,9 +366,9 @@ def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None
     return _decode_filter_chain(names, parameters, raw, budget)
 
 
-def _open_reader(source: bytes) -> PdfReader:
+def _open_reader(source: bytes, password: str) -> PdfReader:
     try:
-        return strict_pypdf_reader(source)
+        return strict_pypdf_reader(source, password)
     except LimitReachedError as error:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "decoder input limit") from error
     except PARSER_ERRORS as error:
@@ -424,7 +426,7 @@ def decode_stream_bytes(
     """Decode one indirect stream within the policy's input and page-content limits."""
     policy = policy or InspectionPolicy()
     _check_source_size(source, policy)
-    return decode_with_reader(_open_reader(source), ref, policy)
+    return decode_with_reader(_open_reader(source, policy.password), ref, policy)
 
 
 class IndependentContentDecoder:
@@ -443,7 +445,7 @@ class IndependentContentDecoder:
             raise InspectionError(
                 RejectionCode.SOURCE_CHANGED, "decoder input differs from inventory"
             )
-        self._reader = _open_reader(source)
+        self._reader = _open_reader(source, self._policy.password)
         self._inventory = inventory
 
     @property

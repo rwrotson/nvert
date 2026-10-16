@@ -16,7 +16,9 @@ from pypdf.generic import (
     StreamObject,
 )
 
+from nvert.services.pdf_v2.crypt import authenticate
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
+from nvert.services.pdf_v2.layout import body_end
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
     INVENTORY_SCHEMA_VERSION,
@@ -62,12 +64,20 @@ def _page_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
     return tuple(refs)
 
 
+def _is_allocated(reader: PdfReader, ref: ObjectRef) -> bool:
+    if ref.generation == 0 and ref.number in reader.xref_objStm:
+        return True
+    offsets = reader.xref.get(ref.generation, {})
+    if ref.number not in offsets:
+        return False
+    if reader.xref_free_entry.get(ref.generation, {}).get(ref.number, False):
+        return False
+    # Offset 0 holds the header, so an in-use entry there defines no object (written by Quartz).
+    return bool(offsets[ref.number])
+
+
 def _resolve_allocated(reader: PdfReader, value: IndirectObject, ref: ObjectRef) -> PdfObject:
-    allocated = (ref.generation == 0 and ref.number in reader.xref_objStm) or (
-        ref.number in reader.xref.get(ref.generation, {})
-        and not reader.xref_free_entry.get(ref.generation, {}).get(ref.number, False)
-    )
-    if not allocated:
+    if not _is_allocated(reader, ref):
         raise InspectionError(RejectionCode.MALFORMED_INPUT, f"dangling object reference: {ref}")
     resolved = value.get_object()
     if resolved is None:
@@ -75,26 +85,74 @@ def _resolve_allocated(reader: PdfReader, value: IndirectObject, ref: ObjectRef)
     return resolved
 
 
-def _reachable_refs(reader: PdfReader, limit: int) -> tuple[ObjectRef, ...]:
-    pending: list[PdfObject] = [reader.trailer]
-    seen: set[ObjectRef] = set()
-    while pending:
-        value = pending.pop()
-        if isinstance(value, IndirectObject):
-            ref = ObjectRef(value.idnum, value.generation)
-            if ref in seen:
-                continue
-            seen.add(ref)
-            if len(seen) > limit:
-                raise InspectionError(
-                    RejectionCode.RESOURCE_LIMIT, "input exceeds reachable-object limit"
-                )
-            pending.append(_resolve_allocated(reader, value, ref))
-        elif isinstance(value, DictionaryObject):
-            pending.extend(value.values())
-        elif isinstance(value, ArrayObject):
-            pending.extend(value)
-    return tuple(sorted(seen, key=lambda ref: (ref.number, ref.generation)))
+# Catalog and trailer subtrees that never affect rendering. A reference in them to an undefined
+# object is the null object (ISO 32000-2, 7.3.10); elsewhere it remains a rejection.
+_NON_RENDERING_CATALOG_KEYS = frozenset({"/Outlines", "/StructTreeRoot"})
+_NON_RENDERING_TRAILER_KEYS = frozenset({"/Info"})
+
+
+class _Reachability:
+    def __init__(self, reader: PdfReader, limit: int) -> None:
+        self.reader = reader
+        self.limit = limit
+        self.seen: set[ObjectRef] = set()
+        self.null_refs: set[ObjectRef] = set()
+
+    def visit(self, value: PdfObject) -> PdfObject:
+        """Record one strictly resolved reference without walking its children."""
+        if not isinstance(value, IndirectObject):
+            return value
+        ref = ObjectRef(value.idnum, value.generation)
+        self.seen.add(ref)
+        if len(self.seen) > self.limit:
+            raise InspectionError(
+                RejectionCode.RESOURCE_LIMIT, "input exceeds reachable-object limit"
+            )
+        return _resolve_allocated(self.reader, value, ref)
+
+    def walk(self, roots: list[PdfObject], *, allow_null: bool) -> None:
+        pending = list(roots)
+        while pending:
+            value = pending.pop()
+            if isinstance(value, IndirectObject):
+                ref = ObjectRef(value.idnum, value.generation)
+                if ref in self.seen or ref in self.null_refs:
+                    continue
+                if allow_null and not _is_allocated(self.reader, ref):
+                    self.null_refs.add(ref)
+                    continue
+                pending.append(self.visit(value))
+            elif isinstance(value, DictionaryObject):
+                pending.extend(value.values())
+            elif isinstance(value, ArrayObject):
+                pending.extend(value)
+
+
+def _reachable_refs(
+    reader: PdfReader, limit: int
+) -> tuple[tuple[ObjectRef, ...], tuple[ObjectRef, ...]]:
+    """Return reachable allocated refs and undefined refs read as null outside rendering paths."""
+    reachability = _Reachability(reader, limit)
+    trailer = reader.trailer
+    deferred = [trailer.raw_get(key) for key in _NON_RENDERING_TRAILER_KEYS if key in trailer]
+    rendering = [
+        value
+        for key, value in trailer.items()
+        if key not in _NON_RENDERING_TRAILER_KEYS and key != "/Root"
+    ]
+    root = trailer.raw_get("/Root")
+    catalog = reachability.visit(root)
+    if isinstance(catalog, DictionaryObject):
+        for key in catalog:
+            target = deferred if key in _NON_RENDERING_CATALOG_KEYS else rendering
+            target.append(catalog.raw_get(key))
+    reachability.walk(rendering, allow_null=False)
+    reachability.walk(deferred, allow_null=True)
+
+    def ordered(refs: set[ObjectRef]) -> tuple[ObjectRef, ...]:
+        return tuple(sorted(refs, key=lambda ref: (ref.number, ref.generation)))
+
+    return ordered(reachability.seen), ordered(reachability.null_refs)
 
 
 def _catalog_features(primary: PdfFileReader, independent: PdfReader) -> CatalogFeatures:
@@ -431,27 +489,28 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
         stream.seek(0)
         header_version = _header_version(stream)
+        end = body_end(stream.getvalue(), policy.max_trailing_bytes)
+        if end is None:
+            raise InspectionError(
+                RejectionCode.MALFORMED_INPUT, "missing %%EOF or unsafe bytes after it"
+            )
         stream.seek(0)
         primary = PdfFileReader(stream, strict=True)
+        encryption = authenticate(primary, policy.password)
         _check_catalog_version(primary)
         version = ".".join(map(str, primary.input_version))
         revisions = primary.total_revisions
         has_xref_stream = primary.has_xref_stream or primary.xrefs.hybrid_xrefs_present
         signed = bool(primary.embedded_signatures)
-        encrypted = bool(primary.encrypt_dict)
         stream.seek(0)
-        independent = strict_pypdf_reader(stream)
-        if independent.is_encrypted != encrypted:
+        independent = strict_pypdf_reader(stream, policy.password)
+        if independent.is_encrypted != (encryption is not None):
             raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "encryption status differs")
-        if encrypted:
-            raise InspectionError(
-                RejectionCode.UNSUPPORTED_ENCRYPTION, "encrypted inventory requires credentials"
-            )
         page_refs = _page_refs(independent, policy.max_pages)
         page_resources = _page_resources(independent, page_refs, policy.max_reachable_objects)
         page_contents = _page_contents(independent, page_refs)
         page_annotations = _page_annotations(independent, page_refs, policy.max_reachable_objects)
-        reachable_refs = _reachable_refs(independent, policy.max_reachable_objects)
+        reachable_refs, null_refs = _reachable_refs(independent, policy.max_reachable_objects)
         resource_streams = _resource_streams(
             independent,
             reachable_refs,
@@ -475,10 +534,12 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             page_contents=page_contents,
             page_annotations=page_annotations,
             reachable_refs=reachable_refs,
+            null_refs=null_refs,
+            trailing_bytes=size - end,
             catalog_features=catalog_features,
             revision_count=revisions,
             has_xref_stream=has_xref_stream,
-            encrypted=encrypted,
+            encryption=encryption,
             signed=signed,
         )
     except InspectionError:

@@ -1008,8 +1008,8 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | --- | --- | --- |
 | 0 | Complete | Research, accepted contract, and this handoff document. |
 | 1 | Complete | Reader inventory, preservation verifier foundation, qualified incremental writer. |
-| 1b | In progress | Local external corpus tooling and render-diff harness. |
-| 1c | Not started | Qualified compatibility expansion for rejected local PDFs. |
+| 1b | Complete | Local external corpus tooling and render-diff harness. |
+| 1c | In progress | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Not started | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Not started | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Not started | Explicit-background recognition and authorized canvas handling. |
@@ -1861,7 +1861,25 @@ publication rejects, counting pages with pikepdf, so every selected original is 
 itself. A worker that dies breaks every unfinished future in its process pool; those files are now
 rerun one at a time, and only a file that breaks a pool alone is recorded as `CRASH`. Before, all
 of them received a final `CRASH` record and were skipped on resume. `ENGINE_MISMATCH` now fails
-the file and counts as a report failure. The QA suite passes with 57 tests.
+the file and counts as a report failure. The QA suite passes with 55 tests.
+
+External smoke qualification (2026-10-16): `corpus-fetch --tier smoke --seed 0` built a pool of
+1,893 hash-verified candidates (383 MB) from all pinned sources, arXiv, and the five local books.
+Isolated feature extraction rejected 145 fetched files (87 `MALFORMED_INPUT`, 53 `CRASH`, two
+timeouts, two unavailable links, one non-PDF), so files that crash the native inspector are not in
+the pool; this selection bias is recorded here rather than hidden. Selecting twice produced the
+same 300-entry lock. `corpus-run --checks structure,render --max-pages-per-file 20` on the final
+code, with four workers and no concurrent load, took 37 minutes and recorded 17,584 passing page
+checks (T0 9,078, T1 5,672, T3 2,834) and no `FAIL`, `CRASH`, or `UNSTABLE` record. Every
+inventory-passing file (237) has passing no-op and comment-probe T0 and T1 records in both engines
+at 72 and 144 DPI; 214 files pass completely and 86 end with explicit rejections. Fourteen original
+renders are `RENDER_UNAVAILABLE`: MuPDF and PDFium deterministically refuse deliberately broken
+engine test files (exit status 1). The report lists 194 `FONT_SUBSTITUTION` pages. An earlier run of
+the same lock under heavy concurrent load produced nine output-render crashes and 302 unavailable
+originals that did not reproduce in isolation; render crash records now keep the worker exit
+status. That run also exposed a classifier crash on a string-valued font resource, now classified
+as `invalid_resources`. No corpus file, run, or report entered the working tree. Stage 1b meets
+its acceptance criteria and is complete.
 
 Implement Sections 9.7 and 9.8: `qa/nvert_qa` (engine adapters, oracle tiers T0–T3, simple-page
 classifier, reports, minimizer), corpus tooling with `qa/corpus/sources.toml`, local `qa-*` and
@@ -1895,6 +1913,50 @@ separate feature. Investigate repeated object-ID mismatches first, then writer r
 the final `startxref`, xref-stream size, and Flate termination. Reduce each candidate failure to a
 synthetic regression fixture; keep the Books files, paths, contents, and passwords out of Git and
 CI. Record only aggregate outcomes and failure families in this document.
+
+Progress (2026-10-16): The same unchanged Books selection now verifies 98 of 99 comment
+revisions (baseline 82; 81 before a verifier regression was fixed). The families and their
+qualified handling:
+
+- Undefined references (10 files, all from macOS Quartz or one outline). Quartz writes in-use
+  classic xref entries at offset 0 for objects it never defines and references them from
+  `/StructTreeRoot` (`/IDTree`, `/ParentTree`); another file's `/Outlines` points to an absent
+  object. Inspection walks rendering-relevant objects strictly first, then `/Info`, `/Outlines`,
+  and `/StructTreeRoot`, where a reference to an undefined object is the null object
+  (ISO 32000-2, 7.3.10) and is recorded in `DocumentInventory.null_refs`. The same reference
+  reached from any rendering path still rejects. A verifier mutation that defines the null object
+  in the new revision is rejected because the unchanged structure root then resolves differently.
+- Verifier regression (1 file). The 2026-10-16 qpdf-layer comparison expanded child references
+  and saw qpdf's in-memory objects for pushed-down inherited page attributes, whose numbers
+  follow the file's last object and shift when the candidate adds an xref stream. References to
+  objects outside each file's xref are now compared by value; a reference to a genuinely new
+  candidate object still differs.
+- Bytes after the final `%%EOF` (1 file, an appended download error page). Inspection, writer, and
+  verifier share `layout.body_end`: at most `max_trailing_bytes` (1,024) inert bytes without PDF
+  structural keywords are accepted and recorded as `trailing_bytes`; the new revision starts after
+  an end-of-line.
+- Quartz append-mode xref stream numbered `/Size` (1 file). New objects are numbered after it; an
+  xref-stream number above `/Size` still rejects.
+- Flate data followed by its end-of-line inside `/Length` (1 file, Acrobat Distiller). Exactly
+  `\n`, `\r`, or `\r\n` after the zlib end is accepted; any other trailing data still rejects.
+- Encryption (2 files: AES-128 V4/R4 and AES-256 V5/R6, empty user password, restrictive
+  permissions). By user decision, an input that opens with `InspectionPolicy.password` (default
+  empty) is edited like an unencrypted one, regardless of permission flags. Only the standard
+  handler with `StdCF` AESV2/AESV3 and encrypted metadata is qualified; RC4, other handlers, and
+  wrong passwords reject as `UNSUPPORTED_ENCRYPTION`. pyHanko encrypts the new revision with the
+  document key, the `/Encrypt` reference and `/ID[0]` are protected, and the password is excluded
+  from the policy's `repr`.
+- Input size (1 file, 154 MiB). Inspection and output defaults are now 256 MiB, defined once in
+  `InspectionPolicy` and used by the QA corpus and renderer. Measured: the 154 MiB book takes
+  5.6 s with 709 MiB peak RSS; a synthetic 248 MiB file of four uncompressed images takes 4.7 s
+  with 1.27 GB peak RSS (about 5x input) and 422 bytes of output growth. pypdf separately rejects
+  a single stream declared above its own length limit as `RESOURCE_LIMIT`.
+
+The remaining file has a PDFTron xref stream that declares itself with generation 1; strict pyHanko
+rejects the orphaned generation, and relaxing that check requires its private API, so it remains
+`MALFORMED_INPUT`. Each family has synthetic fixtures. All 17 newly accepted files pass no-op and
+comment publication with T0, T1, and T3 at 72 and 144 DPI on their first 20 pages in both engines
+(4,488 page checks, no failure or unstable page).
 
 Only admit an input form when the original bytes remain a prefix of the incremental output, the
 independent verifier proves the intended revision and protected-object equality, and Stage 1b T0

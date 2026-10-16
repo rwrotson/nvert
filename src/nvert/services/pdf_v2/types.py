@@ -1,7 +1,9 @@
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, field, fields
 from typing import Literal
 
-INVENTORY_SCHEMA_VERSION = 8
+INVENTORY_SCHEMA_VERSION = 9
+# Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
+_DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
 DIAGNOSTIC_COMMENT = b"\n% nvert preservation probe\n"
 
@@ -46,20 +48,27 @@ class ContentRevision:
 class InspectionPolicy:
     """Bound the input size and processing work accepted by V2 services."""
 
-    max_input_bytes: int = 128 * 1024 * 1024
+    max_input_bytes: int = _DEFAULT_PDF_BYTES
     max_pages: int = 2_000
     max_reachable_objects: int = 100_000
     max_page_content_bytes: int = 4 * 1024 * 1024
     decode_work_factor: int = 4
     max_page_streams: int = 64
     max_lzw_clear_codes: int = 1_024
-    max_output_bytes: int = 128 * 1024 * 1024
+    max_output_bytes: int = _DEFAULT_PDF_BYTES
+    max_trailing_bytes: int = 1_024
+    # User or owner password for an encrypted input; the empty password opens most books.
+    password: str = field(default="", repr=False)
 
     def __post_init__(self) -> None:
-        for field in fields(self):
-            value = getattr(self, field.name)
+        if type(self.password) is not str:
+            raise ValueError("policy password must be a string")
+        for item in fields(self):
+            if item.name == "password":
+                continue
+            value = getattr(self, item.name)
             if type(value) is not int or value <= 0:
-                raise ValueError(f"policy limit must be a positive integer: {field.name}")
+                raise ValueError(f"policy limit must be a positive integer: {item.name}")
 
     @property
     def decode_work_bytes(self) -> int:
@@ -151,6 +160,14 @@ class PageAnnotations:
 
 
 @dataclass(frozen=True, slots=True)
+class EncryptionInventory:
+    """Describe a qualified standard-security encryption opened with the policy password."""
+
+    method: Literal["AESV2", "AESV3"]
+    revision: int
+
+
+@dataclass(frozen=True, slots=True)
 class DocumentInventory:
     """Summarize structural facts agreed by independent PDF parsers."""
 
@@ -166,11 +183,18 @@ class DocumentInventory:
     page_contents: tuple[PageContents, ...]
     page_annotations: tuple[PageAnnotations, ...]
     reachable_refs: tuple[ObjectRef, ...]
+    null_refs: tuple[ObjectRef, ...]
+    trailing_bytes: int
     catalog_features: CatalogFeatures
     revision_count: int
     has_xref_stream: bool
-    encrypted: bool
+    encryption: EncryptionInventory | None
     signed: bool
+
+    @property
+    def encrypted(self) -> bool:
+        """Report whether the document uses encryption."""
+        return self.encryption is not None
 
 
 @dataclass(frozen=True, slots=True)

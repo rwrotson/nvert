@@ -117,7 +117,7 @@ def test_inspection_reports_parser_limit_as_resource_limit(
 ) -> None:
     source, _ = _source()
 
-    def limited(_: object) -> object:
+    def limited(*_: object) -> object:
         raise LimitReachedError("object limit")
 
     monkeypatch.setattr(inspect_module, "strict_pypdf_reader", limited)

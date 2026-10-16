@@ -74,7 +74,7 @@ def test_signed_input_is_inspect_only(make_pdf: Callable[..., Path], tmp_path: P
     assert not destination.exists()
 
 
-def test_encrypted_input_is_rejected_without_output(
+def test_password_protected_input_is_rejected_without_output(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
     source = make_pdf(b"1 0 0 rg\n")
@@ -88,7 +88,7 @@ def test_encrypted_input_is_rejected_without_output(
     with pytest.raises(InspectionError) as error:
         inspect_document(encrypted)
     assert error.value.code == "UNSUPPORTED_ENCRYPTION"
-    with pytest.raises(WriterError, match="encrypted input requires"):
+    with pytest.raises(WriterError, match="encrypted input requires credentials"):
         append_comment_revision(encrypted.read_bytes(), ref, digest)
     with pytest.raises(InspectionError) as error:
         publish_comment_probe(encrypted, destination, digest, ref)

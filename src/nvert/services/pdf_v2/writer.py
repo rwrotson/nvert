@@ -3,11 +3,13 @@ import re
 from collections.abc import Buffer, Sequence
 from dataclasses import dataclass
 from io import BytesIO
+from typing import BinaryIO
 
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
 
+from nvert.services.pdf_v2.crypt import authenticate
 from nvert.services.pdf_v2.decode import IndependentContentDecoder, check_decoded_page_output
 from nvert.services.pdf_v2.errors import (
     InspectionError,
@@ -16,6 +18,12 @@ from nvert.services.pdf_v2.errors import (
     parser_errors_as,
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf_v2.layout import (
+    OBJECT_HEADER,
+    PDF_DELIMITERS,
+    body_end,
+    final_startxref,
+)
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.types import (
     DIAGNOSTIC_COMMENT,
@@ -42,7 +50,6 @@ class _BoundedRevisionOutput(BytesIO):
 
 
 _NEGATIVE_ZERO = re.compile(rb"-(?:0+(?:\.0*)?|\.0+)")
-_PDF_DELIMITERS = b"\x00\t\n\x0c\r ()<>[]{}/%"
 
 
 def _after_literal_string(data: bytes, start: int) -> int:
@@ -75,7 +82,7 @@ def _after_ignored_token(data: bytes, cursor: int) -> int | None:
         return close + 1 if close >= 0 else len(data)
     if char == ord("/"):
         cursor += 1
-        while cursor < len(data) and data[cursor] not in _PDF_DELIMITERS:
+        while cursor < len(data) and data[cursor] not in PDF_DELIMITERS:
             cursor += 1
         return cursor
     return None
@@ -83,7 +90,7 @@ def _after_ignored_token(data: bytes, cursor: int) -> int | None:
 
 def _after_pdf_word(data: bytes, cursor: int) -> int:
     cursor += 1
-    while cursor < len(data) and data[cursor] not in _PDF_DELIMITERS:
+    while cursor < len(data) and data[cursor] not in PDF_DELIMITERS:
         cursor += 1
     return cursor
 
@@ -103,7 +110,7 @@ def _has_negative_zero_in_dictionary(data: bytes) -> bool:
             cursor += 2
             if depth == 0:
                 return False
-        elif data[cursor] in _PDF_DELIMITERS:
+        elif data[cursor] in PDF_DELIMITERS:
             cursor += 1
         else:
             end = _after_pdf_word(data, cursor)
@@ -116,24 +123,38 @@ def _has_negative_zero_in_dictionary(data: bytes) -> bool:
 class _PreservationWriter(IncrementalPdfFileWriter):
     output_version = (1, 0)
 
-    def __init__(self, stream: BytesIO, reader: PdfFileReader) -> None:
+    def __init__(
+        self, stream: BytesIO, reader: PdfFileReader, next_number: int | None = None
+    ) -> None:
         super().__init__(stream, prev=reader)
-        # pyHanko expects the last allocated ID, while /Size is the next free ID.
-        self._lastobj_id = int(reader.trailer["/Size"]) - 1
+        if next_number is None:
+            next_number = int(reader.trailer["/Size"])
+        # pyHanko expects the last allocated ID, not the next free one.
+        self._lastobj_id = next_number - 1
 
     def _update_meta(self) -> None:
         pass
 
+    def _write_header(self, stream: BinaryIO) -> None:
+        super()._write_header(stream)  # type: ignore[no-untyped-call]
+        # An object header must follow a delimiter; the source may end in trailing bytes.
+        if not self.input_stream.getvalue().endswith((b"\n", b"\r")):
+            stream.write(b"\n")
 
-def _validate_source_layout(source: bytes, declared_size: int) -> None:
-    tail = re.search(rb"startxref\s+(\d+)\s+%%EOF\s*\Z", source)
-    if tail is None:
+
+def _validate_source_layout(source: bytes, declared_size: int, policy: InspectionPolicy) -> int:
+    """Return the first object number free for a new revision."""
+    end = body_end(source, policy.max_trailing_bytes)
+    xref_offset = None if end is None else final_startxref(source, end)
+    if xref_offset is None:
         raise WriterError(RejectionCode.MALFORMED_INPUT, "final startxref is missing")
-    xref_offset = int(tail.group(1))
-    if not source.startswith(b"xref", xref_offset):
-        header = re.match(rb"(\d+)\s+\d+\s+obj\b", source[xref_offset:])
-        if header is None or int(header.group(1)) >= declared_size:
-            raise WriterError(RejectionCode.MALFORMED_INPUT, "xref stream exceeds trailer size")
+    if source.startswith(b"xref", xref_offset):
+        return declared_size
+    header = OBJECT_HEADER.match(source, xref_offset)
+    if header is None or int(header.group(1)) > declared_size:
+        raise WriterError(RejectionCode.MALFORMED_INPUT, "xref stream exceeds trailer size")
+    # Quartz append mode numbers its xref stream /Size; skip it so the new one cannot reuse it.
+    return max(declared_size, int(header.group(1)) + 1)
 
 
 def _malformed(message: str) -> WriterError:
@@ -145,6 +166,7 @@ class _SourceSnapshot:
     data: bytes
     stream: BytesIO
     reader: PdfFileReader
+    next_number: int
     decoder: IndependentContentDecoder
     inventory: DocumentInventory
     page_streams: frozenset[ObjectRef]
@@ -156,13 +178,15 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         raise WriterError(RejectionCode.SOURCE_CHANGED, "source hash changed")
     input_stream = BytesIO(source)
     reader = PdfFileReader(input_stream, strict=True)
-    if reader.encrypt_dict:
-        raise WriterError(
-            RejectionCode.UNSUPPORTED_ENCRYPTION, "encrypted input requires a qualified writer path"
-        )
+    # A document that opens with the policy password is edited like an unencrypted one;
+    # pyHanko encrypts the new revision with the document's key.
+    try:
+        authenticate(reader, policy.password)
+    except InspectionError as error:
+        raise WriterError(error.code, str(error)) from error
     if reader.embedded_signatures:
         raise WriterError(RejectionCode.SIGNED_INPUT, "signed input is inspect-only")
-    _validate_source_layout(source, int(reader.trailer["/Size"]))
+    next_number = _validate_source_layout(source, int(reader.trailer["/Size"]), policy)
     try:
         inventory = inspect_bytes(source, policy)
         decoder = IndependentContentDecoder(source, inventory, policy=policy)
@@ -172,6 +196,7 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         data=source,
         stream=input_stream,
         reader=reader,
+        next_number=next_number,
         decoder=decoder,
         inventory=inventory,
         page_streams=frozenset(
@@ -231,7 +256,7 @@ def _replacement_stream(original: generic.StreamObject, updated: bytes) -> gener
 
 
 def _write_revision(snapshot: _SourceSnapshot, edits: Sequence[_Edit]) -> bytes:
-    writer = _PreservationWriter(snapshot.stream, snapshot.reader)
+    writer = _PreservationWriter(snapshot.stream, snapshot.reader, snapshot.next_number)
     for ref, original, updated in edits:
         writer.objects[(ref.generation, ref.number)] = _replacement_stream(original, updated)
     output_stream = _BoundedRevisionOutput(snapshot.policy.max_output_bytes)

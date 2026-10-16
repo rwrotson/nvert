@@ -1,7 +1,9 @@
+import hashlib
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from io import BytesIO
+from pathlib import Path
 from typing import cast
 
 import pikepdf
@@ -9,6 +11,7 @@ import pytest
 from pypdf import PdfReader
 
 from nvert.services.pdf_v2.errors import RejectionCode, VerificationError
+from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import DIAGNOSTIC_COMMENT, InspectionPolicy, ObjectRef
 from nvert.services.pdf_v2.verify import (
@@ -20,13 +23,16 @@ from nvert.services.pdf_v2.verify import (
     _check_untouched_object,
     _check_xref_objects,
     _DecoderSnapshot,
+    _KnownObjects,
     _revision_layout,
     _RevisionLayout,
+    _same_value,
     _serialized_object,
     _xref_binding,
     verify_comment_candidate,
     verify_content_batch_candidate,
 )
+from nvert.services.pdf_v2.writer import append_comment_revision
 
 _OBJECTS = {
     1: b"<< /Type /Catalog /Pages 2 0 R /Lang (en) /Extra 4 0 R /Real 5 0 R /Flag 6 0 R "
@@ -123,7 +129,7 @@ def test_qpdf_layer_rejects_changed_object(number: int, replacement: bytes, mess
         after = updated.get_object((number, 0))
 
         with pytest.raises(VerificationError, match=message) as caught:
-            _check_untouched_object(before, after, ref)
+            _check_untouched_object(before, after, ref, _known(original, updated))
     assert caught.value.check == "existing_objects"
 
 
@@ -131,8 +137,15 @@ def test_qpdf_layer_rejects_changed_object(number: int, replacement: bytes, mess
 def test_qpdf_layer_accepts_unchanged_object(number: int) -> None:
     with _pair() as (original, updated):
         _check_untouched_object(
-            original.get_object((number, 0)), updated.get_object((number, 0)), ObjectRef(number, 0)
+            original.get_object((number, 0)),
+            updated.get_object((number, 0)),
+            ObjectRef(number, 0),
+            _known(original, updated),
         )
+
+
+def _known(original: pikepdf.Pdf, updated: pikepdf.Pdf) -> _KnownObjects:
+    return _KnownObjects(frozenset(original.get_xref_table()), frozenset(updated.get_xref_table()))
 
 
 def _probe_stream() -> bytes:
@@ -241,6 +254,9 @@ def test_verifier_rejects_qpdf_decode_failure(monkeypatch: pytest.MonkeyPatch) -
 
 
 class _MissingObjects:
+    def get_xref_table(self) -> dict[tuple[int, int], object]:
+        return {}
+
     def get_object(self, objgen: tuple[int, int]) -> pikepdf.Object:
         raise KeyError(objgen)
 
@@ -353,3 +369,79 @@ def test_classic_trailer_check_rejects_unparsable_trailer() -> None:
 
     with pytest.raises(VerificationError, match="cannot parse classic trailer"):
         _check_classic_trailer_tail(broken, layout, reader)
+
+
+def test_inherited_page_attributes_verify_with_xref_stream() -> None:
+    pdf = pikepdf.new()
+    for _ in range(2):
+        pdf.add_blank_page(page_size=(50, 50))
+    for page in pdf.pages:
+        del page.obj["/MediaBox"]
+        page.obj.Contents = pdf.make_stream(b"1 0 0 rg 0 0 20 20 re f\n")
+    pdf.Root.Pages.MediaBox = pikepdf.Array([0, 0, 50, 50])
+    stream = BytesIO()
+    pdf.save(stream, object_stream_mode=pikepdf.ObjectStreamMode.generate)
+    source = stream.getvalue()
+    target = inspect_bytes(source).page_contents[0].streams[0]
+    candidate = append_comment_revision(source, target, hashlib.sha256(source).hexdigest())
+
+    # qpdf pushes the inherited box into each page as a temporary object whose number
+    # follows the last object, which the candidate's new xref stream shifts by one.
+    verify_comment_candidate(source, candidate, target)
+
+
+def _temporary_box(pdf: pikepdf.Pdf, *, padding: int) -> pikepdf.Dictionary:
+    for _ in range(padding):
+        pdf.make_indirect(pikepdf.Dictionary())
+    return pikepdf.Dictionary(MediaBox=pdf.make_indirect(pikepdf.Array([0, 0, 50, 50])))
+
+
+def test_temporary_objects_compare_by_value() -> None:
+    with pikepdf.new() as first, pikepdf.new() as second:
+        before = _temporary_box(first, padding=0)
+        after = _temporary_box(second, padding=1)
+        assert before.MediaBox.objgen != after.MediaBox.objgen
+        known = _KnownObjects(frozenset(), frozenset())
+
+        assert _same_value(before, after, known)
+        after.MediaBox[2] = 51
+        assert not _same_value(before, after, known)
+
+
+def test_temporary_object_differs_from_new_xref_reference() -> None:
+    with pikepdf.new() as first, pikepdf.new() as second:
+        before = _temporary_box(first, padding=0)
+        after = _temporary_box(second, padding=0)
+        # The candidate's box is a real xref object, as if a new revision had allocated it.
+        known = _KnownObjects(frozenset(), frozenset({after.MediaBox.objgen}))
+
+        assert not _same_value(before, after, known)
+
+
+def _temporary_cycle(pdf: pikepdf.Pdf, payload: bytes) -> pikepdf.Dictionary:
+    first = pdf.make_indirect(pikepdf.Dictionary())
+    second = pdf.make_indirect(pikepdf.Dictionary(Back=first))
+    first.Next = second
+    first.Data = pdf.make_stream(payload)
+    return pikepdf.Dictionary(Start=first)
+
+
+def test_temporary_cycles_and_streams_compare_by_value() -> None:
+    known = _KnownObjects(frozenset(), frozenset())
+    with pikepdf.new() as first, pikepdf.new() as second, pikepdf.new() as third:
+        before = _temporary_cycle(first, b"same")
+
+        assert _same_value(before, _temporary_cycle(second, b"same"), known)
+        assert not _same_value(before, _temporary_cycle(third, b"other"), known)
+
+
+def test_verifier_rejects_source_with_unsafe_trailing_bytes(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf(b"1 0 0 rg\n").read_bytes() + b"Access denied."
+    ref = inspect_bytes(source).page_contents[0].streams[0]
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    with pytest.raises(VerificationError, match="unsafe bytes") as caught:
+        verify_comment_candidate(
+            source, candidate, ref, policy=InspectionPolicy(max_trailing_bytes=4)
+        )
+    assert _rejected_check(caught) == "revision_layout"

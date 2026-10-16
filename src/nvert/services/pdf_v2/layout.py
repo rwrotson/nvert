@@ -1,0 +1,34 @@
+import re
+
+PDF_WHITESPACE = b"\x00\t\n\x0c\r "
+PDF_DELIMITERS = PDF_WHITESPACE + b"()<>[]{}/%"
+OBJECT_HEADER = re.compile(rb"(\d+)\s+(\d+)\s+obj\b")
+STARTXREF_TAIL = re.compile(rb"[" + re.escape(PDF_WHITESPACE) + rb"]*startxref\s+(\d+)\s+%%EOF\s*")
+_EOF_MARKER = b"%%EOF"
+_STRUCTURAL_TOKEN = re.compile(rb"obj|stream|xref|trailer|%%EOF|%PDF")
+
+
+def body_end(data: bytes, max_trailing_bytes: int) -> int | None:
+    """Return where the PDF ends before inert trailing bytes, or None if the tail is unsafe."""
+    marker = data.rfind(_EOF_MARKER)
+    if marker < 0:
+        return None
+    end = marker + len(_EOF_MARKER)
+    for eol in (b"\r\n", b"\n", b"\r"):
+        if data.startswith(eol, end):
+            end += len(eol)
+            break
+    tail = data[end:]
+    if not tail.strip(PDF_WHITESPACE):
+        return len(data)
+    # Bytes appended after the final %%EOF, such as a download error page, are never parsed;
+    # a tail that could be read as PDF structure is rejected instead.
+    if len(tail) > max_trailing_bytes or _STRUCTURAL_TOKEN.search(tail):
+        return None
+    return end
+
+
+def final_startxref(data: bytes, end: int) -> int | None:
+    """Return the offset named by the last startxref before `end`, if it ends the file there."""
+    pointer = STARTXREF_TAIL.fullmatch(data, max(data.rfind(b"startxref", 0, end), 0), end)
+    return None if pointer is None else int(pointer.group(1))

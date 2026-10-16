@@ -176,22 +176,34 @@ def test_decoder_rejects_corrupt_flate_that_pypdf_recovers(
     assert error.value.code == "MALFORMED_INPUT"
 
 
-def test_decoder_rejects_trailing_flate_data() -> None:
+def _flate_page(raw: bytes) -> tuple[bytes, ObjectRef]:
     pdf = pikepdf.Pdf.new()
     page = pdf.add_blank_page()
-    content = b"0 0 m\n"
     stream = pikepdf.Stream(pdf, b"")
-    stream.write(zlib.compress(content) + b"junk", filter=pikepdf.Name.FlateDecode)
+    stream.write(raw, filter=pikepdf.Name.FlateDecode)
     page.Contents = stream
     output = BytesIO()
     pdf.save(output)
     snapshot = output.getvalue()
-    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+    return snapshot, inspect_bytes(snapshot).page_contents[0].streams[0]
+
+
+@pytest.mark.parametrize("tail", [b"junk", b"\n\n", b" ", b"\n\r"])
+def test_decoder_rejects_trailing_flate_data(tail: bytes) -> None:
+    snapshot, ref = _flate_page(zlib.compress(b"0 0 m\n") + tail)
 
     with pytest.raises(InspectionError, match="trailing Flate") as error:
         decode_stream_bytes(snapshot, ref)
 
     assert error.value.code == "MALFORMED_INPUT"
+
+
+@pytest.mark.parametrize("eol", [b"\n", b"\r", b"\r\n"])
+def test_decoder_accepts_end_of_line_counted_in_flate_length(eol: bytes) -> None:
+    # Acrobat Distiller counts the end-of-line before endstream in /Length.
+    snapshot, ref = _flate_page(zlib.compress(b"0 0 m\n") + eol)
+
+    assert decode_stream_bytes(snapshot, ref) == b"0 0 m\n"
 
 
 def test_decoder_rejects_incomplete_flate_data() -> None:

@@ -22,6 +22,13 @@ from nvert.services.pdf_v2.errors import (
     VerificationError,
     parser_errors_as,
 )
+from nvert.services.pdf_v2.layout import (
+    OBJECT_HEADER,
+    PDF_WHITESPACE,
+    STARTXREF_TAIL,
+    body_end,
+    final_startxref,
+)
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
     DIAGNOSTIC_COMMENT,
@@ -35,10 +42,6 @@ from nvert.services.pdf_v2.types import (
 _DOCUMENT_ID_PARTS = 2
 # pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
 _QPDF_ERRORS: tuple[type[Exception], ...] = (RuntimeError,)
-_PDF_WHITESPACE = b"\x00\t\n\x0c\r "
-_STARTXREF_TAIL = re.compile(rb"startxref\s+(\d+)\s+%%EOF\s*")
-_FINAL_STARTXREF = re.compile(rb"[\x00\t\n\x0c\r ]*startxref\s+\d+\s+%%EOF\s*")
-_OBJECT_HEADER = re.compile(rb"(\d+)\s+(\d+)\s+obj\b")
 _OBJECT_ZERO_ENTRY = re.compile(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n")
 _CLASSIC_XREF_TABLE = re.compile(
     rb"xref\n(?:[0-9]+ [1-9][0-9]*\n(?:[0-9]{10} [0-9]{5} [nf] \n)+)+\Z"
@@ -94,24 +97,70 @@ def _scalar_identity(value: object) -> tuple[str, str]:
     return type(value).__name__, str(value)
 
 
-def _same_value(original: object, updated: object) -> bool:
+type _ObjGen = tuple[int, int]
+
+
+def _canonical(value: object, known: frozenset[_ObjGen], ancestors: tuple[_ObjGen, ...]) -> bytes:
+    """Serialize a nested value, keeping xref references and inlining qpdf's temporary objects."""
+    if isinstance(value, pikepdf.Object) and value.is_indirect:
+        objgen: _ObjGen = value.objgen
+        if objgen in known:
+            return b"%d %d R" % objgen
+        # qpdf numbers objects it creates in memory, such as pushed-down inherited page
+        # attributes, after the file's last object, so their numbers differ between revisions.
+        if objgen in ancestors:
+            return b"<cycle>"
+        ancestors = (*ancestors, objgen)
+    return _canonical_body(value, known, ancestors)
+
+
+def _canonical_body(
+    value: object, known: frozenset[_ObjGen], ancestors: tuple[_ObjGen, ...]
+) -> bytes:
+    if not isinstance(value, pikepdf.Object):
+        return repr(_scalar_identity(value)).encode()
+    if isinstance(value, pikepdf.Stream):
+        digest = hashlib.sha256(value.read_raw_bytes()).hexdigest().encode()
+        return b"stream " + _canonical_body(value.stream_dict, known, ancestors) + b" " + digest
+    if isinstance(value, pikepdf.Dictionary):
+        entries = (
+            str(key).encode() + b" " + _canonical(value[key], known, ancestors)
+            for key in sorted(value.keys())
+        )
+        return b"<< " + b" ".join(entries) + b" >>"
+    if isinstance(value, pikepdf.Array):
+        return b"[ " + b" ".join(_canonical(item, known, ancestors) for item in value) + b" ]"
+    return value.unparse()
+
+
+@dataclass(frozen=True, slots=True)
+class _KnownObjects:
+    original: frozenset[_ObjGen]
+    updated: frozenset[_ObjGen]
+
+
+def _same_value(original: object, updated: object, known: _KnownObjects) -> bool:
     if isinstance(original, pikepdf.Object) and isinstance(updated, pikepdf.Object):
-        # Without resolved=True, pikepdf unparses an indirect object as its reference.
-        return original.unparse(resolved=True) == updated.unparse(resolved=True)
+        # The compared objects themselves are expanded; only their children stay references.
+        return _canonical_body(original, known.original, ()) == _canonical_body(
+            updated, known.updated, ()
+        )
     if isinstance(original, pikepdf.Object) or isinstance(updated, pikepdf.Object):
         return False
     return _scalar_identity(original) == _scalar_identity(updated)
 
 
-def _check_untouched_object(original: object, updated: object, ref: ObjectRef) -> None:
+def _check_untouched_object(
+    original: object, updated: object, ref: ObjectRef, known: _KnownObjects
+) -> None:
     if isinstance(original, pikepdf.Stream):
         if not isinstance(updated, pikepdf.Stream):
             raise VerificationError(f"stream type changed: {ref}", check="existing_objects")
-        if original.stream_dict.unparse() != updated.stream_dict.unparse():
+        if not _same_value(original.stream_dict, updated.stream_dict, known):
             raise VerificationError(f"stream dictionary changed: {ref}", check="existing_objects")
         if original.read_raw_bytes() != updated.read_raw_bytes():
             raise VerificationError(f"stream bytes changed: {ref}", check="existing_objects")
-    elif not _same_value(original, updated):
+    elif not _same_value(original, updated, known):
         raise VerificationError(f"object changed: {ref}", check="existing_objects")
 
 
@@ -122,7 +171,10 @@ def _check_existing_objects(
     expected_content: dict[ObjectRef, bytes],
 ) -> None:
     # qpdf lists only in-use entries, so every key names an object to compare.
-    for objgen in original.get_xref_table():
+    known = _KnownObjects(
+        frozenset(original.get_xref_table()), frozenset(candidate.get_xref_table())
+    )
+    for objgen in known.original:
         ref = ObjectRef(*objgen)
         item = original.get_object(objgen)
         try:
@@ -134,7 +186,7 @@ def _check_existing_objects(
         if ref in expected_content:
             _check_edited_stream(item, updated, expected_content[ref], snapshot, ref)
         else:
-            _check_untouched_object(item, updated, ref)
+            _check_untouched_object(item, updated, ref, known)
 
 
 def _live_refs(reader: PdfReader) -> set[ObjectRef]:
@@ -172,15 +224,15 @@ class _RevisionLayout:
     xref_stream: ObjectRef | None
 
 
-def _revision_layout(data: bytes) -> _RevisionLayout:
+def _revision_layout(data: bytes, end: int | None = None) -> _RevisionLayout:
     # Only the final startxref can be followed by nothing but its offset and %%EOF.
-    pointer = _STARTXREF_TAIL.fullmatch(data, max(data.rfind(b"startxref"), 0))
-    if pointer is None:
+    end = len(data) if end is None else end
+    offset = final_startxref(data, end)
+    if offset is None:
         raise VerificationError("last startxref is missing", check="revision_layout")
-    offset = int(pointer.group(1))
     if data.startswith(b"xref", offset):
         return _RevisionLayout(offset, None)
-    header = _OBJECT_HEADER.match(data, offset)
+    header = OBJECT_HEADER.match(data, offset)
     if header is None:
         raise VerificationError(
             "last startxref does not identify an xref stream", check="revision_layout"
@@ -346,7 +398,7 @@ def _appended_object_end(candidate: bytes, reader: PdfReader, ref: ObjectRef, of
             f"cannot parse appended object: {ref}", check="revision_layout"
         ) from error
     cursor = stream.tell()
-    while cursor < len(candidate) and candidate[cursor] in _PDF_WHITESPACE:
+    while cursor < len(candidate) and candidate[cursor] in PDF_WHITESPACE:
         cursor += 1
     if candidate[cursor : cursor + len(b"endobj")] != b"endobj":
         raise VerificationError(
@@ -369,14 +421,14 @@ def _check_appended_object_layout(
     )
     cursor = source_size
     for offset, ref in objects:
-        if offset < cursor or candidate[cursor:offset].strip(_PDF_WHITESPACE):
+        if offset < cursor or candidate[cursor:offset].strip(PDF_WHITESPACE):
             raise VerificationError("unreferenced appended bytes", check="revision_layout")
         cursor = _appended_object_end(candidate, reader, ref, offset)
     xref_offset = layout.startxref
     if layout.xref_stream is None:
-        if xref_offset < cursor or candidate[cursor:xref_offset].strip(_PDF_WHITESPACE):
+        if xref_offset < cursor or candidate[cursor:xref_offset].strip(PDF_WHITESPACE):
             raise VerificationError("unreferenced appended bytes", check="revision_layout")
-    elif _FINAL_STARTXREF.fullmatch(candidate, cursor) is None:
+    elif STARTXREF_TAIL.fullmatch(candidate, cursor) is None:
         raise VerificationError("unreferenced appended bytes", check="revision_layout")
 
 
@@ -396,7 +448,7 @@ def _check_classic_trailer_tail(
         raise VerificationError("cannot parse classic trailer", check="revision_layout") from error
     if (
         not isinstance(trailer, DictionaryObject)
-        or _FINAL_STARTXREF.fullmatch(candidate, stream.tell()) is None
+        or STARTXREF_TAIL.fullmatch(candidate, stream.tell()) is None
     ):
         raise VerificationError("unexpected classic trailer bytes", check="revision_layout")
 
@@ -420,17 +472,23 @@ def _verify_candidate(
     if not candidate.startswith(source):
         raise VerificationError("original bytes are not an exact prefix", check="document")
     try:
-        original_reader = strict_pypdf_reader(source)
-        candidate_reader = strict_pypdf_reader(candidate)
+        original_reader = strict_pypdf_reader(source, policy.password)
+        candidate_reader = strict_pypdf_reader(candidate, policy.password)
         original_page_count = len(original_reader.pages)
         candidate_page_count = len(candidate_reader.pages)
     except (ValueError, KeyError, TypeError, PyPdfReadError) as error:
         raise VerificationError("cannot read revision page tree", check="document") from error
     if original_page_count != candidate_page_count:
         raise VerificationError("page count changed", check="document")
-    source_layout = _revision_layout(source)
+    source_end = body_end(source, policy.max_trailing_bytes)
+    if source_end is None:
+        raise VerificationError("unsafe bytes after the final %%EOF", check="revision_layout")
+    source_layout = _revision_layout(source, source_end)
     candidate_layout = _revision_layout(candidate)
-    with pikepdf.open(BytesIO(source)) as original, pikepdf.open(BytesIO(candidate)) as updated:
+    with (
+        pikepdf.open(BytesIO(source), password=policy.password) as original,
+        pikepdf.open(BytesIO(candidate), password=policy.password) as updated,
+    ):
         _check_existing_objects(
             original, updated, _DecoderSnapshot(candidate_reader, policy), expected_content
         )
