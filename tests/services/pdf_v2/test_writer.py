@@ -329,6 +329,25 @@ def test_verifier_rejects_unreadable_candidate_page_tree(
         verify_comment_candidate(source, candidate + bad_revision, ref)
 
 
+@pytest.mark.parametrize("entry", [b"/DocChecksum /7B85AEEE ", b"/Custom (old) "])
+def test_new_trailer_repeats_only_the_last_trailer(
+    make_pdf: Callable[..., Path],
+    dropped_trailer_entry_pdf: Callable[[bytes, bytes], bytes],
+    entry: bytes,
+) -> None:
+    source = dropped_trailer_entry_pdf(make_pdf(b"1 0 0 rg\n").read_bytes(), entry)
+    key = entry.split()[0].decode()
+    ref = _content_ref(source)
+
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert key not in pdf.trailer
+    reader = PdfFileReader(BytesIO(candidate), strict=True)
+    assert key in reader.trailer
+
+
 @pytest.mark.parametrize("organization", ["sparse", "xref_stream"])
 def test_noop_preserves_organized_input_bytes(
     make_pdf: Callable[..., Path], tmp_path: Path, organization: str

@@ -1,5 +1,6 @@
 import hashlib
 import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -62,6 +63,21 @@ def test_empty_user_password_is_edited_like_unencrypted_input(
         content = after.pages[0].Contents.read_bytes()
         assert content.startswith(_CONTENT)
         assert content.endswith(DIAGNOSTIC_COMMENT)
+
+
+def test_encryption_inherited_from_an_earlier_trailer_is_rejected(
+    tmp_path: Path, dropped_trailer_entry_pdf: Callable[[bytes, bytes], bytes]
+) -> None:
+    source, ref = _encrypted(tmp_path, pikepdf.Encryption(owner="owner", user="", R=4, aes=True))
+    # qpdf reads the last trailer and sees no /Encrypt; pyHanko and pypdf inherit it.
+    data = dropped_trailer_entry_pdf(source.read_bytes(), b"")
+    source.write_bytes(data)
+
+    with pytest.raises(InspectionError, match="encryption status differs") as error:
+        inspect_document(source)
+    assert error.value.code == RejectionCode.PARSER_DISAGREEMENT
+    with pytest.raises(WriterError, match="encryption status differs"):
+        append_comment_revision(data, ref, hashlib.sha256(data).hexdigest())
 
 
 def test_unqualified_encryption_method_is_rejected(tmp_path: Path) -> None:

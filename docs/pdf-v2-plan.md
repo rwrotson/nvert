@@ -2053,6 +2053,16 @@ a `/DocChecksum` entry in the appended trailer, and one candidate has no readabl
 still rewrites a non-UTF-8 name in the edited stream's own dictionary as UTF-8; the verifier
 rejects that candidate as `edited stream dictionary changed`.
 
+Inherited trailer entries (2026-10-16): pyHanko and pypdf inherit trailer keys that an earlier
+revision declares and the last trailer omits; qpdf reads only the last trailer. The writer copied
+pyHanko's merged view into the appended trailer, so qpdf gained keys such as `/DocChecksum`. The
+appended trailer now repeats only the last trailer's own keys plus revision bookkeeping, which keeps
+every reader's view unchanged. Twelve of the 13 test-suite files above pass inventory, no-op,
+comment publication, and T0, T1, and T3 render checks. The remaining file carries `/Type` and
+`/DecodeParms` in a classic trailer, which pyHanko does not repeat, and stays rejected. An
+`/Encrypt` entry present only in an earlier trailer makes qpdf and the other readers disagree on
+encryption; inspection rejects it as `PARSER_DISAGREEMENT`. No corpus file has that form.
+
 Only admit an input form when the original bytes remain a prefix of the incremental output, the
 independent verifier proves the intended revision and protected-object equality, and Stage 1b T0
 and T1(c) render checks pass. If an independent reader must repair an input to understand it,

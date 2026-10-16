@@ -1,5 +1,7 @@
 from collections.abc import Callable
+from io import BytesIO
 
+import pikepdf
 import pytest
 
 _CONTENT = b"1 0 0 rg 0 0 20 20 re f\n"
@@ -47,5 +49,30 @@ def xref_stream_pdf() -> Callable[..., bytes]:
             + b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n" % xref
         )
         return bytes(data)
+
+    return factory
+
+
+@pytest.fixture
+def dropped_trailer_entry_pdf() -> Callable[[bytes, bytes], bytes]:
+    """Add an entry to a PDF's last trailer, then append a revision whose trailer omits it."""
+
+    def factory(source: bytes, entry: bytes) -> bytes:
+        head, tail = source.rsplit(b"trailer", 1)
+        with_entry = head + b"trailer" + tail.replace(b"<<", b"<< " + entry, 1)
+        with pikepdf.open(BytesIO(source)) as pdf:
+            root = pdf.Root.objgen
+            size = int(pdf.trailer.Size)
+        previous_xref = int(with_entry.rsplit(b"startxref", 1)[1].split()[0])
+        catalog_offset = len(with_entry)
+        catalog = with_entry[with_entry.index(b"%d %d obj" % root) :]
+        catalog = catalog[: catalog.index(b"endobj") + len(b"endobj")] + b"\n"
+        return (
+            with_entry
+            + catalog
+            + b"xref\n%d 1\n%010d %05d n \n" % (root[0], catalog_offset, root[1])
+            + b"trailer\n<< /Size %d /Root %d %d R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n"
+            % (size, *root, previous_xref, catalog_offset + len(catalog))
+        )
 
     return factory

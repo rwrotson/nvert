@@ -24,13 +24,18 @@ from nvert.services.pdf_v2.errors import (
     require_parser_failure,
 )
 from nvert.services.pdf_v2.layout import body_end
-from nvert.services.pdf_v2.readers import strict_pyhanko_reader, strict_pypdf_reader
+from nvert.services.pdf_v2.readers import (
+    latest_trailer,
+    strict_pyhanko_reader,
+    strict_pypdf_reader,
+)
 from nvert.services.pdf_v2.types import (
     INVENTORY_SCHEMA_VERSION,
     AnnotationInventory,
     AppearanceUse,
     CatalogFeatures,
     DocumentInventory,
+    EncryptionInventory,
     InspectionPolicy,
     ObjectRef,
     PageAnnotations,
@@ -490,6 +495,15 @@ def _check_catalog_version(reader: PdfFileReader) -> None:
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "invalid catalog version")
 
 
+def _check_encryption_agreement(
+    primary: PdfFileReader, independent: PdfReader, encryption: EncryptionInventory | None
+) -> None:
+    # qpdf reads /Encrypt only from the last trailer; pyHanko and pypdf also inherit it.
+    inherited = encryption is not None and "/Encrypt" not in latest_trailer(primary)
+    if inherited or independent.is_encrypted != (encryption is not None):
+        raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "encryption status differs")
+
+
 def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> DocumentInventory:
     try:
         digest = hashlib.file_digest(stream, "sha256").hexdigest()
@@ -510,8 +524,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         signed = bool(primary.embedded_signatures)
         stream.seek(0)
         independent = strict_pypdf_reader(stream, policy.password)
-        if independent.is_encrypted != (encryption is not None):
-            raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "encryption status differs")
+        _check_encryption_agreement(primary, independent, encryption)
         page_refs = _page_refs(independent, policy.max_pages)
         page_resources = _page_resources(independent, page_refs, policy.max_reachable_objects)
         page_contents = _page_contents(independent, page_refs)

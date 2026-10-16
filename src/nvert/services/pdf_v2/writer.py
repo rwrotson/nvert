@@ -8,6 +8,7 @@ from typing import BinaryIO
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.pdf_utils.xref import TrailerDictionary
 
 from nvert.services.pdf_v2.crypt import authenticate
 from nvert.services.pdf_v2.decode import IndependentContentDecoder, check_decoded_page_output
@@ -25,7 +26,7 @@ from nvert.services.pdf_v2.layout import (
     final_startxref,
 )
 from nvert.services.pdf_v2.patches import apply_content_patches
-from nvert.services.pdf_v2.readers import strict_pyhanko_reader
+from nvert.services.pdf_v2.readers import latest_trailer, strict_pyhanko_reader
 from nvert.services.pdf_v2.types import (
     DIAGNOSTIC_COMMENT,
     ContentPatch,
@@ -37,6 +38,8 @@ from nvert.services.pdf_v2.types import (
 )
 
 type _Edit = tuple[ObjectRef, generic.StreamObject, bytes]
+# Entries the writer sets for each new revision, plus pyHanko's xref stream entries.
+_REVISION_TRAILER_KEYS = frozenset({"/Prev", "/Size", "/ID"}) | TrailerDictionary.non_trailer_keys
 
 
 class _BoundedRevisionOutput(BytesIO):
@@ -135,6 +138,13 @@ class _PreservationWriter(IncrementalPdfFileWriter):
 
     def _update_meta(self) -> None:
         pass
+
+    def _populate_trailer(self, trailer: generic.DictionaryObject) -> None:
+        super()._populate_trailer(trailer)  # type: ignore[no-untyped-call]
+        # pyHanko and pypdf inherit keys from earlier trailers, but qpdf reads only the last one.
+        # Repeating only the last trailer's keys keeps every reader's view unchanged.
+        for key in trailer.keys() - latest_trailer(self.prev).keys() - _REVISION_TRAILER_KEYS:
+            del trailer[key]
 
     def _write_header(self, stream: BinaryIO) -> None:
         super()._write_header(stream)  # type: ignore[no-untyped-call]

@@ -2,6 +2,7 @@ import re
 from io import BytesIO
 from typing import BinaryIO
 
+from pyhanko.pdf_utils.generic import DictionaryObject
 from pyhanko.pdf_utils.misc import PdfStrictReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PasswordType, PdfReader
@@ -28,6 +29,12 @@ def strict_pypdf_reader(source: bytes | BinaryIO, password: str = "") -> PdfRead
     if reader.is_encrypted and reader.decrypt(password) == PasswordType.NOT_DECRYPTED:
         raise ValueError("cannot decrypt with the given password")
     return reader
+
+
+def latest_trailer(reader: PdfFileReader) -> DictionaryObject:
+    """Return the final revision's own trailer, without keys pyHanko inherits from earlier ones."""
+    # pyHanko keeps parsed trailers newest first; its public trailer view merges all of them.
+    return reader.trailer._trailer_revisions[0]
 
 
 def _self_declared_xref_generations(data: bytes, password: str) -> tuple[ObjectRef, ...]:
