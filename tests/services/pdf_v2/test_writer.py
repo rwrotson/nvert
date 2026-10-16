@@ -32,8 +32,10 @@ from nvert.services.pdf_v2.verify import (
     verify_content_patch_candidate,
 )
 from nvert.services.pdf_v2.writer import (
+    _has_negative_zero_in_dictionary,
     _PreservationWriter,
     _replacement_stream,
+    _validate_source_layout,
     append_comment_revision,
     append_content_batch_revision,
     append_content_patch_revision,
@@ -1591,3 +1593,34 @@ def test_batch_revision_parses_source_a_bounded_number_of_times(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert _parser_openings(monkeypatch, 6) == _parser_openings(monkeypatch, 1)
+
+
+def test_negative_zero_scan_handles_unterminated_dictionary() -> None:
+    assert not _has_negative_zero_in_dictionary(b"<< /Length 5")
+    assert _has_negative_zero_in_dictionary(b"<< /Decode [-0 1]")
+
+
+@pytest.mark.parametrize("target", [b"garbage", b"9 0 obj"])
+def test_source_layout_rejects_unusable_xref_pointer(target: bytes) -> None:
+    source = b"%PDF-1.7\n" + target + b"\nstartxref\n9\n%%EOF\n"
+
+    with pytest.raises(WriterError, match="xref stream exceeds trailer size") as caught:
+        _validate_source_layout(source, 5)
+    assert caught.value.code == RejectionCode.MALFORMED_INPUT
+
+
+def test_batch_revision_rejects_empty_plan(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf().read_bytes()
+
+    with pytest.raises(WriterError, match="at least one stream") as caught:
+        append_content_batch_revision(source, hashlib.sha256(source).hexdigest(), ())
+    assert caught.value.code == RejectionCode.INVALID_PLAN
+
+
+def test_comment_revision_checks_only_the_edited_page() -> None:
+    source, refs = _pages_pdf(3)
+
+    candidate = append_comment_revision(source, refs[1], hashlib.sha256(source).hexdigest())
+
+    report = verify_comment_candidate(source, candidate, refs[1])
+    assert report.changed_objects == (refs[1],)

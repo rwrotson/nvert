@@ -8,7 +8,13 @@ import pikepdf
 import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
-from pypdf.generic import DictionaryObject, IndirectObject, NameObject, StreamObject
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    IndirectObject,
+    NameObject,
+    StreamObject,
+)
 
 from nvert.services.pdf_v2 import InspectionPolicy, inspect_bytes, inspect_document
 from nvert.services.pdf_v2.errors import InspectionError
@@ -16,6 +22,9 @@ from nvert.services.pdf_v2.inspect import (
     _appearance_uses,
     _catalog_features,
     _effective_page_resources,
+    _page_node,
+    _page_refs,
+    _resolve_allocated,
     _resource_streams,
 )
 from nvert.services.pdf_v2.types import (
@@ -887,3 +896,123 @@ def test_inventory_rejects_encrypted_input(make_pdf: Callable[..., Path], tmp_pa
         inspect_document(encrypted)
 
     assert error.value.code == "UNSUPPORTED_ENCRYPTION"
+
+
+def test_inventory_rejects_page_limit(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+    two_pages = tmp_path / "two-pages.pdf"
+    with pikepdf.open(make_pdf()) as pdf:
+        pdf.add_blank_page()
+        pdf.save(two_pages)
+
+    assert inspect_document(two_pages, InspectionPolicy(max_pages=2)).page_count == 2
+    with pytest.raises(InspectionError, match="page limit") as error:
+        inspect_document(two_pages, InspectionPolicy(max_pages=1))
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_inventory_rejects_page_without_indirect_reference() -> None:
+    reader = cast(PdfReader, Mock(pages=[Mock(indirect_reference=None)]))
+
+    with pytest.raises(InspectionError, match="no indirect reference") as error:
+        _page_refs(reader, 10)
+    assert error.value.code == "PARSER_DISAGREEMENT"
+
+
+def test_inventory_rejects_allocated_reference_without_object() -> None:
+    reader = cast(PdfReader, Mock(xref_objStm={}, xref={0: {5: 100}}, xref_free_entry={}))
+    value = cast(IndirectObject, Mock(get_object=Mock(return_value=None)))
+
+    with pytest.raises(InspectionError, match="unresolved object reference") as error:
+        _resolve_allocated(reader, value, ObjectRef(5, 0))
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+@pytest.mark.parametrize("helper", ["page_tree", "page"])
+def test_inventory_rejects_non_dictionary_page_node(helper: str) -> None:
+    reader = cast(PdfReader, Mock())
+    page = ObjectRef(1, 0)
+
+    def resolve() -> object:
+        if helper == "page_tree":
+            return _effective_page_resources(reader, page, InspectionPolicy().max_reachable_objects)
+        return _page_node(reader, page)
+
+    with (
+        patch("nvert.services.pdf_v2.inspect._resolve_allocated", return_value=ArrayObject()),
+        pytest.raises(InspectionError, match="is not a dictionary") as error,
+    ):
+        resolve()
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def _annotated(
+    source: Path, destination: Path, annotation: Callable[[pikepdf.Pdf], object]
+) -> Path:
+    with pikepdf.open(source) as pdf:
+        pdf.pages[0].Annots = pikepdf.Array([annotation(pdf)])
+        pdf.save(destination)
+    return destination
+
+
+def test_inventory_rejects_indirect_non_stream_appearance_state(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    def annotation(pdf: pikepdf.Pdf) -> object:
+        state = pdf.make_indirect(pikepdf.Dictionary(Bad=pikepdf.Name.Value))
+        return pdf.make_indirect(
+            pikepdf.Dictionary(
+                Subtype=pikepdf.Name.Stamp, AP=pikepdf.Dictionary(N=pikepdf.Dictionary(On=state))
+            )
+        )
+
+    malformed = _annotated(make_pdf(), tmp_path / "state.pdf", annotation)
+
+    with pytest.raises(InspectionError, match="appearance value is not a stream") as error:
+        inspect_document(malformed)
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+def test_inventory_records_indirect_appearance_state_map(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    def annotation(pdf: pikepdf.Pdf) -> object:
+        states = pdf.make_indirect(pikepdf.Dictionary(On=pikepdf.Stream(pdf, b"")))
+        return pdf.make_indirect(
+            pikepdf.Dictionary(Subtype=pikepdf.Name.Stamp, AP=pikepdf.Dictionary(N=states))
+        )
+
+    inventory = inspect_document(_annotated(make_pdf(), tmp_path / "map.pdf", annotation))
+
+    (use,) = inventory.page_annotations[0].annotations[0].appearances
+    assert (use.kind, use.state) == ("/N", "/On")
+
+
+def test_inventory_rejects_indirect_non_dictionary_annotation(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    def annotation(pdf: pikepdf.Pdf) -> object:
+        return pdf.make_indirect(pikepdf.Array([1, 2]))
+
+    malformed = _annotated(make_pdf(), tmp_path / "array-annot.pdf", annotation)
+
+    with pytest.raises(InspectionError, match="annotation is not a dictionary") as error:
+        inspect_document(malformed)
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+@pytest.mark.parametrize(("name", "message"), [("missing.pdf", "cannot stat"), ("", "cannot read")])
+def test_inventory_reports_unreadable_input_path(tmp_path: Path, name: str, message: str) -> None:
+    with pytest.raises(InspectionError, match=message) as error:
+        inspect_document(tmp_path / name)
+    assert error.value.code == "INPUT_IO"
+
+
+def test_inventory_rejects_encryption_disagreement(make_pdf: Callable[..., Path]) -> None:
+    disagreeing = Mock(is_encrypted=True)
+
+    with (
+        patch("nvert.services.pdf_v2.inspect.strict_pypdf_reader", return_value=disagreeing),
+        pytest.raises(InspectionError, match="encryption status differs") as error,
+    ):
+        inspect_document(make_pdf())
+    assert error.value.code == "PARSER_DISAGREEMENT"

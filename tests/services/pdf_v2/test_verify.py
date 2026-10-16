@@ -1,39 +1,95 @@
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from io import BytesIO
+from typing import cast
 
 import pikepdf
 import pytest
+from pypdf import PdfReader
 
-from nvert.services.pdf_v2.errors import VerificationError
-from nvert.services.pdf_v2.types import ObjectRef
-from nvert.services.pdf_v2.verify import _check_untouched_object
+from nvert.services.pdf_v2.errors import RejectionCode, VerificationError
+from nvert.services.pdf_v2.readers import strict_pypdf_reader
+from nvert.services.pdf_v2.types import DIAGNOSTIC_COMMENT, InspectionPolicy, ObjectRef
+from nvert.services.pdf_v2.verify import (
+    _appended_object_end,
+    _check_appended_object_layout,
+    _check_classic_trailer_tail,
+    _check_existing_objects,
+    _check_object_zero_xref,
+    _check_untouched_object,
+    _check_xref_objects,
+    _DecoderSnapshot,
+    _revision_layout,
+    _RevisionLayout,
+    _serialized_object,
+    _xref_binding,
+    verify_comment_candidate,
+    verify_content_batch_candidate,
+)
 
 _OBJECTS = {
     1: b"<< /Type /Catalog /Pages 2 0 R /Lang (en) /Extra 4 0 R /Real 5 0 R /Flag 6 0 R "
     b"/Nothing 7 0 R /Data 8 0 R >>",
     2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-    3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
+    3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] /Contents 9 0 R >>",
     4: b"[1 2 3]",
     5: b"0.10",
     6: b"true",
     7: b"null",
     8: b"<< /Kind /Original /Length 7 >>\nstream\npayload\nendstream",
+    9: b"<< /Length 15 >>\nstream\n0 0 10 10 re f\nendstream",
 }
+_CONTENT = ObjectRef(9, 0)
+
+
+def _classic(objects: Mapping[int, bytes], trailer_extra: bytes = b"") -> bytes:
+    body = bytearray(b"%PDF-1.7\n")
+    offsets = {}
+    for number, value in sorted(objects.items()):
+        offsets[number] = len(body)
+        body += b"%d 0 obj\n%s\nendobj\n" % (number, value)
+    size = max(objects) + 1
+    xref = len(body)
+    body += b"xref\n0 %d\n0000000000 65535 f \n" % size
+    body += b"".join(
+        b"%010d 00000 n \n" % offsets[number] if number in offsets else b"0000000000 00001 f \n"
+        for number in range(1, size)
+    )
+    body += b"trailer\n<< /Root 1 0 R /Size %d %s>>\nstartxref\n%d\n%%%%EOF\n" % (
+        size,
+        trailer_extra,
+        xref,
+    )
+    return bytes(body)
 
 
 def _pdf(**changes: bytes) -> bytes:
     """Serialize the fixture, replacing object bodies keyed as ``o<number>``."""
-    body = bytearray(b"%PDF-1.7\n")
-    offsets = []
-    for number, value in _OBJECTS.items():
-        offsets.append(len(body))
-        body += b"%d 0 obj\n%s\nendobj\n" % (number, changes.get(f"o{number}", value))
+    return _classic(
+        {number: changes.get(f"o{number}", value) for number, value in _OBJECTS.items()}
+    )
+
+
+def _append_revision(
+    source: bytes, objects: Mapping[int, bytes], trailer_extra: bytes = b""
+) -> bytes:
+    """Append a classic incremental update that replaces or adds the given objects."""
+    body = bytearray(source)
+    offsets = {}
+    for number, value in sorted(objects.items()):
+        offsets[number] = len(body)
+        body += b"%d 0 obj\n%s\nendobj\n" % (number, value)
+    previous = int(source.rsplit(b"startxref", 1)[1].split()[0])
+    previous_size = int(re.findall(rb"/Size (\d+)", source)[-1])
+    size = max(previous_size, *(number + 1 for number in objects))
     xref = len(body)
-    body += b"xref\n0 %d\n0000000000 65535 f \n" % (len(_OBJECTS) + 1)
-    body += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
-    body += b"trailer\n<< /Root 1 0 R /Size %d >>\nstartxref\n%d\n%%%%EOF\n" % (
-        len(_OBJECTS) + 1,
+    body += b"xref\n0 1\n0000000000 65535 f \n"
+    body += b"".join(b"%d 1\n%010d 00000 n \n" % item for item in sorted(offsets.items()))
+    body += b"trailer\n<< /Root 1 0 R /Size %d /Prev %d %s>>\nstartxref\n%d\n%%%%EOF\n" % (
+        size,
+        previous,
+        trailer_extra,
         xref,
     )
     return bytes(body)
@@ -77,3 +133,223 @@ def test_qpdf_layer_accepts_unchanged_object(number: int) -> None:
         _check_untouched_object(
             original.get_object((number, 0)), updated.get_object((number, 0)), ObjectRef(number, 0)
         )
+
+
+def _probe_stream() -> bytes:
+    content = b"0 0 10 10 re f\n" + DIAGNOSTIC_COMMENT
+    return b"<< /Length %d >>\nstream\n%s\nendstream" % (len(content), content)
+
+
+def _manual_probe(
+    source: bytes, extra: Mapping[int, bytes] | None = None, trailer_extra: bytes = b""
+) -> bytes:
+    """Write the comment probe as an independent classic update, plus optional extra objects."""
+    return _append_revision(source, {9: _probe_stream(), **(extra or {})}, trailer_extra)
+
+
+def _readers(source: bytes, candidate: bytes) -> tuple[PdfReader, PdfReader]:
+    return strict_pypdf_reader(source), strict_pypdf_reader(candidate)
+
+
+def _rejected_check(error: pytest.ExceptionInfo[VerificationError]) -> str:
+    return error.value.check
+
+
+def test_independently_written_probe_verifies() -> None:
+    source = _pdf()
+
+    report = verify_comment_candidate(source, _manual_probe(source), _CONTENT)
+
+    assert report.changed_objects == (_CONTENT,)
+
+
+def test_verifier_rejects_page_count_change() -> None:
+    source = _pdf()
+    pages = b"<< /Type /Pages /Kids [3 0 R 3 0 R] /Count 2 >>"
+
+    with pytest.raises(VerificationError, match="page count changed") as caught:
+        verify_comment_candidate(source, _manual_probe(source, {2: pages}), _CONTENT)
+    assert _rejected_check(caught) == "document"
+
+
+def test_verifier_rejects_invalid_trailer_id() -> None:
+    source = _pdf()
+    candidate = _manual_probe(source, trailer_extra=b"/ID [<00>] ")
+
+    with pytest.raises(VerificationError, match="invalid trailer ID") as caught:
+        verify_comment_candidate(source, candidate, _CONTENT)
+    assert _rejected_check(caught) == "revision_bookkeeping"
+
+
+def test_verifier_preserves_scalar_trailer_entries() -> None:
+    source = _classic(_OBJECTS, trailer_extra=b"/Custom 5 ")
+    candidate = _manual_probe(source, trailer_extra=b"/Custom 5 ")
+
+    verify_comment_candidate(source, candidate, _CONTENT)
+    with pytest.raises(VerificationError, match="protected trailer"):
+        verify_comment_candidate(
+            source, _manual_probe(source, trailer_extra=b"/Custom 6 "), _CONTENT
+        )
+
+
+def test_verifier_rejects_plan_for_non_stream_target() -> None:
+    source = _pdf()
+
+    with pytest.raises(VerificationError) as caught:
+        verify_comment_candidate(source, _manual_probe(source), ObjectRef(1, 0))
+    assert _rejected_check(caught) == "plan"
+    assert caught.value.code == RejectionCode.PARSER_DISAGREEMENT
+
+
+def test_verifier_rejects_empty_revision_plan() -> None:
+    source = _pdf()
+
+    with pytest.raises(VerificationError, match="at least one stream") as caught:
+        verify_content_batch_candidate(source, source, ())
+    assert _rejected_check(caught) == "plan"
+
+
+def test_verifier_rejects_page_output_above_caller_policy() -> None:
+    second = b"0 0 5 5 re f\n"
+    objects = {
+        **_OBJECTS,
+        3: _OBJECTS[3].replace(b"/Contents 9 0 R", b"/Contents [9 0 R 10 0 R]"),
+        10: b"<< /Length %d >>\nstream\n%s\nendstream" % (len(second), second),
+    }
+    source = _classic(objects)
+    candidate = _manual_probe(source)
+    edited_size = len(b"0 0 10 10 re f\n" + DIAGNOSTIC_COMMENT)
+    policy = InspectionPolicy(max_page_content_bytes=edited_size + len(second) - 1)
+
+    verify_comment_candidate(source, candidate, _CONTENT)
+    with pytest.raises(VerificationError) as caught:
+        verify_comment_candidate(source, candidate, _CONTENT, policy=policy)
+    assert _rejected_check(caught) == "content_limit"
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
+
+
+def test_verifier_rejects_qpdf_decode_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    source = _pdf()
+
+    def fail(_: pikepdf.Object) -> bytes:
+        raise pikepdf.PdfError("damaged stream")
+
+    monkeypatch.setattr(pikepdf.Object, "read_bytes", fail)
+    with pytest.raises(VerificationError, match="cannot decode edited stream with qpdf") as caught:
+        verify_comment_candidate(source, _manual_probe(source), _CONTENT)
+    assert _rejected_check(caught) == "edited_stream"
+
+
+class _MissingObjects:
+    def get_object(self, objgen: tuple[int, int]) -> pikepdf.Object:
+        raise KeyError(objgen)
+
+
+def test_qpdf_layer_rejects_missing_candidate_object() -> None:
+    source = _pdf()
+    snapshot = _DecoderSnapshot(strict_pypdf_reader(source), InspectionPolicy())
+    with pikepdf.open(BytesIO(source)) as original:
+        missing = cast("pikepdf.Pdf", _MissingObjects())
+
+        with pytest.raises(VerificationError, match="disappeared") as caught:
+            _check_existing_objects(original, missing, snapshot, {})
+    assert _rejected_check(caught) == "existing_objects"
+
+
+def test_xref_layer_independently_rejects_changed_object() -> None:
+    source = _pdf()
+    catalog = _OBJECTS[1].replace(b"(en)", b"(zz)")
+    candidate = _manual_probe(source, {1: catalog})
+    original, updated = _readers(source, candidate)
+
+    with pytest.raises(VerificationError, match="object changed: ObjectRef") as caught:
+        _check_xref_objects(original, updated, {_CONTENT}, len(source), _revision_layout(candidate))
+    assert _rejected_check(caught) == "xref_objects"
+
+
+def test_xref_layer_rejects_removed_object() -> None:
+    source = _pdf()
+    without_data = _classic({number: body for number, body in _OBJECTS.items() if number != 8})
+    original, updated = _readers(source, without_data)
+
+    with pytest.raises(VerificationError, match="disappeared: ObjectRef") as caught:
+        _check_xref_objects(original, updated, set(), len(source), _revision_layout(without_data))
+    assert _rejected_check(caught) == "xref_objects"
+
+
+def test_xref_layer_rejects_new_object_claimed_as_xref_stream() -> None:
+    source = _pdf()
+    candidate = _manual_probe(source, {10: b"<< /Type /Other >>"})
+    original, updated = _readers(source, candidate)
+    claimed = _RevisionLayout(_revision_layout(candidate).startxref, ObjectRef(10, 0))
+
+    with pytest.raises(VerificationError, match="unexpected new object") as caught:
+        _check_xref_objects(original, updated, {_CONTENT}, len(source), claimed)
+    assert _rejected_check(caught) == "xref_objects"
+
+
+def test_xref_binding_rejects_missing_object() -> None:
+    with pytest.raises(VerificationError, match="disappeared"):
+        _xref_binding(strict_pypdf_reader(_pdf()), ObjectRef(99, 0))
+
+
+def test_serialization_rejects_unresolved_object() -> None:
+    with pytest.raises(VerificationError, match="unresolved"):
+        _serialized_object(None)
+
+
+@pytest.mark.parametrize(
+    ("tail", "message"),
+    [
+        (b"startxref\n9\n%%EOF\n", "does not identify an xref stream"),
+        (b"%%EOF\n", "last startxref is missing"),
+    ],
+)
+def test_revision_layout_rejects_unusable_final_pointer(tail: bytes, message: str) -> None:
+    with pytest.raises(VerificationError, match=message) as caught:
+        _revision_layout(b"%PDF-1.7\nnot an object\n" + tail)
+    assert _rejected_check(caught) == "revision_layout"
+
+
+def test_object_zero_check_rejects_non_stream_xref_object() -> None:
+    source = _pdf()
+    claimed = _RevisionLayout(0, ObjectRef(1, 0))
+
+    with pytest.raises(VerificationError, match="object-zero"):
+        _check_object_zero_xref(source, claimed, strict_pypdf_reader(source))
+
+
+def test_appended_object_parser_rejects_wrong_or_broken_object() -> None:
+    source = _pdf()
+    candidate = _manual_probe(source)
+    reader = strict_pypdf_reader(candidate)
+    offset = reader.xref[0][9]
+
+    with pytest.raises(VerificationError, match="wrong object"):
+        _appended_object_end(candidate, reader, ObjectRef(8, 0), offset)
+    broken = candidate[:offset] + b"9 0 obj\n<< /Length"
+    with pytest.raises(VerificationError, match="cannot parse appended object"):
+        _appended_object_end(broken, reader, _CONTENT, offset)
+
+
+def test_appended_layout_rejects_bytes_before_first_object() -> None:
+    source = _pdf()
+    candidate = _manual_probe(source)
+    reader = strict_pypdf_reader(candidate)
+    layout = _revision_layout(candidate)
+
+    _check_appended_object_layout(len(source), candidate, layout, reader)
+    with pytest.raises(VerificationError, match="unreferenced appended bytes"):
+        _check_appended_object_layout(len(source) - len(b"%%EOF\n"), candidate, layout, reader)
+
+
+def test_classic_trailer_check_rejects_unparsable_trailer() -> None:
+    source = _pdf()
+    candidate = _manual_probe(source)
+    reader = strict_pypdf_reader(candidate)
+    layout = _revision_layout(candidate)
+    marker = candidate.rindex(b"trailer\n") + len(b"trailer\n")
+    broken = candidate[:marker] + b"(unterminated"
+
+    with pytest.raises(VerificationError, match="cannot parse classic trailer"):
+        _check_classic_trailer_tail(broken, layout, reader)

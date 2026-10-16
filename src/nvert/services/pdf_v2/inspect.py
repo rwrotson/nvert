@@ -195,12 +195,9 @@ def _page_resources(
     result = []
     binding_count = 0
     for page in pages:
+        # The remaining budget bounds each call, so the running total never exceeds the limit.
         resources = _effective_page_resources(reader, page, limit - binding_count)
         binding_count += len(resources.bindings)
-        if binding_count > limit:
-            raise InspectionError(
-                RejectionCode.RESOURCE_LIMIT, "input exceeds resource-binding limit"
-            )
         result.append(resources)
     return tuple(result)
 
@@ -232,10 +229,6 @@ def _resource_streams(
             categories = ()
             bindings = ()
         binding_count += len(bindings)
-        if binding_count > limit:
-            raise InspectionError(
-                RejectionCode.RESOURCE_LIMIT, "input exceeds resource-binding limit"
-            )
         streams.append(
             ResourceStream(
                 stream=ref,

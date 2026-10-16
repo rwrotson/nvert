@@ -8,8 +8,10 @@ from pathlib import Path
 import pikepdf
 import pytest
 from pypdf._codecs._codecs import LzwCodec
+from pypdf.errors import LimitReachedError
+from pypdf.generic import StreamObject
 
-from nvert.services.pdf_v2 import IndependentContentDecoder, inspect_bytes
+from nvert.services.pdf_v2 import IndependentContentDecoder, decode, inspect_bytes
 from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.lzw import decode_lzw
@@ -710,3 +712,117 @@ def test_decoder_rejects_unqualified_lzw_parameters() -> None:
         decode_stream_bytes(snapshot, ref)
 
     assert error.value.code == "UNSUPPORTED_FILTER"
+
+
+@pytest.mark.parametrize(
+    ("raw", "limit"),
+    [(b"z~>", 3), (a85encode(b"abcdef") + b"~>", 5)],
+)
+def test_ascii85_decoder_enforces_page_limit(raw: bytes, limit: int) -> None:
+    snapshot, ref = _filtered_pdf(raw, pikepdf.Name.ASCII85Decode)
+
+    with pytest.raises(InspectionError, match="work limit") as error:
+        decode_stream_bytes(snapshot, ref, policy=InspectionPolicy(max_page_content_bytes=limit))
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+@pytest.mark.parametrize(
+    ("filters", "parameters", "message"),
+    [
+        (
+            pikepdf.Array([pikepdf.Name.ASCIIHexDecode, pikepdf.Name.FlateDecode]),
+            pikepdf.Dictionary(),
+            "parameters do not match",
+        ),
+        (
+            pikepdf.Array([pikepdf.Name.ASCIIHexDecode] * 3),
+            None,
+            "filter chain is not qualified",
+        ),
+        (pikepdf.Name.LZWDecode, pikepdf.Dictionary(Foo=1), "LZW parameters"),
+        (pikepdf.Name.LZWDecode, pikepdf.Dictionary(EarlyChange=2), "LZW parameters"),
+    ],
+)
+def test_decoder_rejects_unqualified_filter_parameters(
+    filters: pikepdf.Name | pikepdf.Array, parameters: pikepdf.Object | None, message: str
+) -> None:
+    snapshot, ref = _filtered_pdf(b"00>", filters, parameters)
+
+    with pytest.raises(InspectionError, match=message) as error:
+        decode_stream_bytes(snapshot, ref)
+    assert error.value.code == "UNSUPPORTED_FILTER"
+
+
+def test_decoder_resolves_indirect_filter_parameters() -> None:
+    content = b"q Q\n"
+    pdf = pikepdf.Pdf.new()
+    page = pdf.add_blank_page()
+    stream = pikepdf.Stream(pdf, zlib.compress(content))
+    stream["/Filter"] = pikepdf.Name.FlateDecode
+    stream["/DecodeParms"] = pdf.make_indirect(
+        pikepdf.Dictionary(Predictor=pdf.make_indirect(pikepdf.Object.parse(b"1")))
+    )
+    page.Contents = stream
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    snapshot = output.getvalue()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    assert decode_stream_bytes(snapshot, ref) == content
+
+
+def test_decoder_rejects_parameters_without_filter(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf(b"q Q\n")
+    unfiltered = source.with_name("unfiltered.pdf")
+    with pikepdf.open(source) as pdf:
+        contents = pdf.pages[0].Contents
+        contents.write(b"q Q\n")
+        contents["/DecodeParms"] = pikepdf.Dictionary(Predictor=1)
+        pdf.save(unfiltered, compress_streams=False)
+    snapshot = unfiltered.read_bytes()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    with pytest.raises(InspectionError, match="require a content filter") as error:
+        decode_stream_bytes(snapshot, ref)
+    assert error.value.code == "UNSUPPORTED_FILTER"
+
+
+def test_decoder_rejects_unreadable_snapshot() -> None:
+    with pytest.raises(InspectionError, match="cannot open PDF") as error:
+        decode_stream_bytes(b"%PDF-1.7\nnot a document\n", ObjectRef(1, 0))
+    assert error.value.code == "MALFORMED_INPUT"
+
+
+@pytest.mark.parametrize("stage", ["open", "decode"])
+def test_decoder_reports_pypdf_limits(
+    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, stage: str
+) -> None:
+    snapshot = make_pdf(b"q Q\n").read_bytes()
+    ref = inspect_bytes(snapshot).page_contents[0].streams[0]
+
+    def limited(*_args: object, **_kwargs: object) -> object:
+        raise LimitReachedError("limit")
+
+    if stage == "open":
+        monkeypatch.setattr(decode, "strict_pypdf_reader", limited)
+    else:
+        monkeypatch.setattr(StreamObject, "get_data", limited)
+
+    with pytest.raises(InspectionError) as error:
+        decode_stream_bytes(snapshot, ref)
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_decoder_rejects_disagreeing_decoders(monkeypatch: pytest.MonkeyPatch) -> None:
+    snapshot, ref = _filtered_pdf(b"3031>", pikepdf.Name.ASCIIHexDecode)
+    monkeypatch.setattr(StreamObject, "get_data", lambda _: b"02")
+
+    with pytest.raises(InspectionError, match="decoders disagree") as error:
+        decode_stream_bytes(snapshot, ref)
+    assert error.value.code == "PARSER_DISAGREEMENT"
+
+
+def test_ascii85_decoder_expands_zero_runs_and_skips_whitespace() -> None:
+    snapshot, ref = _filtered_pdf(b"z\n z~>", pikepdf.Name.ASCII85Decode)
+
+    assert decode_stream_bytes(snapshot, ref) == b"\x00" * 8

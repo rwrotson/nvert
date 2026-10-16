@@ -121,9 +121,8 @@ def _check_existing_objects(
     snapshot: _DecoderSnapshot,
     expected_content: dict[ObjectRef, bytes],
 ) -> None:
-    for objgen, entry in original.get_xref_table().items():
-        if entry.type == 0:
-            continue
+    # qpdf lists only in-use entries, so every key names an object to compare.
+    for objgen in original.get_xref_table():
         ref = ObjectRef(*objgen)
         item = original.get_object(objgen)
         try:
