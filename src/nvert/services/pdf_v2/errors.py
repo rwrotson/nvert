@@ -79,7 +79,8 @@ class PublicationError(PdfV2Error):
 
 
 # Third-party parsers signal malformed input through these types as well as their own bases.
-# AttributeError and AssertionError are excluded so that programming errors stay visible.
+# AttributeError and AssertionError are excluded so that programming errors stay visible; see
+# `is_parser_assertion` for the one qualified AssertionError source.
 PARSER_ERRORS: tuple[type[Exception], ...] = (
     PyPdfError,
     PyHankoError,
@@ -93,14 +94,35 @@ PARSER_ERRORS: tuple[type[Exception], ...] = (
 )
 
 
+def is_parser_assertion(error: BaseException) -> bool:
+    """Return whether an AssertionError was raised by a pyHanko input check."""
+    # pyHanko checks some input invariants with `assert`, for example ascending xref-stream
+    # `/Index` ranges and object-stream types; only an assertion in its own frame qualifies.
+    if not isinstance(error, AssertionError):
+        return False
+    frame = error.__traceback__
+    while frame is not None and frame.tb_next is not None:
+        frame = frame.tb_next
+    module = "" if frame is None else str(frame.tb_frame.f_globals.get("__name__", ""))
+    return module.startswith("pyhanko.")
+
+
+def require_parser_failure(error: Exception) -> None:
+    """Re-raise an AssertionError that is not a pyHanko input check."""
+    if isinstance(error, AssertionError) and not is_parser_assertion(error):
+        raise error
+
+
 @contextmanager
 def parser_errors_as(
     reject: Callable[[str], PdfV2Error], extra: tuple[type[Exception], ...] = ()
 ) -> Iterator[None]:
     """Convert third-party parser failures into a V2 rejection."""
+    failures: tuple[type[Exception], ...] = (*PARSER_ERRORS, *extra, AssertionError)
     try:
         yield
     except PdfV2Error:
         raise
-    except (*PARSER_ERRORS, *extra) as error:
+    except failures as error:
+        require_parser_failure(error)
         raise reject(f"cannot parse PDF: {type(error).__name__}: {error}") from error

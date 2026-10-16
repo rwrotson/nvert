@@ -17,7 +17,12 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.crypt import authenticate
-from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
+from nvert.services.pdf_v2.errors import (
+    PARSER_ERRORS,
+    InspectionError,
+    RejectionCode,
+    require_parser_failure,
+)
 from nvert.services.pdf_v2.layout import body_end
 from nvert.services.pdf_v2.readers import strict_pyhanko_reader, strict_pypdf_reader
 from nvert.services.pdf_v2.types import (
@@ -35,7 +40,8 @@ from nvert.services.pdf_v2.types import (
     ResourceStream,
 )
 
-_INSPECTION_FAILURES: tuple[type[Exception], ...] = (OSError, *PARSER_ERRORS)
+# AssertionError is narrowed to pyHanko input checks by `require_parser_failure`.
+_INSPECTION_FAILURES: tuple[type[Exception], ...] = (OSError, *PARSER_ERRORS, AssertionError)
 _VERSION = re.compile(r"(?:1\.[0-7]|2\.0)\Z")
 _CATALOG_VERSION = re.compile(r"/(?:1\.[0-7]|2\.0)\Z")
 _RESOURCE_CATEGORIES = (
@@ -553,8 +559,9 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
     except LimitReachedError as error:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, f"parser limit: {error}") from error
     except _INSPECTION_FAILURES as error:
+        require_parser_failure(error)
         raise InspectionError(
-            RejectionCode.MALFORMED_INPUT, f"cannot inspect PDF: {error}"
+            RejectionCode.MALFORMED_INPUT, f"cannot inspect PDF: {type(error).__name__}: {error}"
         ) from error
 
 
