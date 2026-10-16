@@ -53,16 +53,18 @@ def test_local_pool_lock_and_hash_recheck(tmp_path: Path, monkeypatch: pytest.Mo
     source.mkdir()
     (source / "one.pdf").write_bytes(b"%PDF-1.4\nfirst")
     (source / "two.pdf").write_bytes(b"%PDF-1.7\nsecond")
+    (source / "three.PDF").write_bytes(b"%PDF-1.7\nthird")
+    (source / "notes.txt").write_bytes(b"%PDF-1.7\nignored")
     root = tmp_path / "cache"
     monkeypatch.setattr(fetch, "inspect_candidate", lambda path: ("fixture", ("font:Type1",)))
     pool = fetch.fetch_corpus(root, tier="smoke", seed=3, local_dir=source)
-    assert len(pool) == 2
+    assert len(pool) == 3
     assert load_pool(root) == tuple(
         sorted(pool, key=lambda item: (item.source, item.id, item.sha256))
     )
     first = select_lock(root, "smoke", 3)
     assert first == select_lock(root, "smoke", 3)
-    assert len(json.loads(first)["entries"]) == 2
+    assert len(json.loads(first)["entries"]) == 3
     target = ObjectStore(root).path(pool[0].sha256)
     target.write_bytes(b"%PDF-1.4\nwrong")
     with pytest.raises(CorpusError, match="stored PDF"):

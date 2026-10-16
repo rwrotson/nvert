@@ -1670,34 +1670,9 @@ def test_comment_revision_checks_only_the_edited_page() -> None:
     assert report.changed_objects == (refs[1],)
 
 
-def _xref_stream_pdf(xref_number: int, size: int) -> bytes:
-    """Build an xref-stream PDF whose stream is object `xref_number` but declares `size`."""
-    content = b"1 0 0 rg 0 0 20 20 re f\n"
-    bodies = {
-        1: b"<< /Type /Catalog /Pages 2 0 R >>",
-        2: b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        3: b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 50 50] /Contents 4 0 R >>",
-        4: b"<< /Length %d >>\nstream\n" % len(content) + content + b"endstream",
-    }
-    data = bytearray(b"%PDF-1.5\n%\xe2\xe3\xcf\xd3\n")
-    rows = bytearray(b"\x00\x00\x00\x00\x00\xff")
-    for number, body in bodies.items():
-        rows += b"\x01" + len(data).to_bytes(4, "big") + b"\x00"
-        data += b"%d 0 obj\n" % number + body + b"\nendobj\n"
-    xref = len(data)
-    data += (
-        b"%d 0 obj\n<< /Type /XRef /Size %d /Index [0 5] /W [1 4 1] /Root 1 0 R /Length %d >>\n"
-        b"stream\n"
-        % (xref_number, size, len(rows))
-        + rows
-        + b"\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n" % xref
-    )
-    return bytes(data)
-
-
-def test_writer_skips_quartz_xref_stream_number() -> None:
+def test_writer_skips_quartz_xref_stream_number(xref_stream_pdf: Callable[..., bytes]) -> None:
     # Quartz append mode gives its xref stream the number that /Size declares as next free.
-    source = _xref_stream_pdf(5, 5)
+    source = xref_stream_pdf(size=5, list_self=False)
     ref = ObjectRef(4, 0)
 
     candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
@@ -1708,8 +1683,10 @@ def test_writer_skips_quartz_xref_stream_number() -> None:
         assert int(pdf.trailer.Size) == 7
 
 
-def test_writer_rejects_xref_stream_beyond_declared_size() -> None:
-    source = _xref_stream_pdf(6, 5)
+def test_writer_rejects_xref_stream_beyond_declared_size(
+    xref_stream_pdf: Callable[..., bytes],
+) -> None:
+    source = xref_stream_pdf(xref_number=6, size=5, list_self=False)
 
     with pytest.raises(WriterError, match="xref stream exceeds trailer size"):
         append_comment_revision(source, ObjectRef(4, 0), hashlib.sha256(source).hexdigest())

@@ -317,7 +317,7 @@ def _import_local(
     outcomes: Counter[str],
 ) -> int:
     used = 0
-    for path in sorted(local_dir.glob("*.pdf")):
+    for path in sorted(item for item in local_dir.iterdir() if item.suffix.lower() == ".pdf"):
         if used >= budget:
             break
         try:
