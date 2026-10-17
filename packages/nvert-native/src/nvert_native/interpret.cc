@@ -12,6 +12,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -72,11 +73,20 @@ struct PageContext {
   std::size_t decoded_bytes = 0;
   // Forms being executed, outermost first, to detect recursion.
   std::vector<QPDFObjGen> active_forms;
-  // Glyph descriptions run once per page and role: their own colors do not
-  // depend on the text that shows them.
-  std::map<std::pair<QPDFObjGen, bool>, GlyphUse> glyphs;
-  // Soft-mask groups run once per page.
-  std::set<QPDFObjGen> soft_masks;
+  // Invocations with different callers or fonts can resolve the same name to
+  // different resources.
+  std::map<std::tuple<QPDFObjGen, std::size_t, std::size_t, bool>, GlyphUse>
+      glyphs;
+  std::set<std::pair<QPDFObjGen, std::size_t>> soft_masks;
+  std::vector<QPDFObjectHandle> fonts;
+
+  std::size_t FontIdentity(const QPDFObjectHandle& font) {
+    for (std::size_t index = 0; index < fonts.size(); ++index) {
+      if (fonts[index].isSameObjectAs(font)) return index;
+    }
+    fonts.push_back(font);
+    return fonts.size() - 1;
+  }
 };
 
 // The family of a color space and the blocker it raises, if any.
@@ -791,7 +801,8 @@ class ContentInterpreter {
 
   GlyphUse RunGlyph(const QPDFObjectHandle& proc, const std::string& name,
                     const QPDFObjectHandle& font, std::size_t operator_span) {
-    const std::pair<QPDFObjGen, bool> key{proc.getObjGen(), protected_};
+    const auto key = std::make_tuple(proc.getObjGen(), invocation_,
+                                     context_->FontIdentity(font), protected_);
     const auto cached = context_->glyphs.find(key);
     if (cached != context_->glyphs.end()) return cached->second;
     QPDFObjectHandle resources = font.getKey("/Resources");
@@ -944,7 +955,7 @@ class ContentInterpreter {
     const QPDFObjGen id = group.getObjGen();
     if (std::ranges::find(context_->active_forms, id) !=
             context_->active_forms.end() ||
-        !context_->soft_masks.insert(id).second) {
+        !context_->soft_masks.insert({id, invocation_}).second) {
       return;
     }
     RunForm("soft_mask", "", group, operator_span, GraphicsState{}, true);

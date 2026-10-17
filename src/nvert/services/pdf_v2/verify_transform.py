@@ -108,6 +108,7 @@ class _Scope:
     # Soft-mask content defines coverage: its streams are compared, not its paints.
     protected: bool = False
     uses: _GlyphUse = field(default_factory=_GlyphUse)
+    invocation: int = 0
 
 
 def _fail(message: str) -> VerificationError:
@@ -131,6 +132,11 @@ def _numbers(
 def _dictionary(value: object) -> DictionaryObject | None:
     resolved = value.get_object() if isinstance(value, PdfObject) else None
     return resolved if isinstance(resolved, DictionaryObject) else None
+
+
+def _own_resources(owner: DictionaryObject, inherited: DictionaryObject) -> DictionaryObject:
+    resources = _dictionary(owner.get("/Resources"))
+    return inherited if resources is None else resources
 
 
 def _resource(resources: DictionaryObject, category: str, name: PdfObject) -> PdfObject | None:
@@ -262,8 +268,17 @@ class _PageModel:
         self.streams: set[ObjectRef] = set()
         self.protected: set[ObjectRef] = set()
         self._active: list[ObjectRef] = []
-        self._glyphs: dict[tuple[ObjectRef, bool], _GlyphUse] = {}
-        self._masks: set[ObjectRef] = set()
+        self._glyphs: dict[tuple[ObjectRef, int, int, bool], _GlyphUse] = {}
+        self._masks: set[tuple[ObjectRef, int]] = set()
+        self._fonts: list[DictionaryObject] = []
+        self._next_invocation = 0
+
+    def _font_identity(self, font: DictionaryObject) -> int:
+        for index, known in enumerate(self._fonts):
+            if known is font:
+                return index
+        self._fonts.append(font)
+        return len(self._fonts) - 1
 
     def run_page(self, inventory: DocumentInventory, page_index: int) -> None:
         """Model the page Contents and everything they execute."""
@@ -280,6 +295,8 @@ class _PageModel:
         decoded = self._decoder.decode_stream(ref)
         content = ContentStream(None, self._decoder.reader)
         content.set_data(decoded)
+        self._next_invocation += 1
+        scope.invocation = self._next_invocation
         self._active.append(ref)
         self._run(content.operations, decoded, scope, state)
         self._active.pop()
@@ -287,16 +304,16 @@ class _PageModel:
     def _run(
         self, operations: list[_Operation], decoded: bytes, scope: _Scope, state: _State
     ) -> None:
-        raw_colors = _raw_color_ops(decoded) if self._exact else None
+        raw_colors = _raw_color_ops(decoded) if self._exact and not scope.protected else None
         stack: list[_State] = []
         color_index = 0
         for operands, operator in operations:
             if operator in _COLOR_OPERATORS:
-                raw = _exact_operands(raw_colors, color_index, operator)
+                raw = (
+                    None if scope.protected else _exact_operands(raw_colors, color_index, operator)
+                )
+                self._color(scope, state, (operands, operator), raw)
                 color_index += 1
-                if scope.uncolored:
-                    raise _fail("uncolored glyph sets a color")
-                _set_color(state, scope.resources, operands, operator, raw)
                 continue
             if not scope.protected:
                 self.instructions.append((operands, operator))
@@ -308,6 +325,20 @@ class _PageModel:
                 self._execute(scope, state, operands, operator)
         if raw_colors is not None and color_index != len(raw_colors):
             raise _fail("raw color operators differ from parsed operations")
+
+    def _color(
+        self,
+        scope: _Scope,
+        state: _State,
+        operation: _Operation,
+        raw: tuple[Decimal | None, ...] | None,
+    ) -> None:
+        if scope.protected:
+            return
+        if scope.uncolored:
+            raise _fail("uncolored glyph sets a color")
+        operands, operator = operation
+        _set_color(state, scope.resources, operands, operator, raw)
 
     def _execute(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
@@ -354,11 +385,12 @@ class _PageModel:
             raise _fail("soft mask inside a Type 3 glyph")
         entry = _indirect_entry(mask, "/G")
         ref = _ref(entry)
-        if ref in self._masks or ref in self._active:
+        key = (ref, scope.invocation)
+        if key in self._masks or ref in self._active:
             return
-        self._masks.add(ref)
+        self._masks.add(key)
         group = _dictionary(entry) or DictionaryObject()
-        resources = _dictionary(group.get("/Resources")) or scope.resources
+        resources = _own_resources(group, scope.resources)
         self._enter(ref, _Scope(resources, protected=True), _State())
 
     def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
@@ -376,7 +408,7 @@ class _PageModel:
             return
         if xobject.get("/Subtype") != "/Form" or scope.glyph:
             raise _fail("unsupported XObject invocation")
-        resources = _dictionary(xobject.get("/Resources")) or scope.resources
+        resources = _own_resources(xobject, scope.resources)
         self._enter(_ref(entry), _Scope(resources, protected=scope.protected), state.copy())
 
     def _show(
@@ -409,9 +441,9 @@ class _PageModel:
         if name is None:
             raise _fail("Type 3 code has no glyph name")
         entry = _indirect_entry(_dictionary(font.get("/CharProcs")), name)
-        key = (_ref(entry), scope.protected)
+        key = (_ref(entry), scope.invocation, self._font_identity(font), scope.protected)
         if key not in self._glyphs:
-            resources = _dictionary(font.get("/Resources")) or scope.resources
+            resources = _own_resources(font, scope.resources)
             glyph = _Scope(resources, glyph=True, protected=scope.protected)
             self._enter(key[0], glyph, _State(_INHERITED, _INHERITED))
             self._glyphs[key] = glyph.uses

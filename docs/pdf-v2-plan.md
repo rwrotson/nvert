@@ -2386,6 +2386,17 @@ Render self-tests now include an inherited Form color and a colored glyph off by
 which fail T2 in both engines, and the planned inversion of each passes T0 to T3.
 `uv run --group qa poe qa-check` (81 tests) passes.
 
+Post-review correction (2026-10-17): the Type 3 glyph cache now distinguishes the calling
+invocation and font, and the soft-mask cache distinguishes the calling invocation. A shared
+`CharProc` used with different font or inherited image resources had omitted a stencil paint. A
+shared soft-mask group without `/Resources`, called from Forms with different resources, had
+omitted one protected use and allowed its content to change. The independent verifier now follows those
+contexts and ignores unsupported color operators inside byte-preserved masks; it also preserves
+explicitly empty resource dictionaries. Synthetic regressions cover both omissions and a CMYK
+soft mask. `uv run poe check` (1,107 tests, 98.95% branch coverage; 64 GoogleTest tests at 98.85%
+line, 96.08% branch, and 100% function coverage under ASan and UBSan), 159 standalone native
+Python tests, and `uv run --group qa poe qa-check` (82 tests) pass.
+
 ### Stage 4: background operations
 
 Implement conservative explicit-background proof, canvas prelude generation, inversion canvas

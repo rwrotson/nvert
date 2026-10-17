@@ -26,8 +26,9 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2 import writer as writer_module
 from nvert.services.pdf_v2.errors import VerificationError, WriterError
-from nvert.services.pdf_v2.types import ObjectRef
+from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef
 from nvert.services.pdf_v2.verify import _effective_resources, verify_content_batch_candidate
+from nvert.services.pdf_v2.verify_transform import _check_contract
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 _TEXT_ONLY = TransformPolicy(selector=PaintSelector(paths=False, stencils=False))
@@ -281,6 +282,45 @@ def test_soft_mask_sharing_the_page_name_of_a_cloned_form_is_rejected() -> None:
     plan = plan_bytes(book.save(), Invert())
 
     assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
+
+
+def test_shared_soft_mask_uses_each_inherited_resource_scope() -> None:
+    book = _Book()
+    group = book.form(b"/Fm Do")
+    mask = pikepdf.Dictionary(S=pikepdf.Name.Luminosity, G=group)
+    first = book.form(b"0.3 g 0 0 1 1 re f")
+    second = book.form(b"0.2 g 0 0 1 1 re f")
+    outer = []
+    for child, content in ((first, b"/M gs"), (second, b"/M gs /Fm Do")):
+        resources = book.resources(Fm=child)
+        resources.ExtGState = pikepdf.Dictionary(M=pikepdf.Dictionary(SMask=mask))
+        outer.append(book.form(content, Resources=resources))
+    book.page(b"/O1 Do /O2 Do", book.resources(O1=outer[0], O2=outer[1]))
+    source = book.save()
+
+    plan = plan_bytes(source, Invert())
+
+    assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Resources.XObject.O2.Resources.XObject.Fm.write(b"0.8 g 0 0 1 1 re f")
+        output = BytesIO()
+        pdf.save(output)
+    with pytest.raises(VerificationError, match="soft-mask content changed"):
+        _check_contract(source, output.getvalue(), plan, InspectionPolicy())
+
+
+def test_untouched_cmyk_soft_mask_can_be_verified() -> None:
+    book = _Book()
+    group = book.form(b"0 0 0 1 k 0 0 1 1 re f")
+    resources = book.resources()
+    resources.ExtGState = pikepdf.Dictionary(
+        M=pikepdf.Dictionary(SMask=pikepdf.Dictionary(S=pikepdf.Name.Luminosity, G=group))
+    )
+    source_page = b"/M gs 1 0 0 rg 0 0 1 1 re f"
+    book.page(source_page, resources)
+    source = book.save()
+
+    _verified(source, plan_bytes(source, Invert()))
 
 
 @pytest.mark.parametrize(
@@ -561,6 +601,107 @@ def test_glyphs_needing_different_edits_are_rejected() -> None:
 
     assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
     assert "Type 3 glyph description" in plan.blockers[0].message
+
+
+def test_shared_glyph_uses_each_fonts_image_resources() -> None:
+    book = _Book()
+    glyph = book.pdf.make_stream(b"500 0 d0 /I Do")
+    ordinary = book.pdf.make_stream(
+        bytes((255, 0, 0)),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=1,
+        Height=1,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+        BitsPerComponent=8,
+    )
+    stencil = book.pdf.make_stream(
+        bytes((128,)),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=1,
+        Height=1,
+        ImageMask=True,
+        BitsPerComponent=1,
+    )
+    resources = book.resources()
+    for name, image in (("T1", ordinary), ("T2", stencil)):
+        resources.Font[f"/{name}"] = book.pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Font,
+                Subtype=pikepdf.Name.Type3,
+                FontBBox=pikepdf.Array([0, 0, 1000, 1000]),
+                FontMatrix=pikepdf.Array([0.001, 0, 0, 0.001, 0, 0]),
+                CharProcs=pikepdf.Dictionary(A=glyph),
+                Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([65, pikepdf.Name.A])),
+                FirstChar=65,
+                LastChar=65,
+                Widths=pikepdf.Array([500]),
+                Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(I=image)),
+            )
+        )
+    book.page(b"1 0 0 rg BT /T1 10 Tf (A) Tj /T2 10 Tf (A) Tj ET", resources)
+    source = book.save()
+
+    plan = plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY)
+
+    assert not plan.rejected
+    assert plan.counts.paints == 1
+    assert plan.counts.paints_changed == 1
+    _verified(source, plan)
+    forged = replace(plan, revisions=(), affected_pages=())
+    with pytest.raises(VerificationError, match="paint color differs"):
+        verify_transform(source, source, forged)
+
+
+def test_shared_glyph_uses_each_callers_inherited_resources() -> None:
+    book = _Book()
+    glyph = book.pdf.make_stream(b"500 0 d0 /I Do")
+    font = book.pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type3,
+            FontBBox=pikepdf.Array([0, 0, 1000, 1000]),
+            FontMatrix=pikepdf.Array([0.001, 0, 0, 0.001, 0, 0]),
+            CharProcs=pikepdf.Dictionary(A=glyph),
+            Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([65, pikepdf.Name.A])),
+            FirstChar=65,
+            LastChar=65,
+            Widths=pikepdf.Array([500]),
+        )
+    )
+    ordinary = book.pdf.make_stream(
+        bytes((255, 0, 0)),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=1,
+        Height=1,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+        BitsPerComponent=8,
+    )
+    stencil = book.pdf.make_stream(
+        bytes((128,)),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=1,
+        Height=1,
+        ImageMask=True,
+        BitsPerComponent=1,
+    )
+    outer = []
+    for image in (ordinary, stencil):
+        resources = book.resources(I=image)
+        resources.Font.T = font
+        outer.append(book.form(b"BT /T 10 Tf (A) Tj ET", Resources=resources))
+    book.page(b"1 0 0 rg /O1 Do /O2 Do", book.resources(O1=outer[0], O2=outer[1]))
+    source = book.save()
+
+    plan = plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY)
+
+    assert not plan.rejected
+    assert plan.counts.paints == 1
+    assert plan.counts.paints_changed == 1
+    _verified(source, plan)
 
 
 def test_pages_in_object_streams_are_updated() -> None:
