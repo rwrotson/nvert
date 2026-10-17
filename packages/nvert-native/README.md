@@ -17,7 +17,7 @@ their stroking forms) with its operand spans and the instruction that selected t
 space, every paint use (path fill or stroke, text by rendering mode, image-mask stencil) with the
 color instructions that define its fill and stroke colors, and page blockers with stable codes.
 Index `-1` means the initial DeviceGray black. Blockers cover unsupported color spaces, CMYK
-without a profile, patterns, shadings, inline images, Form XObjects, Type 3 text, unknown operators
+without a profile, patterns, shadings, inline images, unknown operators
 outside `BX`/`EX`, missing resources, and invalid content; at most 64 are recorded per page while
 `blocker_count` counts all of them. `InterpretPolicy` adds a 256-entry graphics-state and operand
 nesting limit and a 4,096-operand stack limit to `ScanPolicy`. `IsolatedDocument.interpret_pages()`
@@ -31,8 +31,9 @@ only a private copy, so changes to the original path after that read cannot affe
 and 64 MiB serialized-result limit to `ScanPolicy`. The worker checks the snapshot SHA-256 before
 scanning, and the parent checks the hash returned with the spans. Worker crashes, CPU or wall-time
 limits, native rejections, and malformed responses raise `NativeWorkerError` with a code. A platform
-that cannot apply the CPU limit rejects the scan. Production transformation does not use this worker
-yet. The parent also rejects unknown token kinds, empty spans, noncontiguous per-stream offsets,
+that cannot apply the CPU limit rejects the scan. The V2 service uses the isolated worker for
+scanning and interpretation. The parent also rejects unknown token kinds, empty spans,
+noncontiguous per-stream offsets,
 and results exceeding the stream-count limit. Repeated references to one content stream remain
 valid and restart that stream's offsets at zero.
 
@@ -43,7 +44,8 @@ failure returns `WORKER_MEMORY_LIMIT`. The limit must be qualified separately on
 platform before production use.
 On macOS and Linux, the parent also checks each completed worker's peak RSS from `wait4`, catching
 short-lived peaks missed by live RSS sampling. This is a post-exit rejection, not a hard allocation
-limit.
+limit. Live RSS sampling uses `proc_pidinfo` on macOS and `/proc/<pid>/status` on Linux; it does not
+require the `ps` executable.
 
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
 pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`

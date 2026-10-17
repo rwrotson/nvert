@@ -1,20 +1,24 @@
 import argparse
 import hashlib
+import importlib.metadata
 import json
 import multiprocessing
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
 
 import pikepdf
+from nvert_native import _core
 
 from nvert.services.pdf_v2.errors import PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_document
@@ -91,11 +95,28 @@ def _code_identity() -> dict[str, str]:
         check=True,
     )
     digest = hashlib.sha256()
-    for folder in (repository / "qa/nvert_qa", repository / "src/nvert/services/pdf_v2"):
-        for path in sorted(folder.rglob("*.py")):
+    for folder in (
+        repository / "qa/nvert_qa",
+        repository / "src/nvert/services/pdf_v2",
+        repository / "packages/nvert-native/src/nvert_native",
+    ):
+        for path in sorted(folder.rglob("*")):
+            if path.suffix not in {".py", ".cc", ".h"}:
+                continue
             digest.update(str(path.relative_to(repository)).encode())
             digest.update(path.read_bytes())
-    return {"git_revision": process.stdout.strip(), "code_sha256": digest.hexdigest()}
+    for name in ("qa/tolerances.toml", "pyproject.toml", "uv.lock"):
+        path = repository / name
+        digest.update(name.encode())
+        digest.update(path.read_bytes())
+    return {
+        "git_revision": process.stdout.strip(),
+        "code_sha256": digest.hexdigest(),
+        "native_extension_sha256": hashlib.sha256(Path(_core.__file__).read_bytes()).hexdigest(),
+        "pikepdf_version": importlib.metadata.version("pikepdf"),
+        "pypdf_version": importlib.metadata.version("pypdf"),
+        "pyhanko_version": importlib.metadata.version("pyhanko"),
+    }
 
 
 def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL schema
@@ -162,7 +183,9 @@ _PASSING = frozenset({"PASS", "SKIPPED"})
 # pikepdf's PasswordError does not derive from PdfError.
 _PIKEPDF_OPEN_ERRORS = (pikepdf.PdfError, pikepdf.PasswordError)
 # A comparison between renders of different identities is a broken run, not a pass.
-_FAILING = frozenset({"FAIL", "CRASH", "ENGINE_MISMATCH"})
+_FAILING = frozenset(
+    {"FAIL", "CRASH", "ENGINE_MISMATCH", "RENDER_UNAVAILABLE", "UNSTABLE", "TIMEOUT"}
+)
 DEFAULT_JOBS = 6
 
 type _Renders = dict[str, list[RenderResult]]
@@ -566,35 +589,89 @@ def _run_file(candidate: Candidate, root: Path, options: RunOptions) -> list[dic
     return records
 
 
+def _indexed_completed(path: Path, run_sha256: str) -> set[str] | None:
+    index = path.with_suffix(".sqlite3")
+    if not index.exists():
+        return None
+    try:
+        with closing(sqlite3.connect(index)) as connection:
+            row = connection.execute("SELECT run_sha256, offset, last_line FROM state").fetchone()
+            if row is None or row[0] != run_sha256 or not 0 <= row[1] <= path.stat().st_size:
+                return None
+            with path.open("r+b") as stream:
+                stream.seek(row[1] - len(row[2]))
+                if stream.read(len(row[2])) != row[2]:
+                    return None
+                stream.truncate(row[1])
+            return {item[0] for item in connection.execute("SELECT file_sha256 FROM completed")}
+    except OSError, sqlite3.DatabaseError, TypeError, ValueError:
+        return None
+
+
+def _scan_completed(path: Path, run_sha256: str) -> tuple[set[str], int, bytes]:
+    completed: set[str] = set()
+    last_end = 0
+    last_line = b""
+    with path.open("r+b") as stream:
+        while line := stream.readline():
+            if not line.endswith(b"\n"):
+                break
+            try:
+                record = json.loads(line)
+            except (ValueError, TypeError) as error:
+                raise CorpusError("RUN_INVALID", "existing run has an invalid record") from error
+            if not isinstance(record, dict) or record.get("run_sha256") != run_sha256:
+                raise CorpusError("RUN_INVALID", "existing records have a different run identity")
+            if record.get("kind") == "file_end":
+                completed.add(str(record["file_sha256"]))
+                last_end = stream.tell()
+                last_line = line
+        stream.truncate(last_end)
+    return completed, last_end, last_line
+
+
+def _write_index(
+    path: Path, run_sha256: str, completed: set[str], offset: int, line: bytes
+) -> None:
+    index = path.with_suffix(".sqlite3")
+    index.unlink(missing_ok=True)
+    with closing(sqlite3.connect(index)) as connection, connection:
+        connection.execute("CREATE TABLE state (run_sha256 TEXT, offset INTEGER, last_line BLOB)")
+        connection.execute("CREATE TABLE completed (file_sha256 TEXT PRIMARY KEY)")
+        connection.execute("INSERT INTO state VALUES (?, ?, ?)", (run_sha256, offset, line))
+        connection.executemany(
+            "INSERT INTO completed VALUES (?)", ((item,) for item in sorted(completed))
+        )
+
+
 def _existing_records(path: Path, run_sha256: str) -> set[str]:
     if not path.exists():
-        return set()
-    data = path.read_bytes()
-    complete = data[: data.rfind(b"\n") + 1] if not data.endswith(b"\n") else data
-    records = [json.loads(line) for line in complete.splitlines()]
-    if any(item.get("run_sha256") != run_sha256 for item in records):
-        raise CorpusError("RUN_INVALID", "existing records have a different run identity")
-    last_end = max(
-        (index for index, item in enumerate(records) if item.get("kind") == "file_end"),
-        default=-1,
-    )
-    valid = b"".join(canonical_json(item) for item in records[: last_end + 1])
-    if valid != data:
-        path.write_bytes(valid)
-    return {
-        str(item["file_sha256"])
-        for item in records[: last_end + 1]
-        if item.get("kind") == "file_end"
-    }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    indexed = _indexed_completed(path, run_sha256)
+    if indexed is not None:
+        return indexed
+    completed, offset, line = _scan_completed(path, run_sha256)
+    _write_index(path, run_sha256, completed, offset, line)
+    return completed
 
 
 def _append_records(path: Path, records: list[dict[str, object]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = b"".join(canonical_json(item) for item in records)
     with path.open("ab") as stream:
-        for item in records:
-            stream.write(canonical_json(item))
+        stream.write(encoded)
         stream.flush()
         os.fsync(stream.fileno())
+        offset = stream.tell()
+    final = records[-1]
+    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as connection, connection:
+        connection.execute(
+            "UPDATE state SET offset = ?, last_line = ?", (offset, canonical_json(final))
+        )
+        connection.execute(
+            "INSERT OR REPLACE INTO completed VALUES (?)", (str(final["file_sha256"]),)
+        )
 
 
 def _crash_records(candidate: Candidate, options: RunOptions, code: str) -> list[dict[str, object]]:
@@ -678,6 +755,14 @@ def run_corpus(
     return path
 
 
+def _run_failed(path: Path) -> bool:
+    with path.open("rb") as stream:
+        return any(
+            record.get("kind") == "file_end" and record.get("status") == "FAIL"
+            for record in (json.loads(line) for line in stream)
+        )
+
+
 def main() -> None:
     """Run local qualification for the selected corpus lock."""
     parser = argparse.ArgumentParser()
@@ -700,6 +785,8 @@ def main() -> None:
         print(f"{code}: {error}", file=sys.stderr)  # noqa: T201 - local CLI diagnostic
         raise SystemExit(1) from error
     print(path)  # noqa: T201 - local CLI output path
+    if _run_failed(path):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

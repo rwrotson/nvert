@@ -6,6 +6,10 @@ A CLI that inverts PDF color schemes **without rasterizing** content. Edits happ
 
 - Python 3.14+
 - uv
+- C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2, and Little CMS 2.19
+
+On macOS, install the native build dependencies with
+`brew install qpdf little-cms2 pkgconf cmake ninja`.
 
 ## Installation
 
@@ -14,6 +18,9 @@ A CLI that inverts PDF color schemes **without rasterizing** content. Edits happ
 ```bash
 uv tool install .
 ```
+
+The command above runs the V1 CLI. The V2 engine is currently a service API and local
+qualification harness; its CLI is planned for Stage 7.
 
 ## Usage
 
@@ -81,7 +88,7 @@ See `.env.example` and the generated configuration page in the documentation.
 uv sync --all-groups --no-group qa --locked
 uv run pre-commit install
 
-uv run poe check       # format check, lint, import contracts, type check, tests with coverage
+uv run poe check       # Python and C++ quality gates, tests, coverage, sanitizers
 uv run poe fmt
 uv run poe test-fast
 uv run poe docs

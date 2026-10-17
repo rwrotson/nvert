@@ -3,7 +3,6 @@ import json
 import math
 import os
 import resource
-import shutil
 import signal
 import subprocess
 import sys
@@ -14,6 +13,7 @@ from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
+from nvert_native.isolated import NativeWorkerError, _worker_rss_bytes
 
 from nvert_qa.corpus.store import MAX_PDF_BYTES
 from nvert_qa.engines import (
@@ -124,19 +124,9 @@ def _worker(source: Path, folder: Path, engine: str, pixels: int) -> None:
 
 
 def _rss_bytes(pid: int) -> int | None:
-    executable = shutil.which("ps")
-    if executable is None:
-        return None
     try:
-        completed = subprocess.run(  # noqa: S603 - resolved executable and fixed arguments
-            [executable, "-o", "rss=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=1,
-            check=True,
-        )
-        return int(completed.stdout.strip()) * 1024
-    except OSError, ValueError, subprocess.SubprocessError:
+        return _worker_rss_bytes(pid)
+    except NativeWorkerError:
         return None
 
 

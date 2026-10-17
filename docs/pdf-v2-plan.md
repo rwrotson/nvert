@@ -811,7 +811,8 @@ independent of the planner under test.
 - The main mypy `files` and pytest run exclude `qa/` and `tests/qa/` (`--ignore=tests/qa`), because
   they cannot import without the `qa` group. Ruff still lints `qa/` in `poe lint`.
 - Local poe tasks: `qa-typecheck` (strict mypy over `qa` and `tests/qa`), `qa-test` (pytest over
-  `tests/qa` with its own longer timeout), and `qa-check` (both plus the smoke corpus run).
+  `tests/qa` with its own longer timeout), and `qa-check` (both checks). Run the smoke corpus
+  separately with `corpus-run` after fetching and selecting its lock.
 - An import-linter forbidden contract prevents `nvert` from importing `pypdfium2`, `fitz`, `pymupdf`,
   `numpy`, and `nvert_qa`. `nvert_qa` calls only public `nvert.services` use cases.
 
@@ -2397,6 +2398,17 @@ soft mask. `uv run poe check` (1,107 tests, 98.95% branch coverage; 64 GoogleTes
 line, 96.08% branch, and 100% function coverage under ASan and UBSan), 159 standalone native
 Python tests, and `uv run --group qa poe qa-check` (82 tests) pass.
 
+Post-review reliability work (2026-10-17): corpus run identity now includes the native extension,
+native sources, renderer code, and oracle tolerances. A SQLite resume index avoids rereading a
+large JSONL run, and report generation streams its records. `UNSTABLE`, `RENDER_UNAVAILABLE`, and
+`TIMEOUT` now fail a corpus file; `corpus-run` exits unsuccessfully when any file fails. Native and
+local render workers sample RSS without `ps`; the native monitor retries brief startup races and
+still rejects sustained measurement failures. The macOS hard allocation limit remains unavailable
+on the tested host, so RSS monitoring is a soft guard. `uv run poe check` (1,107 Python tests and
+64 C++ tests), 161 standalone native Python tests, `uv run --group qa poe qa-check` (89 tests),
+and strict docs build pass. A four-file local smoke run produced 86 passing page checks, three
+passing files, and one expected unsupported-color-space rejection, with no new failures.
+
 ### Stage 4: background operations
 
 Implement conservative explicit-background proof, canvas prelude generation, inversion canvas
@@ -2444,7 +2456,10 @@ Suggested handoff: `feat(pdf): recolor supported images and appearance streams s
 ### Stage 7: CLI and release qualification
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
-platform wheels, local renderer qualification, and the published feature/viewer matrix. Keep unsupported features
+platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
+the installed native package from built wheels on every target platform, including bundled or
+external libqpdf and Little CMS linkage, version constraints, and installation from release
+archives without a source checkout. Keep unsupported features
 honest and visible; the release need not falsely claim every PDF feature is transformable.
 
 Acceptance:
@@ -2453,6 +2468,8 @@ Acceptance:
 - Strict rejection and page-atomic partial output have end-to-end CLI tests and stable exit codes.
 - Full repository checks and strict documentation build pass; lowest-dependency and platform wheel
   jobs pass; license/profile provenance is recorded.
+- Worker memory isolation is qualified on every supported platform; any remaining soft-limit
+  behavior is documented before enabling the V2 CLI.
 - Release viewer matrix is executed and results are attached to qualification artifacts.
 - Available local corpus passes full structural checks and selected/full render lanes as specified.
 - Local render qualification passes on the full external corpus tier, with Poppler and PDF.js added

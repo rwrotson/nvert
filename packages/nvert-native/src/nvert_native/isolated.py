@@ -1,10 +1,10 @@
 import base64
 import binascii
+import ctypes
 import hashlib
 import json
 import math
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -792,19 +792,45 @@ def _exit_status(code: int) -> str:
 
 
 def _worker_rss_bytes(pid: int) -> int:
-    executable = shutil.which("ps")
-    if executable is None:
-        raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
     try:
-        result = subprocess.run(  # noqa: S603 - resolved executable and fixed arguments
-            [executable, "-o", "rss=", "-p", str(pid)],
-            capture_output=True,
-            text=True,
-            timeout=1,
-            check=True,
-        )
-        return int(result.stdout.strip()) * 1024
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if sys.platform == "darwin":
+            return _darwin_rss_bytes(pid)
+        if sys.platform.startswith("linux"):
+            for line in Path(f"/proc/{pid}/status").read_bytes().splitlines():
+                if line.startswith(b"VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError) as error:
+        raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
+    raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+
+
+class _DarwinTaskInfo(ctypes.Structure):
+    _fields_ = [
+        ("virtual_size", ctypes.c_uint64),
+        ("resident_size", ctypes.c_uint64),
+        ("times", ctypes.c_uint64 * 4),
+        ("counts", ctypes.c_int32 * 12),
+    ]
+
+
+def _darwin_rss_bytes(pid: int) -> int:
+    try:
+        library = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+        query = library.proc_pidinfo
+        query.argtypes = [
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_uint64,
+            ctypes.c_void_p,
+            ctypes.c_int,
+        ]
+        query.restype = ctypes.c_int
+        info = _DarwinTaskInfo()
+        returned = query(pid, 4, 0, ctypes.byref(info), ctypes.sizeof(info))
+        if returned != ctypes.sizeof(info):
+            raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+        return int(info.resident_size)
+    except (AttributeError, OSError) as error:
         raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
 
 
@@ -821,10 +847,29 @@ def _completed_worker_with_peak(process: subprocess.Popen[bytes], limit: int) ->
     return code
 
 
+_RSS_PROBE_GRACE_SECONDS = 0.25
+
+
+def _sample_rss_or_exit(
+    process: subprocess.Popen[bytes], limit: int, unavailable_since: float | None
+) -> tuple[int | None, int | None, float | None]:
+    try:
+        return _worker_rss_bytes(process.pid), None, None
+    except NativeWorkerError:
+        code = _completed_worker_with_peak(process, limit)
+        if code is not None:
+            return None, code, None
+        now = time.monotonic()
+        if unavailable_since is not None and now - unavailable_since >= _RSS_PROBE_GRACE_SECONDS:
+            raise
+        return None, None, now if unavailable_since is None else unavailable_since
+
+
 def _wait_worker_with_peak(
     process: subprocess.Popen[bytes], limit: int, timeout_seconds: float
 ) -> int:
     deadline = time.monotonic() + timeout_seconds
+    unavailable_since: float | None = None
     while True:
         code = _completed_worker_with_peak(process, limit)
         if code is not None:
@@ -832,16 +877,12 @@ def _wait_worker_with_peak(
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise NativeWorkerError("WORKER_TIMEOUT", "native worker timed out")
-        try:
-            rss = _worker_rss_bytes(process.pid)
-        except NativeWorkerError:
-            code = _completed_worker_with_peak(process, limit)
-            if code is not None:
-                return code
-            raise
-        if rss > limit:
+        rss, code, unavailable_since = _sample_rss_or_exit(process, limit, unavailable_since)
+        if code is not None:
+            return code
+        if rss is not None and rss > limit:
             raise NativeWorkerError("WORKER_RSS_LIMIT", "native worker exceeded RSS limit")
-        time.sleep(min(remaining, 0.05))
+        time.sleep(min(remaining, 0.01 if rss is None else 0.05))
 
 
 def _wait_worker_polling(process: subprocess.Popen[bytes], policy: WorkerPolicy) -> int:

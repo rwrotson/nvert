@@ -1,10 +1,14 @@
 import json
+import sqlite3
+import sys
 from collections.abc import Callable
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 import pikepdf
 import pytest
+from nvert_native import _core
 
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert_qa.corpus import run
@@ -41,6 +45,7 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
         root, tier="smoke", checks=("structure", "render"), jobs=1, max_pages_per_file=1
     )
     first = path.read_bytes()
+    assert path.with_suffix(".sqlite3").is_file()
     records = [json.loads(line) for line in first.splitlines()]
     assert records[-1]["kind"] == "file_end"
     assert records[-1]["status"] == "PASS"
@@ -93,6 +98,68 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     assert isinstance(identities, list)
     assert {item["name"] for item in identities} == {"pdfium", "mupdf"}
     assert path.with_suffix(".html").is_file()
+
+
+def test_run_identity_tracks_native_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary = tmp_path / "native.so"
+    binary.write_bytes(b"first")
+    monkeypatch.setattr(_core, "__file__", str(binary))
+    original = run._code_identity()
+    binary.write_bytes(b"second")
+    changed = run._code_identity()
+    assert original["native_extension_sha256"] != changed["native_extension_sha256"]
+    assert original["code_sha256"] == changed["code_sha256"]
+
+
+@pytest.mark.parametrize("status", ["UNSTABLE", "RENDER_UNAVAILABLE", "TIMEOUT"])
+def test_run_file_marks_render_failure(
+    tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    candidate = _lock_fixture(tmp_path, source)
+    options = run.RunOptions(("render",), (72,), 1, "run", "lock", tmp_path)
+    monkeypatch.setattr(run, "_publish_outputs", lambda *_: (1, {}))
+    monkeypatch.setattr(run, "_render_pages", lambda *_: [{"status": status}])
+    assert run._run_file(candidate, tmp_path, options)[-1]["status"] == "FAIL"
+
+
+def test_run_cli_exits_on_failed_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "run.jsonl"
+    path.write_bytes(canonical_json({"kind": "file_end", "status": "FAIL"}))
+    monkeypatch.setattr(run, "run_corpus", lambda *_args, **_kwargs: path)
+    monkeypatch.setattr(sys, "argv", ["corpus-run"])
+    with pytest.raises(SystemExit, match="1"):
+        run.main()
+
+
+def test_report_streams_jsonl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "run.jsonl"
+    path.write_bytes(canonical_json({"kind": "file_end", "status": "PASS"}))
+    original = Path.read_bytes
+
+    def no_jsonl_read_bytes(source: Path) -> bytes:
+        if source.suffix == ".jsonl":
+            raise AssertionError("JSONL must be streamed")
+        return original(source)
+
+    monkeypatch.setattr(Path, "read_bytes", no_jsonl_read_bytes)
+    assert build_report(path)["files"] == {"PASS": 1}
+
+
+def test_corrupt_resume_index_falls_back_to_jsonl(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    root = tmp_path / "corpus"
+    _lock_fixture(root, source)
+    path = run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as connection, connection:
+        connection.execute("UPDATE state SET last_line = ?", (b"wrong\n",))
+    before = path.read_bytes()
+    assert run_corpus(root, tier="smoke", checks=("structure",), jobs=1) == path
+    assert path.read_bytes() == before
 
 
 def test_report_highlights_new_failure_and_writes_images(tmp_path: Path) -> None:

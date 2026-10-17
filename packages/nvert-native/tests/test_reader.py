@@ -2,7 +2,6 @@ import base64
 import hashlib
 import json
 import os
-import shutil
 import signal
 import subprocess
 import sys
@@ -505,13 +504,34 @@ def test_isolated_scan_rejects_unavailable_rss_monitor(
     assert error.value.code == "WORKER_LIMIT_UNAVAILABLE"
 
 
-def test_rss_monitor_rejects_missing_system_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(shutil, "which", lambda _name: None)
+def test_isolated_scan_retries_transient_rss_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_probe = isolated._worker_rss_bytes
+    calls = 0
 
+    def probe(pid: int) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "transient probe failure")
+        return real_probe(pid)
+
+    monkeypatch.setattr(isolated, "_worker_rss_bytes", probe)
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"]) as process:
+        assert isolated._wait_worker_with_peak(process, 64 * 1024 * 1024, 3) == 0
+    assert calls >= 2
+
+
+def test_rss_monitor_rejects_missing_process() -> None:
     with pytest.raises(NativeWorkerError) as error:
-        isolated._worker_rss_bytes(123)
+        isolated._worker_rss_bytes(2**31 - 1)
 
     assert error.value.code == "WORKER_LIMIT_UNAVAILABLE"
+
+
+def test_rss_monitor_reads_current_process() -> None:
+    assert isolated._worker_rss_bytes(os.getpid()) > 0
 
 
 def test_isolated_scan_rejects_missing_worker_result(

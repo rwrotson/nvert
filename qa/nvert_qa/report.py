@@ -2,9 +2,12 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import sys
+import tempfile
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
@@ -14,7 +17,7 @@ from PIL import Image
 from nvert_qa.corpus.store import canonical_json, write_atomic
 from nvert_qa.engines import RenderedPage
 
-_FAILURES = {"FAIL", "CRASH", "TIMEOUT", "ENGINE_MISMATCH"}
+_FAILURES = {"FAIL", "CRASH", "TIMEOUT", "ENGINE_MISMATCH", "UNSTABLE", "RENDER_UNAVAILABLE"}
 _LISTED_FLAGS = ("FONT_SUBSTITUTION", "DPI_REDUCED")
 
 
@@ -56,113 +59,140 @@ def _failure_key(record: dict[str, object]) -> tuple[object, ...]:
     )
 
 
-def _load_jsonl(path: Path) -> list[dict[str, object]]:
-    records = []
-    for line in path.read_bytes().splitlines():
-        value = json.loads(line)
-        if not isinstance(value, dict):
-            raise ValueError("run record is not an object")
-        records.append(value)
-    return records
+def _iter_jsonl(path: Path) -> Iterator[dict[str, object]]:
+    with path.open("rb") as stream:
+        for line in stream:
+            value = json.loads(line)
+            if not isinstance(value, dict):
+                raise ValueError("run record is not an object")
+            yield value
+
+
+@dataclass
+class _ReportTotals:
+    counts: Counter[str] = field(default_factory=Counter)
+    tier_counts: Counter[str] = field(default_factory=Counter)
+    rejections: Counter[str] = field(default_factory=Counter)
+    document_counts: Counter[str] = field(default_factory=Counter)
+    document_rejections: Counter[str] = field(default_factory=Counter)
+    file_counts: Counter[str] = field(default_factory=Counter)
+    identities: dict[bytes, object] = field(default_factory=dict)
+    listed: dict[str, set[str]] = field(
+        default_factory=lambda: {name: set() for name in ("UNSTABLE", *_LISTED_FLAGS)}
+    )
+    new_failures: int = 0
+    lock_sha256: object = None
+
+    def add(self, item: dict[str, object], old_failures: set[tuple[object, ...]]) -> None:
+        if self.lock_sha256 is None:
+            self.lock_sha256 = item.get("lock_sha256")
+        kind, status = item.get("kind"), str(item.get("status"))
+        if kind == "page":
+            self._add_page(item, status)
+        elif kind == "document":
+            self.document_counts[f"{item.get('check')}:{status}"] += 1
+            if status == "REJECTED":
+                self.document_rejections[f"{item.get('check')}:{item.get('code')}"] += 1
+        elif kind == "file_end":
+            self.file_counts[status] += 1
+        if kind != "file_end":
+            self._add_outcome(item, status, old_failures)
+
+    def _add_outcome(
+        self, item: dict[str, object], status: str, old_failures: set[tuple[object, ...]]
+    ) -> None:
+        if status == "REJECTED":
+            self.rejections[str(item.get("code"))] += 1
+        if status in _FAILURES and _failure_key(item) not in old_failures:
+            self.new_failures += 1
+
+    def _add_page(self, item: dict[str, object], status: str) -> None:
+        self.counts[status] += 1
+        self.tier_counts[f"{item.get('tier')}:{status}"] += 1
+        identity = item.get("engine_identity")
+        if isinstance(identity, dict):
+            self.identities[canonical_json(identity)] = identity
+        key = f"{item.get('file_sha256')} p{item.get('page')} {item.get('dpi')}dpi"
+        if status == "UNSTABLE":
+            self.listed["UNSTABLE"].add(key)
+        for flag in _LISTED_FLAGS:
+            if flag in _flags(item):
+                self.listed[flag].add(key)
+
+    def summary(self, run_path: Path) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "run": run_path.name,
+            "lock_sha256": self.lock_sha256,
+            "counts": dict(sorted(self.counts.items())),
+            "tier_counts": dict(sorted(self.tier_counts.items())),
+            "rejections": dict(sorted(self.rejections.items())),
+            "files": dict(sorted(self.file_counts.items())),
+            "documents": dict(sorted(self.document_counts.items())),
+            "document_rejections": dict(sorted(self.document_rejections.items())),
+            "engine_identities": [self.identities[key] for key in sorted(self.identities)],
+            "pages": {name: len(keys) for name, keys in self.listed.items()},
+            "new_failures": self.new_failures,
+        }
+
+
+def _write_html(
+    run_path: Path,
+    listed: dict[str, set[str]],
+    new_failures: int,
+    old_failures: set[tuple[object, ...]],
+) -> None:
+    target = run_path.with_suffix(".html")
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=target.parent, delete=False
+    ) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(
+                "<!doctype html><meta charset='utf-8'><title>nvert QA</title>"
+                "<style>body{font:14px sans-serif}table{border-collapse:collapse}"
+                "td,th{border:1px solid #ccc;padding:4px}.new{background:#ffdddd}</style>"
+                f"<h1>nvert QA: {html.escape(run_path.name)}</h1>"
+                f"<p>New failures: {new_failures}</p>"
+            )
+            for name, keys in listed.items():
+                output.write(_page_section(name, sorted(keys)))
+            output.write(
+                "<table><tr><th>SHA-256</th><th>Page</th><th>Check</th><th>Tier</th>"
+                "<th>Engine</th><th>DPI</th><th>Status</th><th>Code</th><th>Images</th></tr>"
+            )
+            for item in _iter_jsonl(run_path):
+                if item.get("kind") != "file_end":
+                    output.write(_html_row(item, old_failures))
+            output.write("</table>")
+            output.flush()
+            os.fsync(output.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def build_report(run_path: Path, previous_path: Path | None = None) -> dict[str, object]:
     """Summarize a local run and highlight failures absent from the previous run."""
-    records = _load_jsonl(run_path)
-    previous = _load_jsonl(previous_path) if previous_path is not None else []
-    old_failures = {
-        _failure_key(item)
-        for item in previous
-        if item.get("kind") != "file_end" and item.get("status") in _FAILURES
-    }
-    pages = [item for item in records if item.get("kind") == "page"]
-    counts = Counter(str(item.get("status")) for item in pages)
-    tier_counts = Counter(f"{item.get('tier')}:{item.get('status')}" for item in pages)
-    rejections = Counter(
-        str(item.get("code"))
-        for item in records
-        if item.get("kind") != "file_end" and item.get("status") == "REJECTED"
+    old_failures = (
+        {
+            _failure_key(item)
+            for item in _iter_jsonl(previous_path)
+            if item.get("kind") != "file_end" and item.get("status") in _FAILURES
+        }
+        if previous_path is not None
+        else set()
     )
-    documents = [item for item in records if item.get("kind") == "document"]
-    document_counts = Counter(f"{item.get('check')}:{item.get('status')}" for item in documents)
-    document_rejections = Counter(
-        f"{item.get('check')}:{item.get('code')}"
-        for item in documents
-        if item.get("status") == "REJECTED"
-    )
-    file_counts = Counter(
-        str(item.get("status")) for item in records if item.get("kind") == "file_end"
-    )
-    identities = {
-        canonical_json(item["engine_identity"]): item["engine_identity"]
-        for item in pages
-        if isinstance(item.get("engine_identity"), dict)
-    }
-    listed = {
-        "UNSTABLE": _page_keys(item for item in pages if item.get("status") == "UNSTABLE"),
-        **{
-            flag: _page_keys(item for item in pages if flag in _flags(item))
-            for flag in _LISTED_FLAGS
-        },
-    }
-    new_failures = [
-        item
-        for item in records
-        if item.get("kind") != "file_end"
-        and item.get("status") in _FAILURES
-        and _failure_key(item) not in old_failures
-    ]
-    summary: dict[str, object] = {
-        "schema_version": 1,
-        "run": run_path.name,
-        "lock_sha256": next((item.get("lock_sha256") for item in records), None),
-        "counts": dict(sorted(counts.items())),
-        "tier_counts": dict(sorted(tier_counts.items())),
-        "rejections": dict(sorted(rejections.items())),
-        "files": dict(sorted(file_counts.items())),
-        "documents": dict(sorted(document_counts.items())),
-        "document_rejections": dict(sorted(document_rejections.items())),
-        "engine_identities": [identities[key] for key in sorted(identities)],
-        "pages": {name: len(keys) for name, keys in listed.items()},
-        "new_failures": len(new_failures),
-    }
+    totals = _ReportTotals()
+    for item in _iter_jsonl(run_path):
+        totals.add(item, old_failures)
+    summary = totals.summary(run_path)
     write_atomic(run_path.with_suffix(".summary.json"), canonical_json(summary))
-    rows = []
-    for item in records:
-        if item.get("kind") == "file_end":
-            continue
-        key = _failure_key(item)
-        css = "new" if item.get("status") in _FAILURES and key not in old_failures else ""
-        detail = ""
-        artifacts = item.get("artifacts")
-        if isinstance(artifacts, dict):
-            links = [
-                f'<a href="{html.escape(str(path), quote=True)}">{html.escape(str(name))}</a>'
-                for name, path in artifacts.items()
-            ]
-            detail = " ".join(links)
-        cells = [
-            str(item.get(name, ""))
-            for name in ("file_sha256", "page", "check", "tier", "engine", "dpi", "status", "code")
-        ]
-        rows.append(
-            f'<tr class="{css}">'
-            + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells)
-            + f"<td>{detail}</td></tr>"
-        )
-    body = (
-        "<!doctype html><meta charset='utf-8'><title>nvert QA</title>"
-        "<style>body{font:14px sans-serif}table{border-collapse:collapse}"
-        "td,th{border:1px solid #ccc;padding:4px}.new{background:#ffdddd}</style>"
-        f"<h1>nvert QA: {html.escape(run_path.name)}</h1>"
-        f"<p>New failures: {len(new_failures)}</p>"
-        + "".join(_page_section(name, keys) for name, keys in listed.items())
-        + "<table><tr><th>SHA-256</th><th>Page</th><th>Check</th><th>Tier</th>"
-        "<th>Engine</th><th>DPI</th><th>Status</th><th>Code</th><th>Images</th></tr>"
-        + "".join(rows)
-        + "</table>"
-    )
-    write_atomic(run_path.with_suffix(".html"), body.encode())
+    _write_html(run_path, totals.listed, totals.new_failures, old_failures)
     return summary
 
 
@@ -171,9 +201,24 @@ def _flags(item: dict[str, object]) -> tuple[str, ...]:
     return tuple(str(flag) for flag in flags) if isinstance(flags, list | tuple) else ()
 
 
-def _page_keys(items: Iterable[dict[str, object]]) -> list[str]:
-    return sorted(
-        {f"{item.get('file_sha256')} p{item.get('page')} {item.get('dpi')}dpi" for item in items}
+def _html_row(item: dict[str, object], old_failures: set[tuple[object, ...]]) -> str:
+    key = _failure_key(item)
+    css = "new" if item.get("status") in _FAILURES and key not in old_failures else ""
+    detail = ""
+    artifacts = item.get("artifacts")
+    if isinstance(artifacts, dict):
+        detail = " ".join(
+            f'<a href="{html.escape(str(path), quote=True)}">{html.escape(str(name))}</a>'
+            for name, path in artifacts.items()
+        )
+    cells = [
+        str(item.get(name, ""))
+        for name in ("file_sha256", "page", "check", "tier", "engine", "dpi", "status", "code")
+    ]
+    return (
+        f'<tr class="{css}">'
+        + "".join(f"<td>{html.escape(cell)}</td>" for cell in cells)
+        + f"<td>{detail}</td></tr>"
     )
 
 

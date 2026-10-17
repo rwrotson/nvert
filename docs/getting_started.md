@@ -4,13 +4,16 @@
 
 - Python 3.14+
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
+- A C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2, and Little CMS 2.19
+
+On macOS: `brew install qpdf little-cms2 pkgconf cmake ninja`.
 
 ## Installation
 
 ```bash
 git clone <repo-url>
 cd nvert
-uv sync --all-groups --locked
+uv sync --all-groups --no-group qa --locked
 uv run pre-commit install
 ```
 
@@ -43,19 +46,21 @@ uv run nvert --show-completion
 Tasks are available via [poethepoet](https://poethepoet.natn.io/) — run with `uv run poe <name>`:
 
 ```bash
-uv run poe check        # fmt-check, lint, lint-imports, typecheck, test
+uv run poe check        # Python and C++ checks, tests, coverage, sanitizers
 uv run poe fmt          # ruff format .
 uv run poe fmt-check    # ruff format --check .
 uv run poe lint         # ruff check .
 uv run poe lint-imports # import-linter layer contracts
-uv run poe typecheck    # mypy (strict: src, tests, docs)
+uv run poe typecheck    # mypy (strict: src, tests, docs, native package)
+uv run poe cpp-check    # native format, lint, coverage, sanitizer checks
 uv run poe test         # pytest (parallel, 95% branch coverage enforced)
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
+uv run --group qa poe qa-check  # local QA harness checks, not run in CI
 ```
 
-Tests run in parallel and in random order. pytest-randomly prints the seed at the top of the run; reproduce an order-dependent failure with `uv run pytest -p randomly --randomly-seed=<seed>`. `poe test-fast` skips coverage; `poe check` runs the same quality and test steps as the CI `quality` and `test` jobs.
+Tests run in parallel and in random order. pytest-randomly prints the seed at the top of the run; reproduce an order-dependent failure with `uv run pytest -p randomly --randomly-seed=<seed>`. `poe test-fast` skips coverage. The local QA corpus run is separate from `qa-check`; use `uv run --group qa poe corpus-run --tier smoke --checks structure,render` after fetching and selecting a corpus.
 
 Or run the tools directly:
 
