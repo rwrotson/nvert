@@ -4,7 +4,9 @@
 #include "nvert_native/interpret.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -52,6 +54,16 @@ struct GraphicsState {
   bool type3_font = false;
   // The selected Type 3 font dictionary when type3_font is set.
   QPDFObjectHandle font;
+  // Geometry facts reported for background classification.
+  Matrix ctm = kIdentity;
+  bool geometry_known = true;
+  std::vector<ClipBox> clips;
+  bool clipped = false;
+  double fill_alpha = 1.0;
+  bool soft_mask = false;
+  // Inherited from the invoking content: optional content or a /OC Form.
+  bool optional = false;
+  bool grouped = false;
 };
 
 // The colors of the showing text that one Type 3 glyph description paints.
@@ -164,9 +176,80 @@ std::string Lowercase(std::string text) {
   return text;
 }
 
-// The initial state of a glyph description: the showing text's colors.
+// Returns the matrix that applies first, then second.
+Matrix Compose(const Matrix& first, const Matrix& second) {
+  return {(first[0] * second[0]) + (first[1] * second[2]),
+          (first[0] * second[1]) + (first[1] * second[3]),
+          (first[2] * second[0]) + (first[3] * second[2]),
+          (first[2] * second[1]) + (first[3] * second[3]),
+          (first[4] * second[0]) + (first[5] * second[2]) + second[4],
+          (first[4] * second[1]) + (first[5] * second[3]) + second[5]};
+}
+
+// Grows box to contain (x, y) under matrix; an empty box takes the point.
+void Extend(const Matrix& matrix, double x, double y, bool* has_box, Box* box) {
+  const double device_x = (matrix[0] * x) + (matrix[2] * y) + matrix[4];
+  const double device_y = (matrix[1] * x) + (matrix[3] * y) + matrix[5];
+  if (!*has_box) {
+    *box = {device_x, device_y, device_x, device_y};
+    *has_box = true;
+    return;
+  }
+  (*box)[0] = std::min((*box)[0], device_x);
+  (*box)[1] = std::min((*box)[1], device_y);
+  (*box)[2] = std::max((*box)[2], device_x);
+  (*box)[3] = std::max((*box)[3], device_y);
+}
+
+// Returns the bounds of the unit square under matrix.
+Box UnitSquare(const Matrix& matrix) {
+  bool has_box = false;
+  Box box{};
+  for (const auto& [x, y] : {std::pair{0.0, 0.0}, std::pair{1.0, 0.0},
+                             std::pair{0.0, 1.0}, std::pair{1.0, 1.0}}) {
+    Extend(matrix, x, y, &has_box, &box);
+  }
+  return box;
+}
+
+template <std::size_t N>
+bool AllFinite(const std::array<double, N>& values) {
+  return std::ranges::all_of(values, [](double v) { return std::isfinite(v); });
+}
+
+// Reads a numeric array of exactly N items; returns false otherwise.
+template <std::size_t N>
+bool ReadNumbers(const QPDFObjectHandle& array, std::array<double, N>* out) {
+  if (!array.isArray() || array.getArrayNItems() != static_cast<int>(N)) {
+    return false;
+  }
+  for (std::size_t i = 0; i < N; ++i) {
+    const QPDFObjectHandle item = array.getArrayItem(static_cast<int>(i));
+    if (!item.isNumber()) return false;
+    (*out)[i] = item.getNumericValue();
+  }
+  return AllFinite(*out);
+}
+
+// Reads an optional Form /Matrix, which defaults to the identity.
+bool ReadMatrix(const QPDFObjectHandle& value, Matrix* matrix) {
+  *matrix = kIdentity;
+  return value.isNull() || ReadNumbers(value, matrix);
+}
+
+// Reads a rectangle and normalizes its corners.
+bool ReadBox(const QPDFObjectHandle& value, Box* box) {
+  if (!ReadNumbers(value, box)) return false;
+  *box = {std::min((*box)[0], (*box)[2]), std::min((*box)[1], (*box)[3]),
+          std::max((*box)[0], (*box)[2]), std::max((*box)[1], (*box)[3])};
+  return true;
+}
+
+// The initial state of a glyph description: the showing text's colors. The
+// text matrix is not modeled, so glyph geometry is unknown.
 GraphicsState GlyphState() {
   GraphicsState state;
+  state.geometry_known = false;
   for (ColorState* color : {&state.fill, &state.stroke}) {
     *color = {.family = "Inherited",
               .components = 0,
@@ -298,7 +381,7 @@ class ContentInterpreter {
             {"d", &ContentInterpreter::ExecuteStateOnly},
             {"ri", &ContentInterpreter::ExecuteStateOnly},
             {"i", &ContentInterpreter::ExecuteStateOnly},
-            {"cm", &ContentInterpreter::ExecuteStateOnly},
+            {"cm", &ContentInterpreter::ExecuteTransform},
             {"Tc", &ContentInterpreter::ExecuteStateOnly},
             {"Tw", &ContentInterpreter::ExecuteStateOnly},
             {"Tz", &ContentInterpreter::ExecuteStateOnly},
@@ -308,13 +391,13 @@ class ContentInterpreter {
             {"TD", &ContentInterpreter::ExecuteStateOnly},
             {"Tm", &ContentInterpreter::ExecuteStateOnly},
             {"T*", &ContentInterpreter::ExecuteStateOnly},
-            {"W", &ContentInterpreter::ExecuteStateOnly},
-            {"W*", &ContentInterpreter::ExecuteStateOnly},
+            {"W", &ContentInterpreter::ExecuteClip},
+            {"W*", &ContentInterpreter::ExecuteClip},
             {"MP", &ContentInterpreter::ExecuteStateOnly},
             {"DP", &ContentInterpreter::ExecuteStateOnly},
-            {"BMC", &ContentInterpreter::ExecuteStateOnly},
-            {"BDC", &ContentInterpreter::ExecuteStateOnly},
-            {"EMC", &ContentInterpreter::ExecuteStateOnly},
+            {"BMC", &ContentInterpreter::ExecuteMarkedContent},
+            {"BDC", &ContentInterpreter::ExecuteMarkedContent},
+            {"EMC", &ContentInterpreter::ExecuteMarkedContent},
     };
     return *kHandlers;
   }
@@ -491,7 +574,8 @@ class ContentInterpreter {
   // colors belong to the text paint, and a paint with no other channel is
   // recorded only there.
   void AddPaint(const std::string& kind, bool uses_fill, bool uses_stroke,
-                std::size_t start_span, std::size_t operator_span) {
+                std::size_t start_span, std::size_t operator_span,
+                bool has_bbox = false, const Box& bbox = {}) {
     const bool inherited_fill =
         uses_fill && current_.fill.color_source == kInheritedColor;
     const bool inherited_stroke =
@@ -503,16 +587,53 @@ class ContentInterpreter {
       return;
     }
     const bool text = kind == "text" || kind == "type3_text";
-    result_->paints.push_back({.instruction = instruction_,
-                               .kind = kind,
-                               .render_mode = text ? current_.render_mode : -1,
-                               .uses_fill = uses_fill,
-                               .uses_stroke = uses_stroke,
-                               .fill_source = current_.fill.color_source,
-                               .stroke_source = current_.stroke.color_source,
-                               .start_span = start_span,
-                               .operator_span = operator_span,
-                               .invocation = invocation_});
+    result_->paints.push_back(
+        {.instruction = instruction_,
+         .kind = kind,
+         .render_mode = text ? current_.render_mode : -1,
+         .uses_fill = uses_fill,
+         .uses_stroke = uses_stroke,
+         .fill_source = current_.fill.color_source,
+         .stroke_source = current_.stroke.color_source,
+         .start_span = start_span,
+         .operator_span = operator_span,
+         .invocation = invocation_,
+         .has_bbox = has_bbox && AllFinite(bbox),
+         .bbox = has_bbox && AllFinite(bbox) ? bbox : Box{}});
+    RecordCandidate(kind == "path_fill",
+                    static_cast<std::int64_t>(result_->paints.size() - 1));
+  }
+
+  [[nodiscard]] bool Optional() const {
+    return current_.optional ||
+           std::ranges::any_of(marked_optional_, [](bool v) { return v; });
+  }
+
+  // Records the first visible mark of the page as its background candidate.
+  void RecordCandidate(bool path_fill, std::int64_t paint) {
+    BackgroundCandidate& candidate = result_->background;
+    if (candidate.kind != "none") return;
+    const bool fill = path_fill && kind_ != ContentKind::kGlyph;
+    candidate.kind = fill ? "path_fill" : "other";
+    candidate.paint = fill ? paint : -1;
+    candidate.single_rect =
+        fill && path_valid_ && path_rects_ == 1 && path_other_ops_ == 0;
+    candidate.rect = candidate.single_rect ? path_rect_ : Box{};
+    candidate.clipped = current_.clipped;
+    candidate.transparent = current_.fill_alpha < 1.0 || current_.soft_mask;
+    candidate.optional = Optional();
+    candidate.grouped = current_.grouped;
+    // Matrices, boxes, and rect operands are finite once read.
+    candidate.geometry_known = current_.geometry_known &&
+                               kind_ != ContentKind::kGlyph &&
+                               (!fill || path_valid_);
+    if (candidate.geometry_known) {
+      candidate.ctm = current_.ctm;
+      candidate.clips = current_.clips;
+    } else {
+      candidate.single_rect = false;
+      candidate.rect = Box{};
+    }
   }
 
   void Execute(const std::string& op, std::size_t operator_span) {
@@ -537,6 +658,48 @@ class ContentInterpreter {
   void ExecuteStateOnly(const std::string& /*op*/,
                         std::size_t /*operator_span*/) {}
 
+  // Reads the numeric operands of the current instruction.
+  template <std::size_t N>
+  bool OperandNumbers(std::array<double, N>* values) const {
+    if (!HasNumbers(N)) return false;
+    for (std::size_t i = 0; i < N; ++i) {
+      (*values)[i] =
+          QPDFObjectHandle::parse(operands_[i].value).getNumericValue();
+    }
+    return AllFinite(*values);
+  }
+
+  void ExecuteTransform(const std::string& /*op*/,
+                        std::size_t /*operator_span*/) {
+    Matrix matrix{};
+    if (!OperandNumbers(&matrix)) {
+      current_.geometry_known = false;
+      return;
+    }
+    const Matrix ctm = Compose(matrix, current_.ctm);
+    if (!AllFinite(ctm)) {
+      current_.geometry_known = false;
+      return;
+    }
+    current_.ctm = ctm;
+  }
+
+  // The clipping path takes effect after the next painting operator.
+  void ExecuteClip(const std::string& /*op*/, std::size_t /*operator_span*/) {
+    pending_clip_ = true;
+  }
+
+  void ExecuteMarkedContent(const std::string& op,
+                            std::size_t /*operator_span*/) {
+    if (op == "EMC") {
+      if (!marked_optional_.empty()) marked_optional_.pop_back();
+      return;
+    }
+    marked_optional_.push_back(op == "BDC" && !operands_.empty() &&
+                               operands_[0].kind == "name" &&
+                               operands_[0].value == "/OC");
+  }
+
   // Applies d0 (colored glyph) or d1 (uncolored glyph) metrics.
   void ExecuteGlyphMetrics(const std::string& op, std::size_t operator_span) {
     const bool colored = op == "d0";
@@ -554,18 +717,75 @@ class ContentInterpreter {
     return true;
   }
 
-  void ExecutePathConstruction(const std::string& /*op*/,
+  void ExecutePathConstruction(const std::string& op,
                                std::size_t operator_span) {
     if (!in_path_) {
       in_path_ = true;
       path_start_ = FirstSpan(operator_span);
+      ResetPath();
+      path_valid_ = true;
     }
+    if (op == "re") {
+      ++path_rects_;
+      Box rect{};
+      if (!OperandNumbers(&rect)) {
+        path_valid_ = false;
+        return;
+      }
+      path_rect_ = rect;
+      const auto [x, y, width, height] = rect;
+      for (const auto& [px, py] :
+           {std::pair{x, y}, std::pair{x + width, y}, std::pair{x, y + height},
+            std::pair{x + width, y + height}}) {
+        Extend(current_.ctm, px, py, &path_has_box_, &path_box_);
+      }
+      return;
+    }
+    ++path_other_ops_;
+    if (op == "h") return;
+    std::array<double, 6> points{};
+    bool read = false;
+    std::size_t count = 2;
+    if (op == "c") {
+      count = 6;
+      read = OperandNumbers(&points);
+    } else if (op == "v" || op == "y") {
+      count = 4;
+      std::array<double, 4> four{};
+      read = OperandNumbers(&four);
+      std::ranges::copy(four, points.begin());
+    } else {
+      std::array<double, 2> two{};
+      read = OperandNumbers(&two);
+      std::ranges::copy(two, points.begin());
+    }
+    if (!read) {
+      path_valid_ = false;
+      return;
+    }
+    for (std::size_t i = 0; i < count; i += 2) {
+      Extend(current_.ctm, points[i], points[i + 1], &path_has_box_,
+             &path_box_);
+    }
+  }
+
+  void ResetPath() {
+    path_valid_ = false;
+    path_has_box_ = false;
+    path_rects_ = 0;
+    path_other_ops_ = 0;
   }
 
   void ExecutePaint(const std::string& op, std::size_t operator_span) {
     const std::size_t start = in_path_ ? path_start_ : FirstSpan(operator_span);
+    const bool has_bbox =
+        in_path_ && path_valid_ && path_has_box_ && current_.geometry_known;
+    if (!in_path_) ResetPath();
     in_path_ = false;
-    if (op == "n") return;
+    if (op == "n") {
+      ApplyPendingClip();
+      return;
+    }
     const bool fill = op != "S" && op != "s";
     const bool stroke = op != "f" && op != "F" && op != "f*";
     std::string kind = "path_fill_stroke";
@@ -574,7 +794,13 @@ class ContentInterpreter {
     } else if (!fill) {
       kind = "path_stroke";
     }
-    AddPaint(kind, fill, stroke, start, operator_span);
+    AddPaint(kind, fill, stroke, start, operator_span, has_bbox, path_box_);
+    ApplyPendingClip();
+  }
+
+  void ApplyPendingClip() {
+    if (pending_clip_) current_.clipped = true;
+    pending_clip_ = false;
   }
 
   ColorState& TargetState(const std::string& op) {
@@ -685,6 +911,9 @@ class ContentInterpreter {
             begin ? "nested BT" : "ET without BT");
     }
     in_text_ = begin;
+    // Text shown in modes 4 to 7 adds to the clipping path at ET.
+    if (!begin && text_clip_) current_.clipped = true;
+    text_clip_ = false;
   }
 
   void ExecuteFont(const std::string& /*op*/, std::size_t operator_span) {
@@ -729,6 +958,7 @@ class ContentInterpreter {
     if (!in_text_) {
       Block("INVALID_CONTENT", operator_span, "text shown outside BT/ET");
     }
+    if (current_.render_mode >= 4) text_clip_ = true;
     if (current_.type3_font) {
       ShowType3(op, operator_span);
       return;
@@ -884,13 +1114,34 @@ class ContentInterpreter {
     const QPDFObjectHandle mask = dictionary.getKey("/ImageMask");
     if (mask.isBool() && mask.getBoolValue()) {
       AddPaint("stencil_mask", true, false, FirstSpan(operator_span),
-               operator_span);
+               operator_span, current_.geometry_known,
+               UnitSquare(current_.ctm));
     } else if (glyph_mode_ == GlyphMode::kUncolored) {
       Block("UNSUPPORTED_TYPE3_FONT", operator_span,
             "image in an uncolored glyph");
     } else if (!protected_) {
       ++result_->images_skipped;
+      AddImage(dictionary, operator_span);
     }
+  }
+
+  void AddImage(const QPDFObjectHandle& dictionary, std::size_t operator_span) {
+    const QPDFObjectHandle alpha_in_data = dictionary.getKey("/SMaskInData");
+    const bool opaque =
+        dictionary.getKey("/SMask").isNull() &&
+        dictionary.getKey("/Mask").isNull() &&
+        (alpha_in_data.isNull() ||
+         (alpha_in_data.isNumber() && alpha_in_data.getNumericValue() == 0)) &&
+        current_.fill_alpha >= 1.0 && !current_.soft_mask;
+    const Box bbox = UnitSquare(current_.ctm);
+    const bool has_bbox = current_.geometry_known && AllFinite(bbox);
+    result_->images.push_back({.instruction = instruction_,
+                               .operator_span = operator_span,
+                               .invocation = invocation_,
+                               .has_bbox = has_bbox,
+                               .bbox = has_bbox ? bbox : Box{},
+                               .opaque = opaque});
+    RecordCandidate(false, -1);
   }
 
   // Executes a Form with the current state; its implicit q/Q leaves the
@@ -908,11 +1159,36 @@ class ContentInterpreter {
       Block("INVALID_CONTENT", operator_span, "recursive Form invocation");
       return;
     }
-    if (!IsSupportedGroupSpace(form.getDict().getKey("/Group"))) {
+    const QPDFObjectHandle dictionary = form.getDict();
+    if (!IsSupportedGroupSpace(dictionary.getKey("/Group"))) {
       Block("UNSUPPORTED_COLOR_SPACE", operator_span,
             "transparency group color space");
     }
-    RunForm("form", name, form, operator_span, current_, protected_);
+    RunForm("form", name, form, operator_span, FormState(dictionary),
+            protected_);
+  }
+
+  // The caller's state with the Form matrix, /BBox clip, and optional and
+  // group membership applied.
+  [[nodiscard]] GraphicsState FormState(
+      const QPDFObjectHandle& dictionary) const {
+    GraphicsState state = current_;
+    Matrix matrix{};
+    Box bbox{};
+    const bool has_matrix = ReadMatrix(dictionary.getKey("/Matrix"), &matrix);
+    const bool has_bbox = ReadBox(dictionary.getKey("/BBox"), &bbox);
+    state.ctm = Compose(matrix, current_.ctm);
+    state.geometry_known = current_.geometry_known && has_matrix && has_bbox &&
+                           AllFinite(state.ctm);
+    if (state.geometry_known) {
+      state.clips.push_back({.matrix = state.ctm, .box = bbox});
+    } else {
+      state.ctm = current_.ctm;
+    }
+    state.optional = Optional() || !dictionary.getKey("/OC").isNull();
+    state.grouped =
+        current_.grouped || dictionary.getKey("/Group").isDictionary();
+    return state;
   }
 
   void RunForm(const std::string& kind, const std::string& name,
@@ -976,6 +1252,7 @@ class ContentInterpreter {
       Block("UNSUPPORTED_BLEND_MODE", operator_span,
             "non-normal blend mode is not qualified");
     }
+    ApplyTransparency(state);
     RunSoftMask(state, operator_span);
     if (state.hasKey("/Font")) {
       const QPDFObjectHandle font = state.getKey("/Font");
@@ -986,6 +1263,18 @@ class ContentInterpreter {
         return;
       }
       SelectFont(font.getArrayItem(0));
+    }
+  }
+
+  // Tracks constant fill alpha and the soft mask; an unreadable alpha counts
+  // as transparent.
+  void ApplyTransparency(const QPDFObjectHandle& state) {
+    if (state.hasKey("/ca")) {
+      const QPDFObjectHandle alpha = state.getKey("/ca");
+      current_.fill_alpha = alpha.isNumber() ? alpha.getNumericValue() : 0.0;
+    }
+    if (state.hasKey("/SMask")) {
+      current_.soft_mask = !state.getKey("/SMask").isNameAndEquals("/None");
     }
   }
 
@@ -1044,6 +1333,16 @@ class ContentInterpreter {
   std::size_t compatibility_depth_ = 0;
   bool in_path_ = false;
   bool in_text_ = false;
+  // The current path's transformed bounds and shape.
+  bool path_valid_ = false;
+  bool path_has_box_ = false;
+  Box path_box_{};
+  Box path_rect_{};
+  std::size_t path_rects_ = 0;
+  std::size_t path_other_ops_ = 0;
+  bool pending_clip_ = false;
+  bool text_clip_ = false;
+  std::vector<bool> marked_optional_;
 };
 
 void CheckLimits(const InterpretLimits& limits) {

@@ -8,6 +8,7 @@
 
 #include <lcms2.h>
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/array.h>   // IWYU pragma: keep (std::array casters)
 #include <nanobind/stl/string.h>  // IWYU pragma: keep (std::string casters)
 #include <nanobind/stl/vector.h>  // IWYU pragma: keep (std::vector casters)
 #include <qpdf/QPDF.hh>
@@ -106,8 +107,11 @@ std::vector<PageInterpretation> InterpretPagesBinding(
 // The nanobind module macro defines static C entry points that it requires.
 // NOLINTNEXTLINE(misc-use-anonymous-namespace,modernize-avoid-c-arrays)
 NB_MODULE(_core, module) {
+  using nvert_native::BackgroundCandidate;
   using nvert_native::Blocker;
+  using nvert_native::ClipBox;
   using nvert_native::ColorOp;
+  using nvert_native::ImagePlacement;
   using nvert_native::Invocation;
   using nvert_native::LexicalSpan;
   using nvert_native::PageInterpretation;
@@ -155,7 +159,31 @@ NB_MODULE(_core, module) {
       .def_ro("stroke_source", &PaintUse::stroke_source)
       .def_ro("start_span", &PaintUse::start_span)
       .def_ro("operator_span", &PaintUse::operator_span)
-      .def_ro("invocation", &PaintUse::invocation);
+      .def_ro("invocation", &PaintUse::invocation)
+      .def_ro("has_bbox", &PaintUse::has_bbox)
+      .def_ro("bbox", &PaintUse::bbox);
+  nb::class_<ClipBox>(module, "ClipBox")
+      .def_ro("matrix", &ClipBox::matrix)
+      .def_ro("box", &ClipBox::box);
+  nb::class_<BackgroundCandidate>(module, "BackgroundCandidate")
+      .def_ro("kind", &BackgroundCandidate::kind)
+      .def_ro("paint", &BackgroundCandidate::paint)
+      .def_ro("geometry_known", &BackgroundCandidate::geometry_known)
+      .def_ro("ctm", &BackgroundCandidate::ctm)
+      .def_ro("single_rect", &BackgroundCandidate::single_rect)
+      .def_ro("rect", &BackgroundCandidate::rect)
+      .def_ro("clips", &BackgroundCandidate::clips)
+      .def_ro("clipped", &BackgroundCandidate::clipped)
+      .def_ro("transparent", &BackgroundCandidate::transparent)
+      .def_ro("optional", &BackgroundCandidate::optional)
+      .def_ro("grouped", &BackgroundCandidate::grouped);
+  nb::class_<ImagePlacement>(module, "ImagePlacement")
+      .def_ro("instruction", &ImagePlacement::instruction)
+      .def_ro("operator_span", &ImagePlacement::operator_span)
+      .def_ro("invocation", &ImagePlacement::invocation)
+      .def_ro("has_bbox", &ImagePlacement::has_bbox)
+      .def_ro("bbox", &ImagePlacement::bbox)
+      .def_ro("opaque", &ImagePlacement::opaque);
   nb::class_<Invocation>(module, "Invocation")
       .def_ro("kind", &Invocation::kind)
       .def_ro("parent", &Invocation::parent)
@@ -183,7 +211,9 @@ NB_MODULE(_core, module) {
       .def_ro("blockers", &PageInterpretation::blockers)
       .def_ro("blocker_count", &PageInterpretation::blocker_count)
       .def_ro("images_skipped", &PageInterpretation::images_skipped)
-      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses);
+      .def_ro("graphics_state_uses", &PageInterpretation::graphics_state_uses)
+      .def_ro("background", &PageInterpretation::background)
+      .def_ro("images", &PageInterpretation::images);
   module.def("inspect_file", &nvert_native::InspectFile, nb::arg("path"));
   module.def("scan_stream", &nvert_native::ScanStream, nb::arg("path"),
              nb::arg("object_number"), nb::arg("generation"),

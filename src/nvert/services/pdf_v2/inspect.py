@@ -23,6 +23,7 @@ from nvert.services.pdf_v2.errors import (
     RejectionCode,
     require_parser_failure,
 )
+from nvert.services.pdf_v2.geometry import page_geometry
 from nvert.services.pdf_v2.layout import body_end, first_free_object_number
 from nvert.services.pdf_v2.readers import (
     latest_trailer,
@@ -598,6 +599,7 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             resource_streams=resource_streams,
             glyph_streams=_glyph_streams(independent, reachable_refs),
             page_contents=page_contents,
+            page_geometry=page_geometry(primary, independent, page_refs),
             page_annotations=page_annotations,
             reachable_refs=reachable_refs,
             null_refs=null_refs,

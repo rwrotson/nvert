@@ -100,9 +100,7 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     assert path.with_suffix(".html").is_file()
 
 
-def test_run_identity_tracks_native_binary(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_run_identity_tracks_native_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     binary = tmp_path / "native.so"
     binary.write_bytes(b"first")
     monkeypatch.setattr(_core, "__file__", str(binary))

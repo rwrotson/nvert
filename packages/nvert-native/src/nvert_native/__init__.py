@@ -1,8 +1,11 @@
 from dataclasses import dataclass
 
 from nvert_native._core import (
+    BackgroundCandidate,
     Blocker,
+    ClipBox,
     ColorOp,
+    ImagePlacement,
     Invocation,
     LexicalSpan,
     PageInterpretation,
@@ -82,8 +85,11 @@ def interpret_document_pages(
 
 
 __all__ = [
+    "BackgroundCandidate",
     "Blocker",
+    "ClipBox",
     "ColorOp",
+    "ImagePlacement",
     "InterpretPolicy",
     "Invocation",
     "LexicalSpan",

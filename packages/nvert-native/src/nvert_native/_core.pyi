@@ -37,6 +37,33 @@ class PaintUse:
     start_span: int
     operator_span: int
     invocation: int
+    has_bbox: bool
+    bbox: list[float]
+
+class ClipBox:
+    matrix: list[float]
+    box: list[float]
+
+class BackgroundCandidate:
+    kind: str
+    paint: int
+    geometry_known: bool
+    ctm: list[float]
+    single_rect: bool
+    rect: list[float]
+    clips: list[ClipBox]
+    clipped: bool
+    transparent: bool
+    optional: bool
+    grouped: bool
+
+class ImagePlacement:
+    instruction: int
+    operator_span: int
+    invocation: int
+    has_bbox: bool
+    bbox: list[float]
+    opaque: bool
 
 class Invocation:
     kind: str
@@ -64,6 +91,8 @@ class PageInterpretation:
     blocker_count: int
     images_skipped: int
     graphics_state_uses: int
+    background: BackgroundCandidate
+    images: list[ImagePlacement]
 
 def inspect_file(path: str) -> ReaderSummary: ...
 def scan_stream(

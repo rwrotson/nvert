@@ -1,11 +1,33 @@
 import base64
 import sys
 
-from nvert_native import InterpretPolicy, PageInterpretation, ScanPolicy, interpret_document_pages
+from nvert_native import (
+    BackgroundCandidate,
+    InterpretPolicy,
+    PageInterpretation,
+    ScanPolicy,
+    interpret_document_pages,
+)
 from nvert_native._worker import run_bounded
 
 # Native errors that already start with a stable rejection code.
 _CODED_PREFIXES = ("RESOURCE_LIMIT:", "MALFORMED_INPUT:", "UNSUPPORTED_FILTER:")
+
+
+def _background_record(candidate: BackgroundCandidate) -> dict[str, object]:
+    return {
+        "kind": candidate.kind,
+        "paint": candidate.paint,
+        "geometry_known": candidate.geometry_known,
+        "ctm": list(candidate.ctm),
+        "single_rect": candidate.single_rect,
+        "rect": list(candidate.rect),
+        "clips": [{"matrix": list(clip.matrix), "box": list(clip.box)} for clip in candidate.clips],
+        "clipped": candidate.clipped,
+        "transparent": candidate.transparent,
+        "optional": candidate.optional,
+        "grouped": candidate.grouped,
+    }
 
 
 def _page_record(page: PageInterpretation) -> dict[str, object]:
@@ -63,6 +85,8 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "start_span": paint.start_span,
                 "operator_span": paint.operator_span,
                 "invocation": paint.invocation,
+                "has_bbox": paint.has_bbox,
+                "bbox": list(paint.bbox),
             }
             for paint in page.paints
         ],
@@ -73,6 +97,18 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
         "blocker_count": page.blocker_count,
         "images_skipped": page.images_skipped,
         "graphics_state_uses": page.graphics_state_uses,
+        "background": _background_record(page.background),
+        "images": [
+            {
+                "instruction": image.instruction,
+                "operator_span": image.operator_span,
+                "invocation": image.invocation,
+                "has_bbox": image.has_bbox,
+                "bbox": list(image.bbox),
+                "opaque": image.opaque,
+            }
+            for image in page.images
+        ],
     }
 
 

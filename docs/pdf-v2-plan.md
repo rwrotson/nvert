@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, 2, and 3 complete; Stage 4 is next.
+- Status: Stages 1, 1b, 1c, 2, and 3 complete; Stage 4 is in progress.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -1036,7 +1036,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 1c | Complete | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Complete | Text selection, invocation contexts, and safe shared-resource isolation. |
-| 4 | Not started | Explicit-background recognition and authorized canvas handling. |
+| 4 | In progress | Explicit-background recognition and authorized canvas handling. |
 | 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
 | 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
@@ -2423,6 +2423,27 @@ Acceptance:
   original content. Partial pages do not receive a background without their other required edits.
 
 Suggested handoff: `feat(pdf): add verified background and canvas color handling`.
+
+Accepted Stage 4 decisions (2026-10-17): the background operation recolors any proven explicit
+background, white or not, which supersedes the Section 6.3 sentence about proven nonwhite
+backgrounds. A canvas stream has no strings, so it is also written in encrypted documents, where
+pyHanko encrypts it with the document key. The explicit-background proof covers the first visible
+mark of the page `Contents` or of a Form they invoke, through the Form `/Matrix` and `/BBox` clip.
+Partial output remains a Stage 7 feature; canvas records are per page so that it can drop them.
+
+Progress (2026-10-17), geometry facts: the inventory (schema 12) records each page's effective
+MediaBox, CropBox clipped to it, `/Rotate`, `/UserUnit`, and page group, read with pyHanko for
+exact decimals and with pypdf independently; disagreement is `PARSER_DISAGREEMENT` and an invalid
+MediaBox, rotation, or unit leaves the page without geometry. The native interpreter tracks the CTM
+through `cm`, `q`/`Q`, and Form `/Matrix`, a pending clip from `W`/`W*` and clipping text modes,
+constant fill alpha and soft masks from `gs`, optional content from `/OC` marked content and Form
+`/OC`, and transparency-group Forms. Each path and stencil paint carries default user space bounds,
+each non-stencil image a placement with bounds and opacity, and each page a background candidate:
+the first visible mark outside soft masks with its CTM, single `re` operands, Form `/BBox` clips,
+and flags. Glyph descriptions have unknown geometry because the text matrix is not modeled.
+`nvert_native.isolated` checks that the candidate is the first paint or image, that bounds are
+finite and normalized, and that placements match the skipped-image count. The GoogleTest suite has
+84 tests (97.6% branch coverage of `interpret.cc`), and 201 native Python tests pass.
 
 ### Stage 5: complex colors and exact gradients
 

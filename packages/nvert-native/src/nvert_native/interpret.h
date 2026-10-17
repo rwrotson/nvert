@@ -4,6 +4,7 @@
 #ifndef NVERT_NATIVE_INTERPRET_H_
 #define NVERT_NATIVE_INTERPRET_H_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -25,6 +26,61 @@ struct InterpretLimits {
   std::size_t max_operands;
   std::size_t max_form_depth;
   std::size_t max_invocations;
+};
+
+// An affine matrix [a b c d e f] that maps (x, y) to
+// (a x + c y + e, b x + d y + f).
+using Matrix = std::array<double, 6>;
+// An axis-aligned box [x0 y0 x1 y1] with x0 <= x1 and y0 <= y1.
+using Box = std::array<double, 4>;
+
+inline constexpr Matrix kIdentity = {1, 0, 0, 1, 0, 0};
+
+// A Form /BBox clip: the box in Form space and the matrix that maps Form
+// space to default user space.
+struct ClipBox {
+  Matrix matrix;
+  Box box;
+};
+
+// The graphics conditions of the first visible marking instruction of a
+// page. The services layer decides from them whether it is a provable page
+// background.
+struct BackgroundCandidate {
+  // "none" when the page marks nothing, "path_fill" for a fill-only path
+  // outside glyph descriptions, and "other" otherwise.
+  std::string kind = "none";
+  // The PaintUse index of a path_fill, otherwise -1.
+  std::int64_t paint = -1;
+  // False when a cm, path, or Form matrix operand could not be read, or the
+  // mark is inside a glyph description.
+  bool geometry_known = false;
+  Matrix ctm = kIdentity;
+  // The path is exactly one re, whose x, y, width, and height are in rect.
+  bool single_rect = false;
+  std::array<double, 4> rect{};
+  // The /BBox clips of the enclosing Forms, outermost first.
+  std::vector<ClipBox> clips;
+  // A clipping path or text clip is in effect.
+  bool clipped = false;
+  // Constant fill alpha below 1 or a soft mask is in effect.
+  bool transparent = false;
+  // The mark is inside optional content.
+  bool optional = false;
+  // An enclosing Form is a transparency group.
+  bool grouped = false;
+};
+
+// One image XObject that is not a stencil mask.
+struct ImagePlacement {
+  std::size_t instruction;
+  std::size_t operator_span;
+  std::size_t invocation;
+  // The unit square under the CTM, valid when has_bbox is set.
+  bool has_bbox;
+  Box bbox;
+  // No mask, soft mask, alpha, or graphics-state transparency applies.
+  bool opaque;
 };
 
 // One executed content stream: the page Contents (invocation 0), a Form
@@ -80,6 +136,11 @@ struct PaintUse {
   std::size_t start_span;
   std::size_t operator_span;
   std::size_t invocation;
+  // The bounds in default user space of the transformed path points or the
+  // stencil unit square, valid when has_bbox is set. Curve control points are
+  // included, so the bounds may exceed the painted area.
+  bool has_bbox;
+  Box bbox;
 };
 
 // A feature that prevents transforming the page, with a stable code.
@@ -103,6 +164,8 @@ struct PageInterpretation {
   std::size_t blocker_count;
   std::size_t images_skipped;
   std::size_t graphics_state_uses;
+  BackgroundCandidate background;
+  std::vector<ImagePlacement> images;
 };
 
 inline constexpr std::size_t kMaxRecordedBlockers = 64;

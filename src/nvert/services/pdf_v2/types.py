@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field, fields
+from decimal import Decimal
 from typing import Literal
 
-INVENTORY_SCHEMA_VERSION = 11
+INVENTORY_SCHEMA_VERSION = 12
 # Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
 _DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
@@ -171,6 +172,32 @@ class ResourceStream:
     struct_parent: bool
 
 
+# A normalized rectangle (x0, y0, x1, y1) in default user space with exact coordinates.
+type Box = tuple[Decimal, Decimal, Decimal, Decimal]
+
+
+@dataclass(frozen=True, slots=True)
+class PageGroup:
+    """Record the compositing properties of a page transparency group."""
+
+    # The group color space name, or None when it is absent or not a name.
+    space: str | None
+    space_present: bool
+    knockout: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PageGeometry:
+    """Record a page's effective boxes, rotation, user unit, and transparency group."""
+
+    media_box: Box
+    # The CropBox clipped to the MediaBox: the region a viewer shows.
+    crop_box: Box
+    rotate: int
+    user_unit: Decimal
+    group: PageGroup | None
+
+
 @dataclass(frozen=True, slots=True)
 class PageContents:
     """Preserve the form and ordered stream references of page contents."""
@@ -235,6 +262,8 @@ class DocumentInventory:
     # Glyph description streams of reachable Type 3 fonts.
     glyph_streams: tuple[ObjectRef, ...]
     page_contents: tuple[PageContents, ...]
+    # None for a page whose MediaBox, rotation, or user unit is invalid.
+    page_geometry: tuple[PageGeometry | None, ...]
     page_annotations: tuple[PageAnnotations, ...]
     reachable_refs: tuple[ObjectRef, ...]
     null_refs: tuple[ObjectRef, ...]

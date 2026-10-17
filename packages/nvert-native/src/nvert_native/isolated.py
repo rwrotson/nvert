@@ -269,8 +269,32 @@ _PAGE_FIELDS = frozenset(
         "blocker_count",
         "images_skipped",
         "graphics_state_uses",
+        "background",
+        "images",
     }
 )
+_BACKGROUND_FIELDS = frozenset(
+    {
+        "kind",
+        "paint",
+        "geometry_known",
+        "ctm",
+        "single_rect",
+        "rect",
+        "clips",
+        "clipped",
+        "transparent",
+        "optional",
+        "grouped",
+    }
+)
+_BOUNDED_PAINT_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask"})
+_IDENTITY: tuple[float, ...] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_ZERO_BOX: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)
+
+# An affine matrix (a, b, c, d, e, f) and an axis-aligned box (x0, y0, x1, y1).
+type Matrix = tuple[float, float, float, float, float, float]
+type Box = tuple[float, float, float, float]
 _FILL_MODES = frozenset({0, 2, 4, 6})
 _STROKE_MODES = frozenset({1, 2, 5, 6})
 
@@ -305,6 +329,45 @@ class IsolatedPaint:
     start_span: int
     operator_span: int
     invocation: int
+    # Default user space bounds of path points or the stencil unit square, when known.
+    bbox: Box | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedClip:
+    """Carry one enclosing Form /BBox and the matrix that maps it to default user space."""
+
+    matrix: Matrix
+    box: Box
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedBackground:
+    """Carry the graphics conditions of a page's first visible mark."""
+
+    kind: str = "none"
+    paint: int = -1
+    geometry_known: bool = False
+    ctm: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    single_rect: bool = False
+    # The x, y, width, and height operands of the single re.
+    rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    clips: tuple[IsolatedClip, ...] = ()
+    clipped: bool = False
+    transparent: bool = False
+    optional: bool = False
+    grouped: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedImage:
+    """Carry one validated image placement that is not a stencil mask."""
+
+    instruction: int
+    operator_span: int
+    invocation: int
+    bbox: Box | None
+    opaque: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,6 +418,8 @@ class IsolatedPage:
     images_skipped: int
     graphics_state_uses: int
     invocations: tuple[IsolatedInvocation, ...]
+    background: IsolatedBackground = IsolatedBackground()
+    images: tuple[IsolatedImage, ...] = ()
 
 
 def _interpret_command(
@@ -417,6 +482,42 @@ def _label(record: dict[str, object], name: str, allowed: frozenset[str] | None 
     ):
         raise _protocol(f"invalid worker {name}")
     return value
+
+
+def _floats(record: dict[str, object], name: str, count: int) -> tuple[float, ...]:
+    value = _field(record, name)
+    if (
+        not isinstance(value, list)
+        or len(value) != count
+        or not all(type(item) in (int, float) and math.isfinite(item) for item in value)
+    ):
+        raise _protocol(f"invalid worker {name}")
+    return tuple(float(item) for item in value)
+
+
+def _quad(record: dict[str, object], name: str) -> tuple[float, float, float, float]:
+    first, second, third, fourth = _floats(record, name, 4)
+    return (first, second, third, fourth)
+
+
+def _box(record: dict[str, object], name: str) -> Box:
+    box = _quad(record, name)
+    if box[0] > box[2] or box[1] > box[3]:
+        raise _protocol(f"invalid worker {name}")
+    return box
+
+
+def _optional_box(record: dict[str, object]) -> Box | None:
+    if not _boolean(record, "has_bbox"):
+        if _floats(record, "bbox", 4) != _ZERO_BOX:
+            raise _protocol("invalid worker bbox")
+        return None
+    return _box(record, "bbox")
+
+
+def _matrix(record: dict[str, object], name: str) -> Matrix:
+    a, b, c, d, e, f = _floats(record, name, 6)
+    return (a, b, c, d, e, f)
 
 
 def _records(value: object, name: str, limit: int) -> list[dict[str, object]]:
@@ -665,7 +766,10 @@ def _parse_paint(
         start_span=_integer(record, "start_span", 0, len(spans) - 1),
         operator_span=_integer(record, "operator_span", 0, len(spans) - 1),
         invocation=_integer(record, "invocation", 0, len(page.invocations) - 1),
+        bbox=_optional_box(record),
     )
+    if paint.bbox is not None and paint.kind not in _BOUNDED_PAINT_KINDS:
+        raise _protocol("worker text paint has bounds")
     _check_paint_kind(paint, page)
     invocation = page.invocations[paint.invocation]
     if (
@@ -687,6 +791,83 @@ def _parse_blocker(record: dict[str, object], span_count: int) -> IsolatedBlocke
         span=_integer(record, "span", -1, span_count - 1),
         message=_label(record, "message"),
     )
+
+
+def _parse_image(record: dict[str, object], page: _PageRecords) -> IsolatedImage:
+    image = IsolatedImage(
+        instruction=_integer(record, "instruction", 0, len(page.spans)),
+        operator_span=_integer(record, "operator_span", 0, len(page.spans) - 1),
+        invocation=_integer(record, "invocation", 0, len(page.invocations) - 1),
+        bbox=_optional_box(record),
+        opaque=_boolean(record, "opaque"),
+    )
+    invocation = page.invocations[image.invocation]
+    if (
+        invocation.protected
+        or not invocation.owns(image.operator_span)
+        or not _is_operator(page.spans, image.operator_span, "Do")
+    ):
+        raise _protocol("invalid worker image placement")
+    return image
+
+
+def _check_images(images: tuple[IsolatedImage, ...], skipped: int) -> None:
+    instructions = [image.instruction for image in images]
+    if len(images) != skipped or instructions != sorted(set(instructions)):
+        raise _protocol("worker image placements differ from skipped images")
+
+
+def _first_mark(
+    paints: tuple[IsolatedPaint, ...],
+    images: tuple[IsolatedImage, ...],
+    invocations: tuple[IsolatedInvocation, ...],
+) -> str:
+    """Return the kind the background candidate must have."""
+    if not paints and not images:
+        return "none"
+    if not paints or (images and images[0].instruction < paints[0].instruction):
+        return "other"
+    first = paints[0]
+    glyph = invocations[first.invocation].kind == "type3_glyph"
+    return "path_fill" if first.kind == "path_fill" and not glyph else "other"
+
+
+def _parse_background(
+    value: object,
+    paints: tuple[IsolatedPaint, ...],
+    images: tuple[IsolatedImage, ...],
+    invocations: tuple[IsolatedInvocation, ...],
+) -> IsolatedBackground:
+    if not isinstance(value, dict) or set(value) != _BACKGROUND_FIELDS:
+        raise _protocol("worker background has invalid fields")
+    clips = tuple(
+        IsolatedClip(_matrix(clip, "matrix"), _box(clip, "box"))
+        for clip in _records(value["clips"], "clips", len(invocations))
+    )
+    candidate = IsolatedBackground(
+        kind=_label(value, "kind", frozenset({"none", "path_fill", "other"})),
+        paint=_integer(value, "paint", -1, len(paints) - 1),
+        geometry_known=_boolean(value, "geometry_known"),
+        ctm=_matrix(value, "ctm"),
+        single_rect=_boolean(value, "single_rect"),
+        rect=_quad(value, "rect"),
+        clips=clips,
+        clipped=_boolean(value, "clipped"),
+        transparent=_boolean(value, "transparent"),
+        optional=_boolean(value, "optional"),
+        grouped=_boolean(value, "grouped"),
+    )
+    if candidate.kind != _first_mark(paints, images, invocations):
+        raise _protocol("worker background candidate is not the first mark")
+    if candidate.paint != (0 if candidate.kind == "path_fill" else -1):
+        raise _protocol("worker background candidate names another paint")
+    if candidate.single_rect and not (candidate.kind == "path_fill" and candidate.geometry_known):
+        raise _protocol("worker background rectangle has no known geometry")
+    if not candidate.single_rect and candidate.rect != _ZERO_BOX:
+        raise _protocol("worker background rectangle is not a single re")
+    if not candidate.geometry_known and (candidate.ctm != _IDENTITY or candidate.clips):
+        raise _protocol("worker background geometry is unknown")
+    return candidate
 
 
 def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int) -> IsolatedPage:
@@ -716,6 +897,11 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         _parse_blocker(record, len(spans))
         for record in _records(value["blockers"], "blockers", _MAX_RECORDED_BLOCKERS)
     )
+    images_skipped = _integer(value, "images_skipped", 0, len(spans))
+    images = tuple(
+        _parse_image(record, page) for record in _records(value["images"], "images", len(spans))
+    )
+    _check_images(images, images_skipped)
     # An operator reports a few conditions; an invocation reports its own at its caller.
     blocker_limit = 8 * (len(spans) + len(invocations))
     blocker_count = _integer(value, "blocker_count", len(blockers), blocker_limit)
@@ -728,9 +914,11 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         paints=paints,
         blockers=blockers,
         blocker_count=blocker_count,
-        images_skipped=_integer(value, "images_skipped", 0, len(spans)),
+        images_skipped=images_skipped,
         graphics_state_uses=_integer(value, "graphics_state_uses", 0, len(spans)),
         invocations=invocations,
+        background=_parse_background(value["background"], paints, images, invocations),
+        images=images,
     )
 
 
