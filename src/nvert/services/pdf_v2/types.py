@@ -96,6 +96,15 @@ class ResourceIsolation:
 
 
 @dataclass(frozen=True, slots=True)
+class PageCanvas:
+    """Add a new first content stream that paints a page's background fill."""
+
+    page: ObjectRef
+    stream: ObjectRef
+    content: bytes
+
+
+@dataclass(frozen=True, slots=True)
 class InspectionPolicy:
     """Bound the input size and processing work accepted by V2 services."""
 

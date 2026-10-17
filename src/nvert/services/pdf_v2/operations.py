@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field
+from typing import Literal
 
 from nvert.services.pdf_v2.colors import RGB8, ColorValue
 from nvert.services.pdf_v2.types import InspectionPolicy
@@ -12,9 +13,19 @@ def _check_rgb8(value: RGB8) -> None:
         raise ValueError("colors must be three 8-bit channels")
 
 
+type CanvasPolicy = Literal["invert", "preserve"]
+
+
 @dataclass(frozen=True, slots=True)
 class Invert:
     """Complement every selected paint color in encoded sRGB."""
+
+    # "invert" paints a black canvas under pages without a proven explicit background.
+    canvas: CanvasPolicy = "invert"
+
+    def __post_init__(self) -> None:
+        if self.canvas not in ("invert", "preserve"):
+            raise ValueError("canvas policy must be 'invert' or 'preserve'")
 
     def apply(self, value: ColorValue) -> ColorValue:
         """Return the transformed color of a selected paint."""
@@ -63,7 +74,19 @@ class SetColor:
         return ColorValue.from_rgb8(self.target, value.family)
 
 
-type ColorOperation = Invert | Replace | SetColor
+@dataclass(frozen=True, slots=True)
+class Background:
+    """Recolor a proven explicit page background, or add a canvas fill of this color."""
+
+    color: RGB8
+
+    def __post_init__(self) -> None:
+        _check_rgb8(self.color)
+
+
+type ColorOperation = Invert | Replace | SetColor | Background
+# Operations that map each selected paint color on its own.
+type PaintOperation = Invert | Replace | SetColor
 
 
 @dataclass(frozen=True, slots=True)

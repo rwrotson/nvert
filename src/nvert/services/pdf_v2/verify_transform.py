@@ -1,7 +1,7 @@
 import hashlib
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from io import BytesIO
 
@@ -12,8 +12,10 @@ from pypdf.generic import (
     ByteStringObject,
     ContentStream,
     DictionaryObject,
+    FloatObject,
     IndirectObject,
     NameObject,
+    NullObject,
     NumberObject,
     PdfObject,
     StreamObject,
@@ -24,15 +26,38 @@ from pypdf.generic import (
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert.services.pdf_v2.operations import ColorOperation, Invert, PaintSelector, SetColor
+from nvert.services.pdf_v2.operations import (
+    Background,
+    Invert,
+    PaintOperation,
+    PaintSelector,
+    SetColor,
+)
 from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    PageCanvas,
+    PageGeometry,
     VerificationReport,
 )
 from nvert.services.pdf_v2.verify import verify_content_batch_candidate
+from nvert.services.pdf_v2.verify_background import (
+    IDENTITY,
+    Classification,
+    FirstMark,
+    Mark,
+    Marks,
+    Matrix,
+    PathShape,
+    check_canvas_program,
+    classify,
+    compose,
+    finite,
+    numbers,
+    unit_square,
+)
 
 # pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
 _TOLERANCE = 1e-6
@@ -50,6 +75,8 @@ _PATH_PAINTS = {
     **dict.fromkeys((b"B", b"B*", b"b", b"b*"), ("path_fill_stroke", True, True)),
 }
 _TEXT_SHOWS = frozenset({b"Tj", b"TJ", b"'", b'"'})
+_PATH_CONSTRUCTION = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
+_CLIPPING_TEXT_MODE = 4
 _FILL_MODES = frozenset({0, 2, 4, 6})
 _STROKE_MODES = frozenset({1, 2, 5, 6})
 # Nested Form, soft-mask, and glyph executions; deeper content is not verified.
@@ -85,9 +112,18 @@ class _State:
     render_mode: int = 0
     # The selected font when it is a Type 3 font.
     font: DictionaryObject | None = None
+    # Geometry facts for background classification.
+    ctm: Matrix = IDENTITY
+    known: bool = True
+    clips: tuple[tuple[Matrix, tuple[float, float, float, float]], ...] = ()
+    clipped: bool = False
+    fill_alpha: float = 1.0
+    soft_mask: bool = False
+    optional: bool = False
+    grouped: bool = False
 
     def copy(self) -> _State:
-        return _State(self.fill, self.stroke, self.render_mode, self.font)
+        return replace(self)
 
 
 @dataclass(slots=True)
@@ -109,6 +145,15 @@ class _Scope:
     protected: bool = False
     uses: _GlyphUse = field(default_factory=_GlyphUse)
     invocation: int = 0
+    path: PathShape = field(default_factory=PathShape)
+    pending_clip: bool = False
+    text_clip: bool = False
+    # Open marked-content sequences; True for optional content.
+    marked: list[bool] = field(default_factory=list)
+
+    def optional(self, state: _State) -> bool:
+        """Report whether content at this point is optional content."""
+        return state.optional or any(self.marked)
 
 
 def _fail(message: str) -> VerificationError:
@@ -251,10 +296,93 @@ def _ref(entry: IndirectObject) -> ObjectRef:
     return ObjectRef(entry.idnum, entry.generation)
 
 
+def _present(dictionary: DictionaryObject, key: str) -> bool:
+    value = dictionary.get(key)
+    return value is not None and not isinstance(value.get_object(), NullObject)
+
+
+def _opaque_image(xobject: StreamObject, state: _State) -> bool:
+    alpha = xobject.get("/SMaskInData")
+    in_data = alpha is None or (
+        isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and alpha == 0
+    )
+    return (
+        not _present(xobject, "/SMask")
+        and not _present(xobject, "/Mask")
+        and in_data
+        and state.fill_alpha >= 1
+        and not state.soft_mask
+    )
+
+
+def _form_state(xobject: StreamObject, scope: _Scope, state: _State) -> _State:
+    """Apply a Form's matrix, /BBox clip, and optional and group membership."""
+    result = state.copy()
+    matrix_value = xobject.get("/Matrix")
+    matrix = IDENTITY if matrix_value is None else _six(matrix_value)
+    box = _four(xobject.get("/BBox"))
+    ctm = compose(matrix, state.ctm) if matrix is not None else None
+    if state.known and ctm is not None and box is not None and finite(ctm):
+        bbox = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
+        result.ctm, result.clips = ctm, (*state.clips, (ctm, bbox))
+    else:
+        result.known = False
+    result.optional = scope.optional(state) or _present(xobject, "/OC")
+    result.grouped = state.grouped or _dictionary(xobject.get("/Group")) is not None
+    return result
+
+
+def _six(value: PdfObject) -> Matrix | None:
+    resolved = value.get_object()
+    items = numbers(list(resolved), 6) if isinstance(resolved, ArrayObject) else None
+    return None if items is None else (items[0], items[1], items[2], items[3], items[4], items[5])
+
+
+def _four(value: PdfObject | None) -> tuple[float, float, float, float] | None:
+    resolved = value.get_object() if value is not None else None
+    items = numbers(list(resolved), 4) if isinstance(resolved, ArrayObject) else None
+    return None if items is None else (items[0], items[1], items[2], items[3])
+
+
 def _stencil(xobject: StreamObject) -> bool:
     mask = xobject.get("/ImageMask")
     # pypdf's BooleanObject is truthy even when false; compare its value.
     return isinstance(mask, BooleanObject) and mask.value is True
+
+
+def _geometry(scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes) -> bool:
+    """Track geometry state; return True for an operator that only affects it."""
+    if operator == b"cm":
+        values = numbers(operands, 6)
+        ctm = None if values is None else compose(_matrix(values), state.ctm)
+        if ctm is not None and finite(ctm):
+            state.ctm = ctm
+        else:
+            state.known = False
+    elif operator in _PATH_CONSTRUCTION:
+        scope.path.add(state.ctm, operator, operands)
+    elif operator in {b"W", b"W*"}:
+        scope.pending_clip = True
+    else:
+        return _sequence(scope, state, operands, operator)
+    return True
+
+
+def _sequence(scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes) -> bool:
+    """Track marked-content and text objects; return True for their operators."""
+    if operator in {b"BMC", b"BDC"}:
+        tag = operands[0] if operands else None
+        scope.marked.append(operator == b"BDC" and isinstance(tag, NameObject) and tag == "/OC")
+    elif operator == b"EMC":
+        if scope.marked:
+            scope.marked.pop()
+    elif operator in {b"BT", b"ET"}:
+        # Text shown in modes 4 to 7 adds to the clipping path at ET.
+        state.clipped = state.clipped or (operator == b"ET" and scope.text_clip)
+        scope.text_clip = False
+    else:
+        return False
+    return True
 
 
 class _PageModel:
@@ -272,6 +400,7 @@ class _PageModel:
         self._masks: set[tuple[ObjectRef, int]] = set()
         self._fonts: list[DictionaryObject] = []
         self._next_invocation = 0
+        self.marks = Marks()
 
     def _font_identity(self, font: DictionaryObject) -> int:
         for index, known in enumerate(self._fonts):
@@ -280,12 +409,16 @@ class _PageModel:
         self._fonts.append(font)
         return len(self._fonts) - 1
 
-    def run_page(self, inventory: DocumentInventory, page_index: int) -> None:
-        """Model the page Contents and everything they execute."""
+    def run_page(
+        self, inventory: DocumentInventory, page_index: int, *, skip_canvas: bool = False
+    ) -> None:
+        """Model the page Contents and everything they execute, after a planned canvas."""
         reader = self._decoder.reader
         resources = _dictionary(reader.pages[page_index].get("/Resources")) or DictionaryObject()
         self.streams.update(inventory.page_contents[page_index].streams)
-        operations, decoded = _page_operations(reader, self._decoder, page_index)
+        operations, decoded = _page_operations(
+            reader, self._decoder, page_index, skip_first=skip_canvas
+        )
         self._run(operations, decoded, _Scope(resources), _State())
 
     def _enter(self, ref: ObjectRef, scope: _Scope, state: _State) -> None:
@@ -343,6 +476,8 @@ class _PageModel:
     def _execute(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
     ) -> None:
+        if _geometry(scope, state, operands, operator) or self._paint(scope, state, operator):
+            return
         if operator == b"Tr" and len(operands) == 1 and isinstance(operands[0], NumberObject):
             state.render_mode = int(operands[0])
         elif operator == b"Tf" and operands:
@@ -355,11 +490,66 @@ class _PageModel:
             self._xobject(scope, state, operands)
         elif operator in _TEXT_SHOWS:
             self._show(scope, state, operands, operator)
-        elif operator in _PATH_PAINTS:
-            kind, fill, stroke = _PATH_PAINTS[operator]
-            self._add(scope, kind, state.fill if fill else None, state.stroke if stroke else None)
 
-    def _add(self, scope: _Scope, kind: str, fill: _Color | None, stroke: _Color | None) -> None:
+    def _paint(self, scope: _Scope, state: _State, operator: bytes) -> bool:
+        """End a path with a painting or no-op operator; return False for other operators."""
+        if operator in _PATH_PAINTS:
+            kind, fill, stroke = _PATH_PAINTS[operator]
+            bounds, single = scope.path.close(known=state.known)
+            paint = (state.fill if fill else None, state.stroke if stroke else None)
+            self._add(scope, state, kind, *paint, bounds=bounds, single=single)
+        elif operator == b"n":
+            scope.path.close(known=state.known)
+        else:
+            return False
+        self._apply_clip(scope, state)
+        return True
+
+    @staticmethod
+    def _apply_clip(scope: _Scope, state: _State) -> None:
+        state.clipped = state.clipped or scope.pending_clip
+        scope.pending_clip = False
+
+    def _mark(  # noqa: PLR0913 - one visible mark and its geometry
+        self,
+        scope: _Scope,
+        state: _State,
+        paint: int | None,
+        kind: str,
+        bounds: tuple[float, float, float, float] | None,
+        *,
+        single: bool = False,
+        opaque: bool = False,
+    ) -> None:
+        self.marks.marks.append(Mark(paint, kind, bounds, opaque, scope.glyph))
+        if self.marks.first is not None:
+            return
+        fill = paint is not None and kind == "path_fill" and not scope.glyph
+        self.marks.first = FirstMark(
+            paint=paint if fill else None,
+            fill=fill,
+            known=state.known and not scope.glyph,
+            single_rect=fill and single,
+            ctm=state.ctm,
+            rect=scope.path.rect,
+            clips=state.clips,
+            clipped=state.clipped,
+            transparent=state.fill_alpha < 1 or state.soft_mask,
+            optional=scope.optional(state),
+            grouped=state.grouped,
+        )
+
+    def _add(  # noqa: PLR0913 - a paint, its colors, and its geometry
+        self,
+        scope: _Scope,
+        state: _State,
+        kind: str,
+        fill: _Color | None,
+        stroke: _Color | None,
+        *,
+        bounds: tuple[float, float, float, float] | None = None,
+        single: bool = False,
+    ) -> None:
         """Record a paint; a glyph's channels that use the text colors belong to the text."""
         if fill == _INHERITED:
             scope.uses.fill = True
@@ -370,11 +560,21 @@ class _PageModel:
         if scope.protected or (fill is None and stroke is None):
             return
         self.paints.append(_Paint("text" if scope.glyph else kind, fill, stroke))
+        self._mark(scope, state, len(self.paints) - 1, kind, bounds, single=single)
 
     def _graphics_state(self, scope: _Scope, state: _State, name: PdfObject) -> None:
         graphics = _dictionary(_resource(scope.resources, "/ExtGState", name))
         if graphics is None:
             raise _fail("missing graphics state")
+        if "/ca" in graphics:
+            alpha = graphics["/ca"]
+            # An unreadable alpha counts as transparent.
+            state.fill_alpha = (
+                float(alpha) if isinstance(alpha, (NumberObject, FloatObject)) else 0.0
+            )
+        if "/SMask" in graphics:
+            mask_name = graphics["/SMask"]
+            state.soft_mask = not (isinstance(mask_name, NameObject) and mask_name == "/None")
         font = graphics.get("/Font")
         if isinstance(font, ArrayObject) and font:
             state.font = _type3_font(font[0])
@@ -401,26 +601,33 @@ class _PageModel:
         if not isinstance(xobject, StreamObject):
             raise _fail("XObject is not a stream")
         if xobject.get("/Subtype") == "/Image":
+            square = unit_square(state.ctm) if state.known else None
             if _stencil(xobject):
-                self._add(scope, "stencil_mask", state.fill, None)
+                self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
             elif scope.uncolored:
                 raise _fail("image in an uncolored glyph")
+            elif not scope.protected:
+                opaque = _opaque_image(xobject, state)
+                self._mark(scope, state, None, "image", square, opaque=opaque)
             return
         if xobject.get("/Subtype") != "/Form" or scope.glyph:
             raise _fail("unsupported XObject invocation")
         resources = _own_resources(xobject, scope.resources)
-        self._enter(_ref(entry), _Scope(resources, protected=scope.protected), state.copy())
+        form_scope = _Scope(resources, protected=scope.protected)
+        self._enter(_ref(entry), form_scope, _form_state(xobject, scope, state))
 
     def _show(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
     ) -> None:
         if scope.glyph:
             raise _fail("text inside a Type 3 glyph")
+        if state.render_mode >= _CLIPPING_TEXT_MODE:
+            scope.text_clip = True
         if state.font is None:
             mode = state.render_mode
             fill = state.fill if mode in _FILL_MODES else None
             stroke = state.stroke if mode in _STROKE_MODES else None
-            self._add(scope, "text", fill, stroke)
+            self._add(scope, state, "text", fill, stroke)
             return
         if state.render_mode != 0:
             raise _fail("Type 3 text uses an unqualified rendering mode")
@@ -431,6 +638,7 @@ class _PageModel:
             uses.stroke = uses.stroke or glyph.stroke
         self._add(
             scope,
+            state,
             "text",
             state.fill if uses.fill else None,
             state.stroke if uses.stroke else None,
@@ -445,7 +653,8 @@ class _PageModel:
         if key not in self._glyphs:
             resources = _own_resources(font, scope.resources)
             glyph = _Scope(resources, glyph=True, protected=scope.protected)
-            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED))
+            # The text matrix is not modeled, so glyph geometry is unknown.
+            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED, known=False))
             self._glyphs[key] = glyph.uses
         return self._glyphs[key]
 
@@ -468,7 +677,7 @@ def _target(color: _Color, target: tuple[int, int, int]) -> _Color:
 
 
 def _expected(
-    color: _Color, kind: str, operation: ColorOperation, selector: PaintSelector
+    color: _Color, kind: str, operation: PaintOperation, selector: PaintSelector
 ) -> _Color:
     if not selector.selects(kind):
         return color
@@ -494,11 +703,16 @@ def _same_color(actual: _Color | None, expected: _Color | None) -> bool:
     )
 
 
+def _matrix(values: tuple[float, ...]) -> Matrix:
+    return (values[0], values[1], values[2], values[3], values[4], values[5])
+
+
 def _page_operations(
-    reader: PdfReader, decoder: IndependentContentDecoder, page_index: int
+    reader: PdfReader, decoder: IndependentContentDecoder, page_index: int, *, skip_first: bool
 ) -> tuple[list[_Operation], bytes]:
     content = ContentStream(None, reader)
-    decoded = b"\n".join(decoder.decode_page(page_index))
+    streams = decoder.decode_page(page_index)
+    decoded = b"\n".join(streams[1:] if skip_first else streams)
     content.set_data(decoded)
     return content.operations, decoded
 
@@ -543,19 +757,51 @@ def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
     return colors
 
 
-def _compare_page(original: _PageModel, candidate: _PageModel, plan: TransformPlan) -> None:
+def _compare_page(
+    original: _PageModel, candidate: _PageModel, plan: TransformPlan, background: int | None
+) -> None:
+    """Compare paints; the background operation changes only the proven background paint."""
     if candidate.instructions != original.instructions:
         raise _fail("non-color instructions differ")
+    operation = plan.operation
     # Equal non-color instructions over unchanged resources yield the same paint uses.
-    for before, after in zip(original.paints, candidate.paints, strict=True):
+    for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):
         for source, actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
-            expected = (
-                None
-                if source is None
-                else _expected(source, before.kind, plan.operation, plan.selector)
-            )
+            if source is None:
+                expected = None
+            elif isinstance(operation, Background):
+                expected = _target(source, operation.color) if index == background else source
+            else:
+                expected = _expected(source, before.kind, operation, plan.selector)
             if not _same_color(actual, expected):
                 raise _fail("paint color differs from the requested operation")
+
+
+def _canvas_color(plan: TransformPlan, kind: Classification) -> tuple[int, int, int] | None:
+    """Return the canvas color the operation requires on a page of this classification."""
+    operation = plan.operation
+    if isinstance(operation, Background):
+        if kind == "ambiguous":
+            raise _fail("an accepted background plan has an ambiguous page")
+        return operation.color if kind == "implicit" else None
+    if isinstance(operation, Invert) and operation.canvas == "invert" and kind != "explicit":
+        return (0, 0, 0)
+    return None
+
+
+def _check_canvas(
+    decoder: IndependentContentDecoder,
+    canvas: PageCanvas,
+    geometry: PageGeometry | None,
+    color: tuple[int, int, int],
+    *,
+    tagged: bool,
+) -> None:
+    if geometry is None:
+        raise _fail("a page without valid boxes has a canvas")
+    content = ContentStream(None, decoder.reader)
+    content.set_data(decoder.decode_stream(canvas.stream))
+    check_canvas_program(content, geometry, color, tagged=tagged)
 
 
 def _compare_protected(
@@ -580,17 +826,27 @@ def _check_contract(
     )
     changed = {revision.stream for revision in plan.revisions}
     rebound = {update.page for update in plan.isolation.updates}
+    canvases = {canvas.page: canvas for canvas in plan.canvases}
+    tagged = inventories[0].catalog_features.structure_tree
     affected = []
     for page_index in range(inventories[0].page_count):
-        models = []
-        for exact, inventory, decoder in zip((True, False), inventories, decoders, strict=True):
-            model = _PageModel(decoder, exact=exact)
-            model.run_page(inventory, page_index)
-            models.append(model)
-        _compare_page(models[0], models[1], plan)
-        _compare_protected(models[0], models[1], decoders)
         page = inventories[0].page_refs[page_index]
-        if page in rebound or changed & (models[0].streams | models[0].protected):
+        geometry = inventories[0].page_geometry[page_index]
+        canvas = canvases.get(page)
+        original = _PageModel(decoders[0], exact=True)
+        original.run_page(inventories[0], page_index)
+        kind, background = classify(original.marks, geometry)
+        color = _canvas_color(plan, kind)
+        if (canvas is None) != (color is None):
+            raise _fail("canvas pages differ from the background classification")
+        if canvas is not None and color is not None:
+            _check_canvas(decoders[1], canvas, geometry, color, tagged=tagged)
+        updated = _PageModel(decoders[1], exact=False)
+        updated.run_page(inventories[1], page_index, skip_canvas=canvas is not None)
+        _compare_page(original, updated, plan, background)
+        _compare_protected(original, updated, decoders)
+        streams = original.streams | original.protected
+        if page in rebound or canvas is not None or changed & streams:
             affected.append(page_index)
     if plan.affected_pages != tuple(affected):
         raise _fail("affected page metadata differs from revised streams")
@@ -616,7 +872,12 @@ def verify_transform(
         report = VerificationReport(digest, digest, (), original_prefix=True)
     else:
         report = verify_content_batch_candidate(
-            source, candidate, plan.revisions, policy=policy, isolation=plan.isolation
+            source,
+            candidate,
+            plan.revisions,
+            policy=policy,
+            isolation=plan.isolation,
+            canvases=plan.canvases,
         )
     try:
         with parser_errors_as(_fail):

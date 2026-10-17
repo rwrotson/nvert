@@ -2445,6 +2445,45 @@ and flags. Glyph descriptions have unknown geometry because the text matrix is n
 finite and normalized, and that placements match the skipped-image count. The GoogleTest suite has
 84 tests (97.6% branch coverage of `interpret.cc`), and 201 native Python tests pass.
 
+Progress (2026-10-17), background and canvas operations: `background.py` classifies each page
+from those facts against its visible box (CropBox within MediaBox). A page is `explicit` when its
+first visible mark is a fill-only single rectangle that is not clipped, translucent, optional, or
+inside a transparency group, and whose parallelogram under the CTM, like every enclosing Form
+`/BBox`, contains the visible box within 1e-3 units; rotated and translated matrices qualify. A
+later fill or stencil whose bounds may cover the box, an opaque image that may cover it, or a mark
+with unknown bounds outside glyphs makes the page `ambiguous`; otherwise it is `implicit`, and
+white foreground objects never become backgrounds. `Invert(canvas="invert")`, the default, adds
+a black canvas to every page without a proven explicit background; `canvas="preserve"` adds none.
+`Background(color)` recolors only the proven background paint through the existing operand,
+local set and restore, and Form routing edits, adds a canvas of its color to implicit pages, and
+rejects ambiguous pages, including scans, as `AMBIGUOUS_BACKGROUND`. A canvas is also rejected on
+a page without valid boxes, under a knockout page group, or in a page group space that cannot show
+its color. Opaque image coverage is counted in `opaque_image_pages`; the black canvas under a
+preserved scan stays hidden and is not reported as recoloring it.
+
+A canvas is a new uncompressed stream, `q`, `/Artifact BMC` in tagged documents, `r g b rg`, the
+MediaBox as `x y w h re` with exact decimals, `f`, `EMC`, `Q`, numbered after the isolation
+objects. The page dictionary is replaced once with `/Contents [canvas, original streams]` (or the
+canvas alone) and any planned `/Resources` copy; `/Rotate`, `UserUnit`, and the boxes need no
+change because the fill is in default user space. pyHanko encrypts canvases in AESV2 and AESV3
+documents. The byte-level verifier requires each updated page to differ only by those entries,
+the canvas to have only `/Length` and the planned bytes under both decoders, and the revision to
+add exactly the planned objects. The contract verifier classifies every page again with its own
+pypdf geometry model, requires canvases exactly where the operation needs one, checks each
+canvas program against the inventory MediaBox and the operation's color, models the candidate
+without the canvas, and for `Background` expects the target color only at the proven paint.
+Mutation tests reject a missing or extra canvas, a wrong color, a shifted rectangle, a missing
+`q`/`Q`, an extra instruction or wrong tag, a canvas run last, a changed `/Rotate`, a compressed
+or different canvas stream, and recoloring a white foreground fill instead of, or with, the
+background. Review of the native change found that qpdf throws on integers beyond 64 bits; the
+interpreter now reads geometry operands as reals, so such a `cm` cannot reject a document.
+
+Inversion publishes Test2 (4 canvases, 2 s), DDD (320 canvases, 26 s), and APIs (335 canvases,
+43 s); each book's cover is an opaque image. Outputs keep the input as a prefix and pass `qpdf
+--check` apart from the APIs name-tree warning. `uv run poe check` (1,232 tests, 99.00% branch
+coverage; 85 GoogleTest tests, 97.6% branch coverage of `interpret.cc`, under ASan and UBSan) and
+201 native Python tests pass. Render qualification with the canvas remains.
+
 ### Stage 5: complex colors and exact gradients
 
 Add qualified calibrated/ICC/Indexed/spot handling, tiling patterns, supported function rewrites,

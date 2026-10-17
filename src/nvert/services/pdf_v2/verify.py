@@ -35,6 +35,7 @@ from nvert.services.pdf_v2.types import (
     ContentRevision,
     InspectionPolicy,
     ObjectRef,
+    PageCanvas,
     ResourceCopy,
     ResourceIsolation,
     StreamClone,
@@ -187,22 +188,68 @@ def _is_reference(value: object, ref: ObjectRef) -> bool:
     )
 
 
-def _check_updated_page(
-    original: object, updated: object, ref: ObjectRef, resources: ObjectRef, known: _KnownObjects
+@dataclass(frozen=True, slots=True)
+class _PageChange:
+    """The page entries a plan replaces: a resource copy and a canvas stream."""
+
+    resources: ObjectRef | None = None
+    canvas: ObjectRef | None = None
+
+
+def _original_streams(contents: object, ref: ObjectRef) -> list[ObjectRef]:
+    items = contents if isinstance(contents, pikepdf.Array) else [contents]
+    refs = []
+    for item in items:
+        if not isinstance(item, pikepdf.Object) or not item.is_indirect:
+            raise VerificationError(f"page contents are not indirect: {ref}", check="canvas")
+        refs.append(ObjectRef(*item.objgen))
+    return refs
+
+
+def _check_canvas_contents(
+    original: object, updated: object, ref: ObjectRef, canvas: ObjectRef
 ) -> None:
-    """Require a page to differ only by a /Resources reference to its planned copy."""
+    """Require the canvas to run first, followed by the original streams in order."""
+    if original is None:
+        if not _is_reference(updated, canvas):
+            raise VerificationError(f"page does not run its canvas: {ref}", check="canvas")
+        return
+    expected = [canvas, *_original_streams(original, ref)]
+    if (
+        not isinstance(updated, pikepdf.Array)
+        or len(updated) != len(expected)
+        or not all(
+            _is_reference(item, target) for item, target in zip(updated, expected, strict=True)
+        )
+    ):
+        raise VerificationError(f"page contents differ from the canvas plan: {ref}", check="canvas")
+
+
+def _check_updated_page(
+    original: object, updated: object, ref: ObjectRef, change: _PageChange, known: _KnownObjects
+) -> None:
+    """Require a page to differ only by its planned /Resources and /Contents references."""
     if not isinstance(original, pikepdf.Dictionary) or not isinstance(updated, pikepdf.Dictionary):
         raise VerificationError(
             f"updated page is not a dictionary: {ref}", check="existing_objects"
         )
-    if set(original.keys()) - {"/Resources"} != set(updated.keys()) - {"/Resources"}:
+    allowed = {"/Resources"} if change.resources is not None else set()
+    if change.canvas is not None:
+        allowed.add("/Contents")
+    if set(original.keys()) - allowed != set(updated.keys()) - allowed:
         raise VerificationError(f"updated page entries changed: {ref}", check="existing_objects")
     for key in sorted(original.keys()):
-        if key != "/Resources" and not _same_value(original[key], updated[key], known):
+        if key not in allowed and not _same_value(original[key], updated[key], known):
             raise VerificationError(f"updated page entry changed: {ref}", check="existing_objects")
-    if not _is_reference(updated.get("/Resources"), resources):
+    if change.resources is not None and not _is_reference(
+        updated.get("/Resources"), change.resources
+    ):
         raise VerificationError(
             f"page does not reference its planned resources: {ref}", check="existing_objects"
+        )
+    if change.canvas is not None:
+        _check_canvas_contents(
+            original.get("/Contents"), updated.get("/Contents"), ref, change.canvas
         )
 
 
@@ -211,7 +258,7 @@ def _check_existing_objects(
     candidate: pikepdf.Pdf,
     snapshot: _DecoderSnapshot,
     expected_content: dict[ObjectRef, bytes],
-    updates: dict[ObjectRef, ObjectRef] | None = None,
+    updates: dict[ObjectRef, _PageChange] | None = None,
 ) -> None:
     # qpdf lists only in-use entries, so every key names an object to compare.
     known = _KnownObjects(
@@ -317,6 +364,35 @@ def _check_clone(
         raise VerificationError("cannot decode clone with qpdf", check="isolation") from error
     if decoded != expected or qpdf_decoded != expected:
         raise VerificationError("clone has unexpected content", check="isolation")
+
+
+def _check_canvas(candidate: pikepdf.Pdf, canvas: PageCanvas, snapshot: _DecoderSnapshot) -> None:
+    created = candidate.get_object((canvas.stream.number, canvas.stream.generation))
+    if not isinstance(created, pikepdf.Stream) or set(created.stream_dict.keys()) != {"/Length"}:
+        raise VerificationError("canvas is not a plain stream", check="canvas")
+    try:
+        decoded = decode_with_reader(snapshot.reader, canvas.stream, snapshot.policy)
+        qpdf_decoded = created.read_bytes()
+    except InspectionError as error:
+        raise VerificationError(str(error), check="canvas", code=error.code) from error
+    except pikepdf.PdfError as error:
+        raise VerificationError("cannot decode canvas with qpdf", check="canvas") from error
+    if decoded != canvas.content or qpdf_decoded != canvas.content:
+        raise VerificationError("canvas has unexpected content", check="canvas")
+
+
+def _page_changes(
+    isolation: ResourceIsolation, canvases: Sequence[PageCanvas]
+) -> dict[ObjectRef, _PageChange]:
+    changes: dict[ObjectRef, _PageChange] = {}
+    for update in isolation.updates:
+        changes[update.page] = _PageChange(resources=update.resources)
+    for canvas in canvases:
+        if canvas.page in changes and changes[canvas.page].canvas is not None:
+            raise VerificationError("canvas repeats a page", check="plan")
+        previous = changes.get(canvas.page, _PageChange())
+        changes[canvas.page] = _PageChange(previous.resources, canvas.stream)
+    return changes
 
 
 def _check_isolation(
@@ -624,13 +700,15 @@ class _Expected:
     content: dict[ObjectRef, bytes]
     isolation: ResourceIsolation = field(default_factory=ResourceIsolation)
     clones: dict[ObjectRef, bytes] = field(default_factory=dict)
+    canvases: tuple[PageCanvas, ...] = ()
 
 
 def _verify_candidate(
     source: bytes, candidate: bytes, expected: _Expected, policy: InspectionPolicy
 ) -> VerificationReport:
     expected_content, isolation = expected.content, expected.isolation
-    if not expected_content and isolation.empty:
+    new_refs = (*isolation.new_refs, *(canvas.stream for canvas in expected.canvases))
+    if not expected_content and not new_refs and isolation.empty:
         if candidate != source:
             raise VerificationError("no-op candidate differs from source", check="document")
         digest = hashlib.sha256(source).hexdigest()
@@ -661,19 +739,21 @@ def _verify_candidate(
         pikepdf.open(BytesIO(candidate), password=policy.password) as updated,
     ):
         snapshot = _DecoderSnapshot(candidate_reader, policy)
-        updates = {update.page: update.resources for update in isolation.updates}
+        updates = _page_changes(isolation, expected.canvases)
         _check_existing_objects(original, updated, snapshot, expected_content, updates)
         _check_isolation(original, updated, isolation, expected.clones, snapshot)
+        for canvas in expected.canvases:
+            _check_canvas(updated, canvas, snapshot)
         _check_xref_objects(
             original_reader,
             candidate_reader,
-            {*expected_content, *updates, *isolation.new_refs},
+            {*expected_content, *updates, *new_refs},
             len(source),
             candidate_layout,
         )
         _check_new_xref_frees(candidate, policy.password)
         _check_object_zero_xref(candidate, candidate_layout, candidate_reader)
-        _check_trailer(source_layout, candidate_layout, original, updated, isolation.new_refs)
+        _check_trailer(source_layout, candidate_layout, original, updated, new_refs)
         _check_revision_link(source_layout, candidate_layout, candidate_reader, updated)
         _check_appended_object_layout(len(source), candidate, candidate_layout, candidate_reader)
         _check_classic_trailer_tail(candidate, candidate_layout, candidate_reader)
@@ -682,7 +762,7 @@ def _verify_candidate(
         output_sha256=hashlib.sha256(candidate).hexdigest(),
         changed_objects=tuple(
             sorted(
-                {*expected_content, *updates, *isolation.new_refs},
+                {*expected_content, *updates, *new_refs},
                 key=lambda ref: (ref.number, ref.generation),
             )
         ),
@@ -759,18 +839,19 @@ def verify_content_patch_candidate(
     return verify_content_batch_candidate(source, candidate, (revision,))
 
 
-def verify_content_batch_candidate(
+def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-only
     source: bytes,
     candidate: bytes,
     revisions: Sequence[ContentRevision],
     *,
     policy: InspectionPolicy | None = None,
     isolation: ResourceIsolation | None = None,
+    canvases: Sequence[PageCanvas] = (),
 ) -> VerificationReport:
-    """Check changed streams, planned clones, untouched objects, and byte-identical no-ops."""
+    """Check changed streams, planned clones and canvases, untouched objects, and no-ops."""
     policy = policy or InspectionPolicy()
     isolation = isolation or ResourceIsolation()
-    if not revisions and isolation.empty:
+    if not revisions and isolation.empty and not canvases:
         raise VerificationError("content revision requires at least one stream", check="plan")
     expected: dict[ObjectRef, bytes] = {}
     seen: set[ObjectRef] = set()
@@ -797,7 +878,7 @@ def verify_content_batch_candidate(
         )
         for clone in isolation.clones
     }
-    planned = _Expected(expected, isolation, clone_content)
+    planned = _Expected(expected, isolation, clone_content, tuple(canvases))
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
         report = _verify_candidate(source, candidate, planned, policy)
     if expected:

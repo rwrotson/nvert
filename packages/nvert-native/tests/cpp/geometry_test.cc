@@ -114,6 +114,15 @@ TEST(GeometryTest, UnreadableTransformsMakeGeometryUnknown) {
   }
 }
 
+TEST(GeometryTest, LongIntegerOperandsAreReadAsReals) {
+  const std::string large = "1" + std::string(60, '0');
+  const PageInterpretation page =
+      Interpret(large + " 0 0 1 0 0 cm 0 0 1 1 re f");
+
+  EXPECT_TRUE(page.background.geometry_known);
+  EXPECT_DOUBLE_EQ(page.background.ctm[0], 1e60);
+}
+
 TEST(GeometryTest, PathBoundsIncludeEveryPoint) {
   const PageInterpretation page =
       Interpret("0 0 m 10 0 l 20 30 -5 2 4 4 c 7 8 9 9 v 1 2 -1 -2 y h f");

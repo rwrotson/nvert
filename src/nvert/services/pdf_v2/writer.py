@@ -35,6 +35,7 @@ from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    PageCanvas,
     ResourceCopy,
     ResourceIsolation,
     SourceSpan,
@@ -529,38 +530,64 @@ def _clone_stream(snapshot: _SourceSnapshot, clone: StreamClone) -> generic.Stre
     return _replacement_stream(entries, updated, replaced)
 
 
-def _page_updates(snapshot: _SourceSnapshot, isolation: ResourceIsolation) -> _Objects:
+def _contents_value(snapshot: _SourceSnapshot, page_index: int, canvas: ObjectRef) -> _RawValue:
+    """Return a /Contents value that runs the canvas, then the original streams in order."""
+    contents = snapshot.inventory.page_contents[page_index]
+    if contents.form == "absent":
+        return _reference(canvas)
+    refs = (canvas, *contents.streams)
+    return _RawValue(b"[" + b" ".join(b"%d %d R" % (r.number, r.generation) for r in refs) + b"]")
+
+
+def _page_updates(
+    snapshot: _SourceSnapshot, isolation: ResourceIsolation, canvases: Sequence[PageCanvas]
+) -> _Objects:
+    """Replace each changed page dictionary once with its new /Resources and /Contents."""
     copies = {copy.new for copy in isolation.copies}
-    pages: _Objects = []
+    pages = snapshot.inventory.page_refs
+    changes: dict[ObjectRef, dict[str, generic.PdfObject]] = {}
     for update in isolation.updates:
-        if update.page not in snapshot.inventory.page_refs or update.resources not in copies:
+        if update.page not in pages or update.resources not in copies:
             raise WriterError(RejectionCode.INVALID_PLAN, "resource update is not a planned page")
-        entries = _object_entries(snapshot, update.page)
-        pages.append(
-            (update.page, _raw_dictionary(entries, {"/Resources": _reference(update.resources)}))
-        )
-    if len({page for page, _ in pages}) != len(pages):
-        raise WriterError(RejectionCode.INVALID_PLAN, "resource update repeats a page")
-    return pages
+        if "/Resources" in changes.setdefault(update.page, {}):
+            raise WriterError(RejectionCode.INVALID_PLAN, "resource update repeats a page")
+        changes[update.page]["/Resources"] = _reference(update.resources)
+    for canvas in canvases:
+        if canvas.page not in pages:
+            raise WriterError(RejectionCode.INVALID_PLAN, "canvas is not on a page")
+        if "/Contents" in changes.setdefault(canvas.page, {}):
+            raise WriterError(RejectionCode.INVALID_PLAN, "canvas repeats a page")
+        index = pages.index(canvas.page)
+        changes[canvas.page]["/Contents"] = _contents_value(snapshot, index, canvas.stream)
+    return [
+        (page, _raw_dictionary(_object_entries(snapshot, page), replaced))
+        for page, replaced in changes.items()
+    ]
 
 
-def _isolation_objects(
-    snapshot: _SourceSnapshot, isolation: ResourceIsolation
+def _canvas_stream(canvas: PageCanvas) -> generic.StreamObject:
+    # pyHanko writes /Length and encrypts the data with the document key when needed.
+    return generic.StreamObject(stream_data=canvas.content)
+
+
+def _new_objects(
+    snapshot: _SourceSnapshot, isolation: ResourceIsolation, canvases: Sequence[PageCanvas]
 ) -> tuple[_Objects, _Objects]:
     """Build the new objects in allocation order and the updated page dictionaries."""
-    if isolation.empty:
-        return [], []
-    if snapshot.inventory.encrypted:
+    if not isolation.empty and snapshot.inventory.encrypted:
         raise WriterError(RejectionCode.INVALID_PLAN, "isolation in an encrypted document")
-    expected = [ObjectRef(snapshot.next_number + i, 0) for i in range(len(isolation.new_refs))]
-    if list(isolation.new_refs) != expected:
+    refs = [*isolation.new_refs, *(canvas.stream for canvas in canvases)]
+    expected = [ObjectRef(snapshot.next_number + i, 0) for i in range(len(refs))]
+    if refs != expected:
         raise WriterError(RejectionCode.INVALID_PLAN, "new object numbers differ from the plan")
     created: dict[ObjectRef, generic.PdfObject] = {}
     for clone in isolation.clones:
         created[clone.new] = _clone_stream(snapshot, clone)
     for copy in isolation.copies:
         created[copy.new] = _resource_copy(snapshot, copy)
-    return [(ref, created[ref]) for ref in isolation.new_refs], _page_updates(snapshot, isolation)
+    for canvas in canvases:
+        created[canvas.stream] = _canvas_stream(canvas)
+    return [(ref, created[ref]) for ref in refs], _page_updates(snapshot, isolation, canvases)
 
 
 def _write_revision(
@@ -595,18 +622,19 @@ def append_content_patch_revision(
     return append_content_batch_revision(source, expected_sha256, (revision,))
 
 
-def append_content_batch_revision(
+def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-only
     source: bytes,
     expected_sha256: str,
     revisions: Sequence[ContentRevision],
     *,
     policy: InspectionPolicy | None = None,
     isolation: ResourceIsolation | None = None,
+    canvases: Sequence[PageCanvas] = (),
 ) -> bytes:
-    """Replace changed content streams and add planned clones in one revision."""
+    """Replace changed content streams and add planned clones and canvases in one revision."""
     isolation = isolation or ResourceIsolation()
     with parser_errors_as(_malformed):
-        if not revisions and isolation.empty:
+        if not revisions and isolation.empty and not canvases:
             raise WriterError(
                 RejectionCode.INVALID_PLAN, "content revision requires at least one stream"
             )
@@ -630,7 +658,7 @@ def append_content_batch_revision(
             )
             if updated != decoded:
                 edits.append((revision.stream, entries, updated))
-        added, replaced = _isolation_objects(snapshot, isolation)
+        added, replaced = _new_objects(snapshot, isolation, canvases)
         if not edits and not added:
             return source
         _check_page_output(snapshot, edits)

@@ -3,7 +3,9 @@ from dataclasses import dataclass
 
 from nvert_native import InterpretPolicy, ScanPolicy
 from nvert_native.isolated import (
+    IsolatedBackground,
     IsolatedColorOp,
+    IsolatedImage,
     IsolatedInvocation,
     IsolatedPage,
     IsolatedPaint,
@@ -26,6 +28,8 @@ type NativeColorOp = IsolatedColorOp
 type NativeInvocation = IsolatedInvocation
 type NativePaint = IsolatedPaint
 type NativePage = IsolatedPage
+type NativeBackground = IsolatedBackground
+type NativeImage = IsolatedImage
 
 _PASSTHROUGH_CODES = {
     "INPUT_IO": RejectionCode.INPUT_IO,

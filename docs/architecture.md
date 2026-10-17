@@ -58,15 +58,22 @@ edits. It is a service-level API; the CLI still runs the V1 processor above.
    processes. It returns each page's lexical spans, color instructions, paint uses, and blockers;
    it is the only module that imports `nvert_native`.
 3. `plan_transform` resolves DeviceGray and DeviceRGB colors exactly, applies `Invert`, `Replace`,
-   or `SetColor` to the paint uses a `PaintSelector` chooses, and plans byte patches: changed
+   `SetColor`, or `Background` to the paint uses a `PaintSelector` chooses, and plans byte patches: changed
    numeric operands,
    explicit setters for implicit colors, or local set and restore pairs. Any blocker rejects the
    whole plan with stable codes. Form XObjects, soft-mask groups, and Type 3 glyphs run as
    invocations of their page; `routing.py` edits a shared stream in place when its uses agree and
    otherwise routes a use to a clone through a copy-on-write `/Resources` dictionary.
+   `background.py` classifies each page from the interpreter's geometry facts: an explicit
+   background is a provable opaque rectangle fill as the first mark, an implicit one is the
+   viewer canvas, and a covering mark that cannot be proven is ambiguous. `Invert` adds a black
+   canvas stream before the page contents unless `canvas="preserve"`; `Background` recolors a
+   proven background or adds a canvas of its color, and rejects an ambiguous page.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.
+   `verify_background.py` repeats the background classification independently, so a canvas is
+   accepted only on pages that need one and only as an isolated MediaBox fill.
 
 ## Adding a document format
 

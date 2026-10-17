@@ -25,11 +25,19 @@ from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
 
+# Inversion without the implicit canvas; canvases have their own tests.
+_INVERT = Invert(canvas="preserve")
 _CONTENT = b"0.2 0.4 0.6 rg 0 0 10 10 re f BT /F1 12 Tf (x) Tj ET 0 0 m 5 5 l S"
 
 
 def _candidate(source: bytes, plan: TransformPlan) -> bytes:
-    return append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    return append_content_batch_revision(
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        isolation=plan.isolation,
+        canvases=plan.canvases,
+    )
 
 
 def _with_patches(plan: TransformPlan, patches: tuple[ContentPatch, ...]) -> TransformPlan:
@@ -79,7 +87,8 @@ def test_valid_inversion_passes_both_verification_layers(content_pdf: Build) -> 
     report = verify_transform(source, _candidate(source, plan), plan)
 
     assert report.original_prefix
-    assert report.changed_objects == (plan.revisions[0].stream,)
+    (canvas,) = plan.canvases
+    assert report.changed_objects == (canvas.page, plan.revisions[0].stream, canvas.stream)
 
 
 def test_exact_match_at_a_long_fraction_boundary_verifies(content_pdf: Build) -> None:
@@ -100,11 +109,11 @@ def test_exact_match_at_a_long_fraction_boundary_verifies(content_pdf: Build) ->
     ("content", "operation", "selector"),
     [
         ((b"1 0", b" 0 rg 0 0 1 1 re f"), Replace((255, 0, 0), (0, 0, 255)), PaintSelector()),
-        ((b"/DeviceRGB cs 0 0 1 1 re f",), Invert(), PaintSelector()),
+        ((b"/DeviceRGB cs 0 0 1 1 re f",), _INVERT, PaintSelector()),
         ((b"0 g 0 0 1 1 re f",), Replace((0, 0, 0), (255, 0, 0)), PaintSelector()),
-        ((b"0.25 g BT /F1 9 Tf 2 Tr (a) Tj ET 0 0 1 1 re B",), Invert(), PaintSelector(text=False)),
-        ((b"q 0.5 0.5 0.5 rg 0 0 1 1 re f Q 0 0 1 1 re f",), Invert(), PaintSelector()),
-        ((b"0 g BT /F1 9 Tf 3 Tr (z) Tj ET 0 0 1 1 re f",), Invert(), PaintSelector()),
+        ((b"0.25 g BT /F1 9 Tf 2 Tr (a) Tj ET 0 0 1 1 re B",), _INVERT, PaintSelector(text=False)),
+        ((b"q 0.5 0.5 0.5 rg 0 0 1 1 re f Q 0 0 1 1 re f",), _INVERT, PaintSelector()),
+        ((b"0 g BT /F1 9 Tf 3 Tr (z) Tj ET 0 0 1 1 re f",), _INVERT, PaintSelector()),
         ((b"0 g 0 0 1 1 re f",), Replace((0, 0, 0), (128, 128, 128)), PaintSelector()),
     ],
 )
@@ -134,7 +143,7 @@ def test_stencil_masks_follow_the_fill_color(content_pdf: Build) -> None:
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(M=mask))
 
     source = content_pdf(b"0.2 g /M Do 0 0 1 1 re f", resources=resources)
-    plan = plan_bytes(source, Invert(), TransformPolicy(selector=PaintSelector(paths=False)))
+    plan = plan_bytes(source, _INVERT, TransformPolicy(selector=PaintSelector(paths=False)))
 
     verify_transform(source, _candidate(source, plan), plan)
     error = _rejects(source, _rewrite(plan, b"0.8 g", b"0.7 g"))
@@ -154,7 +163,7 @@ def test_unchanged_plan_requires_identical_bytes(content_pdf: Build) -> None:
 
 def test_unchanged_plan_must_satisfy_color_contract(content_pdf: Build) -> None:
     source = content_pdf(b"0.2 g 0 0 1 1 re f")
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
     omitted = replace(plan, revisions=(), affected_pages=())
 
     with pytest.raises(VerificationError, match="paint color differs"):
@@ -163,7 +172,7 @@ def test_unchanged_plan_must_satisfy_color_contract(content_pdf: Build) -> None:
 
 def test_plan_cannot_hide_an_edited_page(content_pdf: Build) -> None:
     source = content_pdf(_CONTENT)
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
     faulty = replace(_rewrite(plan, b"0.8", b"0.7"), affected_pages=())
 
     with pytest.raises(VerificationError, match="paint color differs"):
@@ -172,7 +181,7 @@ def test_plan_cannot_hide_an_edited_page(content_pdf: Build) -> None:
 
 def test_affected_page_metadata_must_match_revisions(content_pdf: Build) -> None:
     source = content_pdf(b"0.2 g 0 0 1 1 re f")
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
 
     with pytest.raises(VerificationError, match="affected page metadata"):
         verify_transform(source, _candidate(source, plan), replace(plan, affected_pages=()))
@@ -180,7 +189,7 @@ def test_affected_page_metadata_must_match_revisions(content_pdf: Build) -> None
 
 def test_plan_cannot_omit_another_page(content_pdf: Build) -> None:
     source = content_pdf(pages=((b"0.2 g 0 0 1 1 re f",), (b"0.3 g 0 0 1 1 re f",)))
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
     first = replace(plan, revisions=plan.revisions[:1], affected_pages=(0,))
 
     with pytest.raises(VerificationError, match="paint color differs"):
@@ -197,7 +206,7 @@ def test_unchanged_plan_checks_source_hash(content_pdf: Build) -> None:
 
 def test_rejected_plan_cannot_be_verified(content_pdf: Build) -> None:
     source = content_pdf(b"0 0 0 1 k")
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
 
     with pytest.raises(VerificationError, match="rejected plan"):
         verify_transform(source, source, plan)
@@ -205,7 +214,7 @@ def test_rejected_plan_cannot_be_verified(content_pdf: Build) -> None:
 
 def test_candidate_that_differs_from_the_plan_fails_the_byte_layer(content_pdf: Build) -> None:
     source = content_pdf(_CONTENT)
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
     other = _rewrite(plan, b"0.8", b"0.7")
 
     with pytest.raises(VerificationError):
@@ -238,7 +247,7 @@ def test_contract_layer_rejects_a_self_consistent_faulty_plan(
     content_pdf: Build, mutate: Mutation
 ) -> None:
     source = content_pdf(_CONTENT)
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
 
     error = _rejects(source, mutate(source, plan))
 
@@ -248,7 +257,7 @@ def test_contract_layer_rejects_a_self_consistent_faulty_plan(
 
 def test_contract_layer_rejects_a_dropped_restore(content_pdf: Build) -> None:
     source = content_pdf(b"0.25 g BT /F1 9 Tf (a) Tj ET 0 0 1 1 re f BT (b) Tj ET")
-    plan = plan_bytes(source, Invert(), TransformPolicy(selector=PaintSelector(text=False)))
+    plan = plan_bytes(source, _INVERT, TransformPolicy(selector=PaintSelector(text=False)))
     (revision,) = plan.revisions
     without_restore = tuple(p for p in revision.patches if p.replacement != b"\n0.25 g\n")
 
@@ -260,8 +269,8 @@ def test_contract_layer_rejects_a_dropped_restore(content_pdf: Build) -> None:
 def test_contract_layer_rejects_an_edited_unselected_paint(content_pdf: Build) -> None:
     source = content_pdf(b"0.25 g BT /F1 9 Tf (a) Tj ET 0 0 1 1 re f")
     paths_only = TransformPolicy(selector=PaintSelector(text=False))
-    plan = plan_bytes(source, Invert(), paths_only)
-    everything = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT, paths_only)
+    everything = plan_bytes(source, _INVERT)
 
     error = _rejects(source, replace(everything, selector=plan.selector))
 
@@ -279,7 +288,7 @@ def test_contract_layer_rejects_replacement_of_unmatched_colors(content_pdf: Bui
 
 def test_contract_layer_reports_unreadable_candidate_content(content_pdf: Build) -> None:
     source = content_pdf(_CONTENT)
-    plan = _insert(plan_bytes(source, Invert()), 30, b"\n(open\n")
+    plan = _insert(plan_bytes(source, _INVERT), 30, b"\n(open\n")
 
     error = _rejects(source, plan)
 
@@ -289,7 +298,7 @@ def test_contract_layer_reports_unreadable_candidate_content(content_pdf: Build)
 def test_apply_transform_publishes_a_verified_output(content_pdf: Build, tmp_path: Path) -> None:
     source = tmp_path / "input.pdf"
     source.write_bytes(content_pdf(_CONTENT))
-    plan = plan_bytes(source.read_bytes(), Invert())
+    plan = plan_bytes(source.read_bytes(), _INVERT)
 
     result = apply_transform(source, plan, tmp_path / "output.pdf")
 
@@ -316,7 +325,7 @@ def test_apply_transform_rejects_an_incomplete_unchanged_plan(
 ) -> None:
     source = tmp_path / "input.pdf"
     source.write_bytes(content_pdf(b"0.2 g 0 0 1 1 re f"))
-    plan = plan_bytes(source.read_bytes(), Invert())
+    plan = plan_bytes(source.read_bytes(), _INVERT)
 
     with pytest.raises(VerificationError, match="paint color differs"):
         apply_transform(
@@ -331,7 +340,7 @@ def test_apply_transform_writes_nothing_for_a_rejected_plan(
 ) -> None:
     source = tmp_path / "input.pdf"
     source.write_bytes(content_pdf(b"0 0 0 1 k 0 0 1 1 re f"))
-    plan = plan_bytes(source.read_bytes(), Invert())
+    plan = plan_bytes(source.read_bytes(), _INVERT)
 
     result = apply_transform(source, plan, tmp_path / "output.pdf")
 
@@ -343,7 +352,7 @@ def test_apply_transform_writes_nothing_for_a_rejected_plan(
 def test_apply_transform_rejects_a_changed_source(content_pdf: Build, tmp_path: Path) -> None:
     source = tmp_path / "input.pdf"
     source.write_bytes(content_pdf(_CONTENT))
-    plan = plan_bytes(source.read_bytes(), Invert())
+    plan = plan_bytes(source.read_bytes(), _INVERT)
     source.write_bytes(content_pdf(b"0.3 g 0 0 1 1 re f"))
 
     with pytest.raises(PublicationError) as error:
@@ -358,7 +367,7 @@ def test_apply_transform_publishes_nothing_when_verification_fails(
 ) -> None:
     source = tmp_path / "input.pdf"
     source.write_bytes(content_pdf(_CONTENT))
-    faulty = _rewrite(plan_bytes(source.read_bytes(), Invert()), b"0.8", b"0.7")
+    faulty = _rewrite(plan_bytes(source.read_bytes(), _INVERT), b"0.8", b"0.7")
 
     with pytest.raises(VerificationError):
         apply_transform(source, faulty, tmp_path / "output.pdf")
@@ -377,7 +386,7 @@ def test_named_device_spaces_verify(content_pdf: Build) -> None:
     source = content_pdf(
         b"/C0 cs 1 0 0 sc 0 0 1 1 re f /G0 CS 0.2 SC 0 0 m 1 1 l S", resources=resources
     )
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
 
     verify_transform(source, _candidate(source, plan), plan)
 
@@ -386,10 +395,10 @@ def test_contract_layer_reports_decoding_rejections(
     content_pdf: Build, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = content_pdf(_CONTENT)
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, _INVERT)
     candidate = _candidate(source, plan)
 
-    def refuse(*_args: object) -> list[object]:
+    def refuse(*_args: object, **_kwargs: object) -> list[object]:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder limit")
 
     monkeypatch.setattr(sys.modules[verify_transform.__module__], "_page_operations", refuse)

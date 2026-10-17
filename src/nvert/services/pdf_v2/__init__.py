@@ -1,9 +1,12 @@
+from nvert.services.pdf_v2.background import PageBackground
 from nvert.services.pdf_v2.colors import ColorValue
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import PdfV2Error, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert.services.pdf_v2.lexical import validate_decoded_page_spans, validate_page_spans
 from nvert.services.pdf_v2.operations import (
+    Background,
+    CanvasPolicy,
     ColorOperation,
     Invert,
     PaintSelector,
@@ -32,6 +35,7 @@ from nvert.services.pdf_v2.types import (
     InspectionPolicy,
     ObjectRef,
     PageAnnotations,
+    PageCanvas,
     PageContents,
     PageGeometry,
     PageGroup,
@@ -47,6 +51,8 @@ from nvert.services.pdf_v2.verify_transform import verify_transform
 __all__ = [
     "AnnotationInventory",
     "AppearanceUse",
+    "Background",
+    "CanvasPolicy",
     "CatalogFeatures",
     "ColorOperation",
     "ColorValue",
@@ -56,6 +62,8 @@ __all__ = [
     "Invert",
     "ObjectRef",
     "PageAnnotations",
+    "PageBackground",
+    "PageCanvas",
     "PageContents",
     "PageGeometry",
     "PageGroup",

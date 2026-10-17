@@ -33,6 +33,8 @@ from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 _TEXT_ONLY = TransformPolicy(selector=PaintSelector(paths=False, stencils=False))
 _PATHS_ONLY = TransformPolicy(selector=PaintSelector(text=False))
+# Inversion without the implicit canvas, for tests of paint edits alone.
+_PRESERVE = Invert(canvas="preserve")
 _TEST2 = Path(__file__).resolve().parents[3] / "test_files" / "test2.pdf"
 
 
@@ -118,12 +120,18 @@ def _saved_ref(source: bytes, content: bytes) -> ObjectRef:
 
 
 def _candidate(source: bytes, plan: TransformPlan) -> bytes:
-    return append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    return append_content_batch_revision(
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        isolation=plan.isolation,
+        canvases=plan.canvases,
+    )
 
 
 def _verified(source: bytes, plan: TransformPlan) -> None:
     assert not plan.rejected, plan.blockers
-    verify_transform(source, _candidate(source, plan) if plan.revisions else source, plan)
+    verify_transform(source, source if plan.unchanged else _candidate(source, plan), plan)
 
 
 def _contract_failure(source: bytes, plan: TransformPlan) -> VerificationError:
@@ -259,11 +267,11 @@ def test_colored_type3_glyphs_change_their_own_colors_and_keep_metrics() -> None
     edits = _edits(source, plan)
     assert edits[glyph.read_bytes()] == b"750 0 d0 0.8 g 0 0 1 1 re f 0 0 1 1 re S"
     _verified(source, plan)
-    assert plan_bytes(source, Invert(), _PATHS_ONLY).unchanged
+    assert plan_bytes(source, _PRESERVE, _PATHS_ONLY).unchanged
     metrics = _forge(source, plan, glyph.read_bytes(), b"750", b"700")
     assert "non-color instructions" in str(_contract_failure(source, metrics))
     wrong = _forge(
-        source, plan_bytes(source, Invert(), _PATHS_ONLY), glyph.read_bytes(), b"0.2", b"0.7"
+        source, plan_bytes(source, _PRESERVE, _PATHS_ONLY), glyph.read_bytes(), b"0.2", b"0.7"
     )
     assert "paint color" in str(_contract_failure(source, wrong))
 

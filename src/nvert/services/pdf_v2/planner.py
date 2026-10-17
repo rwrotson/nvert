@@ -5,7 +5,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
-from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, format_number, parse_number
+from nvert.services.pdf_v2.background import (
+    PageBackground,
+    canvas_failure,
+    canvas_program,
+    classify,
+)
+from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, format_number, parse_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes
@@ -16,18 +22,28 @@ from nvert.services.pdf_v2.native import (
     NativeSpan,
     interpret_document,
 )
-from nvert.services.pdf_v2.operations import ColorOperation, PaintSelector, TransformPolicy
+from nvert.services.pdf_v2.operations import (
+    Background,
+    ColorOperation,
+    Invert,
+    PaintOperation,
+    PaintSelector,
+    SetColor,
+    TransformPolicy,
+)
 from nvert.services.pdf_v2.routing import PatchKey, RoutedPage, route_streams
 from nvert.services.pdf_v2.types import (
     ContentRevision,
     DocumentInventory,
     ObjectRef,
+    PageCanvas,
+    PageGeometry,
     ResourceIsolation,
 )
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 2
+PLAN_SCHEMA_VERSION = 3
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -35,6 +51,8 @@ _RESET_OPERATORS = frozenset({"cs", "CS"})
 _DEVICE_SPACE_NAMES = frozenset({b"/DeviceGray", b"/DeviceRGB"})
 _COMPONENT_OPERATORS = frozenset({"sc", "SC", "scn", "SCN"})
 _FAMILIES: dict[str, ColorFamily] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
+_WHITE: RGB8 = (255, 255, 255)
+_BLACK: RGB8 = (0, 0, 0)
 _ASSUMPTIONS: dict[ColorFamily, str] = {
     "DeviceGray": "DeviceGray is interpreted as neutral screen gray",
     "DeviceRGB": "DeviceRGB is interpreted as encoded sRGB",
@@ -69,6 +87,10 @@ class PlanCounts:
     text_paints_in_forms: int = 0
     clones: int = 0
     resource_copies: int = 0
+    canvases: int = 0
+    backgrounds_recolored: int = 0
+    # Pages where an opaque image, preserved by policy, hides any canvas beneath it.
+    opaque_image_pages: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +107,9 @@ class TransformPlan:
     revisions: tuple[ContentRevision, ...]
     # Clones and copy-on-write resources that route selected invocations to edited copies.
     isolation: ResourceIsolation
+    # New first content streams that paint authorized background fills, in page order.
+    canvases: tuple[PageCanvas, ...]
+    backgrounds: tuple[PageBackground, ...]
     affected_pages: tuple[int, ...]
     counts: PlanCounts
     blockers: tuple[PlanBlocker, ...]
@@ -97,7 +122,9 @@ class TransformPlan:
     @property
     def unchanged(self) -> bool:
         """Report whether an accepted plan leaves the document byte-identical."""
-        return not self.blockers and not self.revisions and self.isolation.empty
+        return (
+            not self.blockers and not self.revisions and self.isolation.empty and not self.canvases
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -165,11 +192,17 @@ class _PagePlanner:
     """Plan the edits of one interpreted page."""
 
     def __init__(
-        self, page: NativePage, operation: ColorOperation, selector: PaintSelector, tally: _Tally
+        self,
+        page: NativePage,
+        operation: PaintOperation,
+        selector: PaintSelector,
+        tally: _Tally,
+        only: frozenset[int] | None = None,
     ) -> None:
         self._page = page
         self._operation = operation
         self._selector = selector
+        self._only = only
         self._tally = tally
         self._occurrence = _occurrences(page)
         self.edits: list[_Edit] = []
@@ -328,7 +361,9 @@ class _PagePlanner:
         changed_paints: set[int] = set()
         for index, paint in enumerate(self._page.paints):
             self._tally.paints += 1
-            selected = self._selector.selects(self._role(paint))
+            selected = self._selector.selects(self._role(paint)) and (
+                self._only is None or index in self._only
+            )
             self._tally.paints_selected += selected
             for key in self._channels(paint):
                 groups[key].append((index, selected))
@@ -513,6 +548,105 @@ def plan_transform(
     return plan_bytes(_read_source(source, selected), operation, selected)
 
 
+@dataclass(slots=True)
+class _Pages:
+    """Plan pages in order and collect what routing and canvas allocation consume."""
+
+    inventory: DocumentInventory
+    operation: ColorOperation
+    policy: TransformPolicy
+    tally: _Tally
+    routed: list[RoutedPage] = field(default_factory=list)
+    blockers: list[PlanBlocker] = field(default_factory=list)
+    backgrounds: list[PageBackground] = field(default_factory=list)
+    # Page indexes and canvas programs, in page order.
+    canvases: list[tuple[int, bytes]] = field(default_factory=list)
+    backgrounds_recolored: int = 0
+
+    def add(self, page: NativePage) -> None:
+        """Plan one page's paint edits and background."""
+        tally = self.tally
+        tally.images_skipped += page.images_skipped
+        tally.text_paints_in_forms += _text_paints_in_forms(page)
+        geometry = self.inventory.page_geometry[page.page_index]
+        background = classify(page, geometry)
+        self.backgrounds.append(background)
+        page_blockers = _page_blockers(page)
+        planner, canvas = _page_planner(
+            page, background, self.operation, self.policy.selector, tally
+        )
+        changed = tally.paints_changed
+        if not page_blockers:
+            planner.plan()
+        recolors = isinstance(self.operation, Background) and tally.paints_changed > changed
+        self.backgrounds_recolored += recolors
+        self.blockers.extend(page_blockers)
+        self.blockers.extend(planner.blockers)
+        if isinstance(self.operation, Background) and background.kind == "ambiguous":
+            self.blockers.append(_background_blocker(page, background, background.reason))
+        elif canvas is not None:
+            self._add_canvas(page, background, geometry, canvas)
+        self.routed.append(_routed_page(page, planner.edits))
+
+    def _add_canvas(
+        self,
+        page: NativePage,
+        background: PageBackground,
+        geometry: PageGeometry | None,
+        color: RGB8,
+    ) -> None:
+        failure = canvas_failure(geometry, color)
+        if failure is not None or geometry is None:
+            self.blockers.append(_background_blocker(page, background, failure or ""))
+            return
+        tagged = self.inventory.catalog_features.structure_tree
+        self.canvases.append((page.page_index, canvas_program(geometry, color, tagged=tagged)))
+
+
+def _background_blocker(page: NativePage, background: PageBackground, message: str) -> PlanBlocker:
+    span = page.spans[background.span] if background.span is not None else None
+    return PlanBlocker(
+        RejectionCode.AMBIGUOUS_BACKGROUND,
+        page.page_index,
+        _ref(span) if span is not None else None,
+        span.offset if span is not None else None,
+        message,
+    )
+
+
+def _page_planner(
+    page: NativePage,
+    background: PageBackground,
+    operation: ColorOperation,
+    selector: PaintSelector,
+    tally: _Tally,
+) -> tuple[_PagePlanner, RGB8 | None]:
+    """Return the page's paint planner and the canvas color it needs, if any."""
+    if isinstance(operation, Background):
+        target = SetColor(operation.color)
+        if background.kind == "explicit" and background.paint is not None:
+            only = frozenset({background.paint})
+            return _PagePlanner(page, target, PaintSelector(), tally, only), None
+        return _PagePlanner(page, target, PaintSelector(), tally, frozenset()), operation.color
+    canvas = (
+        isinstance(operation, Invert)
+        and operation.canvas == "invert"
+        and background.kind != "explicit"
+    )
+    return _PagePlanner(page, operation, selector, tally), _BLACK if canvas else None
+
+
+def _allocate_canvases(
+    inventory: DocumentInventory, isolation: ResourceIsolation, programs: list[tuple[int, bytes]]
+) -> tuple[PageCanvas, ...]:
+    """Number canvas streams after the isolation objects, in page order."""
+    first = inventory.next_object_number + len(isolation.new_refs)
+    return tuple(
+        PageCanvas(inventory.page_refs[page_index], ObjectRef(first + offset, 0), content)
+        for offset, (page_index, content) in enumerate(programs)
+    )
+
+
 def plan_bytes(
     source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
 ) -> TransformPlan:
@@ -524,35 +658,29 @@ def plan_bytes(
     qpdf_version, lcms_version = "", 0
     revisions: tuple[ContentRevision, ...] = ()
     isolation = ResourceIsolation()
+    canvases: tuple[PageCanvas, ...] = ()
     affected: tuple[int, ...] = ()
+    pages = _Pages(inventory, operation, policy, tally)
     if not blockers:
         native = interpret_document(source, inventory, policy)
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
         blockers.extend(_appearance_blockers(source, inventory, policy))
-        routed = []
         for page in native.pages:
-            tally.images_skipped += page.images_skipped
-            tally.text_paints_in_forms += _text_paints_in_forms(page)
-            page_blockers = _page_blockers(page)
-            planner = _PagePlanner(page, operation, policy.selector, tally)
-            if not page_blockers:
-                planner.plan()
-            blockers.extend(page_blockers)
-            blockers.extend(planner.blockers)
-            routed.append(_routed_page(page, planner.edits))
+            pages.add(page)
+        blockers.extend(pages.blockers)
         if not blockers:
-            routing = route_streams(routed, inventory)
+            routing = route_streams(pages.routed, inventory)
             blockers.extend(
                 PlanBlocker(code, None, ref, None, message)
                 for code, ref, message in routing.blockers
             )
-            revisions, isolation, affected = (
-                routing.revisions,
-                routing.isolation,
-                routing.affected_pages,
+            revisions, isolation = routing.revisions, routing.isolation
+            canvases = _allocate_canvases(inventory, isolation, pages.canvases)
+            affected = tuple(
+                sorted({*routing.affected_pages, *(index for index, _ in pages.canvases)})
             )
     if blockers:
-        revisions, isolation, affected = (), ResourceIsolation(), ()
+        revisions, isolation, canvases, affected = (), ResourceIsolation(), (), ()
         logger.info("transformation plan rejected with %d blockers", len(blockers))
     return TransformPlan(
         schema_version=PLAN_SCHEMA_VERSION,
@@ -564,6 +692,8 @@ def plan_bytes(
         lcms_version=lcms_version,
         revisions=revisions,
         isolation=isolation,
+        canvases=canvases,
+        backgrounds=tuple(pages.backgrounds),
         affected_pages=affected,
         counts=PlanCounts(
             paints=tally.paints,
@@ -576,6 +706,9 @@ def plan_bytes(
             text_paints_in_forms=tally.text_paints_in_forms,
             clones=len(isolation.clones),
             resource_copies=len(isolation.copies),
+            canvases=len(canvases),
+            backgrounds_recolored=pages.backgrounds_recolored if not blockers else 0,
+            opaque_image_pages=sum(item.opaque_image for item in pages.backgrounds),
         ),
         blockers=tuple(blockers),
     )

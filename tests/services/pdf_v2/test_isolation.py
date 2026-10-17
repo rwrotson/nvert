@@ -1,5 +1,5 @@
 import hashlib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -26,7 +26,7 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2 import writer as writer_module
 from nvert.services.pdf_v2.errors import VerificationError, WriterError
-from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef
+from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef, PageCanvas
 from nvert.services.pdf_v2.verify import _effective_resources, verify_content_batch_candidate
 from nvert.services.pdf_v2.verify_transform import _check_contract
 from nvert.services.pdf_v2.writer import append_content_batch_revision
@@ -79,7 +79,11 @@ class _Book:
 
 def _candidate(source: bytes, plan: TransformPlan) -> bytes:
     return append_content_batch_revision(
-        source, plan.input_sha256, plan.revisions, isolation=plan.isolation
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        isolation=plan.isolation,
+        canvases=plan.canvases,
     )
 
 
@@ -298,7 +302,7 @@ def test_shared_soft_mask_uses_each_inherited_resource_scope() -> None:
     book.page(b"/O1 Do /O2 Do", book.resources(O1=outer[0], O2=outer[1]))
     source = book.save()
 
-    plan = plan_bytes(source, Invert())
+    plan = plan_bytes(source, Invert(canvas="preserve"))
 
     assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
     with pikepdf.open(BytesIO(source)) as pdf:
@@ -484,18 +488,20 @@ def test_byte_layer_rejects_a_clone_with_a_changed_bounding_box(
 
 def test_byte_layer_rejects_an_extra_new_object(monkeypatch: pytest.MonkeyPatch) -> None:
     source, plan = _isolated_plan()
-    original = writer_module._isolation_objects
+    original = writer_module._new_objects
 
     def extra(
-        snapshot: writer_module._SourceSnapshot, isolation: ResourceIsolation
+        snapshot: writer_module._SourceSnapshot,
+        isolation: ResourceIsolation,
+        canvases: Sequence[PageCanvas],
     ) -> tuple[
         list[tuple[ObjectRef, generic.PdfObject]], list[tuple[ObjectRef, generic.PdfObject]]
     ]:
-        added, pages = original(snapshot, isolation)
+        added, pages = original(snapshot, isolation, canvases)
         last = added[-1][0]
         return [*added, (ObjectRef(last.number + 1, 0), writer_module._RawValue(b"null"))], pages
 
-    monkeypatch.setattr(writer_module, "_isolation_objects", extra)
+    monkeypatch.setattr(writer_module, "_new_objects", extra)
 
     error = _byte_failure(source, _candidate(source, plan), plan)
     assert error.check == "xref_objects"
@@ -506,9 +512,11 @@ def test_byte_layer_rejects_an_edited_pages_dictionary(monkeypatch: pytest.Monke
     original = writer_module._page_updates
 
     def with_pages(
-        snapshot: writer_module._SourceSnapshot, isolation: ResourceIsolation
+        snapshot: writer_module._SourceSnapshot,
+        isolation: ResourceIsolation,
+        canvases: Sequence[PageCanvas],
     ) -> list[tuple[ObjectRef, generic.PdfObject]]:
-        pages = original(snapshot, isolation)
+        pages = original(snapshot, isolation, canvases)
         with pikepdf.open(BytesIO(source)) as pdf:
             root = ObjectRef(*pdf.Root.Pages.objgen)
         entries = writer_module._object_entries(snapshot, root)
@@ -799,8 +807,8 @@ def test_byte_layer_rejects_mutated_isolation_objects(
     original = getattr(writer_module, helper)
     outer = next(clone for clone in plan.isolation.clones if clone.resources is not None)
 
-    def mutated(snapshot: writer_module._SourceSnapshot, item: object) -> object:
-        result = original(snapshot, item)
+    def mutated(snapshot: writer_module._SourceSnapshot, item: object, *rest: object) -> object:
+        result = original(snapshot, item, *rest)
         if helper == "_page_updates":
             return [(ref, mutate(value, plan)) for ref, value in result]
         # Only the outer Form's clone and resource copy change; pages keep valid resources.

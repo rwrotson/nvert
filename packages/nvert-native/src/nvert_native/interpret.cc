@@ -663,8 +663,11 @@ class ContentInterpreter {
   bool OperandNumbers(std::array<double, N>* values) const {
     if (!HasNumbers(N)) return false;
     for (std::size_t i = 0; i < N; ++i) {
-      (*values)[i] =
-          QPDFObjectHandle::parse(operands_[i].value).getNumericValue();
+      // qpdf throws on integers beyond 64 bits; read every operand as a real.
+      const Operand& operand = operands_[i];
+      const std::string real =
+          operand.kind == "integer" ? operand.value + ".0" : operand.value;
+      (*values)[i] = QPDFObjectHandle::parse(real).getNumericValue();
     }
     return AllFinite(*values);
   }

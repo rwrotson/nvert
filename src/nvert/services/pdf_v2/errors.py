@@ -41,6 +41,7 @@ class RejectionCode(StrEnum):
     UNSUPPORTED_ANNOTATION_APPEARANCE = "UNSUPPORTED_ANNOTATION_APPEARANCE"
     UNSAFE_RESOURCE_ISOLATION = "UNSAFE_RESOURCE_ISOLATION"
     UNSAFE_TAGGED_CLONE = "UNSAFE_TAGGED_CLONE"
+    AMBIGUOUS_BACKGROUND = "AMBIGUOUS_BACKGROUND"
     NATIVE_WORKER_FAILED = "NATIVE_WORKER_FAILED"
 
 
@@ -65,6 +66,7 @@ class WriterError(PdfV2Error):
 
 
 type VerificationCheck = Literal[
+    "canvas",
     "content_limit",
     "document",
     "edited_stream",
