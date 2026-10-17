@@ -87,6 +87,7 @@ def _save_page(path: Path, rendered: RenderedPage) -> None:
         "text": [asdict(char) for char in rendered.text],
         "vector_bboxes": rendered.vector_bboxes,
         "requested_dpi": rendered.requested_dpi,
+        "page_extent_px": rendered.page_extent_px,
     }
     np.savez_compressed(path, rgba=rendered.rgba, metadata=json.dumps(metadata))
 
@@ -94,7 +95,10 @@ def _save_page(path: Path, rendered: RenderedPage) -> None:
 def _render_request(document: OpenDocument, page: int, dpi: int, pixels: int) -> RenderedPage:
     width, height = document.page_size(page)
     effective = fitting_dpi(width, height, dpi, pixels)
-    rendered = document.render(page, effective)
+    rendered = replace(
+        document.render(page, effective),
+        page_extent_px=(width * effective / 72, height * effective / 72),
+    )
     if effective != dpi:
         rendered = replace(rendered, requested_dpi=dpi)
     rows, columns = rendered.rgba.shape[:2]
@@ -202,12 +206,14 @@ def _load_result(result: Path, policy: RenderPolicy) -> RenderedPage:
         ):
             raise ValueError("invalid RGBA shape")
         requested = metadata["requested_dpi"]
+        extent = metadata["page_extent_px"]
         return RenderedPage(
             rgba,
             EngineIdentity(**metadata["identity"]),
             tuple(TextChar(char["value"], tuple(char["box"])) for char in metadata["text"]),
             tuple((kind, tuple(box)) for kind, box in metadata["vector_bboxes"]),
             None if requested is None else int(requested),
+            None if extent is None else (float(extent[0]), float(extent[1])),
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise RenderError("WORKER_PROTOCOL", "invalid render worker result") from error

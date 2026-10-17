@@ -1,6 +1,7 @@
 import signal
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from nvert_qa.oracle import (
     geometry_tier,
     identity_tier,
     inverted_expectation,
+    on_page,
 )
 from nvert_qa.render import (
     RenderError,
@@ -354,3 +356,35 @@ def test_drift_compares_color_only_where_engines_agreed() -> None:
     assert drift_tier(white, black, white, gray).status == "FAIL"
     assert drift_tier(edge[0], inverted_edge[0], edge[1], inverted_edge[1]).status == "PASS"
     assert drift_tier(edge[0], uncovered[0], edge[1], uncovered[1]).status == "FAIL"
+
+
+def test_on_page_excludes_partly_covered_edge_pixels() -> None:
+    page = _page((0, 0, 0, 255))
+
+    assert on_page(page).all()
+    assert on_page(replace(page, page_extent_px=(2.0, 2.0))).all()
+    partial = on_page(replace(page, page_extent_px=(1.28, 1.89)))
+    assert partial.tolist() == [[True, False], [False, False]]
+
+
+def test_canvas_tiers_ignore_partly_covered_edge_pixels() -> None:
+    original = replace(_page((0, 0, 0, 0)), page_extent_px=(1.5, 2.0))
+    output = _page((0, 0, 0, 255))
+    output.rgba[:, 1, 3] = 128
+    output = replace(output, page_extent_px=(1.5, 2.0))
+
+    assert geometry_tier(original, output, background_added=True).status == "PASS"
+    assert color_tier(original, output).status == "PASS"
+    assert drift_tier(original, output, original, output).status == "PASS"
+    full = replace(output, page_extent_px=(2.0, 2.0))
+    assert geometry_tier(original, full, background_added=True).status == "FAIL"
+
+
+def test_canvas_coverage_allows_one_level_only_where_the_original_was_translucent() -> None:
+    original = _page((0, 0, 0, 254))
+    short = _page((0, 0, 0, 254))
+
+    assert geometry_tier(original, short, background_added=True).status == "PASS"
+    assert geometry_tier(original, _page((0, 0, 0, 253)), background_added=True).status == "FAIL"
+    opaque = _page((0, 0, 0, 255))
+    assert geometry_tier(opaque, short, background_added=True).status == "FAIL"

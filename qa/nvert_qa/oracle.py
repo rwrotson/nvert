@@ -96,6 +96,21 @@ def _same_text(first: tuple[TextChar, ...], second: tuple[TextChar, ...]) -> boo
     )
 
 
+# A pixel counts as on the page when the page covers at least this share of its width or height.
+_FULL_PIXEL = 1 - 1e-6
+
+
+def on_page(page: RenderedPage) -> NDArray[np.bool_]:
+    """Mark pixels the page covers completely; the last row or column may lie partly off-page."""
+    rows, columns = page.rgba.shape[:2]
+    mask = np.ones((rows, columns), dtype=np.bool_)
+    if page.page_extent_px is not None:
+        width, height = page.page_extent_px
+        mask[:, np.arange(columns) + _FULL_PIXEL > width] = False
+        mask[np.arange(rows) + _FULL_PIXEL > height, :] = False
+    return mask
+
+
 def geometry_tier(
     original: RenderedPage, output: RenderedPage, *, background_added: bool = False
 ) -> TierResult:
@@ -117,8 +132,14 @@ def geometry_tier(
     ):
         return TierResult("T1", "FAIL", reason="vector operation boxes differ")
     if background_added:
-        alpha = output.rgba[:, :, 3]
-        if not np.all(alpha == _CHANNEL_MAX):
+        # Engines antialias a page-sized fill where a pixel lies partly beyond the page edge.
+        inside = on_page(output)
+        alpha = output.rgba[:, :, 3].astype(np.int16)
+        # MuPDF composites an isolated group over an opaque backdrop with 8-bit rounding, so
+        # coverage the original already lacked may stay one level short of opaque.
+        partial = original.rgba[:, :, 3] < _CHANNEL_MAX
+        floor = np.where(partial, _CHANNEL_MAX - tolerances().t1_canvas_alpha, _CHANNEL_MAX)
+        if alpha.shape != floor.shape or not np.all(alpha[inside] >= floor[inside]):
             return TierResult("T1", "FAIL", reason="background does not cover page")
         return TierResult("T1", "PASS")
     return _compare_pixels("T1", output.rgba[:, :, 3], original.rgba[:, :, 3], 0)
@@ -208,6 +229,10 @@ def color_tier(  # noqa: PLR0913 - each option selects an independent oracle rul
     # A viewer shows the output over its white canvas, so a missing background stays visible.
     actual = composited_over_white(output)
     limit = tolerances().t2_channel if tolerance is None else tolerance
+    if actual.shape == expected.shape:
+        # A pixel partly beyond the page edge shows the canvas fill only in part.
+        outside = ~(on_page(original) & on_page(output))
+        actual[outside] = expected[outside]
     if exclude_edges and actual.shape == expected.shape:
         _exclude_edges(original, actual, expected)
     result = _compare_pixels("T2", actual, expected, limit)
@@ -248,13 +273,17 @@ def drift_tier(
     # Coverage does not depend on paint color, so alpha disagreement must not grow anywhere.
     growth = np.zeros(after.shape, dtype=np.uint8)
     growth[:, :, 3] = np.maximum(after[:, :, 3] - before[:, :, 3], 0)
+    # Pixels partly beyond the page edge show only part of a page-sized fill.
+    inside = np.logical_and.reduce([on_page(page) for page in renders])
+    growth[~inside] = 0
     # Color is compared only where the engines agree on the original pixel. Elsewhere a color
     # change rescales a disagreement the original already had. Translucent pixels and color
     # edges of any render are excluded because engines antialias and composite them with
     # different 8-bit rounding.
     radius = tolerances().t2_edge_erosion_px
     comparable = (
-        np.all(before[:, :, :3] <= limit, axis=2)
+        inside
+        & np.all(before[:, :, :3] <= limit, axis=2)
         & np.logical_and.reduce([page.rgba[:, :, 3] == _OPAQUE for page in renders])
         & ~np.logical_or.reduce(
             [edge_mask(composited_over_white(page), radius) for page in renders]

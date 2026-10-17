@@ -11,6 +11,7 @@ class Tolerances:
     """Hold the versioned absolute render-oracle tolerances."""
 
     t1_box_pt: float
+    t1_canvas_alpha: int
     t2_channel: int
     t2_edge_erosion_px: int
     t2_output_edge_channel: int
@@ -28,6 +29,7 @@ def tolerances() -> Tolerances:
             raise ValueError(f"tolerance {name} has no rationale")
     return Tolerances(
         t1_box_pt=float(payload["t1_box_pt"]["value"]),
+        t1_canvas_alpha=int(payload["t1_canvas_alpha"]["value"]),
         t2_channel=int(payload["t2_channel"]["value"]),
         t2_edge_erosion_px=int(payload["t2_edge_erosion_px"]["value"]),
         t2_output_edge_channel=int(payload["t2_output_edge_channel"]["value"]),

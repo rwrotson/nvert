@@ -14,7 +14,7 @@ import pikepdf
 from nvert.services.pdf_v2.errors import InspectionError, PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
 from nvert_qa.corpus.inspect import inspect_candidate
-from nvert_qa.corpus.run import TransformRejectedError, publish_check
+from nvert_qa.corpus.run import TransformRejectedError, canvas_pages, publish_check
 from nvert_qa.corpus.store import (
     DEFAULT_CORPUS_DIR,
     CorpusError,
@@ -164,13 +164,18 @@ def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[st
         except RenderError:
             return tier == "render"
         renders[engine] = (before, after)
+    canvas = 0 in canvas_pages(original, output)
     if tier == "T3":
         result: TierResult = drift_tier(*renders["pdfium"], *renders["mupdf"])
     elif tier == "T2":
-        result = color_tier(*renders[engines[0]], canvas=False, exclude_edges=True)
+        result = color_tier(*renders[engines[0]], canvas=canvas, exclude_edges=True)
     else:
         before, after = renders[engines[0]]
-        result = identity_tier(before, after) if tier == "T0" else geometry_tier(before, after)
+        result = (
+            identity_tier(before, after)
+            if tier == "T0"
+            else geometry_tier(before, after, background_added=canvas)
+        )
     return result.status == "FAIL"
 
 

@@ -174,7 +174,7 @@ def _record(  # noqa: PLR0913 - each explicit field is persisted in the JSONL sc
 
 
 # Oracle tiers per rendered output. The no-op output is byte-identical to the source, so it is
-# checked structurally instead of rendered. Inversion adds no canvas until Stage 4.
+# checked structurally instead of rendered. Inversion adds a canvas to some pages.
 _OUTPUT_TIERS: dict[str, tuple[str, ...]] = {
     "comment": ("T0", "T1", "T3"),
     "invert": ("T1", "T2", "T3"),
@@ -287,6 +287,8 @@ def _compare_output(
     check: str,
     rendered_outputs: dict[str, RenderResult],
     originals: dict[str, RenderedPage],
+    *,
+    canvas: bool = False,
 ) -> list[dict[str, object]]:
     tiers = _OUTPUT_TIERS[check]
     records: list[dict[str, object]] = []
@@ -310,11 +312,12 @@ def _compare_output(
         if "T0" in tiers:
             records.append(run.compared(check, engine, identity_tier(*pair), pair))
         if "T1" in tiers:
-            records.append(run.compared(check, engine, geometry_tier(*pair), pair))
+            result = geometry_tier(*pair, background_added=canvas)
+            records.append(run.compared(check, engine, result, pair))
         if "T2" in tiers:
             # Only independently classified simple pages must match; others are observed.
             observe = "SIMPLE" not in run.flags
-            result = color_tier(*pair, canvas=False, exclude_edges=True, observe=observe)
+            result = color_tier(*pair, canvas=canvas, exclude_edges=True, observe=observe)
             records.append(run.compared(check, engine, result, pair))
     if "T3" in tiers:
         if set(outputs) == set(ENGINE_NAMES):
@@ -351,6 +354,23 @@ def _render_all(source: Path, requests: list[tuple[int, int]]) -> _Renders:
     return renders
 
 
+def canvas_pages(source: bytes, output: bytes) -> frozenset[int]:
+    """Return the pages whose output runs a new first content stream, the added canvas."""
+    with pikepdf.open(BytesIO(source)) as before, pikepdf.open(BytesIO(output)) as after:
+        known = set(before.get_xref_table())
+        added = set()
+        for index, page in enumerate(after.pages):
+            contents = page.obj.get("/Contents")
+            first = contents[0] if isinstance(contents, pikepdf.Array) and contents else contents
+            if (
+                isinstance(first, pikepdf.Object)
+                and first.is_indirect
+                and first.objgen not in known
+            ):
+                added.add(index)
+        return frozenset(added)
+
+
 def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualification
     candidate: Candidate,
     options: RunOptions,
@@ -364,6 +384,10 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
     # The repeat runs in separate worker processes, so stability covers process-level state.
     originals, repeats = _render_all(source, requests), _render_all(source, requests)
     rendered_outputs = {check: _render_all(path, requests) for check, path in outputs.items()}
+    original_bytes = source.read_bytes()
+    canvases = {
+        check: canvas_pages(original_bytes, path.read_bytes()) for check, path in outputs.items()
+    }
     records: list[dict[str, object]] = []
     for index, (page, dpi) in enumerate(requests):
         run = _PageRun(candidate, options, page, dpi, _page_flags(classes[page]))
@@ -377,7 +401,8 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
                 stable[engine] = original
         for check, renders in rendered_outputs.items():
             current = {engine: renders[engine][index] for engine in ENGINE_NAMES}
-            records.extend(_compare_output(run, check, current, stable))
+            canvas = page in canvases[check]
+            records.extend(_compare_output(run, check, current, stable, canvas=canvas))
     return records
 
 

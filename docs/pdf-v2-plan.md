@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, 2, and 3 complete; Stage 4 is in progress.
+- Status: Stages 1, 1b, 1c, 2, 3, and 4 complete; Stage 5 is next.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -1036,7 +1036,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 1c | Complete | Qualified compatibility expansion for rejected local PDFs. |
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Complete | Text selection, invocation contexts, and safe shared-resource isolation. |
-| 4 | In progress | Explicit-background recognition and authorized canvas handling. |
+| 4 | Complete | Explicit-background recognition and authorized canvas handling. |
 | 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
 | 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
@@ -2483,6 +2483,30 @@ Inversion publishes Test2 (4 canvases, 2 s), DDD (320 canvases, 26 s), and APIs 
 --check` apart from the APIs name-tree warning. `uv run poe check` (1,232 tests, 99.00% branch
 coverage; 85 GoogleTest tests, 97.6% branch coverage of `interpret.cc`, under ASan and UBSan) and
 201 native Python tests pass. Render qualification with the canvas remains.
+
+Stage 4 completion (2026-10-17): the corpus run and minimizer find canvas pages in the output
+itself, as pages whose first content stream is new, and check them with T1 coverage and the T2
+black-canvas expectation; other pages keep the canvas-free expectation. Renders now record the
+exact page extent in device pixels, and T1, T2, and T3 ignore the last row or column when the page
+covers it only partly: on A4 pages (595.28 by 841.89 pt) MuPDF antialiases the canvas edge in those
+pixels, which the first smoke run reported as 1,415 failing page checks on 29 files. A new
+tolerance, `t1_canvas_alpha` (1 level), covers MuPDF's 8-bit compositing of an isolated
+transparency group over the opaque canvas, which leaves alpha 254 only where the original's own
+coverage was 254; PDFium returns 255. The synthetic render suite adds canvas pages with `/Rotate`,
+a nonzero origin, a CropBox, `UserUnit` (the engines size such pages differently, so T3 is
+`SKIPPED`), fractional A4 edges, proven white and gray backgrounds, a white foreground fill, an
+opaque white scan that stays white over the hidden canvas, and the `Background` color; mutants with
+a canvas three levels off and a canvas missing a strip fail T2 and T1. `uv run --group qa poe
+qa-check` (108 tests) passes.
+
+The final smoke run (300 files, `structure,render`) has no `FAIL`, `CRASH`, `TIMEOUT`, or
+`UNSTABLE` page check and no new failure compared with Stage 3. Inversion pages pass T1 2,448,
+T2 2,448, and T3 1,224 checks. Inversion publishes 109 files; 20 that Stage 3 left unchanged now
+receive a canvas and pass rendering. Three files are newly rejected: one has no MediaBox anywhere
+in its page tree, one has a page group in an unsupported color space (`AMBIGUOUS_BACKGROUND`
+for both), and one has trailing LZW data in a stream that the canvas revision now has to rewrite
+(`MALFORMED_INPUT`). Seven files fail only because MuPDF cannot render their originals
+(`RENDER_UNAVAILABLE`), which Stage 3 made a file failure.
 
 ### Stage 5: complex colors and exact gradients
 

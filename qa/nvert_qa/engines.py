@@ -45,6 +45,8 @@ class RenderedPage:
     vector_bboxes: tuple[tuple[str, tuple[float, float, float, float]], ...]
     requested_dpi: int | None = None
     """DPI requested before the worker lowered it to fit the pixel limit."""
+    page_extent_px: tuple[float, float] | None = None
+    """Exact page width and height in device pixels; edge pixels beyond it are partly off-page."""
 
 
 class OpenDocument(Protocol):

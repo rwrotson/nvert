@@ -4,6 +4,10 @@
 value = 0.01
 rationale = "Engines report text and vector boxes as floats; unchanged geometry must agree to 1/100 pt."
 
+[t1_canvas_alpha]
+value = 1
+rationale = "MuPDF composites an isolated transparency group over the opaque canvas with 8-bit rounding and leaves alpha 254 where the group's own coverage was 254 in the original; PDFium returns 255. Only pixels the original did not cover fully may fall short, by at most one level."
+
 [t2_channel]
 value = 2
 rationale = "Independent compositing rounds alpha twice; inversion of an 8-bit composite may differ by two levels."

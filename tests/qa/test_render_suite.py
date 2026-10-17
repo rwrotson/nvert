@@ -6,7 +6,14 @@ import numpy as np
 import pikepdf
 import pytest
 
-from nvert.services.pdf_v2 import Invert, apply_transform, plan_transform
+from nvert.services.pdf_v2 import (
+    Background,
+    ColorOperation,
+    Invert,
+    apply_transform,
+    plan_transform,
+)
+from nvert_qa.corpus.run import canvas_pages
 from nvert_qa.engines import RenderedPage
 from nvert_qa.oracle import color_tier, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import render_isolated
@@ -233,10 +240,12 @@ def test_preserved_image_and_changed_sample(
         assert identity_tier(_render(inverted, engine, dpi), changed).status == "FAIL"
 
 
-def _planned_inversion(source: bytes, tmp_path: Path) -> bytes:
+def _planned_inversion(
+    source: bytes, tmp_path: Path, operation: ColorOperation | None = None
+) -> bytes:
     path = tmp_path / "planned-source.pdf"
     path.write_bytes(source)
-    plan = plan_transform(path, Invert())
+    plan = plan_transform(path, operation or Invert())
     assert not plan.rejected, plan.blockers
     output = tmp_path / "planned-output.pdf"
     output.unlink(missing_ok=True)
@@ -255,15 +264,22 @@ def _contents(*streams: bytes, resources: Resources | None = None) -> bytes:
     return output.getvalue()
 
 
-def _assert_inverted(original: bytes, inverted: bytes, dpi: int) -> None:
+def _assert_inverted(
+    original: bytes, inverted: bytes, dpi: int, preserved: np.ndarray | None = None
+) -> None:
+    canvas = 0 in canvas_pages(original, inverted)
     renders = {
         engine: (_render(original, engine, dpi), _render(inverted, engine, dpi))
         for engine in ENGINES
     }
     for engine, (before, after) in renders.items():
-        assert color_tier(before, after, canvas=False).status == "PASS", engine
-        assert geometry_tier(before, after).status == "PASS", engine
-    assert drift_tier(*renders["pdfium"], *renders["mupdf"]).status == "PASS"
+        result = color_tier(before, after, canvas=canvas, preserved=preserved)
+        assert result.status == "PASS", (engine, result)
+        assert geometry_tier(before, after, background_added=canvas).status == "PASS", engine
+    sizes = {pair[0].rgba.shape for pair in renders.values()}
+    # Engines that disagree on the page size, as with UserUnit, are not compared.
+    expected_drift = "PASS" if len(sizes) == 1 else "SKIPPED"
+    assert drift_tier(*renders["pdfium"], *renders["mupdf"]).status == expected_drift
 
 
 @pytest.mark.parametrize("dpi", [72, 144])
@@ -299,7 +315,7 @@ def test_planned_inversion_renders_like_handcrafted_expected_colors(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:
     original = make_pdf(RED_RECT, name="red.pdf").read_bytes()
-    expected = make_pdf(CYAN_RECT, name="cyan.pdf").read_bytes()
+    expected = make_pdf(BLACK_CANVAS + CYAN_RECT, name="cyan.pdf").read_bytes()
     inverted = _planned_inversion(original, tmp_path)
 
     for engine in ENGINES:
@@ -383,6 +399,8 @@ def test_abutting_fills_pass_the_corpus_color_tier(tmp_path: Path) -> None:
         b"79.798 400 105.0975 14 re f 184.8955 400 219.2 14 re f\n"
     )
     inverted = _planned_inversion(original, tmp_path)
+    # The page-wide white fill is a proven explicit background, so no canvas is added.
+    assert not canvas_pages(original, inverted)
     for engine in ENGINES:
         before, after = _render(original, engine), _render(inverted, engine)
         result = color_tier(before, after, canvas=False, exclude_edges=True)
@@ -390,3 +408,108 @@ def test_abutting_fills_pass_the_corpus_color_tier(tmp_path: Path) -> None:
     # MuPDF blends the seam toward the inverted backdrop, so full-pixel comparison fails there.
     mupdf = color_tier(_render(original, "mupdf"), _render(inverted, "mupdf"), canvas=False)
     assert mupdf.status == "FAIL"
+
+
+def _page(
+    content: bytes, *, resources: Resources | None = None, keys: dict[str, object] | None = None
+) -> bytes:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(PAGE_WIDTH, PAGE_HEIGHT)).obj
+    page.Contents = pdf.make_stream(content)
+    if resources is not None:
+        page.Resources = resources(pdf)
+    for key, value in (keys or {}).items():
+        page[f"/{key}"] = value
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+@pytest.mark.parametrize(
+    "keys",
+    [
+        {"Rotate": 90},
+        {"MediaBox": pikepdf.Array([100, 100, 712, 892])},
+        {"CropBox": pikepdf.Array([50, 50, 562, 742])},
+        {"UserUnit": 2},
+    ],
+    ids=["rotate", "offset", "crop", "user-unit"],
+)
+def test_canvas_covers_pages_of_any_geometry(
+    tmp_path: Path, keys: dict[str, object], dpi: int
+) -> None:
+    original = _page(RED_RECT + b"1 0 0 rg 172 172 50 50 re f\n" + CIRCLE, keys=keys)
+    inverted = _planned_inversion(original, tmp_path)
+
+    assert canvas_pages(original, inverted) == {0}
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize("background", [b"1 g 0 0 612 792 re f\n", b"0.9 g -10 -10 700 900 re f\n"])
+def test_explicit_backgrounds_invert_without_a_canvas(tmp_path: Path, background: bytes) -> None:
+    original = _page(background + RED_RECT + CIRCLE)
+    inverted = _planned_inversion(original, tmp_path)
+
+    assert not canvas_pages(original, inverted)
+    _assert_inverted(original, inverted, 72)
+
+
+def test_white_foreground_objects_invert_over_the_canvas(tmp_path: Path) -> None:
+    original = _page(TEXT + b"1 g 100 100 200 200 re f\n", resources=_helvetica)
+    inverted = _planned_inversion(original, tmp_path)
+
+    assert canvas_pages(original, inverted) == {0}
+    _assert_inverted(original, inverted, 72)
+
+
+def test_opaque_white_scan_stays_white_over_a_hidden_canvas(
+    tmp_path: Path, make_image: ImageFactory
+) -> None:
+    scan = _image_resources(make_image, bytes([255, 255, 255, 255]))
+    original = _page(b"q 612 0 0 792 0 0 cm /Im0 Do Q\n" + RED_RECT, resources=scan)
+    inverted = _planned_inversion(original, tmp_path)
+
+    assert canvas_pages(original, inverted) == {0}
+    preserved = np.ones((PAGE_HEIGHT, PAGE_WIDTH), dtype=np.bool_)
+    preserved[PAGE_HEIGHT - 172 : PAGE_HEIGHT - 72, 72:272] = False
+    _assert_inverted(original, inverted, 72, preserved)
+    for engine in ENGINES:
+        after = _render(inverted, engine).rgba
+        assert np.all(after[0:10, 0:10, :3] == 255), engine
+
+
+def test_background_operation_paints_the_canvas_color(tmp_path: Path) -> None:
+    original = _page(RED_RECT)
+    gray = _planned_inversion(original, tmp_path, Background((242, 242, 242)))
+
+    assert canvas_pages(original, gray) == {0}
+    for engine in ENGINES:
+        before, after = _render(original, engine), _render(gray, engine)
+        uncovered = before.rgba[:, :, 3] == 0
+        assert np.all(after.rgba[uncovered][:, :3] == 242), engine
+        assert np.all(after.rgba[:, :, 3] == 255), engine
+        opaque = before.rgba[:, :, 3] == 255
+        assert np.array_equal(after.rgba[opaque], before.rgba[opaque]), engine
+
+
+def test_canvas_mutants_fail_color_and_coverage(make_pdf: Callable[..., Path]) -> None:
+    original = make_pdf(RED_RECT, name="a.pdf").read_bytes()
+    three_levels = make_pdf(b"0.011765 g 0 0 612 792 re f\n" + CYAN_RECT, name="b.pdf").read_bytes()
+    strip = make_pdf(b"0 0 0 rg 0 0 612 772 re f\n" + CYAN_RECT, name="c.pdf").read_bytes()
+    for engine in ENGINES:
+        before = _render(original, engine)
+        assert color_tier(before, _render(three_levels, engine)).status == "FAIL", engine
+        result = geometry_tier(before, _render(strip, engine), background_added=True)
+        assert result.status == "FAIL", engine
+        assert result.reason == "background does not cover page", engine
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_canvas_on_a_page_with_fractional_pixel_edges(tmp_path: Path, dpi: int) -> None:
+    # A4 is 595.28 by 841.89 pt, so the last pixel row and column lie partly off the page.
+    original = _page(RED_RECT + CIRCLE, keys={"MediaBox": pikepdf.Array([0, 0, 595.28, 841.89])})
+    inverted = _planned_inversion(original, tmp_path)
+
+    assert canvas_pages(original, inverted) == {0}
+    _assert_inverted(original, inverted, dpi)
