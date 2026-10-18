@@ -15,6 +15,7 @@ from pypdf.generic import (
 
 from nvert.services.pdf_v2.functions import (
     MAX_DEPTH,
+    MAX_PROCEDURE_DEPTH,
     MAX_PROGRAM_BYTES,
     FunctionError,
     parse_function,
@@ -226,6 +227,10 @@ def test_sampled_functions_use_encode_decode_and_two_inputs() -> None:
         (b"\x00\x00", {"Size": _array(0)}),
         (b"\x00", {}),
         (b"", {"Size": _array(1 << 21)}),
+        (b"\xff", {"Size": _array(1.9)}),
+        (b"\xff", {"Size": _array(1.0)}),
+        (b"\xff\xff", {"BitsPerSample": FloatObject(8.0)}),
+        (b"\xff\xff", {"Order": FloatObject(1.0)}),
     ],
 )
 def test_invalid_sampled_functions_are_rejected(
@@ -392,6 +397,20 @@ def test_calculator_bounds_its_stack() -> None:
     deep = b"{ " + b"1 " * 101 + b"}"
     with pytest.raises(FunctionError, match="overflow"):
         _calculator(deep)(1.0)
+
+
+def test_calculator_rejects_deep_procedures() -> None:
+    program = b"{" + b"true {" * MAX_PROCEDURE_DEPTH + b"1" + b"} if" * MAX_PROCEDURE_DEPTH + b"}"
+
+    with pytest.raises(FunctionError, match="nesting"):
+        _calculator(program)(0.0)
+
+
+def test_calculator_rejects_numeric_overflow() -> None:
+    program = b"{" + b"9" * 400 + b" 2 mod}"
+
+    with pytest.raises(FunctionError, match="numeric"):
+        _calculator(program)(0.0)
 
 
 @pytest.mark.parametrize(

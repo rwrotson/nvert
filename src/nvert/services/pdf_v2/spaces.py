@@ -85,8 +85,8 @@ class CieSpec:
 class DeviceSpace:
     """A device space and the CIE-based space that defines it, if any.
 
-    DeviceGray and DeviceRGB have one only under DefaultGray or DefaultRGB; DeviceCMYK always
-    has its source profile: DefaultCMYK, the output intent, or a supplied profile.
+    DeviceGray and DeviceRGB have one only under DefaultGray or DefaultRGB. DeviceCMYK has a
+    source profile except when it is the unused alternate of a None colorant.
     """
 
     family: DeviceFamily
@@ -438,12 +438,18 @@ def _colorant_space(
     if len(value) not in ((4,) if label == "Separation" else (4, 5)):
         raise _unsupported(f"{label} space is invalid")
     names = _colorant_names(value[1], label)
-    alternate = build_base_space(value[2], decode, cmyk)
     none = [str(name) == "/None" for name in names]
     if all(none):
+        # This colorant never paints, so DeviceCMYK needs no source profile.
+        alternate = (
+            DeviceSpace("DeviceCMYK")
+            if str(_resolve(value[2])) == "/DeviceCMYK"
+            else build_base_space(value[2], decode, cmyk)
+        )
         return ColorantSpace(label, len(names), alternate, None)
     if any(none):
         raise _unsupported("DeviceN mixes None with other colorants")
+    alternate = build_base_space(value[2], decode, cmyk)
 
     def read(stream: StreamObject) -> bytes:
         return decode(_stream_ref(stream, "function is not an indirect stream"))

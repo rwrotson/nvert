@@ -267,6 +267,34 @@ def test_none_colorants_paint_nothing_and_stay_unchanged() -> None:
     assert _verified(source, plan) == b"/No cs 1 sc 0 0 10 10 re f 0.8 g 0 0 1 1 re f"
 
 
+def test_none_colorant_with_cmyk_alternate_needs_no_profile() -> None:
+    source = _pdf(
+        b"/No cs 0.5 sc 0 0 10 10 re f",
+        {"/No": _separation(pikepdf.Name.DeviceCMYK, _linear([0] * 4, [1] * 4), "/None")},
+    )
+
+    assert _verified(source, plan_bytes(source, _INVERT)) == b""
+
+
+@pytest.mark.parametrize(
+    "program",
+    [
+        b"{" + b"true {" * 1200 + b"1" + b"} if" * 1200 + b"}",
+        b"{" + b"9" * 400 + b" 2 mod}",
+    ],
+)
+def test_colorant_calculator_limits_reject_the_plan(program: bytes) -> None:
+    def space(pdf: pikepdf.Pdf) -> object:
+        function = pdf.make_stream(program, FunctionType=4, Domain=[0, 1], Range=[0, 1])
+        return pikepdf.Array(
+            [pikepdf.Name.Separation, pikepdf.Name.Spot, pikepdf.Name.DeviceGray, function]
+        )
+
+    source = _pdf(b"/Spot cs 0.5 sc 0 0 10 10 re f", {"/Spot": space})
+
+    assert _codes(plan_bytes(source, _INVERT)) == [RejectionCode.UNSUPPORTED_COLOR_SPACE]
+
+
 @pytest.mark.parametrize(
     ("space", "content"),
     [

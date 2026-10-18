@@ -12,6 +12,7 @@ MAX_SAMPLES = 1 << 20
 MAX_STITCHED = 64
 MAX_DEPTH = 8
 MAX_PROGRAM_BYTES = 64 * 1024
+MAX_PROCEDURE_DEPTH = 64
 MAX_STACK = 100
 _BITS = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
 _TOKEN = re.compile(rb"[{}]|[^\s{}()<>\[\]/%]+")
@@ -39,6 +40,16 @@ def _numbers(value: PdfObject | None, name: str, count: int | None = None) -> li
             raise FunctionError(f"function {name} is invalid")
         result.append(float(number))
     return result
+
+
+def _integers(value: PdfObject | None, name: str, count: int) -> list[int]:
+    resolved = value.get_object() if value is not None else None
+    if not isinstance(resolved, ArrayObject) or len(resolved) != count:
+        raise FunctionError(f"function {name} is invalid")
+    numbers = [item.get_object() for item in resolved]
+    if any(not isinstance(item, int) or isinstance(item, bool) for item in numbers):
+        raise FunctionError(f"function {name} must contain integers")
+    return [int(item) for item in numbers]
 
 
 def _pairs(values: list[float], name: str) -> list[tuple[float, float]]:
@@ -144,9 +155,18 @@ def _sampled(
     if not isinstance(function, StreamObject):
         raise FunctionError("sampled function is not a stream")
     outputs = _require_range(bounds)
-    sizes = [int(item) for item in _numbers(function.get("/Size"), "Size", len(domain))]
+    sizes = _integers(function.get("/Size"), "Size", len(domain))
     bits = function.get("/BitsPerSample")
-    if bits not in _BITS or any(size < 1 for size in sizes) or function.get("/Order", 1) != 1:
+    order = function.get("/Order", 1)
+    if (
+        not isinstance(bits, int)
+        or isinstance(bits, bool)
+        or bits not in _BITS
+        or any(size < 1 for size in sizes)
+        or not isinstance(order, int)
+        or isinstance(order, bool)
+        or order != 1
+    ):
         raise FunctionError("sampled function is unsupported")
     count = math.prod(sizes) * len(outputs)
     if count > MAX_SAMPLES:
@@ -289,7 +309,10 @@ def _calculator(
 
     def evaluate(values: list[float]) -> list[float]:
         stack: list[Number] = list(values)
-        _run(program, stack)
+        try:
+            _run(program, stack)
+        except (OverflowError, RecursionError) as error:
+            raise FunctionError("calculator numeric or nesting limit exceeded") from error
         if len(stack) != len(outputs) or any(isinstance(item, bool) for item in stack):
             raise FunctionError("calculator result is invalid")
         return [float(item) for item in stack]
@@ -301,7 +324,10 @@ def _atom(token: bytes) -> float | int | bool | str:
     """Return a number, boolean, or operator name of one program token."""
     if _NUMBER.fullmatch(token):
         text = token.decode("ascii")
-        return float(text) if "." in text else int(text)
+        try:
+            return float(text) if "." in text else int(text)
+        except (OverflowError, ValueError) as error:
+            raise FunctionError("calculator number is out of range") from error
     if token in (b"true", b"false"):
         return token == b"true"
     name = token.decode("ascii", "replace")
@@ -320,7 +346,7 @@ def parse_program(data: bytes) -> Program:
     stack: list[Program] = [[]]
     for token in tokens:
         if token == b"{":
-            stack.append([])
+            _start_procedure(stack)
         elif token == b"}" and len(stack) > 1:
             done = stack.pop()
             stack[-1].append(done)
@@ -331,6 +357,12 @@ def parse_program(data: bytes) -> Program:
     if len(stack) != 1 or len(stack[0]) != 1 or not isinstance(stack[0][0], list):
         raise FunctionError("calculator program must be one procedure")
     return stack[0][0]
+
+
+def _start_procedure(stack: list[Program]) -> None:
+    if len(stack) >= MAX_PROCEDURE_DEPTH:
+        raise FunctionError("calculator procedure nesting is too deep")
+    stack.append([])
 
 
 def _pop(stack: list[Number], count: int) -> list[Number]:
