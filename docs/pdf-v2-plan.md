@@ -2696,8 +2696,11 @@ Stage 5e qualification covers synthetic axial and lattice-mesh gradients and a s
 previously rejected only for shadings, two now publish; the others require an indirect shading
 resource or a non-device color-space transform. One accepted file with 53 pages passes 212 T1,
 212 T2, and 106 T3 inversion checks; the other passes T1, T2, and cross-renderer drift at both
-DPIs. The full 300-file smoke rerun was not completed, so no corpus-wide Stage 5e claim is made.
-The CalGray gamma case remains a known T1 oracle failure:
+DPIs. The full smoke rerun on 2026-10-19 (300 locked files, first 20 pages, both renderers at
+72 and 144 DPI; run `44f13965472a9dd9c07ab0b9861071fe1c98af36a42a8b031b8b73880e55a9a9`)
+publishes 129 files, rejects 164, and has the same seven MuPDF original-render failures as the
+previous full run. All inversion page checks pass: 2,260 T1, 2,260 T2, and 1,130 T3. The
+comparison report records zero new failures. The CalGray gamma case remains a known T1 oracle failure:
 both local renderers display the raw component while the service follows the declared gamma.
 Therefore calibrated color rendering is not marked qualified even though its operator-level plan
 and independent contract verify. Corpus render results must be reported separately from that calibrated-color
