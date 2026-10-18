@@ -9,7 +9,7 @@ from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pyhanko.pdf_utils.xref import TrailerDictionary
-from pypdf.generic import NumberObject, StreamObject
+from pypdf.generic import IndirectObject, NumberObject, StreamObject
 
 from nvert.services.pdf_v2.crypt import authenticate
 from nvert.services.pdf_v2.decode import IndependentContentDecoder, check_decoded_page_output
@@ -35,6 +35,7 @@ from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    ObjectRevision,
     PageCanvas,
     ResourceCopy,
     ResourceIsolation,
@@ -590,6 +591,32 @@ def _new_objects(
     return [(ref, created[ref]) for ref in refs], _page_updates(snapshot, isolation, canvases)
 
 
+def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> generic.PdfObject:
+    """Build a qualified shading or function object from its untouched raw entries."""
+    if revision.ref not in snapshot.inventory.reachable_refs:
+        raise WriterError(RejectionCode.INVALID_PLAN, "object revision is not reachable")
+    if revision.ref in snapshot.content_streams or revision.ref in snapshot.inventory.page_refs:
+        raise WriterError(RejectionCode.INVALID_PLAN, "object revision targets content or a page")
+    if len(dict(revision.entries)) != len(revision.entries):
+        raise WriterError(RejectionCode.INVALID_PLAN, "object revision repeats an entry")
+    entries = _object_entries(snapshot, revision.ref)
+    replacement = {name: _RawValue(value) for name, value in revision.entries}
+    original = snapshot.decoder.reader.get_object(
+        IndirectObject(revision.ref.number, revision.ref.generation, snapshot.decoder.reader)
+    )
+    if isinstance(original, StreamObject):
+        try:
+            decoded = snapshot.decoder.decode_stream(revision.ref)
+        except InspectionError as error:
+            raise WriterError(error.code, str(error)) from error
+        if revision.decoded_sha256 != hashlib.sha256(decoded).hexdigest():
+            raise WriterError(RejectionCode.SOURCE_CHANGED, "object stream hash differs")
+        return _replacement_stream(entries, revision.decoded or decoded, replacement)
+    if revision.decoded is not None or revision.decoded_sha256 is not None:
+        raise WriterError(RejectionCode.INVALID_PLAN, "dictionary revision has stream data")
+    return _raw_dictionary(entries, replacement)
+
+
 def _write_revision(
     snapshot: _SourceSnapshot,
     edits: Sequence[_Edit],
@@ -630,11 +657,12 @@ def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-onl
     policy: InspectionPolicy | None = None,
     isolation: ResourceIsolation | None = None,
     canvases: Sequence[PageCanvas] = (),
+    object_revisions: Sequence[ObjectRevision] = (),
 ) -> bytes:
     """Replace changed content streams and add planned clones and canvases in one revision."""
     isolation = isolation or ResourceIsolation()
     with parser_errors_as(_malformed):
-        if not revisions and isolation.empty and not canvases:
+        if not revisions and isolation.empty and not canvases and not object_revisions:
             raise WriterError(
                 RejectionCode.INVALID_PLAN, "content revision requires at least one stream"
             )
@@ -659,7 +687,14 @@ def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-onl
             if updated != decoded:
                 edits.append((revision.stream, entries, updated))
         added, replaced = _new_objects(snapshot, isolation, canvases)
-        if not edits and not added:
+        object_refs = [item.ref for item in object_revisions]
+        if len(object_refs) != len(set(object_refs)) or set(object_refs) & {
+            *(ref for ref, _, _ in edits),
+            *(ref for ref, _ in replaced),
+        }:
+            raise WriterError(RejectionCode.INVALID_PLAN, "object revisions overlap")
+        replaced.extend((item.ref, _revised_object(snapshot, item)) for item in object_revisions)
+        if not edits and not added and not replaced:
             return source
         _check_page_output(snapshot, edits)
         return _write_revision(snapshot, edits, added, replaced)

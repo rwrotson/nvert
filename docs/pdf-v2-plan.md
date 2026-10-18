@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, 2, 3, and 4 complete; Stage 5 is in progress (5a, 5b, and 5c done; 5d and 5e remain).
+- Status: Stages 1, 1b, 1c, 2, 3, and 4 complete; Stage 5a–5e implemented. CalGray renderer qualification remains open.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -2670,8 +2670,8 @@ Current Stage 5 capability and qualification status:
 | CalGray, CalRGB, Lab, ICCBased, Indexed | Operand-level inversion and contract verification | CalGray gamma display differs in the local PDFium and MuPDF renderers |
 | Separation and DeviceN | Tint transforms, `/None` and `/All` handling, overprint rejection | Selected colors that cannot be represented remain `UNSUPPORTED_COLOR_CHANGE` |
 | DeviceCMYK and DefaultCMYK | Explicit source profile, output intent, or DefaultCMYK; profile provenance in the plan | A selected CMYK color without a source profile remains `MISSING_SOURCE_PROFILE` |
-| Colored and uncolored tiling patterns | Cell and base-color inversion, contract verification, synthetic rendering | Shading patterns remain `UNSUPPORTED_SHADING` |
-| Functions and shadings | Function evaluation supports colorant transforms | Function rewrites and affine shading transforms are Stage 5d |
+| Colored and uncolored tiling patterns | Cell and base-color inversion, contract verification, synthetic rendering | Selected shading patterns use the Stage 5d shading path |
+| Functions and shadings | Function types 0, 2, 3, and 4 and shading types 1–7 have affine DeviceGray/DeviceRGB rewrites, incremental object revisions, and independent contract checks | Shared selected and unselected shadings, remapped defaults, other color spaces, non-affine replacement, and unqualified rendering states are rejected |
 
 The CalGray render check deliberately records a failure of the current T1 oracle: both local
 renderers display the raw gray component for a `/CalGray` space with `/Gamma 2.2`, while the
@@ -2679,11 +2679,29 @@ service converts that color using the declared gamma. The inversion and independ
 checks pass, but render qualification for this space remains open. Stage 5e must resolve how to
 qualify calibrated colors across the required viewers before claiming their render tier passes.
 
-Stage 5d groundwork: the existing function evaluator now rejects oversized numeric objects,
-nonfinite or invalid inputs, noninteger function types, and interpolation spans that overflow
-instead of leaking an exception or silently evaluating the wrong value. Shading transforms are
-still unsupported; their resource edits, writer support, and independent verification remain to
-be implemented together.
+Stage 5d (2026-10-18): the native interpreter records executed `sh` and shading-pattern
+uses with the shading object, invocation, and rendering state. The planner rewrites affine
+DeviceGray and DeviceRGB outputs of sampled, exponential, stitching, and calculator functions.
+Mesh shading colors without a function are changed through the color pairs of `/Decode`; packed
+vertex data, coordinates, domain, and geometry are preserved. The writer appends dictionary and
+stream object revisions; the verifier checks the original object graph, exact revisions,
+each function node's affine rewrite, unaltered geometry and packed data, and the requested color
+map. A selected shading that is also used in an unselected context is rejected as
+`UNSAFE_RESOURCE_ISOLATION`, as is a shading or function referenced outside the selected resource
+graph. In particular, calibrated and ICC-based
+shading spaces are not interpreted as device colors.
+
+Stage 5e qualification covers synthetic axial and lattice-mesh gradients and a shading pattern at
+72 and 144 DPI in PDFium and MuPDF. The 120 local QA tests pass. Of four smoke-corpus files
+previously rejected only for shadings, two now publish; the others require an indirect shading
+resource or a non-device color-space transform. One accepted file with 53 pages passes 212 T1,
+212 T2, and 106 T3 inversion checks; the other passes T1, T2, and cross-renderer drift at both
+DPIs. The full 300-file smoke rerun was not completed, so no corpus-wide Stage 5e claim is made.
+The CalGray gamma case remains a known T1 oracle failure:
+both local renderers display the raw component while the service follows the declared gamma.
+Therefore calibrated color rendering is not marked qualified even though its operator-level plan
+and independent contract verify. Corpus render results must be reported separately from that calibrated-color
+limitation.
 
 ### Stage 6: optional images and interactive surfaces
 

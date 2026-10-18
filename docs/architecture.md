@@ -60,18 +60,22 @@ edits. It is a service-level API; the CLI still runs the V1 processor above.
 3. `plan_transform` resolves device, calibrated, ICCBased, Indexed, Separation, DeviceN, and
    tiling-pattern colors in their resource contexts. CMYK colors require a source profile from
    DefaultCMYK, an output intent, or the transform policy; tint functions are evaluated for
-   Separation and DeviceN. Shadings remain unsupported. The planner applies `Invert`, `Replace`,
-   `SetColor`, or `Background` to the paint uses a `PaintSelector` chooses and plans byte patches:
+   Separation and DeviceN. Selected DeviceGray and DeviceRGB shadings use affine rewrites of
+   functions or mesh `/Decode` pairs; other shading cases have explicit blockers. The planner
+   applies `Invert`, `Replace`, `SetColor`, or `Background` to the paint uses a `PaintSelector`
+   chooses and plans byte patches:
    changed numeric operands, explicit setters for implicit colors, or local set and restore pairs.
    Any blocker rejects the whole plan with stable codes. Form XObjects, soft-mask groups, Type 3
-   glyphs, and tiling-pattern cells run as
-   invocations of their page; `routing.py` edits a shared stream in place when its uses agree and
-   otherwise routes a use to a clone through a copy-on-write `/Resources` dictionary.
+   glyphs, and tiling-pattern cells run as invocations of their page; `routing.py` edits a shared
+   stream in place when its uses agree and otherwise routes a use to a clone through a
+   copy-on-write `/Resources` dictionary.
    `background.py` classifies each page from the interpreter's geometry facts: an explicit
    background is a provable opaque rectangle fill as the first mark, an implicit one is the
    viewer canvas, and a covering mark that cannot be proven is ambiguous. `Invert` adds a black
    canvas stream before the page contents unless `canvas="preserve"`; `Background` recolors a
    proven background or adds a canvas of its color, and rejects an ambiguous page.
+   Shading and function edits are planned as object revisions, and shading patterns follow the
+   path or text selection of the paint that uses them.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.

@@ -174,6 +174,7 @@ NB_MODULE(_core, module) {
   using nvert_native::PageInterpretation;
   using nvert_native::PaintUse;
   using nvert_native::ReaderSummary;
+  using nvert_native::ShadingUse;
 
   nb::class_<ReaderSummary>(module, "ReaderSummary")
       .def_ro("pdf_version", &ReaderSummary::pdf_version)
@@ -224,6 +225,23 @@ NB_MODULE(_core, module) {
       .def_ro("invocation", &PaintUse::invocation)
       .def_ro("has_bbox", &PaintUse::has_bbox)
       .def_ro("bbox", &PaintUse::bbox);
+  nb::class_<ShadingUse>(module, "ShadingUse")
+      .def_ro("instruction", &ShadingUse::instruction)
+      .def_ro("kind", &ShadingUse::kind)
+      .def_prop_ro("resource",
+                   [](const ShadingUse& use) {
+                     return nb::bytes(use.resource.data(), use.resource.size());
+                   })
+      .def_ro("shading_object", &ShadingUse::shading_object)
+      .def_ro("shading_generation", &ShadingUse::shading_generation)
+      .def_ro("pattern_object", &ShadingUse::pattern_object)
+      .def_ro("pattern_generation", &ShadingUse::pattern_generation)
+      .def_ro("operator_span", &ShadingUse::operator_span)
+      .def_ro("invocation", &ShadingUse::invocation)
+      .def_ro("intent", &ShadingUse::intent)
+      .def_ro("overprint", &ShadingUse::overprint)
+      .def_ro("transparent", &ShadingUse::transparent)
+      .def_ro("protected_role", &ShadingUse::protected_role);
   nb::class_<ClipBox>(module, "ClipBox")
       .def_ro("matrix", &ClipBox::matrix)
       .def_ro("box", &ClipBox::box);
@@ -270,6 +288,7 @@ NB_MODULE(_core, module) {
       .def_ro("invocations", &PageInterpretation::invocations)
       .def_ro("color_ops", &PageInterpretation::color_ops)
       .def_ro("paints", &PageInterpretation::paints)
+      .def_ro("shadings", &PageInterpretation::shadings)
       .def_ro("blockers", &PageInterpretation::blockers)
       .def_ro("blocker_count", &PageInterpretation::blocker_count)
       .def_ro("images_skipped", &PageInterpretation::images_skipped)

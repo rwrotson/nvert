@@ -152,6 +152,23 @@ struct PaintUse {
   Box bbox;
 };
 
+// One direct shading or shading-pattern use in an interpreted invocation.
+struct ShadingUse {
+  std::size_t instruction;
+  std::string kind;
+  std::string resource;
+  int shading_object;
+  int shading_generation;
+  int pattern_object;
+  int pattern_generation;
+  std::size_t operator_span;
+  std::size_t invocation;
+  std::string intent;
+  bool overprint;
+  bool transparent;
+  bool protected_role;
+};
+
 // A feature that prevents transforming the page, with a stable code.
 struct Blocker {
   std::string code;
@@ -168,6 +185,7 @@ struct PageInterpretation {
   std::vector<Invocation> invocations;
   std::vector<ColorOp> color_ops;
   std::vector<PaintUse> paints;
+  std::vector<ShadingUse> shadings;
   // At most kMaxRecordedBlockers entries; blocker_count counts all of them.
   std::vector<Blocker> blockers;
   std::size_t blocker_count;

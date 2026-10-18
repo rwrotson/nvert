@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -23,12 +24,14 @@ from pypdf.generic import (
     read_object,
 )
 
-from nvert.services.pdf_v2.colors import ColorValue
+from nvert.services.pdf_v2.colors import ColorValue, format_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
+from nvert.services.pdf_v2.functions import FunctionError, parse_function
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.operations import (
     Background,
+    ColorOperation,
     Invert,
     PaintOperation,
     SetColor,
@@ -76,6 +79,13 @@ from nvert.services.pdf_v2.verify_background import (
 
 # pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
 _TOLERANCE = 1e-6
+_SHADING_PATTERN = 2
+_STITCHING_FUNCTION = 3
+_CALCULATOR_FUNCTION = 4
+_EXPONENTIAL_FUNCTION = 2
+_MAX_FUNCTION_DEPTH = 8
+_MESH_TYPES = frozenset({4, 5, 6, 7})
+_MESH_COORDINATE_VALUES = 4
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
 _WHITESPACE = b"\x00\t\n\f\r "
 _DELIMITERS = _WHITESPACE + b"()<>[]{}/%"
@@ -127,6 +137,13 @@ class _Paint:
     kind: str
     fill: _Color | None
     stroke: _Color | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Shading:
+    ref: ObjectRef
+    kind: str
+    value: DictionaryObject
 
 
 @dataclass(slots=True)
@@ -439,6 +456,8 @@ class _PageModel:
         self._exact = exact
         self.instructions: list[_Operation] = []
         self.paints: list[_Paint] = []
+        self.shadings: list[_Shading] = []
+        self.shading_patterns: set[ObjectRef] = set()
         self.streams: set[ObjectRef] = set()
         self.protected: set[ObjectRef] = set()
         self._active: list[ObjectRef] = []
@@ -538,8 +557,24 @@ class _PageModel:
             scope.uncolored = True
         elif operator == b"Do":
             self._xobject(scope, state, operands)
+        else:
+            self._show_or_shade(scope, state, operands, operator)
+
+    def _show_or_shade(
+        self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+    ) -> None:
+        if operator == b"sh" and len(operands) == 1 and isinstance(operands[0], NameObject):
+            self._shade(scope, state, operands[0])
         elif operator in _TEXT_SHOWS:
             self._show(scope, state, operands, operator)
+
+    def _shade(self, scope: _Scope, state: _State, name: NameObject) -> None:
+        entry = _indirect_entry(_dictionary(scope.resources.get("/Shading")), name)
+        shading = _dictionary(entry)
+        if shading is None:
+            raise _fail("shading resource is invalid")
+        self.shadings.append(_Shading(_ref(entry), "shading", shading))
+        self._mark(scope, state, None, "shading", None)
 
     def _paint(self, scope: _Scope, state: _State, operator: bytes) -> bool:
         """End a path with a painting or no-op operator; return False for other operators."""
@@ -605,21 +640,31 @@ class _PageModel:
         self._record(scope, state, kind, (fill, stroke), bounds=bounds, single=single)
         for color in (fill, stroke):
             if color is not None and color.family == "Pattern":
-                self._pattern(scope, state, color)
+                self._pattern(scope, state, color, kind)
 
-    def _pattern(self, scope: _Scope, state: _State, color: _Color) -> None:
+    def _pattern(self, scope: _Scope, state: _State, color: _Color, kind: str) -> None:
         """Run a pattern cell once per invocation, like the native interpreter."""
         if color.pattern is None:
             raise _fail("a paint uses no pattern")
         if scope.glyph:
             raise _fail("pattern inside a Type 3 glyph")
+        reader = self._decoder.reader
+        reference = IndirectObject(color.pattern.number, color.pattern.generation, reader)
+        cell = _dictionary(reference) or DictionaryObject()
+        if cell.get("/PatternType") == _SHADING_PATTERN:
+            shading_ref = cell.raw_get("/Shading")
+            if not isinstance(shading_ref, IndirectObject):
+                raise _fail("pattern shading is not indirect")
+            shading = _dictionary(shading_ref)
+            if shading is None:
+                raise _fail("pattern shading is invalid")
+            self.shadings.append(_Shading(_ref(shading_ref), kind, shading))
+            self.shading_patterns.add(color.pattern)
+            return
         key = (color.pattern, scope.invocation)
         if key in self._patterns or color.pattern in self._active:
             return
         self._patterns.add(key)
-        reader = self._decoder.reader
-        reference = IndirectObject(color.pattern.number, color.pattern.generation, reader)
-        cell = _dictionary(reference) or DictionaryObject()
         colored = color.space == PatternSpace()
         cell_scope = _Scope(
             _own_resources(cell, scope.resources), protected=scope.protected or not colored
@@ -938,6 +983,10 @@ def _compare_page(
             else not plan.selector.selects(before.kind)
         )
         for raw_source, raw_actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
+            if raw_source is not None and raw_source.pattern in original.shading_patterns:
+                if raw_source != raw_actual:
+                    raise _fail("shading pattern selection changed")
+                continue
             # A Separation or DeviceN color that names only None paints nothing to change.
             nothing = (
                 raw_source is not None
@@ -959,6 +1008,341 @@ def _compare_page(
                 tolerance = float(SCREEN_TOLERANCE) if converted else _TOLERANCE
             if not _same_color(actual, expected, tolerance):
                 raise _fail("paint color differs from the requested operation")
+
+
+def _shading_refs(shading: _Shading) -> set[ObjectRef]:
+    """Collect the shading and indirect functions whose revisions affect this use."""
+    refs = {shading.ref}
+    pending = [shading.value.raw_get("/Function") if "/Function" in shading.value else None]
+    seen: set[ObjectRef] = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, IndirectObject):
+            ref = _ref(value)
+            if ref in seen:
+                continue
+            seen.add(ref)
+            refs.add(ref)
+            value = value.get_object()
+        if isinstance(value, ArrayObject):
+            pending.extend(value)
+        elif (
+            isinstance(value, DictionaryObject)
+            and value.get("/FunctionType") == _STITCHING_FUNCTION
+        ):
+            pending.append(value.get("/Functions"))
+    return refs
+
+
+def _function_values(
+    shading: _Shading, decoder: IndependentContentDecoder, inputs: tuple[float, ...]
+) -> tuple[float, ...]:
+    """Evaluate a shading's functions with this reader's decoded stream bytes."""
+    entry = shading.value.get("/Function")
+    if entry is None:
+        raise _fail("shading has no function")
+
+    def read(stream: StreamObject) -> bytes:
+        ref = stream.indirect_reference
+        if ref is None:
+            raise _fail("function stream is not indirect")
+        return decoder.decode_stream(ObjectRef(ref.idnum, ref.generation))
+
+    try:
+        functions = entry if isinstance(entry, ArrayObject) else [entry]
+        return tuple(value for item in functions for value in parse_function(item, read)(inputs))
+    except FunctionError as error:
+        raise _fail(str(error)) from error
+
+
+def _check_shading_background(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    original = first.get("/Background")
+    if original is None:
+        return
+    updated = second.get("/Background")
+    if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
+        raise _fail("shading background differs")
+    for index, (old, new) in enumerate(zip(original, updated, strict=True)):
+        expected = 1 - float(old) if target is None else float(target[index])
+        if abs(float(new) - expected) > _TOLERANCE:
+            raise _fail("shading background differs")
+
+
+def _check_mesh_decode(
+    before: _Shading,
+    after: _Shading,
+    target: tuple[Decimal, ...] | None,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    if decoders[0].decode_stream(before.ref) != decoders[1].decode_stream(after.ref):
+        raise _fail("mesh packed data changed")
+    original = before.value.get("/Decode")
+    updated = after.value.get("/Decode")
+    if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
+        raise _fail("mesh Decode differs")
+    for index, (old, new) in enumerate(zip(original, updated, strict=True)):
+        expected = float(old)
+        if before.value.get("/Function") is None and index >= _MESH_COORDINATE_VALUES:
+            channel = (index - _MESH_COORDINATE_VALUES) // 2
+            expected = 1 - expected if target is None else float(target[channel])
+        if abs(float(new) - expected) > _TOLERANCE:
+            raise _fail("mesh color Decode differs")
+
+
+def _check_shading_function(
+    before: _Shading,
+    after: _Shading,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    original = before.value.get("/Function")
+    if original is None:
+        return
+    function = original[0] if isinstance(original, ArrayObject) else original
+
+    def read(stream: StreamObject) -> bytes:
+        ref = stream.indirect_reference
+        if ref is None:
+            raise _fail("function stream is not indirect")
+        return decoders[0].decode_stream(ObjectRef(ref.idnum, ref.generation))
+
+    parsed = parse_function(function, read)
+    values = [(low, (low + high) / 2, high) for low, high in parsed.domain]
+    for inputs in itertools.product(*values):
+        old = _function_values(before, decoders[0], inputs)
+        new = _function_values(after, decoders[1], inputs)
+        if len(old) != channels or len(new) != channels:
+            raise _fail("shading function output count differs")
+        for index, (source, actual) in enumerate(zip(old, new, strict=True)):
+            expected = 1 - min(max(source, 0), 1) if target is None else float(target[index])
+            if abs(actual - expected) > _TOLERANCE:
+                raise _fail("shading function color differs")
+
+
+def _same_function_entry(first: PdfObject, second: PdfObject) -> bool:
+    if isinstance(first, IndirectObject) or isinstance(second, IndirectObject):
+        return (
+            isinstance(first, IndirectObject)
+            and isinstance(second, IndirectObject)
+            and (first.idnum, first.generation) == (second.idnum, second.generation)
+        )
+    if isinstance(first, ArrayObject) or isinstance(second, ArrayObject):
+        return (
+            isinstance(first, ArrayObject)
+            and isinstance(second, ArrayObject)
+            and len(first) == len(second)
+            and all(_same_function_entry(old, new) for old, new in zip(first, second, strict=True))
+        )
+    if isinstance(first, DictionaryObject) or isinstance(second, DictionaryObject):
+        return (
+            isinstance(first, DictionaryObject)
+            and isinstance(second, DictionaryObject)
+            and set(first) == set(second)
+            and all(_same_function_entry(first.raw_get(key), second.raw_get(key)) for key in first)
+        )
+    return first == second
+
+
+def _function_array(value: PdfObject | None, count: int) -> tuple[float, ...]:
+    if not isinstance(value, ArrayObject) or len(value) != count:
+        raise _fail("shading function numeric array differs")
+    try:
+        return tuple(float(item) for item in value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise _fail("shading function numeric array is invalid") from error
+
+
+def _check_mapped_values(
+    old: tuple[float, ...],
+    new: tuple[float, ...],
+    target: tuple[Decimal, ...] | None,
+    *,
+    pairs: bool = False,
+    range_values: bool = False,
+) -> None:
+    for index, (source, actual) in enumerate(zip(old, new, strict=True)):
+        if target is not None:
+            channel = index // 2 if pairs or range_values else index
+            expected = float(target[channel])
+        elif range_values:
+            other = index + 1 if index % 2 == 0 else index - 1
+            expected = 1 - old[other]
+        else:
+            expected = 1 - source
+        if abs(actual - expected) > _TOLERANCE:
+            raise _fail("shading function entries are not an affine rewrite")
+
+
+def _check_function_range(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    original = first.get("/Range")
+    if original is None:
+        if second.get("/Range") is not None:
+            raise _fail("shading function gained a range")
+        return
+    old = _function_array(original, 2 * channels)
+    new = _function_array(second.get("/Range"), 2 * channels)
+    _check_mapped_values(old, new, target, range_values=True)
+
+
+def _check_function_shape(first: DictionaryObject, second: DictionaryObject, kind: int) -> None:
+    allowed = {
+        0: {"/Decode", "/Range"},
+        _EXPONENTIAL_FUNCTION: {"/C0", "/C1", "/Range"},
+        _STITCHING_FUNCTION: {"/Range"},
+        _CALCULATOR_FUNCTION: {"/Range"},
+    }.get(kind)
+    if allowed is None:
+        raise _fail("unsupported shading function type")
+    if isinstance(first, StreamObject):
+        allowed.update({"/Length", "/Filter", "/DecodeParms"})
+    if set(first) - allowed != set(second) - allowed or any(
+        not _same_function_entry(first.raw_get(key), second.raw_get(key))
+        for key in first
+        if key not in allowed
+    ):
+        raise _fail("shading function structure differs")
+
+
+def _check_sampled_function(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    original_decode = first.get("/Decode", first.get("/Range"))
+    old = _function_array(original_decode, 2 * channels)
+    new = _function_array(second.get("/Decode"), 2 * channels)
+    _check_mapped_values(old, new, target, pairs=True)
+
+
+def _check_exponential_function(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    for name, default in (("/C0", 0), ("/C1", 1)):
+        original = first.get(name, ArrayObject([default] * channels))
+        old = _function_array(original, channels)
+        new = _function_array(second.get(name), channels)
+        _check_mapped_values(old, new, target)
+
+
+def _check_stitching_children(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+    depth: int,
+) -> None:
+    children = first.get("/Functions")
+    updated = second.get("/Functions")
+    if not isinstance(children, ArrayObject) or not isinstance(updated, ArrayObject):
+        raise _fail("stitching function children differ")
+    for old, new in zip(children, updated, strict=True):
+        _check_function_structure(old, new, channels, target, depth + 1)
+
+
+def _function_pair(
+    first: PdfObject, second: PdfObject
+) -> tuple[DictionaryObject, DictionaryObject, int]:
+    if (
+        isinstance(first, IndirectObject) or isinstance(second, IndirectObject)
+    ) and not _same_function_entry(first, second):
+        raise _fail("shading function reference differs")
+    original = first.get_object()
+    updated = second.get_object()
+    if not isinstance(original, DictionaryObject) or not isinstance(updated, DictionaryObject):
+        raise _fail("shading function dictionary differs")
+    kind = original.get("/FunctionType")
+    if not isinstance(kind, int) or kind != updated.get("/FunctionType"):
+        raise _fail("shading function type differs")
+    return original, updated, kind
+
+
+def _check_function_array(
+    first: ArrayObject,
+    second: PdfObject,
+    target: tuple[Decimal, ...] | None,
+    depth: int,
+) -> None:
+    if not isinstance(second, ArrayObject) or len(first) != len(second):
+        raise _fail("shading function array differs")
+    for index, (old, new) in enumerate(zip(first, second, strict=True)):
+        child_target = None if target is None else (target[index],)
+        _check_function_structure(old, new, 1, child_target, depth + 1)
+
+
+def _check_function_structure(
+    first: PdfObject,
+    second: PdfObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_FUNCTION_DEPTH:
+        raise _fail("shading function nesting is too deep")
+    if isinstance(first, ArrayObject):
+        _check_function_array(first, second, target, depth)
+        return
+    original, updated, kind = _function_pair(first, second)
+    _check_function_shape(original, updated, kind)
+    _check_function_range(original, updated, channels, target)
+    if kind == 0:
+        _check_sampled_function(original, updated, channels, target)
+    elif kind == _EXPONENTIAL_FUNCTION:
+        _check_exponential_function(original, updated, channels, target)
+    elif kind == _STITCHING_FUNCTION:
+        _check_stitching_children(original, updated, channels, target, depth)
+
+
+def _compare_shading(
+    before: _Shading,
+    after: _Shading,
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    """Check unchanged geometry and the requested affine color map independently."""
+    if before.ref != after.ref or before.kind != after.kind:
+        raise _fail("shading resource selection changed")
+    first, second = before.value, after.value
+    allowed = {"/Function", "/Decode", "/Background"}
+    if isinstance(first, StreamObject):
+        allowed.update({"/Length", "/Filter", "/DecodeParms"})
+    if set(first) - allowed != set(second) - allowed or any(
+        first.raw_get(key) != second.raw_get(key) for key in first if key not in allowed
+    ):
+        raise _fail("shading geometry or color space changed")
+    if not plan.selector.shadings or not plan.selector.selects(before.kind):
+        return
+    if isinstance(plan.operation, Background):
+        return
+    channels = 1 if first.get("/ColorSpace") == "/DeviceGray" else 3
+    target = (
+        ColorValue.from_rgb8(
+            plan.operation.target, "DeviceGray" if channels == 1 else "DeviceRGB"
+        ).components
+        if isinstance(plan.operation, SetColor)
+        else None
+    )
+    _check_shading_background(first, second, target)
+    if first.get("/ShadingType") in _MESH_TYPES:
+        _check_mesh_decode(before, after, target, decoders)
+    if "/Function" in first:
+        _check_function_structure(
+            first.raw_get("/Function"), second.raw_get("/Function"), channels, target
+        )
+    _check_shading_function(before, after, channels, target, decoders)
 
 
 def _canvas_color(plan: TransformPlan, kind: Classification) -> tuple[int, int, int] | None:
@@ -1035,6 +1419,78 @@ def _compare_protected(
             raise _fail("soft-mask content changed")
 
 
+def _check_page_shadings(
+    models: tuple[_PageModel, _PageModel],
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    refs: tuple[set[ObjectRef], set[ObjectRef]],
+) -> bool:
+    original, updated = models
+    selected_refs, changed_refs = refs
+    if len(original.shadings) != len(updated.shadings):
+        raise _fail("shading uses differ")
+    for before, after in zip(original.shadings, updated.shadings, strict=True):
+        _compare_shading(before, after, plan, decoders)
+        selected = (
+            not isinstance(plan.operation, Background)
+            and plan.selector.shadings
+            and plan.selector.selects(before.kind)
+        )
+        if selected:
+            selected_refs.update(_shading_refs(before))
+        elif changed_refs & _shading_refs(before):
+            raise _fail("unselected shading was revised")
+    return any(changed_refs & _shading_refs(shading) for shading in original.shadings)
+
+
+def _calculator_suffixes(operation: ColorOperation, outputs: int) -> set[bytes]:
+    if isinstance(operation, Invert):
+        return {(b" 1 exch sub " + str(outputs).encode() + b" -1 roll") * outputs}
+    if not isinstance(operation, SetColor):
+        raise _fail("calculator rewrite has no affine operation")
+    rgb = ColorValue.from_rgb8(operation.target, "DeviceRGB").components
+    gray = ColorValue.from_rgb8(operation.target, "DeviceGray").components
+    targets = (rgb, gray) if outputs == 1 else (rgb,)
+    suffixes = {
+        b" pop" * outputs + b" " + b" ".join(format_number(item) for item in target)
+        for target in targets
+        if len(target) == outputs
+    }
+    if outputs == 1:
+        suffixes.update(b" pop " + format_number(item) for item in rgb)
+    return suffixes
+
+
+def _check_calculator_revisions(
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    """Require calculator rewrites to append only the affine output transform."""
+
+    def read(stream: StreamObject) -> bytes:
+        indirect = stream.indirect_reference
+        if indirect is None:
+            raise _fail("calculator function is not indirect")
+        return decoders[0].decode_stream(ObjectRef(indirect.idnum, indirect.generation))
+
+    for revision in plan.object_revisions:
+        ref = revision.ref
+        value = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+        if (
+            not isinstance(value, StreamObject)
+            or value.get("/FunctionType") != _CALCULATOR_FUNCTION
+        ):
+            continue
+        function = parse_function(value, read)
+        original = decoders[0].decode_stream(ref).rstrip()
+        updated = decoders[1].decode_stream(ref)
+        if not original.endswith(b"}"):
+            raise _fail("calculator program has no closing brace")
+        suffixes = _calculator_suffixes(plan.operation, function.outputs)
+        if updated not in {original[:-1] + suffix + b" }" for suffix in suffixes}:
+            raise _fail("calculator program differs from affine rewrite")
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
@@ -1048,10 +1504,12 @@ def _check_contract(
         SpaceBuilder(decoders[1], plan.cmyk_profile),
     )
     changed = {revision.stream for revision in plan.revisions}
+    changed_objects = {revision.ref for revision in plan.object_revisions}
     rebound = {update.page for update in plan.isolation.updates}
     canvases = {canvas.page: canvas for canvas in plan.canvases}
     tagged = inventories[0].catalog_features.structure_tree
     affected = []
+    selected_shading_refs: set[ObjectRef] = set()
     originals: list[_PageModel] = []
     updates: list[_PageModel] = []
     backgrounds: list[int | None] = []
@@ -1081,7 +1539,10 @@ def _check_contract(
         updates.append(updated)
         backgrounds.append(background)
         streams = original.streams | original.protected
-        if page in rebound or canvas is not None or changed & streams:
+        shading_changed = _check_page_shadings(
+            (original, updated), plan, decoders, (selected_shading_refs, changed_objects)
+        )
+        if page in rebound or canvas is not None or changed & streams or shading_changed:
             affected.append(page_index)
     screens = _Screens.load(
         builders,
@@ -1097,6 +1558,9 @@ def _check_contract(
             raise _fail("a default color space remaps the canvas color")
     for original, updated, background in zip(originals, updates, backgrounds, strict=True):
         _compare_page((original, updated), plan, background, screens)
+    if not changed_objects <= selected_shading_refs:
+        raise _fail("object revision is outside selected shadings")
+    _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):
         raise _fail("affected page metadata differs from revised streams")
 
@@ -1127,6 +1591,7 @@ def verify_transform(
             policy=policy,
             isolation=plan.isolation,
             canvases=plan.canvases,
+            object_revisions=plan.object_revisions,
         )
     try:
         with parser_errors_as(_fail):

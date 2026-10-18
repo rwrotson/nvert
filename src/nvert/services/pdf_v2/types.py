@@ -46,6 +46,16 @@ class ContentRevision:
 
 
 @dataclass(frozen=True, slots=True)
+class ObjectRevision:
+    """Replace selected dictionary entries and optionally decoded stream bytes."""
+
+    ref: ObjectRef
+    entries: tuple[tuple[str, bytes], ...]
+    decoded_sha256: str | None = None
+    decoded: bytes | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class StreamClone:
     """Copy a content stream to a new object, optionally patched and with other resources."""
 

@@ -525,7 +525,7 @@ class ContentInterpreter {
             {"\"", &ContentInterpreter::ExecuteShowText},
             {"Do", &ContentInterpreter::ExecuteXObject},
             {"gs", &ContentInterpreter::ExecuteGraphicsState},
-            {"sh", &ContentInterpreter::ExecuteUnsupported},
+            {"sh", &ContentInterpreter::ExecuteShading},
             {"BI", &ContentInterpreter::ExecuteUnsupported},
             {"BX", &ContentInterpreter::ExecuteCompatibility},
             {"EX", &ContentInterpreter::ExecuteCompatibility},
@@ -1102,8 +1102,16 @@ class ContentInterpreter {
     const QPDFObjectHandle dictionary =
         pattern.isStream() ? pattern.getDict() : pattern;
     if (IntegerEquals(dictionary.getKey("/PatternType"), 2)) {
-      Block("UNSUPPORTED_SHADING", operator_span, "shading pattern");
-      state.supported = false;
+      const QPDFObjectHandle shading = dictionary.getKey("/Shading");
+      if (components != 0 || (!shading.isDictionary() && !shading.isStream())) {
+        Block("INVALID_CONTENT", operator_span, "invalid shading pattern");
+        return;
+      }
+      state.color_source = NextColorOpIndex();
+      state.pattern = pattern;
+      state.pattern_name = name;
+      state.pattern_colored = true;
+      AddColorOp(TargetName(op), op, state, name, operator_span);
       return;
     }
     const QPDFObjectHandle paint = dictionary.getKey("/PaintType");
@@ -1127,6 +1135,16 @@ class ContentInterpreter {
   // each invocation. The pattern matrix is not modeled, so cell geometry is
   // unknown. Uncolored cells define coverage only and run protected.
   void RunPattern(const ColorState& color, std::size_t operator_span) {
+    if (color.pattern.isDictionary() || color.pattern.isStream()) {
+      const QPDFObjectHandle dictionary =
+          color.pattern.isStream() ? color.pattern.getDict() : color.pattern;
+      if (IntegerEquals(dictionary.getKey("/PatternType"), 2)) {
+        RecordShading("pattern", color.pattern_name,
+                      dictionary.getKey("/Shading"), color.pattern,
+                      operator_span);
+        return;
+      }
+    }
     if (!color.pattern.isStream()) {
       Block("INVALID_CONTENT", operator_span, "paint uses no pattern");
       return;
@@ -1568,12 +1586,62 @@ class ContentInterpreter {
     return std::ranges::all_of(mode.getArrayAsVector(), IsNormalBlendName);
   }
 
-  void ExecuteUnsupported(const std::string& op, std::size_t operator_span) {
-    if (op == "sh") {
-      Block("UNSUPPORTED_SHADING", operator_span, "shading operator");
-    } else {
-      Block("UNSUPPORTED_INLINE_IMAGE", operator_span, "inline image");
+  void RecordShading(const std::string& kind, const std::string& resource,
+                     const QPDFObjectHandle& shading,
+                     const QPDFObjectHandle& pattern,
+                     std::size_t operator_span) {
+    if ((!shading.isDictionary() && !shading.isStream()) ||
+        shading.getObjGen().getObj() == 0 ||
+        (kind == "pattern" && pattern.getObjGen().getObj() == 0)) {
+      Block("UNSUPPORTED_SHADING", operator_span,
+            "shading needs indirect resources");
+      return;
     }
+    const QPDFObjectHandle dictionary =
+        shading.isStream() ? shading.getDict() : shading;
+    const QPDFObjectHandle type = dictionary.getKey("/ShadingType");
+    if (!type.isInteger() || type.getIntValue() < 1 || type.getIntValue() > 7) {
+      Block("UNSUPPORTED_SHADING", operator_span, "shading type");
+      return;
+    }
+    const QPDFObjGen shading_id = shading.getObjGen();
+    const QPDFObjGen pattern_id = pattern.getObjGen();
+    result_->shadings.push_back({.instruction = instruction_,
+                                 .kind = kind,
+                                 .resource = resource,
+                                 .shading_object = shading_id.getObj(),
+                                 .shading_generation = shading_id.getGen(),
+                                 .pattern_object = pattern_id.getObj(),
+                                 .pattern_generation = pattern_id.getGen(),
+                                 .operator_span = operator_span,
+                                 .invocation = invocation_,
+                                 .intent = current_.intent,
+                                 .overprint = current_.fill_overprint,
+                                 .transparent = current_.fill_alpha < 1.0 ||
+                                                current_.soft_mask ||
+                                                current_.grouped,
+                                 .protected_role = protected_});
+    RecordCandidate(false, -1);
+  }
+
+  void ExecuteShading(const std::string& /*op*/, std::size_t operator_span) {
+    if (operands_.size() != 1 || operands_[0].kind != "name") {
+      Block("INVALID_CONTENT", operator_span, "invalid shading operands");
+      return;
+    }
+    const std::string name = operands_[0].value;
+    const QPDFObjectHandle shading = Lookup("/Shading", name);
+    if (shading.isNull()) {
+      Block("MISSING_RESOURCE", operator_span, "missing shading resource");
+      return;
+    }
+    RecordShading("direct", name, shading, QPDFObjectHandle::newNull(),
+                  operator_span);
+  }
+
+  void ExecuteUnsupported(const std::string& /*op*/,
+                          std::size_t operator_span) {
+    Block("UNSUPPORTED_INLINE_IMAGE", operator_span, "inline image");
   }
 
   void ExecuteCompatibility(const std::string& op, std::size_t operator_span) {

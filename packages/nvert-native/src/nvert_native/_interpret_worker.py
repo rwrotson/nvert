@@ -95,6 +95,24 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
             }
             for paint in page.paints
         ],
+        "shadings": [
+            {
+                "instruction": use.instruction,
+                "kind": use.kind,
+                "resource": base64.b64encode(use.resource).decode("ascii"),
+                "shading_object": use.shading_object,
+                "shading_generation": use.shading_generation,
+                "pattern_object": use.pattern_object,
+                "pattern_generation": use.pattern_generation,
+                "operator_span": use.operator_span,
+                "invocation": use.invocation,
+                "intent": use.intent,
+                "overprint": use.overprint,
+                "transparent": use.transparent,
+                "protected_role": use.protected_role,
+            }
+            for use in page.shadings
+        ],
         "blockers": [
             {"code": blocker.code, "span": blocker.span, "message": blocker.message}
             for blocker in page.blockers

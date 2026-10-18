@@ -315,6 +315,7 @@ def apply_transform(
             policy=limits,
             isolation=plan.isolation,
             canvases=plan.canvases,
+            object_revisions=plan.object_revisions,
         )
         verify_transform(original, candidate, plan, policy=limits)
         return candidate

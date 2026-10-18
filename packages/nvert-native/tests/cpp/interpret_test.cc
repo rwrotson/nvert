@@ -450,7 +450,7 @@ TEST(InterpretTest, AcceptsNestedOperandsAndMarkedContent) {
 
 TEST(InterpretTest, RejectsShadingsInlineImagesAndUnknownOperators) {
   EXPECT_EQ(BlockerCodes(InterpretContent("/Sh sh")),
-            Codes({"UNSUPPORTED_SHADING"}));
+            Codes({"MISSING_RESOURCE"}));
   EXPECT_EQ(BlockerCodes(InterpretContent("foo")),
             Codes({"UNSUPPORTED_OPERATOR"}));
   EXPECT_EQ(InterpretContent("BX foo BX bar EX EX").blocker_count, 0);
@@ -459,6 +459,66 @@ TEST(InterpretTest, RejectsShadingsInlineImagesAndUnknownOperators) {
       InterpretContent("1 g BI /W 1 /H 1 ID x EI");
   EXPECT_EQ(BlockerCodes(inline_image), Codes({"UNSUPPORTED_INLINE_IMAGE"}));
   EXPECT_EQ(Raw(inline_image, inline_image.spans.size() - 1), "BI");
+}
+
+TEST(InterpretTest, RecordsExecutedShadingsAndRenderingState) {
+  TestPdf pdf;
+  const QPDFObjectHandle shading = pdf.Pdf().makeIndirectObject(
+      pdf.Parse("<< /ShadingType 2 /ColorSpace /DeviceRGB "
+                "/Coords [0 0 10 10] >>"));
+  QPDFObjectHandle pattern =
+      pdf.Pdf().makeIndirectObject(pdf.Parse("<< /PatternType 2 >>"));
+  pattern.replaceKey("/Shading", shading);
+  const QPDFObjectHandle resources =
+      pdf.Parse("<< /Shading << >> /Pattern << >> >>");
+  resources.getKey("/Shading").replaceKey("/S0", shading);
+  resources.getKey("/Pattern").replaceKey("/P0", pattern);
+  pdf.AddPage({"/S0 sh /Pattern cs /P0 scn 0 0 10 10 re f"}, resources);
+
+  const PageInterpretation page = pdf.Interpret();
+
+  EXPECT_EQ(page.blocker_count, 0);
+  ASSERT_EQ(page.shadings.size(), 2);
+  EXPECT_EQ(page.shadings[0].kind, "direct");
+  EXPECT_EQ(page.shadings[0].resource, "/S0");
+  EXPECT_EQ(page.shadings[0].shading_object, shading.getObjGen().getObj());
+  EXPECT_EQ(page.shadings[1].kind, "pattern");
+  EXPECT_EQ(page.shadings[1].resource, "/P0");
+  EXPECT_EQ(page.shadings[1].pattern_object, pattern.getObjGen().getObj());
+}
+
+TEST(InterpretTest, RejectsInvalidShadingOperandsAndResources) {
+  EXPECT_EQ(BlockerCodes(InterpretContent("sh")), Codes({"INVALID_CONTENT"}));
+  EXPECT_EQ(BlockerCodes(InterpretContent("1 sh")), Codes({"INVALID_CONTENT"}));
+  EXPECT_EQ(BlockerCodes(InterpretWithResources(
+                "/S0 sh", "<< /Shading << /S0 << /ShadingType 2 >> >> >>")),
+            Codes({"UNSUPPORTED_SHADING"}));
+  TestPdf pdf;
+  const QPDFObjectHandle bad =
+      pdf.Pdf().makeIndirectObject(pdf.Parse("<< /ShadingType 8 >>"));
+  const QPDFObjectHandle resources = pdf.Parse("<< /Shading << >> >>");
+  resources.getKey("/Shading").replaceKey("/Bad", bad);
+  pdf.AddPage({"/Bad sh"}, resources);
+  EXPECT_EQ(BlockerCodes(pdf.Interpret()), Codes({"UNSUPPORTED_SHADING"}));
+}
+
+TEST(InterpretTest, RecordsIndirectMeshShadingStream) {
+  TestPdf pdf;
+  const QPDFObjectHandle shading =
+      pdf.Stream(std::string(4, '\0'),
+                 "<< /ShadingType 5 /ColorSpace /DeviceRGB "
+                 "/BitsPerCoordinate 8 /BitsPerComponent 8 "
+                 "/VerticesPerRow 2 "
+                 "/Decode [0 1 0 1 0 1 0 1 0 1] >>");
+  const QPDFObjectHandle resources = pdf.Parse("<< /Shading << >> >>");
+  resources.getKey("/Shading").replaceKey("/Mesh", shading);
+  pdf.AddPage({"/Mesh sh"}, resources);
+
+  const PageInterpretation page = pdf.Interpret();
+
+  EXPECT_EQ(page.blocker_count, 0);
+  ASSERT_EQ(page.shadings.size(), 1);
+  EXPECT_EQ(page.shadings[0].shading_object, shading.getObjGen().getObj());
 }
 
 TEST(InterpretTest, CapsRecordedBlockersButCountsAll) {

@@ -34,11 +34,13 @@ from nvert.services.pdf_v2.operations import (
 from nvert.services.pdf_v2.profiles import ColorProfile, profile_of
 from nvert.services.pdf_v2.resolve import ColorResolver, numeric_spans, paint_target
 from nvert.services.pdf_v2.routing import PatchKey, RoutedPage, route_streams
+from nvert.services.pdf_v2.shadings import plan_shadings
 from nvert.services.pdf_v2.spaces import CieSpec, Components, SpaceError
 from nvert.services.pdf_v2.types import (
     ContentRevision,
     DocumentInventory,
     ObjectRef,
+    ObjectRevision,
     PageCanvas,
     PageGeometry,
     ResourceIsolation,
@@ -46,7 +48,7 @@ from nvert.services.pdf_v2.types import (
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 4
+PLAN_SCHEMA_VERSION = 5
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -124,6 +126,7 @@ class TransformPlan:
     # The supplied CMYK profile, which verification needs to convert the same colors.
     cmyk_profile: bytes | None = field(repr=False)
     revisions: tuple[ContentRevision, ...]
+    object_revisions: tuple[ObjectRevision, ...]
     # Clones and copy-on-write resources that route selected invocations to edited copies.
     isolation: ResourceIsolation
     # New first content streams that paint authorized background fills, in page order.
@@ -142,7 +145,11 @@ class TransformPlan:
     def unchanged(self) -> bool:
         """Report whether an accepted plan leaves the document byte-identical."""
         return (
-            not self.blockers and not self.revisions and self.isolation.empty and not self.canvases
+            not self.blockers
+            and not self.revisions
+            and not self.object_revisions
+            and self.isolation.empty
+            and not self.canvases
         )
 
 
@@ -422,6 +429,36 @@ class _PagePlanner:
             return "text"
         return paint.kind
 
+    def _shading_pattern(self, paint: NativePaint) -> bool:
+        return any(
+            use.kind == "pattern" and use.operator_span == paint.operator_span
+            for use in self._page.shadings
+        )
+
+    def _collect_channel(
+        self,
+        paint: NativePaint,
+        key: _UseKey,
+        selected: bool,
+    ) -> tuple[ColorValue, ColorValue] | None:
+        if selected:
+            self._check_intent(paint, key[1])
+            if self._overprinted(paint, *key):
+                self._overprinted_sources.add(key)
+        value = self._source_value(key[1])
+        if selected and value is None:
+            self._block_rejected_profile(key[1])
+        if not selected or value is None:
+            return None
+        self._record_space(key[1], value)
+        space = self._colors.space(self._page.page_index, key[1])
+        target = (
+            self._operation.apply(value)
+            if isinstance(space, SpaceError)
+            else paint_target(self._operation, value, space)
+        )
+        return (value, target) if target != value else None
+
     def _collect(
         self,
     ) -> tuple[dict[_UseKey, list[tuple[int, bool]]], dict[_UseKey, tuple[ColorValue, ColorValue]]]:
@@ -430,6 +467,8 @@ class _PagePlanner:
         changes: dict[_UseKey, tuple[ColorValue, ColorValue]] = {}
         changed_paints: set[int] = set()
         for index, paint in enumerate(self._page.paints):
+            if self._shading_pattern(paint):
+                continue
             self._tally.paints += 1
             selected = self._selector.selects(self._role(paint)) and (
                 self._only is None or index in self._only
@@ -437,24 +476,9 @@ class _PagePlanner:
             self._tally.paints_selected += selected
             for key in self._channels(paint):
                 groups[key].append((index, selected))
-                if selected:
-                    self._check_intent(paint, key[1])
-                    if self._overprinted(paint, *key):
-                        self._overprinted_sources.add(key)
-                value = self._source_value(key[1])
-                if selected and value is None:
-                    self._block_rejected_profile(key[1])
-                if not selected or value is None:
-                    continue
-                self._record_space(key[1], value)
-                space = self._colors.space(self._page.page_index, key[1])
-                target = (
-                    self._operation.apply(value)
-                    if isinstance(space, SpaceError)
-                    else paint_target(self._operation, value, space)
-                )
-                if target != value:
-                    changes[key] = (value, target)
+                change = self._collect_channel(paint, key, selected)
+                if change is not None:
+                    changes[key] = change
                     changed_paints.add(index)
         self._tally.paints_changed += len(changed_paints)
         return groups, changes
@@ -869,6 +893,7 @@ def plan_bytes(
     blockers = _input_blockers(inventory, policy)
     qpdf_version, lcms_version = "", 0
     revisions: tuple[ContentRevision, ...] = ()
+    object_revisions: tuple[ObjectRevision, ...] = ()
     isolation = ResourceIsolation()
     canvases: tuple[PageCanvas, ...] = ()
     affected: tuple[int, ...] = ()
@@ -876,6 +901,20 @@ def plan_bytes(
     if not blockers:
         native = interpret_document(source, inventory, policy)
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
+        shading_result, shading_failures = plan_shadings(
+            source, inventory, operation, policy, native.pages
+        )
+        for page_index, span_index, failure in shading_failures:
+            span = native.pages[page_index].spans[span_index]
+            blockers.append(
+                PlanBlocker(
+                    failure.code,
+                    page_index,
+                    _ref(span),
+                    span.offset,
+                    str(failure),
+                )
+            )
         pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
         blockers.extend(_appearance_blockers(source, inventory, policy))
         for page in native.pages:
@@ -888,12 +927,25 @@ def plan_bytes(
                 for code, ref, message in routing.blockers
             )
             revisions, isolation = routing.revisions, routing.isolation
+            object_revisions = shading_result.revisions
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             affected = tuple(
-                sorted({*routing.affected_pages, *(index for index, _ in pages.canvases)})
+                sorted(
+                    {
+                        *routing.affected_pages,
+                        *shading_result.affected_pages,
+                        *(index for index, _ in pages.canvases),
+                    }
+                )
             )
     if blockers:
-        revisions, isolation, canvases, affected = (), ResourceIsolation(), (), ()
+        revisions, object_revisions, isolation, canvases, affected = (
+            (),
+            (),
+            ResourceIsolation(),
+            (),
+            (),
+        )
         logger.info("transformation plan rejected with %d blockers", len(blockers))
     return TransformPlan(
         schema_version=PLAN_SCHEMA_VERSION,
@@ -912,6 +964,7 @@ def plan_bytes(
         profiles=_profiles(tally.specs),
         cmyk_profile=policy.cmyk_profile,
         revisions=revisions,
+        object_revisions=object_revisions,
         isolation=isolation,
         canvases=canvases,
         backgrounds=tuple(pages.backgrounds),

@@ -11,6 +11,7 @@ from nvert_native.isolated import (
     IsolatedInvocation,
     IsolatedPage,
     IsolatedPaint,
+    IsolatedShading,
     IsolatedSpan,
     NativeWorkerError,
     WorkerPolicy,
@@ -30,6 +31,7 @@ type NativeSpan = IsolatedSpan
 type NativeColorOp = IsolatedColorOp
 type NativeInvocation = IsolatedInvocation
 type NativePaint = IsolatedPaint
+type NativeShading = IsolatedShading
 type NativePage = IsolatedPage
 type NativeBackground = IsolatedBackground
 type NativeImage = IsolatedImage
@@ -106,6 +108,14 @@ def _validate_invocations(inventory: DocumentInventory, page: NativePage) -> Non
         if ref not in streams[kind]:
             raise InspectionError(
                 RejectionCode.PARSER_DISAGREEMENT, "native invocation stream is not inventoried"
+            )
+    reachable = set(inventory.reachable_refs)
+    for use in page.shadings:
+        if ObjectRef(*use.shading) not in reachable or (
+            use.pattern is not None and ObjectRef(*use.pattern) not in reachable
+        ):
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "native shading resource is not inventoried"
             )
 
 

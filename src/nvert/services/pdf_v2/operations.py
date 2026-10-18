@@ -96,6 +96,7 @@ class PaintSelector:
     paths: bool = True
     text: bool = True
     stencils: bool = True
+    shadings: bool = True
 
     def selects(self, kind: str) -> bool:
         """Report whether a native paint kind is selected."""
@@ -103,6 +104,8 @@ class PaintSelector:
             return self.paths
         if kind in _TEXT_KINDS:
             return self.text
+        if kind == "shading":
+            return self.shadings
         return self.stencils
 
 

@@ -45,6 +45,21 @@ class PaintUse:
     has_bbox: bool
     bbox: list[float]
 
+class ShadingUse:
+    instruction: int
+    kind: str
+    resource: bytes
+    shading_object: int
+    shading_generation: int
+    pattern_object: int
+    pattern_generation: int
+    operator_span: int
+    invocation: int
+    intent: str
+    overprint: bool
+    transparent: bool
+    protected_role: bool
+
 class ClipBox:
     matrix: list[float]
     box: list[float]
@@ -92,6 +107,7 @@ class PageInterpretation:
     invocations: list[Invocation]
     color_ops: list[ColorOp]
     paints: list[PaintUse]
+    shadings: list[ShadingUse]
     blockers: list[Blocker]
     blocker_count: int
     images_skipped: int

@@ -35,6 +35,7 @@ from nvert.services.pdf_v2.types import (
     ContentRevision,
     InspectionPolicy,
     ObjectRef,
+    ObjectRevision,
     PageCanvas,
     ResourceCopy,
     ResourceIsolation,
@@ -43,6 +44,9 @@ from nvert.services.pdf_v2.types import (
 )
 
 _DOCUMENT_ID_PARTS = 2
+_EXPONENTIAL_FUNCTION = 2
+_STITCHING_FUNCTION = 3
+_CALCULATOR_FUNCTION = 4
 # pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
 _QPDF_ERRORS: tuple[type[Exception], ...] = (RuntimeError,)
 _OBJECT_ZERO_ENTRY = re.compile(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n")
@@ -258,7 +262,7 @@ def _check_existing_objects(
     candidate: pikepdf.Pdf,
     snapshot: _DecoderSnapshot,
     expected_content: dict[ObjectRef, bytes],
-    updates: dict[ObjectRef, _PageChange] | None = None,
+    changes: tuple[dict[ObjectRef, _PageChange], dict[ObjectRef, ObjectRevision]],
 ) -> None:
     # qpdf lists only in-use entries, so every key names an object to compare.
     known = _KnownObjects(
@@ -275,10 +279,98 @@ def _check_existing_objects(
             ) from error
         if ref in expected_content:
             _check_edited_stream(item, updated, expected_content[ref], snapshot, ref)
-        elif updates is not None and ref in updates:
-            _check_updated_page(item, updated, ref, updates[ref], known)
+        elif ref in changes[0]:
+            _check_updated_page(item, updated, ref, changes[0][ref], known)
+        elif ref in changes[1]:
+            _check_revised_object(item, updated, ref, changes[1][ref], known)
         else:
             _check_untouched_object(item, updated, ref, known)
+
+
+def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
+    if original.get("/ShadingType") is not None:
+        return {"/Decode", "/Function", "/Background"}
+    function_type = original.get("/FunctionType")
+    if function_type == 0:
+        return {"/Decode", "/Range"}
+    if function_type == _EXPONENTIAL_FUNCTION:
+        return {"/C0", "/C1", "/Range"}
+    if function_type in (_STITCHING_FUNCTION, _CALCULATOR_FUNCTION):
+        return {"/Range"}
+    return set()
+
+
+def _check_revision_entries(
+    original: pikepdf.Dictionary | pikepdf.Stream,
+    updated: pikepdf.Dictionary | pikepdf.Stream,
+    ref: ObjectRef,
+    revision: ObjectRevision,
+    known: _KnownObjects,
+) -> None:
+    names = {name for name, _ in revision.entries}
+    if not names <= _allowed_revision_entries(original):
+        raise VerificationError(
+            "object revision edits unsupported entries", check="existing_objects"
+        )
+    ignored = (
+        {"/Length", "/Filter", "/DecodeParms"} if isinstance(original, pikepdf.Stream) else set()
+    )
+    if set(original.keys()) - names - ignored != set(updated.keys()) - names - ignored:
+        raise VerificationError(f"revised object entries differ: {ref}", check="existing_objects")
+    for name in set(original.keys()) - names - ignored:
+        source_value = original[name]
+        target_value = updated[name]
+        same_ref = (
+            isinstance(source_value, pikepdf.Object)
+            and source_value.is_indirect
+            and _is_reference(target_value, ObjectRef(*source_value.objgen))
+        )
+        if not same_ref and not _same_value(source_value, target_value, known):
+            raise VerificationError(
+                f"revised object changed {name}: {ref}", check="existing_objects"
+            )
+    for name, raw in revision.entries:
+        try:
+            expected = pikepdf.Object.parse(raw)
+        except (ValueError, RuntimeError) as error:
+            raise VerificationError(
+                f"invalid revised entry: {ref}", check="existing_objects"
+            ) from error
+        if name not in updated or not _same_value(expected, updated[name], known):
+            raise VerificationError(
+                f"revised entry differs: {ref} {name}", check="existing_objects"
+            )
+
+
+def _check_revised_object(
+    original: object,
+    updated: object,
+    ref: ObjectRef,
+    revision: ObjectRevision,
+    known: _KnownObjects,
+) -> None:
+    """Check that an object revision changes only its specified entries and stream data."""
+    if not isinstance(original, (pikepdf.Dictionary, pikepdf.Stream)):
+        raise VerificationError(
+            f"revised object is not a dictionary: {ref}", check="existing_objects"
+        )
+    if not isinstance(updated, (pikepdf.Dictionary, pikepdf.Stream)):
+        raise VerificationError(
+            f"revised object is not a dictionary: {ref}", check="existing_objects"
+        )
+    _check_revision_entries(original, updated, ref, revision, known)
+    if isinstance(original, pikepdf.Stream) != isinstance(updated, pikepdf.Stream):
+        raise VerificationError(f"revised object type differs: {ref}", check="existing_objects")
+    if isinstance(updated, pikepdf.Stream):
+        decoded = updated.read_bytes()
+        expected_bytes = revision.decoded
+        if expected_bytes is None or decoded != expected_bytes:
+            raise VerificationError(f"revised stream data differs: {ref}", check="existing_objects")
+        if (
+            original.get("/FunctionType") != _CALCULATOR_FUNCTION
+            and decoded != original.read_bytes()
+        ):
+            raise VerificationError("mesh or sampled data changed", check="existing_objects")
 
 
 def _effective_resources(pdf: pikepdf.Pdf, owner: ObjectRef) -> pikepdf.Dictionary:
@@ -701,6 +793,7 @@ class _Expected:
     isolation: ResourceIsolation = field(default_factory=ResourceIsolation)
     clones: dict[ObjectRef, bytes] = field(default_factory=dict)
     canvases: tuple[PageCanvas, ...] = ()
+    objects: tuple[ObjectRevision, ...] = ()
 
 
 def _verify_candidate(
@@ -708,7 +801,8 @@ def _verify_candidate(
 ) -> VerificationReport:
     expected_content, isolation = expected.content, expected.isolation
     new_refs = (*isolation.new_refs, *(canvas.stream for canvas in expected.canvases))
-    if not expected_content and not new_refs and isolation.empty:
+    object_revisions = {item.ref: item for item in expected.objects}
+    if not expected_content and not new_refs and isolation.empty and not object_revisions:
         if candidate != source:
             raise VerificationError("no-op candidate differs from source", check="document")
         digest = hashlib.sha256(source).hexdigest()
@@ -740,14 +834,16 @@ def _verify_candidate(
     ):
         snapshot = _DecoderSnapshot(candidate_reader, policy)
         updates = _page_changes(isolation, expected.canvases)
-        _check_existing_objects(original, updated, snapshot, expected_content, updates)
+        _check_existing_objects(
+            original, updated, snapshot, expected_content, (updates, object_revisions)
+        )
         _check_isolation(original, updated, isolation, expected.clones, snapshot)
         for canvas in expected.canvases:
             _check_canvas(updated, canvas, snapshot)
         _check_xref_objects(
             original_reader,
             candidate_reader,
-            {*expected_content, *updates, *new_refs},
+            {*expected_content, *updates, *new_refs, *object_revisions},
             len(source),
             candidate_layout,
         )
@@ -762,7 +858,7 @@ def _verify_candidate(
         output_sha256=hashlib.sha256(candidate).hexdigest(),
         changed_objects=tuple(
             sorted(
-                {*expected_content, *updates, *new_refs},
+                {*expected_content, *updates, *new_refs, *object_revisions},
                 key=lambda ref: (ref.number, ref.generation),
             )
         ),
@@ -839,20 +935,9 @@ def verify_content_patch_candidate(
     return verify_content_batch_candidate(source, candidate, (revision,))
 
 
-def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-only
-    source: bytes,
-    candidate: bytes,
-    revisions: Sequence[ContentRevision],
-    *,
-    policy: InspectionPolicy | None = None,
-    isolation: ResourceIsolation | None = None,
-    canvases: Sequence[PageCanvas] = (),
-) -> VerificationReport:
-    """Check changed streams, planned clones and canvases, untouched objects, and no-ops."""
-    policy = policy or InspectionPolicy()
-    isolation = isolation or ResourceIsolation()
-    if not revisions and isolation.empty and not canvases:
-        raise VerificationError("content revision requires at least one stream", check="plan")
+def _expected_revisions(
+    source: bytes, revisions: Sequence[ContentRevision], policy: InspectionPolicy
+) -> dict[ObjectRef, bytes]:
     expected: dict[ObjectRef, bytes] = {}
     seen: set[ObjectRef] = set()
     for revision in revisions:
@@ -868,6 +953,25 @@ def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-on
         )
         if patched != original:
             expected[ref] = patched
+    return expected
+
+
+def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-only
+    source: bytes,
+    candidate: bytes,
+    revisions: Sequence[ContentRevision],
+    *,
+    policy: InspectionPolicy | None = None,
+    isolation: ResourceIsolation | None = None,
+    canvases: Sequence[PageCanvas] = (),
+    object_revisions: Sequence[ObjectRevision] = (),
+) -> VerificationReport:
+    """Check changed streams, planned clones and canvases, untouched objects, and no-ops."""
+    policy = policy or InspectionPolicy()
+    isolation = isolation or ResourceIsolation()
+    if not revisions and isolation.empty and not canvases and not object_revisions:
+        raise VerificationError("content revision requires at least one stream", check="plan")
+    expected = _expected_revisions(source, revisions, policy)
     clone_content = {
         clone.new: _expected_patched_content(
             _original_content(source, clone.source, policy),
@@ -878,7 +982,11 @@ def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-on
         )
         for clone in isolation.clones
     }
-    planned = _Expected(expected, isolation, clone_content, tuple(canvases))
+    if len({item.ref for item in object_revisions}) != len(object_revisions):
+        raise VerificationError("object revision repeats a ref", check="plan")
+    planned = _Expected(
+        expected, isolation, clone_content, tuple(canvases), tuple(object_revisions)
+    )
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
         report = _verify_candidate(source, candidate, planned, policy)
     if expected:

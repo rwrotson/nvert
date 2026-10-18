@@ -7,6 +7,7 @@ import sys
 import tomllib
 import zipfile
 from dataclasses import asdict
+from importlib.machinery import EXTENSION_SUFFIXES
 from importlib.metadata import version
 from pathlib import Path
 
@@ -46,7 +47,11 @@ def _distribution_records(extension_hash: str) -> list[dict[str, str]]:
     if len(wheels) != 1 or len(sdists) != 1:
         raise RuntimeError("exactly one native wheel and sdist are required in dist")
     with zipfile.ZipFile(wheels[0]) as wheel:
-        modules = [name for name in wheel.namelist() if name.startswith("nvert_native/_core.")]
+        modules = [
+            name
+            for name in wheel.namelist()
+            if name.startswith("nvert_native/_core.") and name.endswith(tuple(EXTENSION_SUFFIXES))
+        ]
         if (
             len(modules) != 1
             or hashlib.sha256(wheel.read(modules[0])).hexdigest() != extension_hash

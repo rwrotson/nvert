@@ -408,6 +408,97 @@ def test_planned_inversion_of_tiling_patterns(tmp_path: Path, paint_type: int, d
     _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
 
 
+@pytest.mark.parametrize("kind", [2, 5], ids=["axial", "lattice-mesh"])
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_inversion_of_shadings(tmp_path: Path, kind: int, dpi: int) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        shading: pikepdf.Dictionary | pikepdf.Stream
+        if kind == 2:
+            function = pdf.make_indirect(
+                pikepdf.Dictionary(
+                    FunctionType=2,
+                    Domain=[0, 1],
+                    C0=[0.2, 0.4, 0.6],
+                    C1=[0.8, 0.6, 0.4],
+                    N=1,
+                )
+            )
+            shading = pdf.make_indirect(
+                pikepdf.Dictionary(
+                    ShadingType=2,
+                    ColorSpace=pikepdf.Name.DeviceRGB,
+                    Coords=[72, 72, 272, 172],
+                    Function=function,
+                    Extend=[True, True],
+                )
+            )
+        else:
+            vertices = bytes(
+                [
+                    72,
+                    72,
+                    51,
+                    102,
+                    153,
+                    172,
+                    72,
+                    204,
+                    153,
+                    102,
+                    72,
+                    172,
+                    51,
+                    102,
+                    153,
+                    172,
+                    172,
+                    204,
+                    153,
+                    102,
+                ]
+            )
+            shading = pdf.make_stream(
+                vertices,
+                ShadingType=5,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                BitsPerCoordinate=8,
+                BitsPerComponent=8,
+                VerticesPerRow=2,
+                Decode=[0, 255, 0, 255, 0, 1, 0, 1, 0, 1],
+            )
+        return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+
+    original = _page(b"/S0 sh", resources=resources)
+    _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_inversion_of_shading_pattern(tmp_path: Path, dpi: int) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(
+                FunctionType=2,
+                Domain=[0, 1],
+                C0=[0.2, 0.4, 0.6],
+                C1=[0.8, 0.6, 0.4],
+                N=1,
+            )
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[72, 72, 272, 172],
+                Function=function,
+            )
+        )
+        pattern = pdf.make_indirect(pikepdf.Dictionary(PatternType=2, Shading=shading))
+        return pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=pattern))
+
+    original = _page(b"/Pattern cs /P0 scn 72 72 200 100 re f", resources=resources)
+    _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
+
+
 @pytest.mark.parametrize("dpi", [72, 144])
 def test_calgray_renderer_mismatch_is_visible_to_the_oracle(tmp_path: Path, dpi: int) -> None:
     def resources(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:

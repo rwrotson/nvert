@@ -237,7 +237,7 @@ def _icc(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         (b"0 0 0 1 k 0 0 1 1 re f", None, RejectionCode.MISSING_SOURCE_PROFILE),
         (b"/Icc cs 0 0 1 1 re f", _resources_with(ColorSpace=_icc), "UNSUPPORTED_COLOR_SPACE"),
         (b"/P0 scn 0 0 1 1 re f", None, RejectionCode.UNSUPPORTED_PATTERN),
-        (b"/Sh0 sh", None, RejectionCode.UNSUPPORTED_SHADING),
+        (b"/Sh0 sh", None, RejectionCode.MISSING_RESOURCE),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI", None, RejectionCode.UNSUPPORTED_INLINE_IMAGE),
         (b"BT /F3 1 Tf (a) Tj ET", _resources_with(Font=_type3), "UNSUPPORTED_TYPE3_FONT"),
         (b"foo", None, RejectionCode.UNSUPPORTED_OPERATOR),

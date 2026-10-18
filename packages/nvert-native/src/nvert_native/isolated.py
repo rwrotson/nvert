@@ -274,6 +274,7 @@ _PAGE_FIELDS = frozenset(
         "invocations",
         "color_ops",
         "paints",
+        "shadings",
         "blockers",
         "blocker_count",
         "images_skipped",
@@ -347,6 +348,23 @@ class IsolatedPaint:
     # Overprint is enabled for the channel when the paint runs.
     fill_overprint: bool = False
     stroke_overprint: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedShading:
+    """Carry one validated direct or pattern shading use."""
+
+    instruction: int
+    kind: str
+    resource: bytes
+    shading: tuple[int, int]
+    pattern: tuple[int, int] | None
+    operator_span: int
+    invocation: int
+    intent: str
+    overprint: bool
+    transparent: bool
+    protected_role: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -436,6 +454,7 @@ class IsolatedPage:
     invocations: tuple[IsolatedInvocation, ...]
     background: IsolatedBackground = IsolatedBackground()
     images: tuple[IsolatedImage, ...] = ()
+    shadings: tuple[IsolatedShading, ...] = ()
 
 
 def _interpret_command(
@@ -855,15 +874,60 @@ def _check_images(images: tuple[IsolatedImage, ...], skipped: int) -> None:
         raise _protocol("worker image placements differ from skipped images")
 
 
-def _first_mark(
-    paints: tuple[IsolatedPaint, ...],
-    ops: tuple[IsolatedColorOp, ...],
-    images: tuple[IsolatedImage, ...],
-    invocations: tuple[IsolatedInvocation, ...],
-) -> str:
+def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedShading:
+    kind = _label(record, "kind", frozenset({"direct", "pattern"}))
+    invocation = _integer(record, "invocation", 0, len(page.invocations) - 1)
+    operator_span = _integer(record, "operator_span", 0, len(page.spans) - 1)
+    owner = page.invocations[invocation]
+    allowed = frozenset({b"sh"}) if kind == "direct" else _PATTERN_CALLERS
+    if not owner.owns(operator_span) or page.spans[operator_span].raw not in allowed:
+        raise _protocol("invalid worker shading caller")
+    shading_number = _integer(record, "shading_object", 1, _MAX_OBJECT_NUMBER)
+    shading_generation = _integer(record, "shading_generation", 0, _MAX_GENERATION)
+    pattern_number = _integer(record, "pattern_object", 0, _MAX_OBJECT_NUMBER)
+    pattern_generation = _integer(record, "pattern_generation", 0, _MAX_GENERATION)
+    if (kind == "pattern") != (pattern_number != 0) or (
+        pattern_number == 0 and pattern_generation != 0
+    ):
+        raise _protocol("invalid worker shading pattern reference")
+    protected_role = _boolean(record, "protected_role")
+    if protected_role != owner.protected:
+        raise _protocol("worker shading protection differs from invocation")
+    return IsolatedShading(
+        instruction=_integer(record, "instruction", 0, len(page.spans)),
+        kind=kind,
+        resource=_resource(record, "resource"),
+        shading=(shading_number, shading_generation),
+        pattern=(pattern_number, pattern_generation) if pattern_number else None,
+        operator_span=operator_span,
+        invocation=invocation,
+        intent=_label(record, "intent", _INTENTS),
+        overprint=_boolean(record, "overprint"),
+        transparent=_boolean(record, "transparent"),
+        protected_role=protected_role,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _BackgroundRecords:
+    paints: tuple[IsolatedPaint, ...]
+    ops: tuple[IsolatedColorOp, ...]
+    images: tuple[IsolatedImage, ...]
+    shadings: tuple[IsolatedShading, ...]
+    invocations: tuple[IsolatedInvocation, ...]
+
+
+def _first_mark(records: _BackgroundRecords) -> str:
     """Return the kind the background candidate must have."""
-    if not paints and not images:
+    paints, ops, images = records.paints, records.ops, records.images
+    shadings, invocations = records.shadings, records.invocations
+    if not paints and not images and not shadings:
         return "none"
+    first_shading = min((use.instruction for use in shadings), default=float("inf"))
+    first_paint = paints[0].instruction if paints else float("inf")
+    first_image = images[0].instruction if images else float("inf")
+    if first_shading < min(first_paint, first_image):
+        return "other"
     if not paints or (images and images[0].instruction < paints[0].instruction):
         return "other"
     first = paints[0]
@@ -873,22 +937,16 @@ def _first_mark(
     return "path_fill" if first.kind == "path_fill" and not glyph and not pattern else "other"
 
 
-def _parse_background(
-    value: object,
-    paints: tuple[IsolatedPaint, ...],
-    ops: tuple[IsolatedColorOp, ...],
-    images: tuple[IsolatedImage, ...],
-    invocations: tuple[IsolatedInvocation, ...],
-) -> IsolatedBackground:
+def _parse_background(value: object, records: _BackgroundRecords) -> IsolatedBackground:
     if not isinstance(value, dict) or set(value) != _BACKGROUND_FIELDS:
         raise _protocol("worker background has invalid fields")
     clips = tuple(
         IsolatedClip(_matrix(clip, "matrix"), _box(clip, "box"))
-        for clip in _records(value["clips"], "clips", len(invocations))
+        for clip in _records(value["clips"], "clips", len(records.invocations))
     )
     candidate = IsolatedBackground(
         kind=_label(value, "kind", frozenset({"none", "path_fill", "other"})),
-        paint=_integer(value, "paint", -1, len(paints) - 1),
+        paint=_integer(value, "paint", -1, len(records.paints) - 1),
         geometry_known=_boolean(value, "geometry_known"),
         ctm=_matrix(value, "ctm"),
         single_rect=_boolean(value, "single_rect"),
@@ -899,7 +957,7 @@ def _parse_background(
         optional=_boolean(value, "optional"),
         grouped=_boolean(value, "grouped"),
     )
-    if candidate.kind != _first_mark(paints, ops, images, invocations):
+    if candidate.kind != _first_mark(records):
         raise _protocol("worker background candidate is not the first mark")
     if candidate.paint != (0 if candidate.kind == "path_fill" else -1):
         raise _protocol("worker background candidate names another paint")
@@ -935,6 +993,10 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         _parse_paint(record, page, ops)
         for record in _records(value["paints"], "paints", len(spans))
     )
+    shadings = tuple(
+        _parse_shading(record, page)
+        for record in _records(value["shadings"], "shadings", len(spans))
+    )
     blockers = tuple(
         _parse_blocker(record, len(spans))
         for record in _records(value["blockers"], "blockers", _MAX_RECORDED_BLOCKERS)
@@ -959,8 +1021,11 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         images_skipped=images_skipped,
         graphics_state_uses=_integer(value, "graphics_state_uses", 0, len(spans)),
         invocations=invocations,
-        background=_parse_background(value["background"], paints, ops, images, invocations),
+        background=_parse_background(
+            value["background"], _BackgroundRecords(paints, ops, images, shadings, invocations)
+        ),
         images=images,
+        shadings=shadings,
     )
 
 

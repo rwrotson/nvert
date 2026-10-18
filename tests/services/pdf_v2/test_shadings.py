@@ -1,0 +1,309 @@
+from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
+from zlib import compress
+
+import pikepdf
+import pytest
+
+from nvert.services.pdf_v2 import (
+    Invert,
+    PaintSelector,
+    RejectionCode,
+    Replace,
+    SetColor,
+    TransformPlan,
+    TransformPolicy,
+    apply_transform,
+    plan_bytes,
+    verify_transform,
+)
+from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.writer import append_content_batch_revision
+
+type Build = Callable[..., bytes]
+
+
+def _source(
+    content_pdf: Build, kind: int, *, with_function: bool = True, compressed: bool = False
+) -> bytes:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        shading: pikepdf.Dictionary | pikepdf.Stream = pikepdf.Dictionary(
+            ShadingType=kind,
+            ColorSpace=pikepdf.Name.DeviceRGB,
+        )
+        if kind == 1:
+            shading.Domain = pikepdf.Array([0, 1, 0, 1])
+        elif kind in (2, 3):
+            coords = [0, 0, 100, 100] if kind == 2 else [50, 50, 0, 50, 50, 70]
+            shading.Coords = pikepdf.Array(coords)
+        else:
+            data = b"\x00" * 24
+            shading = pdf.make_stream(
+                compress(data) if compressed else data,
+                **({"Filter": pikepdf.Name.FlateDecode} if compressed else {}),
+            )
+            shading.ShadingType = kind
+            shading.ColorSpace = pikepdf.Name.DeviceRGB
+            shading.BitsPerCoordinate = 8
+            shading.BitsPerComponent = 8
+            if kind != 5:
+                shading.BitsPerFlag = 8
+            else:
+                shading.VerticesPerRow = 2
+            shading.Decode = pikepdf.Array([0, 100, 0, 100, 0, 1, 0, 1, 0, 1])
+        if with_function:
+            if kind == 1:
+                function = pdf.make_stream(b"{ pop pop 0.2 0.4 0.6 }")
+                function.FunctionType = 4
+                function.Domain = pikepdf.Array([0, 1, 0, 1])
+                function.Range = pikepdf.Array([0, 1, 0, 1, 0, 1])
+                shading.Function = function
+            else:
+                shading.Function = pdf.make_indirect(
+                    pikepdf.Dictionary(
+                        FunctionType=2,
+                        Domain=pikepdf.Array([0, 1]),
+                        C0=pikepdf.Array([0.2, 0.4, 0.6]),
+                        C1=pikepdf.Array([0.8, 0.6, 0.4]),
+                        N=1,
+                    )
+                )
+            if kind in (4, 5, 6, 7):
+                shading.Decode = pikepdf.Array([0, 100, 0, 100, 0, 1])
+        return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=pdf.make_indirect(shading)))
+
+    return content_pdf(b"/S0 sh", resources=resources)
+
+
+def _candidate(source: bytes, plan: TransformPlan) -> bytes:
+    return append_content_batch_revision(
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        isolation=plan.isolation,
+        canvases=plan.canvases,
+        object_revisions=plan.object_revisions,
+    )
+
+
+@pytest.mark.parametrize("kind", range(1, 8))
+def test_shading_types_plan_and_verify(content_pdf: Build, kind: int) -> None:
+    source = _source(content_pdf, kind)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.object_revisions
+    assert plan.affected_pages == (0,)
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+@pytest.mark.parametrize("kind", range(4, 8))
+def test_mesh_decode_without_function_is_rewritten(content_pdf: Build, kind: int) -> None:
+    source = _source(content_pdf, kind, with_function=False)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert any(
+        name == "/Decode" for revision in plan.object_revisions for name, _ in revision.entries
+    )
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_compressed_mesh_preserves_decoded_data(content_pdf: Build) -> None:
+    source = _source(content_pdf, 5, with_function=False, compressed=True)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_shading_set_color_and_replacement_boundary(content_pdf: Build) -> None:
+    source = _source(content_pdf, 2)
+    plan = plan_bytes(source, SetColor((255, 0, 0)))
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+    rejected = plan_bytes(source, Replace((255, 0, 0), (0, 0, 255)))
+    assert RejectionCode.UNSUPPORTED_COLOR_CHANGE in {item.code for item in rejected.blockers}
+
+
+def test_shading_pattern_follows_path_selection(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1)
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=function,
+            )
+        )
+        pattern = pdf.make_indirect(pikepdf.Dictionary(PatternType=2, Shading=shading))
+        return pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=pattern))
+
+    source = content_pdf(b"/Pattern cs /P0 scn 0 0 100 100 re f", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.object_revisions
+    verify_transform(source, _candidate(source, plan), plan)
+
+    unselected = plan_bytes(
+        source,
+        Invert(canvas="preserve"),
+        TransformPolicy(selector=PaintSelector(paths=False)),
+    )
+    assert not unselected.object_revisions
+
+
+def test_shared_shading_with_unselected_use_is_rejected(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1)
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=function,
+            )
+        )
+        pattern = pdf.make_indirect(pikepdf.Dictionary(PatternType=2, Shading=shading))
+        return pikepdf.Dictionary(
+            Pattern=pikepdf.Dictionary(P0=pattern), Shading=pikepdf.Dictionary(S0=shading)
+        )
+
+    source = content_pdf(b"/Pattern cs /P0 scn 0 0 100 100 re f /S0 sh", resources=resources)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in {item.code for item in plan.blockers}
+
+
+def test_shading_referenced_outside_selected_resources_is_rejected(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1)
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=function,
+            )
+        )
+        pdf.Root.Extra = pdf.make_indirect(pikepdf.Dictionary(Alternate=shading))
+        return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+
+    source = content_pdf(b"/S0 sh", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in {item.code for item in plan.blockers}
+
+
+def test_shading_object_mutation_is_rejected(content_pdf: Build) -> None:
+    source = _source(content_pdf, 2)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    original = plan.object_revisions[0]
+    changed = replace(original, entries=(("/C0", b"[0 0 0]"), *original.entries[1:]))
+    forged = replace(plan, object_revisions=(changed, *plan.object_revisions[1:]))
+
+    with pytest.raises(VerificationError):
+        verify_transform(source, _candidate(source, forged), forged)
+
+
+def test_calculator_rewrite_requires_exact_affine_suffix(content_pdf: Build) -> None:
+    source = _source(content_pdf, 1)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    (revision,) = [item for item in plan.object_revisions if item.decoded is not None]
+    assert revision.decoded is not None
+    altered = replace(revision, decoded=revision.decoded[:-1] + b" 0 0 add pop }")
+    forged = replace(
+        plan,
+        object_revisions=tuple(
+            altered if item.ref == revision.ref else item for item in plan.object_revisions
+        ),
+    )
+
+    with pytest.raises(VerificationError, match="calculator program differs"):
+        verify_transform(source, _candidate(source, forged), forged)
+
+
+def test_shading_selector_can_leave_gradient_unchanged(content_pdf: Build) -> None:
+    source = _source(content_pdf, 2)
+    policy = TransformPolicy(selector=PaintSelector(shadings=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+
+    assert not plan.object_revisions
+    verify_transform(source, source, plan)
+
+
+def test_shading_publication_keeps_original_prefix(content_pdf: Build, tmp_path: Path) -> None:
+    source = _source(content_pdf, 2)
+    path = tmp_path / "source.pdf"
+    output = tmp_path / "inverted.pdf"
+    path.write_bytes(source)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    result = apply_transform(path, plan, output)
+
+    assert result.status == "complete"
+    assert output.read_bytes().startswith(source)
+
+
+def test_form_shading_inherits_page_resources(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1)
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=function,
+            )
+        )
+        form = pdf.make_stream(b"/S0 sh", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+        form.BBox = pikepdf.Array([0, 0, 100, 100])
+        return pikepdf.Dictionary(
+            Shading=pikepdf.Dictionary(S0=shading), XObject=pikepdf.Dictionary(F0=form)
+        )
+
+    source = content_pdf(b"/F0 Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+@pytest.mark.parametrize("state", [pikepdf.Dictionary(op=True), pikepdf.Dictionary(ca=0.5)])
+def test_non_affine_shading_composition_is_rejected(
+    content_pdf: Build, state: pikepdf.Dictionary
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1)
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=function,
+            )
+        )
+        return pikepdf.Dictionary(
+            Shading=pikepdf.Dictionary(S0=shading),
+            ExtGState=pikepdf.Dictionary(GS0=state),
+        )
+
+    source = content_pdf(b"/GS0 gs /S0 sh", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSUPPORTED_SHADING in {item.code for item in plan.blockers}

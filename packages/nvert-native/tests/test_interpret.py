@@ -109,9 +109,43 @@ def test_isolated_interpretation_reports_blockers(tmp_path: Path) -> None:
     (page,) = _interpret_isolated(source, [0])
 
     assert [(blocker.code, page.spans[blocker.span].raw) for blocker in page.blockers] == [
-        ("UNSUPPORTED_SHADING", b"sh"),
+        ("MISSING_RESOURCE", b"sh"),
         ("UNSUPPORTED_OPERATOR", b"foo"),
     ]
+
+
+def test_isolated_interpretation_records_direct_and_pattern_shadings(tmp_path: Path) -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(20, 20))
+    shading = pdf.make_indirect(
+        pikepdf.Dictionary(
+            ShadingType=2,
+            ColorSpace=pikepdf.Name.DeviceRGB,
+            Coords=[0, 0, 20, 20],
+            Function=pikepdf.Dictionary(
+                FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1
+            ),
+        )
+    )
+    pattern = pdf.make_indirect(pikepdf.Dictionary(PatternType=2, Shading=shading))
+    page.obj.Resources = pikepdf.Dictionary(
+        Shading=pikepdf.Dictionary(S0=shading),
+        Pattern=pikepdf.Dictionary(P0=pattern),
+    )
+    page.obj.Contents = pdf.make_stream(b"/S0 sh /Pattern cs /P0 scn 0 0 20 20 re f")
+    path = tmp_path / "shadings.pdf"
+    pdf.save(path)
+
+    (result,) = _interpret_isolated(path.read_bytes(), [0])
+
+    assert result.blocker_count == 0
+    assert [(item.kind, item.resource) for item in result.shadings] == [
+        ("direct", b"/S0"),
+        ("pattern", b"/P0"),
+    ]
+    assert result.shadings[0].shading == result.shadings[1].shading
+    assert result.shadings[0].pattern is None
+    assert result.shadings[1].pattern is not None
 
 
 def test_isolated_interpretation_normalizes_native_errors(tmp_path: Path) -> None:

@@ -331,7 +331,7 @@ def test_qpdf_layer_rejects_missing_candidate_object() -> None:
         missing = cast("pikepdf.Pdf", _MissingObjects())
 
         with pytest.raises(VerificationError, match="disappeared") as caught:
-            _check_existing_objects(original, missing, snapshot, {})
+            _check_existing_objects(original, missing, snapshot, {}, ({}, {}))
     assert _rejected_check(caught) == "existing_objects"
 
 
