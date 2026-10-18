@@ -70,6 +70,8 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "operator_span": op.operator_span,
                 "space_source": op.space_source,
                 "invocation": op.invocation,
+                "profile_object": op.profile_object,
+                "profile_generation": op.profile_generation,
             }
             for op in page.color_ops
         ],
@@ -78,6 +80,9 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "instruction": paint.instruction,
                 "kind": paint.kind,
                 "render_mode": paint.render_mode,
+                "intent": paint.intent,
+                "fill_overprint": paint.fill_overprint,
+                "stroke_overprint": paint.stroke_overprint,
                 "uses_fill": paint.uses_fill,
                 "uses_stroke": paint.uses_stroke,
                 "fill_source": paint.fill_source,

@@ -5,7 +5,13 @@ from pathlib import Path
 
 import pikepdf
 import pytest
-from nvert_native.isolated import IsolatedColorOp, IsolatedInvocation, IsolatedPage, IsolatedSpan
+from nvert_native.isolated import (
+    IsolatedColorOp,
+    IsolatedInvocation,
+    IsolatedPage,
+    IsolatedPaint,
+    IsolatedSpan,
+)
 
 from nvert.services.pdf_v2 import (
     DocumentInventory,
@@ -24,6 +30,8 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.patches import apply_content_patches
+from nvert.services.pdf_v2.resolve import ColorResolver, _OpColor
+from nvert.services.pdf_v2.spaces import DeviceSpace
 
 type Build = Callable[..., bytes]
 
@@ -267,7 +275,7 @@ def test_graphics_state_type3_font_is_rejected(content_pdf: Build) -> None:
 
 
 def test_blockers_report_stream_locations(content_pdf: Build) -> None:
-    plan = plan_bytes(content_pdf(b"1 g", b" 0 0 0 1 k"), Invert())
+    plan = plan_bytes(content_pdf(b"1 g", b" 0 0 0 1 k 0 0 1 1 re f"), Invert())
 
     (blocker,) = plan.blockers
     assert blocker.stream is not None
@@ -524,12 +532,29 @@ def test_planner_blocks_operands_that_are_not_pdf_numbers() -> None:
     op = IsolatedColorOp(0, "fill", "g", "DeviceGray", b"", (0,), 0, 2, 0, 0)
     root = IsolatedInvocation("page", -1, 0, 0, b"", -1, 0, len(spans), 0)
     page = IsolatedPage(0, spans, (op,), (), (), 0, 0, 0, (root,))
-    tally = planner._Tally()
+    paint = IsolatedPaint(
+        1,
+        "path_fill",
+        -1,
+        uses_fill=True,
+        uses_stroke=False,
+        fill_source=0,
+        stroke_source=-1,
+        start_span=2,
+        operator_span=2,
+        invocation=0,
+    )
+    page = replace(page, paints=(paint,))
+    colors = ColorResolver(None, InspectionPolicy())
+    colors._ops[(0, 0)] = _OpColor(DeviceSpace("DeviceGray"), None)
+    shared = planner._Shared(planner._Tally(), colors)
 
-    page_planner = planner._PagePlanner(page, Invert(), PaintSelector(), tally)
+    page_planner = planner._PagePlanner(page, Invert(), PaintSelector(), shared)
+    page_planner.plan()
 
     assert [blocker.code for blocker in page_planner.blockers] == [RejectionCode.INVALID_CONTENT]
     assert page_planner.blockers[0].offset == 4
+    assert page_planner.edits == []
 
 
 def test_planner_rejects_overlapping_replacements() -> None:

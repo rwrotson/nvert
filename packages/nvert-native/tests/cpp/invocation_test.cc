@@ -194,7 +194,7 @@ TEST(InvocationTest, RejectsRecursiveForms) {
 TEST(InvocationTest, ReportsFormLevelConditionsAtTheCaller) {
   InvocationPdf pdf;
   pdf.Form("/Fm", "1 2",
-           "<< /Resources << /ColorSpace << /DefaultRGB /DeviceRGB >> >> "
+           "<< /Resources << /ColorSpace << /DefaultCMYK /DeviceCMYK >> >> "
            "/Group << /S /Transparency /CS /DeviceCMYK >> >>");
   pdf.Form("/Gray", "", "<< /Group << /S /Transparency /CS /DeviceGray >> >>");
   pdf.Form("/Rgb", "", "<< /Group << /S /Transparency /CS /DeviceRGB >> >>");
@@ -202,8 +202,7 @@ TEST(InvocationTest, ReportsFormLevelConditionsAtTheCaller) {
   const PageInterpretation page = pdf.Interpret("/Fm Do /Gray Do /Rgb Do");
 
   EXPECT_EQ(BlockerCodes(page),
-            Codes({"UNSUPPORTED_COLOR_SPACE", "UNSUPPORTED_COLOR_SPACE",
-                   "INVALID_CONTENT"}));
+            Codes({"UNSUPPORTED_COLOR_SPACE", "INVALID_CONTENT"}));
   for (const Blocker& blocker : page.blockers) {
     EXPECT_EQ(RawOrigin(page, blocker.span), "Do");
   }
@@ -244,6 +243,120 @@ TEST(InvocationTest, RunsSoftMasksOnceInTheProtectedRole) {
   ASSERT_EQ(page.paints.size(), 2);
   EXPECT_EQ(page.paints[0].invocation, 4);
   EXPECT_EQ(page.paints[1].invocation, 5);
+}
+
+TEST(InvocationTest, AbsoluteIntentBlocksInheritedGlyphColors) {
+  InvocationPdf pdf;
+  pdf.Type3("/T", {{"/a",
+                    "1 0 0 0 1 1 d1 /AbsoluteColorimetric ri "
+                    "0 0 1 1 re f"}});
+
+  EXPECT_EQ(BlockerCodes(pdf.Interpret("BT /T 1 Tf (a) Tj ET")),
+            Codes({"UNSUPPORTED_COLOR_SPACE"}));
+}
+
+QPDFObjectHandle Pattern(InvocationPdf& pdf, const std::string& name,
+                         const std::string& content, int paint_type) {
+  QPDFObjectHandle pattern = pdf.Pdf().Stream(
+      content, "<< /PatternType 1 /PaintType " + std::to_string(paint_type) +
+                   " /TilingType 1 /BBox [0 0 1 1] /XStep 1 /YStep 1 "
+                   "/Resources << >> >>");
+  pdf.Category("/Pattern").replaceKey(name, pattern);
+  return pattern;
+}
+
+std::vector<std::string> Kinds(const PageInterpretation& page) {
+  std::vector<std::string> kinds;
+  kinds.reserve(page.invocations.size());
+  for (const Invocation& invocation : page.invocations) {
+    kinds.push_back(invocation.kind);
+  }
+  return kinds;
+}
+
+TEST(InvocationTest, ColoredPatternsRunTheirCellOncePerInvocation) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle pattern =
+      Pattern(pdf, "/P0", "1 0 0 rg 0 0 1 1 re f", 1);
+
+  const PageInterpretation page = pdf.Interpret(
+      "/Pattern cs /P0 scn 0 0 5 5 re f 0 0 2 2 re f /Pattern CS /P0 SCN "
+      "0 0 m 1 1 l S");
+
+  EXPECT_TRUE(page.blockers.empty());
+  EXPECT_EQ(Kinds(page), Codes({"page", "pattern"}));
+  EXPECT_EQ(page.invocations[1].object_number, pattern.getObjectID());
+  EXPECT_EQ(page.invocations[1].resource, "/P0");
+  EXPECT_EQ(RawOrigin(page, page.invocations[1].caller_span), "f");
+  ASSERT_EQ(page.color_ops.size(), 5);
+  EXPECT_EQ(page.color_ops[1].family, "Pattern");
+  EXPECT_EQ(page.color_ops[1].resource, "/P0");
+  EXPECT_EQ(page.color_ops[2].invocation, 1);
+  ASSERT_EQ(page.paints.size(), 4);
+  EXPECT_EQ(page.paints[0].fill_source, 1);
+  EXPECT_EQ(page.paints[1].invocation, 1);
+  EXPECT_FALSE(page.paints[1].has_bbox);
+  EXPECT_EQ(page.background.kind, "other");
+}
+
+TEST(InvocationTest, UncoloredPatternsRunProtectedWithBaseComponents) {
+  InvocationPdf pdf;
+  Pattern(pdf, "/P1", "0 0 1 1 re f", 2);
+  pdf.Category("/ColorSpace")
+      .replaceKey("/Cs", pdf.Pdf().Parse("[/Pattern /DeviceRGB]"));
+
+  const PageInterpretation page =
+      pdf.Interpret("/Cs cs 1 0 0 /P1 scn 0 0 5 5 re f");
+
+  EXPECT_TRUE(page.blockers.empty());
+  EXPECT_EQ(Kinds(page), Codes({"page", "uncolored_pattern"}));
+  ASSERT_EQ(page.color_ops.size(), 2);
+  EXPECT_EQ(page.color_ops[1].operand_spans.size(), 4);
+  EXPECT_EQ(page.paints.size(), 1);
+}
+
+TEST(InvocationTest, RejectsUnqualifiedPatternColors) {
+  InvocationPdf pdf;
+  Pattern(pdf, "/C", "0 0 1 1 re f", 1);
+  Pattern(pdf, "/U", "0 0 1 1 re f", 2);
+  Pattern(pdf, "/Bad", "", 3);
+  pdf.Category("/Pattern")
+      .replaceKey("/Sh",
+                  pdf.Pdf().Parse("<< /PatternType 2 /Shading << >> >>"));
+  pdf.Category("/Pattern")
+      .replaceKey("/Dict",
+                  pdf.Pdf().Parse("<< /PatternType 1 /PaintType 1 >>"));
+  pdf.Category("/ColorSpace")
+      .replaceKey("/Cs", pdf.Pdf().Parse("[/Pattern /DeviceGray]"));
+  pdf.Category("/ColorSpace")
+      .replaceKey("/Bad", pdf.Pdf().Parse("[/Pattern /DeviceGray 1]"));
+
+  const PageInterpretation page = pdf.Interpret(
+      "/Pattern cs /Gone scn /Dict scn /U scn /Bad scn 1 /C scn "
+      "/C 1 scn /Cs cs /C scn 0.5 /C scn 0.5 /U scn 0 0 1 1 re f "
+      "/Pattern cs 0 0 1 1 re f /Bad cs /Pattern cs /Sh scn 0 0 1 1 re f");
+
+  EXPECT_EQ(BlockerCodes(page),
+            Codes({"MISSING_RESOURCE", "INVALID_CONTENT", "INVALID_CONTENT",
+                   "INVALID_CONTENT", "INVALID_CONTENT", "INVALID_CONTENT",
+                   "INVALID_CONTENT", "INVALID_CONTENT", "INVALID_CONTENT",
+                   "UNSUPPORTED_COLOR_SPACE", "UNSUPPORTED_SHADING"}));
+}
+
+TEST(InvocationTest, PatternsInsideGlyphsAndRecursivePatternsStop) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle pattern =
+      Pattern(pdf, "/P", "/Pattern cs /P scn 0 0 1 1 re f", 1);
+  pattern.getDict()
+      .getKey("/Resources")
+      .replaceKey("/Pattern", pdf.Category("/Pattern"));
+  pdf.Type3("/T", {{"/a", "0 0 d0 /Pattern cs /P scn 0 0 1 1 re f"}});
+
+  const PageInterpretation page =
+      pdf.Interpret("/Pattern cs /P scn 0 0 1 1 re f BT /T 1 Tf (a) Tj ET");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_TYPE3_FONT"}));
+  EXPECT_EQ(Kinds(page), Codes({"page", "pattern", "type3_glyph"}));
 }
 
 TEST(InvocationTest, RejectsSoftMasksInsideGlyphs) {

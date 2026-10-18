@@ -31,7 +31,10 @@ from nvert.services.pdf_v2.operations import (
     SetColor,
     TransformPolicy,
 )
+from nvert.services.pdf_v2.profiles import ColorProfile, profile_of
+from nvert.services.pdf_v2.resolve import ColorResolver, numeric_spans, paint_target
 from nvert.services.pdf_v2.routing import PatchKey, RoutedPage, route_streams
+from nvert.services.pdf_v2.spaces import CieSpec, Components, SpaceError
 from nvert.services.pdf_v2.types import (
     ContentRevision,
     DocumentInventory,
@@ -43,7 +46,7 @@ from nvert.services.pdf_v2.types import (
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 3
+PLAN_SCHEMA_VERSION = 4
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -56,6 +59,18 @@ _BLACK: RGB8 = (0, 0, 0)
 _ASSUMPTIONS: dict[ColorFamily, str] = {
     "DeviceGray": "DeviceGray is interpreted as neutral screen gray",
     "DeviceRGB": "DeviceRGB is interpreted as encoded sRGB",
+}
+_SPACE_ASSUMPTIONS = {
+    "icc": "ICCBased colors are converted with Little CMS {version} to encoded sRGB, or to gray"
+    " with the sRGB tone curve, using the relative colorimetric intent without black-point"
+    " compensation",
+    "cie": "CalGray, CalRGB, and Lab colors are converted with Little CMS {version} after a"
+    " Bradford adaptation of their white point to D50, using the relative colorimetric intent",
+    "colorant": "Separation and DeviceN colors are shown through their tint transforms and"
+    " alternate spaces",
+    "cmyk": "CMYK colors are converted with Little CMS {version} through their DefaultCMYK,"
+    " embedded, output intent, or supplied profile, using the relative colorimetric intent"
+    " without black-point compensation; overprint scopes keep them unchanged",
 }
 
 type Channel = Literal["fill", "stroke"]
@@ -104,6 +119,10 @@ class TransformPlan:
     assumptions: tuple[str, ...]
     qpdf_version: str
     lcms_version: int
+    # Embedded ICC profiles of selected paints, by stream.
+    profiles: tuple[ColorProfile, ...]
+    # The supplied CMYK profile, which verification needs to convert the same colors.
+    cmyk_profile: bytes | None = field(repr=False)
     revisions: tuple[ContentRevision, ...]
     # Clones and copy-on-write resources that route selected invocations to edited copies.
     isolation: ResourceIsolation
@@ -149,10 +168,27 @@ class _Tally:
     images_skipped: int = 0
     text_paints_in_forms: int = 0
     families: set[ColorFamily] = field(default_factory=set)
+    specs: set[CieSpec] = field(default_factory=set)
+    colorants: bool = False
+
+
+@dataclass(slots=True)
+class _Shared:
+    """State that the page planners of one document share."""
+
+    tally: _Tally
+    colors: ColorResolver
 
 
 def _ref(span: NativeSpan) -> ObjectRef:
     return ObjectRef(span.object_number, span.generation)
+
+
+def _operand_components(page: NativePage, op: NativeColorOp) -> Components | None:
+    try:
+        return tuple(parse_number(page.spans[index].raw) for index in numeric_spans(op))
+    except ValueError:
+        return None
 
 
 def _occurrences(page: NativePage) -> list[int]:
@@ -176,11 +212,8 @@ def _instruction_text(spans: tuple[NativeSpan, ...], op: NativeColorOp) -> bytes
     )
 
 
-def _setter(channel: Channel, value: ColorValue) -> bytes:
-    operator = b"g" if value.family == "DeviceGray" else b"rg"
-    if channel == "stroke":
-        operator = operator.upper()
-    return value.operands() + b" " + operator
+def _initial_restore(channel: Channel) -> bytes:
+    return b"0 G" if channel == "stroke" else b"0 g"
 
 
 def _wrap(instruction: bytes) -> bytes:
@@ -196,18 +229,21 @@ class _PagePlanner:
         page: NativePage,
         operation: PaintOperation,
         selector: PaintSelector,
-        tally: _Tally,
+        shared: _Shared,
         only: frozenset[int] | None = None,
     ) -> None:
         self._page = page
+        self._colors = shared.colors
         self._operation = operation
         self._selector = selector
         self._only = only
-        self._tally = tally
+        self._tally = shared.tally
         self._occurrence = _occurrences(page)
         self.edits: list[_Edit] = []
         self.blockers: list[PlanBlocker] = []
-        self._values = [self._value(op) for op in page.color_ops]
+        self._rejected_sources: set[int] = set()
+        self._overprinted_sources: set[_UseKey] = set()
+        self._values = [self._value(number, op) for number, op in enumerate(page.color_ops)]
 
     def _block(self, code: RejectionCode, span: int | None, message: str) -> None:
         location = self._page.spans[span] if span is not None and span >= 0 else None
@@ -221,23 +257,46 @@ class _PagePlanner:
             )
         )
 
-    def _value(self, op: NativeColorOp) -> ColorValue | None:
-        family = _FAMILIES.get(op.family)
-        if family is None:
-            return None
-        if op.op in _RESET_OPERATORS:
-            return ColorValue.black(family)
-        try:
-            components = tuple(parse_number(self._page.spans[i].raw) for i in op.operand_spans)
-            return ColorValue(family, components)
-        except ValueError:
+    def _value(self, number: int, op: NativeColorOp) -> ColorValue | None:
+        page = self._page.page_index
+        if (
+            op.op not in _RESET_OPERATORS
+            and _operand_components(self._page, op) is None
+            and not isinstance(self._colors.space(page, number), SpaceError)
+        ):
             self._block(RejectionCode.INVALID_CONTENT, op.operator_span, "invalid color operand")
-            return None
+        return self._colors.value(self._page.page_index, number)
 
     def _source_value(self, source: int) -> ColorValue | None:
         if source == _INITIAL:
-            return ColorValue.black("DeviceGray")
+            return self._colors.value(self._page.page_index, _INITIAL)
         return self._values[source]
+
+    def _setter(self, channel: Channel, target: ColorValue, invocation: int) -> bytes | None:
+        """Return a g or rg setter for the target, encoded in any default space in scope."""
+        operands = self._colors.device_operands(self._page.page_index, invocation, target)
+        if operands is None:
+            return None
+        operator = b"g" if target.family == "DeviceGray" else b"rg"
+        if channel == "stroke":
+            operator = operator.upper()
+        return b" ".join(format_number(item) for item in operands) + b" " + operator
+
+    def _block_setter(self, span: int | None) -> None:
+        self._block(
+            RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+            span,
+            "a default color space in scope cannot show the replacement",
+        )
+
+    def _overprinted(self, paint: NativePaint, channel: Channel, source: int) -> bool:
+        """Report whether a paint overprints a colorant or CMYK color, which edits would alter."""
+        enabled = paint.fill_overprint if channel == "fill" else paint.stroke_overprint
+        return (
+            enabled
+            and source != _INITIAL
+            and self._colors.overprint_sensitive(self._page.page_index, source)
+        )
 
     def _add(self, span: int, *, after: bool, length: int, replacement: bytes) -> None:
         target = self._page.spans[span]
@@ -271,54 +330,65 @@ class _PagePlanner:
     def _same_stream(self, first: int, last: int) -> bool:
         return len({self._occurrence[i] for i in range(first, last + 1)}) == 1
 
-    def _edit_source(
-        self, channel: Channel, source: int, value: ColorValue, target: ColorValue
-    ) -> None:
-        family_changes = target.family != value.family
+    def _edit_initial(self, channel: Channel, target: ColorValue) -> None:
+        """Set the target before the page content in place of the initial black."""
+        encoded = self._colors.encode(self._page.page_index, _INITIAL, target)
+        setter = self._setter(channel, target, 0)
+        if encoded is None and self._space_dependents(channel, _INITIAL):
+            self._block(
+                RejectionCode.UNSUPPORTED_COLOR_CHANGE, None, "initial color space is reused"
+            )
+        elif setter is None:
+            self._block_setter(None)
+        else:
+            self._insert(0, setter, after=False)
+
+    def _family_blocker(self, channel: Channel, source: int, op: NativeColorOp) -> str | None:
+        """Return why the color op cannot change to a device family, if it cannot."""
+        if self._space_dependents(channel, source):
+            return "replacement changes a color space that later components use"
+        if op.op in _RESET_OPERATORS:
+            return None
+        if op.op in _COMPONENT_OPERATORS or not self._same_stream(op.first_span, op.operator_span):
+            return "replacement needs a color space change this instruction cannot express"
+        return None
+
+    def _edit_source(self, channel: Channel, source: int, target: ColorValue) -> None:
         if source == _INITIAL:
-            if family_changes and self._space_dependents(channel, _INITIAL):
-                self._block(
-                    RejectionCode.UNSUPPORTED_COLOR_CHANGE, None, "initial color space is reused"
-                )
-                return
-            self._insert(0, _setter(channel, target), after=False)
+            self._edit_initial(channel, target)
             return
         op = self._page.color_ops[source]
-        if family_changes and self._space_dependents(channel, source):
+        if (channel, source) in self._overprinted_sources:
             self._block(
                 RejectionCode.UNSUPPORTED_COLOR_CHANGE,
                 op.operator_span,
-                "replacement changes a color space that later components use",
+                "editing a colorant or CMYK color can change overprint",
             )
             return
-        if op.op in _RESET_OPERATORS:
-            setter = (
-                _setter(channel, target)
-                if family_changes
-                else target.operands() + (b" SC" if channel == "stroke" else b" sc")
-            )
+        encoded = self._colors.encode(self._page.page_index, source, target)
+        if encoded is not None and op.op not in _RESET_OPERATORS:
+            self._replace_operands(op, encoded)
+            return
+        if encoded is not None:
+            components = b" ".join(format_number(item) for item in encoded)
+            operator = b" SC" if channel == "stroke" else b" sc"
+            self._insert(op.operator_span, components + operator, after=True)
+            return
+        blocker = self._family_blocker(channel, source, op)
+        setter = self._setter(channel, target, op.invocation)
+        if blocker is not None:
+            self._block(RejectionCode.UNSUPPORTED_COLOR_CHANGE, op.operator_span, blocker)
+        elif setter is None:
+            self._block_setter(op.operator_span)
+        elif op.op in _RESET_OPERATORS:
             self._insert(op.operator_span, setter, after=True)
-            return
-        if not family_changes:
-            self._replace_operands(op, target)
-            return
-        if op.op in _COMPONENT_OPERATORS or not self._same_stream(op.first_span, op.operator_span):
-            self._block(
-                RejectionCode.UNSUPPORTED_COLOR_CHANGE,
-                op.operator_span,
-                "replacement needs a color space change this instruction cannot express",
-            )
-            return
-        self._tally.instructions_replaced += 1
-        self._add(
-            op.first_span,
-            after=False,
-            length=op.operator_span - op.first_span + 1,
-            replacement=_setter(channel, target),
-        )
+        else:
+            self._tally.instructions_replaced += 1
+            length = op.operator_span - op.first_span + 1
+            self._add(op.first_span, after=False, length=length, replacement=setter)
 
-    def _replace_operands(self, op: NativeColorOp, target: ColorValue) -> None:
-        for span, component in zip(op.operand_spans, target.components, strict=True):
+    def _replace_operands(self, op: NativeColorOp, components: Components) -> None:
+        for span, component in zip(numeric_spans(op), components, strict=True):
             if parse_number(self._page.spans[span].raw) == component:
                 continue
             self._tally.operands_changed += 1
@@ -326,13 +396,13 @@ class _PagePlanner:
 
     def _restore(self, channel: Channel, source: int) -> bytes:
         if source == _INITIAL:
-            return _setter(channel, ColorValue.black("DeviceGray"))
+            return _initial_restore(channel)
         op = self._page.color_ops[source]
         text = _instruction_text(self._page.spans, op)
         if op.op not in _COMPONENT_OPERATORS:
             return text
         if op.space_source == _INITIAL:
-            space = _setter(channel, ColorValue.black("DeviceGray"))
+            space = _initial_restore(channel)
         else:
             space = _instruction_text(self._page.spans, self._page.color_ops[op.space_source])
         return space + b" " + text
@@ -367,31 +437,78 @@ class _PagePlanner:
             self._tally.paints_selected += selected
             for key in self._channels(paint):
                 groups[key].append((index, selected))
+                if selected:
+                    self._check_intent(paint, key[1])
+                    if self._overprinted(paint, *key):
+                        self._overprinted_sources.add(key)
                 value = self._source_value(key[1])
+                if selected and value is None:
+                    self._block_rejected_profile(key[1])
                 if not selected or value is None:
                     continue
-                self._tally.families.add(value.family)
-                target = self._operation.apply(value)
+                self._record_space(key[1], value)
+                space = self._colors.space(self._page.page_index, key[1])
+                target = (
+                    self._operation.apply(value)
+                    if isinstance(space, SpaceError)
+                    else paint_target(self._operation, value, space)
+                )
                 if target != value:
                     changes[key] = (value, target)
                     changed_paints.add(index)
         self._tally.paints_changed += len(changed_paints)
         return groups, changes
 
+    def _check_intent(self, paint: NativePaint, source: int) -> None:
+        """Block conversions that the paint's rendering intent would make differ."""
+        specs = self._colors.specs(self._page.page_index, source)
+        if paint.intent == "RelativeColorimetric" or not specs:
+            return
+        absolute = paint.intent == "AbsoluteColorimetric"
+        if absolute or any(spec.channels == 4 for spec in specs):  # noqa: PLR2004 - CMYK LUTs
+            self._block(
+                RejectionCode.UNSUPPORTED_COLOR_SPACE,
+                paint.operator_span,
+                f"converted color under the {paint.intent} intent",
+            )
+
+    def _record_space(self, source: int, value: ColorValue) -> None:
+        page = self._page.page_index
+        specs = self._colors.specs(page, source)
+        if not specs:
+            self._tally.families.add(value.family)
+        self._tally.specs.update(specs)
+        self._tally.colorants = self._tally.colorants or self._colors.colorant(page, source)
+
+    def _block_rejected_profile(self, source: int) -> None:
+        """Block, once per color op, selected paints whose color has no screen color."""
+        rejection = self._colors.rejection(self._page.page_index, source)
+        if rejection is not None and source not in self._rejected_sources:
+            self._rejected_sources.add(source)
+            span = None if source == _INITIAL else self._page.color_ops[source].operator_span
+            self._block(rejection.code, span, rejection.message)
+
     def plan(self) -> None:
         """Plan source edits first, then local set and restore pairs in content order."""
         groups, changes = self._collect()
         local: dict[int, list[tuple[Channel, int, ColorValue]]] = defaultdict(list)
-        for (channel, source), (value, target) in changes.items():
+        for (channel, source), (_, target) in changes.items():
             uses = groups[(channel, source)]
-            if all(selected for _, selected in uses):
-                self._edit_source(channel, source, value, target)
-                continue
-            for index, selected in uses:
+            # A pattern cell starts with its own initial color, which only a local pair sets.
+            cells = [use for use in uses if source == _INITIAL and self._in_pattern(use[0])]
+            uses = [use for use in uses if use not in cells]
+            if uses and all(selected for _, selected in uses):
+                self._edit_source(channel, source, target)
+                uses = []
+            for index, selected in (*uses, *cells):
                 if selected:
                     local[index].append((channel, source, target))
         for index in sorted(local):
             self._local_edit(self._page.paints[index], local[index])
+
+    def _in_pattern(self, paint: int) -> bool:
+        invocation = self._page.paints[paint].invocation
+        return self._page.invocations[invocation].kind == "pattern"
 
     def _named_restore(self, source: int) -> bool:
         """Report whether restoring a color op names a color-space resource."""
@@ -405,7 +522,7 @@ class _PagePlanner:
     def _local_edit(
         self, paint: NativePaint, changes: list[tuple[Channel, int, ColorValue]]
     ) -> None:
-        for _, source, _ in changes:
+        for channel, source, _ in changes:
             # A resource name can mean another color space in the paint's own resources.
             if self._named_restore(source) and (
                 self._page.color_ops[source].invocation != paint.invocation
@@ -416,10 +533,50 @@ class _PagePlanner:
                     "restoring the color would name a resource of another invocation",
                 )
                 return
-        setters = b" ".join(_setter(channel, target) for channel, _, target in changes)
+            if not self._restorable(source, paint.invocation):
+                self._block(
+                    RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                    paint.operator_span,
+                    "restoring the color would select another default color space",
+                )
+                return
+            if source != _INITIAL and self._page.color_ops[source].family == "Pattern":
+                self._block(
+                    RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                    paint.operator_span,
+                    "a solid setter would replace the pattern of this paint",
+                )
+                return
+            if self._overprinted(paint, channel, source):
+                self._block(
+                    RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                    paint.operator_span,
+                    "editing a colorant or CMYK color can change overprint",
+                )
+                return
+        setters = [
+            self._setter(channel, target, paint.invocation) for channel, _, target in changes
+        ]
+        if any(setter is None for setter in setters):
+            self._block_setter(paint.operator_span)
+            return
         restores = b" ".join(self._restore(channel, source) for channel, source, _ in changes)
-        self._insert(paint.start_span, setters, after=False)
+        self._insert(paint.start_span, b" ".join(item for item in setters if item), after=False)
         self._insert(paint.operator_span, restores, after=True)
+
+    def _restorable(self, source: int, invocation: int) -> bool:
+        """Report whether re-emitting a device color selects the same default space."""
+        page = self._page.page_index
+        space_op = source
+        if source != _INITIAL:
+            op = self._page.color_ops[source]
+            space_op = op.space_source if op.op in _COMPONENT_OPERATORS else source
+        if space_op == _INITIAL:
+            return self._colors.initial_restorable(page, invocation)
+        op = self._page.color_ops[space_op]
+        if op.op in _RESET_OPERATORS and op.resource not in _DEVICE_SPACE_NAMES:
+            return True
+        return self._colors.same_device_scope(page, op.invocation, invocation)
 
 
 _TEXT_KINDS = frozenset({"text", "type3_text"})
@@ -556,6 +713,7 @@ class _Pages:
     operation: ColorOperation
     policy: TransformPolicy
     tally: _Tally
+    colors: ColorResolver
     routed: list[RoutedPage] = field(default_factory=list)
     blockers: list[PlanBlocker] = field(default_factory=list)
     backgrounds: list[PageBackground] = field(default_factory=list)
@@ -573,7 +731,7 @@ class _Pages:
         self.backgrounds.append(background)
         page_blockers = _page_blockers(page)
         planner, canvas = _page_planner(
-            page, background, self.operation, self.policy.selector, tally
+            page, background, self.operation, self.policy.selector, _Shared(tally, self.colors)
         )
         changed = tally.paints_changed
         if not page_blockers:
@@ -596,6 +754,11 @@ class _Pages:
         color: RGB8,
     ) -> None:
         failure = canvas_failure(geometry, color)
+        target = ColorValue.from_rgb8(color, "DeviceRGB")
+        if failure is None and (
+            self.colors.device_operands(page.page_index, 0, target) != target.components
+        ):
+            failure = "a default color space would remap the canvas color"
         if failure is not None or geometry is None:
             self.blockers.append(_background_blocker(page, background, failure or ""))
             return
@@ -619,21 +782,52 @@ def _page_planner(
     background: PageBackground,
     operation: ColorOperation,
     selector: PaintSelector,
-    tally: _Tally,
+    shared: _Shared,
 ) -> tuple[_PagePlanner, RGB8 | None]:
     """Return the page's paint planner and the canvas color it needs, if any."""
+    target = _paint_operation(operation)
     if isinstance(operation, Background):
-        target = SetColor(operation.color)
         if background.kind == "explicit" and background.paint is not None:
             only = frozenset({background.paint})
-            return _PagePlanner(page, target, PaintSelector(), tally, only), None
-        return _PagePlanner(page, target, PaintSelector(), tally, frozenset()), operation.color
+            return _PagePlanner(page, target, PaintSelector(), shared, only), None
+        return _PagePlanner(page, target, PaintSelector(), shared, frozenset()), operation.color
     canvas = (
         isinstance(operation, Invert)
         and operation.canvas == "invert"
         and background.kind != "explicit"
     )
-    return _PagePlanner(page, operation, selector, tally), _BLACK if canvas else None
+    return _PagePlanner(page, target, selector, shared), _BLACK if canvas else None
+
+
+def _paint_operation(operation: ColorOperation) -> PaintOperation:
+    """Return the operation that maps each selected paint color."""
+    return SetColor(operation.color) if isinstance(operation, Background) else operation
+
+
+def _color_resolver(
+    source: bytes,
+    inventory: DocumentInventory,
+    policy: TransformPolicy,
+    pages: tuple[NativePage, ...],
+    operation: ColorOperation,
+) -> ColorResolver:
+    """Resolve every color op of the pages through an independent reader."""
+    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+    canvas = (
+        operation.color
+        if isinstance(operation, Background)
+        else _BLACK
+        if isinstance(operation, Invert) and operation.canvas == "invert"
+        else None
+    )
+    return ColorResolver.build(
+        decoder,
+        pages,
+        policy.inspection,
+        _paint_operation(operation),
+        canvas=None if canvas is None else ColorValue.from_rgb8(canvas, "DeviceRGB"),
+        cmyk_profile=policy.cmyk_profile,
+    )
 
 
 def _allocate_canvases(
@@ -645,6 +839,24 @@ def _allocate_canvases(
         PageCanvas(inventory.page_refs[page_index], ObjectRef(first + offset, 0), content)
         for offset, (page_index, content) in enumerate(programs)
     )
+
+
+def _space_kinds(tally: _Tally) -> list[str]:
+    kinds = []
+    if any(spec.kind == "icc" for spec in tally.specs):
+        kinds.append("icc")
+    if any(spec.kind != "icc" for spec in tally.specs):
+        kinds.append("cie")
+    if tally.colorants:
+        kinds.append("colorant")
+    if any(spec.channels == 4 for spec in tally.specs):  # noqa: PLR2004 - CMYK profiles
+        kinds.append("cmyk")
+    return kinds
+
+
+def _profiles(specs: set[CieSpec]) -> tuple[ColorProfile, ...]:
+    profiles = {profile for spec in specs if (profile := profile_of(spec)) is not None}
+    return tuple(sorted(profiles, key=lambda item: (item.stream.number, item.stream.generation)))
 
 
 def plan_bytes(
@@ -660,10 +872,11 @@ def plan_bytes(
     isolation = ResourceIsolation()
     canvases: tuple[PageCanvas, ...] = ()
     affected: tuple[int, ...] = ()
-    pages = _Pages(inventory, operation, policy, tally)
+    pages = _Pages(inventory, operation, policy, tally, ColorResolver(None, policy.inspection))
     if not blockers:
         native = interpret_document(source, inventory, policy)
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
+        pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
         blockers.extend(_appearance_blockers(source, inventory, policy))
         for page in native.pages:
             pages.add(page)
@@ -687,9 +900,17 @@ def plan_bytes(
         input_sha256=inventory.input_sha256,
         operation=operation,
         selector=policy.selector,
-        assumptions=tuple(_ASSUMPTIONS[family] for family in sorted(tally.families)),
+        assumptions=(
+            *(_ASSUMPTIONS[family] for family in sorted(tally.families)),
+            *(
+                _SPACE_ASSUMPTIONS[kind].format(version=lcms_version)
+                for kind in _space_kinds(tally)
+            ),
+        ),
         qpdf_version=qpdf_version,
         lcms_version=lcms_version,
+        profiles=_profiles(tally.specs),
+        cmyk_profile=policy.cmyk_profile,
         revisions=revisions,
         isolation=isolation,
         canvases=canvases,

@@ -21,6 +21,7 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2.errors import PdfV2Error, VerificationError
 from nvert.services.pdf_v2.patches import apply_content_patches
+from nvert.services.pdf_v2.resolve import SpaceBuilder
 from nvert.services.pdf_v2.types import (
     ContentPatch,
     ContentRevision,
@@ -343,7 +344,8 @@ def test_type3_codes_outside_text_encodings_are_verified() -> None:
 
 def _model(source: bytes) -> _PageModel:
     inventory = inspect_bytes(source)
-    model = _PageModel(IndependentContentDecoder(source, inventory), exact=True)
+    decoder = IndependentContentDecoder(source, inventory)
+    model = _PageModel(decoder, SpaceBuilder(decoder), exact=True)
     model.run_page(inventory, 0)
     return model
 

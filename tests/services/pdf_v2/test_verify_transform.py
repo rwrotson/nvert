@@ -205,7 +205,7 @@ def test_unchanged_plan_checks_source_hash(content_pdf: Build) -> None:
 
 
 def test_rejected_plan_cannot_be_verified(content_pdf: Build) -> None:
-    source = content_pdf(b"0 0 0 1 k")
+    source = content_pdf(b"0 0 0 1 k 0 0 1 1 re f")
     plan = plan_bytes(source, _INVERT)
 
     with pytest.raises(VerificationError, match="rejected plan"):

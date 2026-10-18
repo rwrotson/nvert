@@ -3,6 +3,8 @@ from dataclasses import dataclass
 
 from nvert_native import InterpretPolicy, ScanPolicy
 from nvert_native.isolated import (
+    ColorRequest,
+    ColorResult,
     IsolatedBackground,
     IsolatedColorOp,
     IsolatedImage,
@@ -12,13 +14,14 @@ from nvert_native.isolated import (
     IsolatedSpan,
     NativeWorkerError,
     WorkerPolicy,
+    convert_colors_isolated,
     open_isolated_document,
 )
 
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.lexical import validate_page_spans
 from nvert.services.pdf_v2.operations import TransformPolicy
-from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,8 @@ type NativePaint = IsolatedPaint
 type NativePage = IsolatedPage
 type NativeBackground = IsolatedBackground
 type NativeImage = IsolatedImage
+type NativeColorRequest = ColorRequest
+type NativeColorResult = ColorResult
 
 _PASSTHROUGH_CODES = {
     "INPUT_IO": RejectionCode.INPUT_IO,
@@ -86,11 +91,19 @@ def _validate_invocations(inventory: DocumentInventory, page: NativePage) -> Non
     validate_page_spans(
         inventory, page.page_index, inventory.input_sha256, page.spans[: root.span_count]
     )
-    forms = {item.stream for item in inventory.resource_streams if item.kind == "form"}
-    glyphs = set(inventory.glyph_streams)
+    streams = {
+        "form": {item.stream for item in inventory.resource_streams if item.kind == "form"},
+        "pattern": {
+            item.stream for item in inventory.resource_streams if item.kind == "tiling_pattern"
+        },
+        "type3_glyph": set(inventory.glyph_streams),
+    }
     for invocation in page.invocations[1:]:
         ref = ObjectRef(invocation.object_number, invocation.generation)
-        if ref not in (glyphs if invocation.kind == "type3_glyph" else forms):
+        kind = {"soft_mask": "form", "uncolored_pattern": "pattern"}.get(
+            invocation.kind, invocation.kind
+        )
+        if ref not in streams[kind]:
             raise InspectionError(
                 RejectionCode.PARSER_DISAGREEMENT, "native invocation stream is not inventoried"
             )
@@ -118,3 +131,28 @@ def interpret_document(
     for page in pages:
         _validate_invocations(inventory, page)
     return NativeInterpretation(pages, summary.qpdf_version, summary.lcms_version)
+
+
+def color_request(  # noqa: PLR0913 - one argument per request field
+    profile: bytes,
+    kind: str,
+    channels: int,
+    parameters: tuple[float, ...],
+    *,
+    to_screen: bool,
+    values: list[tuple[float, ...]],
+) -> NativeColorRequest:
+    """Build one validated color conversion request."""
+    return ColorRequest(profile, channels, to_screen, tuple(values), kind, parameters)
+
+
+def convert_profile_colors(
+    requests: list[NativeColorRequest], policy: InspectionPolicy
+) -> tuple[NativeColorResult, ...]:
+    """Convert colors of CIE-based spaces in one bounded native worker."""
+    try:
+        limits = WorkerPolicy(max_input_bytes=policy.max_input_bytes)
+        return convert_colors_isolated(requests, limits)
+    except NativeWorkerError as error:
+        logger.info("native color conversion rejected: %s", error.code)
+        raise InspectionError(rejection_code(error.code), str(error)) from error

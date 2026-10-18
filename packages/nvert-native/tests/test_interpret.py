@@ -109,7 +109,6 @@ def test_isolated_interpretation_reports_blockers(tmp_path: Path) -> None:
     (page,) = _interpret_isolated(source, [0])
 
     assert [(blocker.code, page.spans[blocker.span].raw) for blocker in page.blockers] == [
-        ("MISSING_SOURCE_PROFILE", b"k"),
         ("UNSUPPORTED_SHADING", b"sh"),
         ("UNSUPPORTED_OPERATOR", b"foo"),
     ]
@@ -288,6 +287,7 @@ def test_valid_protocol_response_is_accepted(
         _set("color_ops", "space_source", value=True),
         _drop("color_ops", "space_source"),
         _set("paints", "kind", "image"),
+        _set("paints", "intent", "Vivid"),
         _set("paints", "render_mode", 0),
         _set("paints", "render_mode", -1, index=1),
         _set("paints", "uses_stroke", value=True),

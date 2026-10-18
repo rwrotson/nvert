@@ -118,6 +118,9 @@ struct ColorOp {
   // the initial DeviceGray space.
   std::int64_t space_source;
   std::size_t invocation;
+  // The ICC profile stream of an ICCBased family, otherwise 0 0.
+  int profile_object;
+  int profile_generation;
 };
 
 // One painting instruction and the color ops that define its colors.
@@ -126,6 +129,12 @@ struct PaintUse {
   std::string kind;
   // Text rendering mode for text paints, otherwise -1.
   int render_mode;
+  // The rendering intent in effect: AbsoluteColorimetric, Perceptual,
+  // Saturation, or RelativeColorimetric for the default and unknown names.
+  std::string intent;
+  // Overprint is enabled for the fill or stroke channel, by /op or /OP.
+  bool fill_overprint;
+  bool stroke_overprint;
   bool uses_fill;
   bool uses_stroke;
   // Index of the defining color op, -1 for the initial black, or -2 inside a

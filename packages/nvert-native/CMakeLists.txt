@@ -35,12 +35,13 @@ if(NVERT_NATIVE_SANITIZERS)
 endif()
 
 add_library(nvert_native_engine STATIC
+  src/nvert_native/color.cc
   src/nvert_native/interpret.cc
   src/nvert_native/scan.cc
 )
 set_target_properties(nvert_native_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nvert_native_engine PUBLIC src)
-target_link_libraries(nvert_native_engine PUBLIC PkgConfig::QPDF nvert_native_options)
+target_link_libraries(nvert_native_engine PUBLIC PkgConfig::QPDF PkgConfig::LCMS2 nvert_native_options)
 
 if(NVERT_NATIVE_PYTHON)
   find_package(Python 3.14 REQUIRED COMPONENTS Interpreter Development.Module)
@@ -64,6 +65,8 @@ if(NVERT_NATIVE_TESTS)
 
   enable_testing()
   add_executable(nvert_native_tests
+    tests/cpp/color_space_test.cc
+    tests/cpp/color_test.cc
     tests/cpp/geometry_test.cc
     tests/cpp/interpret_test.cc
     tests/cpp/invocation_test.cc

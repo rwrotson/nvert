@@ -23,6 +23,12 @@ type RoutingBlocker = tuple[RejectionCode, ObjectRef | None, str]
 type _Target = ObjectRef | int
 
 _EMPTY: frozenset[PatchKey] = frozenset()
+# Streams that no resource copy rebinds, so a shared one keeps one variant.
+_FIXED_KINDS = {
+    "type3_glyph": "Type 3 glyph description",
+    "pattern": "tiling pattern",
+    "uncolored_pattern": "tiling pattern",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,10 +94,8 @@ class _Router:
     def __init__(self, inventory: DocumentInventory) -> None:
         self._inventory = inventory
         self._resources = {item.stream: item for item in inventory.resource_streams}
-        # Patterns and annotation appearances are not interpreted, so they keep the original.
+        # Annotation appearances are not interpreted, so they keep the original.
         self._pinned = {
-            item.stream for item in inventory.resource_streams if item.kind != "form"
-        } | {
             use.stream
             for page in inventory.page_annotations
             for annotation in page.annotations
@@ -115,7 +119,8 @@ class _Router:
         return self._ids[key]
 
     def _owns_scope(self, invocation: NativeInvocation) -> bool:
-        # Only Forms and soft-mask groups invoke content, so every ancestor is one of them.
+        # Only Forms, soft-mask groups, and pattern cells invoke content, so every ancestor is
+        # one of them.
         ref = ObjectRef(invocation.object_number, invocation.generation)
         item = self._resources.get(ref)
         return item is not None and item.resources_present
@@ -155,8 +160,8 @@ class _Router:
                 occurrence = routed.occurrences[invocation.first_span]
                 patches = routed.patches.get(occurrence, _EMPTY)
                 self._decoded.setdefault(ref, routed.decoded[occurrence][1])
-            if invocation.kind == "type3_glyph":
-                self._fixed[ref] = "Type 3 glyph description"
+            if invocation.kind in _FIXED_KINDS:
+                self._fixed[ref] = _FIXED_KINDS[invocation.kind]
             children = tuple(sorted((name, keys[child]) for name, child in bound[index]))
             keys[index] = self._intern(_Key(ref, patches, children, pinned=invocation.protected))
             self._spans.setdefault(ref, (page, invocation))

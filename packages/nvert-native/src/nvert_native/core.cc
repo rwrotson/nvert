@@ -1,9 +1,12 @@
 // Copyright 2026 Igor Lashkov
 // SPDX-License-Identifier: MIT
 
+#include <algorithm>
 #include <cstddef>
+#include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <lcms2.h>
@@ -14,6 +17,7 @@
 #include <qpdf/QPDF.hh>
 #include <qpdf/QPDFObjectHandle.hh>
 
+#include "nvert_native/color.h"
 #include "nvert_native/interpret.h"
 #include "nvert_native/scan.h"
 
@@ -101,6 +105,59 @@ std::vector<PageInterpretation> InterpretPagesBinding(
                          .max_invocations = max_invocations});
 }
 
+// Builds a space from a kind name and its flat parameters: CalGray takes the
+// white point and gamma, CalRGB the white point, three gammas, and the
+// matrix, and Lab the white point and range.
+SpaceSpec SpaceFromParameters(const std::string& kind, const nb::bytes& profile,
+                              std::size_t channels,
+                              const std::vector<double>& parameters) {
+  static const std::map<std::string, std::pair<SpaceKind, std::size_t>> kKinds =
+      {{"icc", {SpaceKind::kIcc, 0}},
+       {"calgray", {SpaceKind::kCalGray, 4}},
+       {"calrgb", {SpaceKind::kCalRgb, 15}},
+       {"lab", {SpaceKind::kLab, 7}}};
+  const auto found = kKinds.find(kind);
+  if (found == kKinds.end() || parameters.size() != found->second.second) {
+    throw std::invalid_argument("unknown color space kind or parameters");
+  }
+  SpaceSpec spec{.kind = found->second.first,
+                 .profile = std::string(profile.c_str(), profile.size()),
+                 .channels = channels};
+  if (spec.kind == SpaceKind::kIcc) return spec;
+  std::copy_n(parameters.begin(), 3, spec.white.begin());
+  if (spec.kind == SpaceKind::kCalGray) {
+    spec.gamma[0] = parameters[3];
+  } else if (spec.kind == SpaceKind::kCalRgb) {
+    std::copy_n(parameters.begin() + 3, 3, spec.gamma.begin());
+    std::copy_n(parameters.begin() + 6, 9, spec.matrix.begin());
+  } else {
+    std::copy_n(parameters.begin() + 3, 4, spec.range.begin());
+  }
+  if (SourceChannels(spec) != channels) {
+    throw std::invalid_argument("channel count differs from the space");
+  }
+  return spec;
+}
+
+std::vector<std::vector<double>> ConvertSpaceColorsBinding(
+    const std::string& kind, const nb::bytes& profile, std::size_t channels,
+    const std::vector<double>& parameters, bool to_screen,
+    const std::vector<std::vector<double>>& values) {
+  return ConvertSpaceColors(
+      SpaceFromParameters(kind, profile, channels, parameters),
+      to_screen ? ColorDirection::kToScreen : ColorDirection::kFromScreen,
+      values);
+}
+
+std::vector<std::vector<double>> ConvertProfileColorsBinding(
+    const nb::bytes& profile, std::size_t channels, bool to_screen,
+    const std::vector<std::vector<double>>& values) {
+  return ConvertProfileColors(
+      std::string(profile.c_str(), profile.size()), channels,
+      to_screen ? ColorDirection::kToScreen : ColorDirection::kFromScreen,
+      values);
+}
+
 }  // namespace
 }  // namespace nvert_native
 
@@ -148,11 +205,16 @@ NB_MODULE(_core, module) {
       .def_ro("first_span", &ColorOp::first_span)
       .def_ro("operator_span", &ColorOp::operator_span)
       .def_ro("space_source", &ColorOp::space_source)
-      .def_ro("invocation", &ColorOp::invocation);
+      .def_ro("invocation", &ColorOp::invocation)
+      .def_ro("profile_object", &ColorOp::profile_object)
+      .def_ro("profile_generation", &ColorOp::profile_generation);
   nb::class_<PaintUse>(module, "PaintUse")
       .def_ro("instruction", &PaintUse::instruction)
       .def_ro("kind", &PaintUse::kind)
       .def_ro("render_mode", &PaintUse::render_mode)
+      .def_ro("intent", &PaintUse::intent)
+      .def_ro("fill_overprint", &PaintUse::fill_overprint)
+      .def_ro("stroke_overprint", &PaintUse::stroke_overprint)
       .def_ro("uses_fill", &PaintUse::uses_fill)
       .def_ro("uses_stroke", &PaintUse::uses_stroke)
       .def_ro("fill_source", &PaintUse::fill_source)
@@ -222,6 +284,12 @@ NB_MODULE(_core, module) {
              nb::arg("path"), nb::arg("page_index"),
              nb::arg("max_decoded_bytes"), nb::arg("max_tokens"),
              nb::arg("max_streams"));
+  module.def("convert_profile_colors",
+             &nvert_native::ConvertProfileColorsBinding, nb::arg("profile"),
+             nb::arg("channels"), nb::arg("to_screen"), nb::arg("values"));
+  module.def("convert_space_colors", &nvert_native::ConvertSpaceColorsBinding,
+             nb::arg("kind"), nb::arg("profile"), nb::arg("channels"),
+             nb::arg("parameters"), nb::arg("to_screen"), nb::arg("values"));
   module.def("interpret_pages", &nvert_native::InterpretPagesBinding,
              nb::arg("path"), nb::arg("page_indexes"),
              nb::arg("max_decoded_bytes"), nb::arg("max_tokens"),

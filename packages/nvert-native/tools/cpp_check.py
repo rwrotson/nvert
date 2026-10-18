@@ -11,7 +11,11 @@ PACKAGE = Path(__file__).resolve().parents[1]
 BUILD = PACKAGE / "build"
 SOURCES = ("src/nvert_native", "tests/cpp")
 # Engine sources measured by the GoogleTest suite; core.cc is covered by the Python tests.
-COVERED = ("src/nvert_native/interpret.cc", "src/nvert_native/scan.cc")
+COVERED = (
+    "src/nvert_native/color.cc",
+    "src/nvert_native/interpret.cc",
+    "src/nvert_native/scan.cc",
+)
 # Minimum source-based coverage percentages for the engine sources.
 THRESHOLDS = {"lines": 98.0, "branches": 95.0, "functions": 100.0}
 

@@ -1,6 +1,6 @@
 import hashlib
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from io import BytesIO
@@ -23,6 +23,7 @@ from pypdf.generic import (
     read_object,
 )
 
+from nvert.services.pdf_v2.colors import ColorValue
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.inspect import inspect_bytes
@@ -30,10 +31,24 @@ from nvert.services.pdf_v2.operations import (
     Background,
     Invert,
     PaintOperation,
-    PaintSelector,
     SetColor,
 )
 from nvert.services.pdf_v2.planner import TransformPlan
+from nvert.services.pdf_v2.profiles import SCREEN_TOLERANCE, ScreenTable
+from nvert.services.pdf_v2.resolve import SpaceBuilder, has_no_own_color, load_colors, screen_color
+from nvert.services.pdf_v2.spaces import (
+    CieSpace,
+    DeviceFamily,
+    DeviceSpace,
+    IndexedSpace,
+    PatternSpace,
+    Space,
+    SpaceError,
+    channels,
+    cie_specs,
+    family_name,
+    initial_components,
+)
 from nvert.services.pdf_v2.types import (
     DocumentInventory,
     InspectionPolicy,
@@ -64,7 +79,12 @@ _TOLERANCE = 1e-6
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
 _WHITESPACE = b"\x00\t\n\f\r "
 _DELIMITERS = _WHITESPACE + b"()<>[]{}/%"
-_COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3}
+_COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
+_DEVICE_OPERATORS: dict[bytes, DeviceFamily] = {
+    b"g": "DeviceGray",
+    b"rg": "DeviceRGB",
+    b"k": "DeviceCMYK",
+}
 _COLOR_OPERATORS = frozenset(
     {b"g", b"G", b"rg", b"RG", b"k", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"}
 )
@@ -91,9 +111,13 @@ type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
 class _Color:
     family: str
     components: tuple[Decimal, ...]
+    # The resolved color space; None only for the showing text's color inside a glyph.
+    space: Space | SpaceError | None = None
+    # The tiling pattern that scn or SCN selected in a Pattern space.
+    pattern: ObjectRef | None = None
 
 
-_BLACK = _Color("DeviceGray", (Decimal(0),))
+_BLACK = _Color("DeviceGray", (Decimal(0),), DeviceSpace("DeviceGray"))
 # The color of the text that shows a Type 3 glyph, inside the glyph description.
 _INHERITED = _Color("Inherited", ())
 
@@ -190,48 +214,67 @@ def _resource(resources: DictionaryObject, category: str, name: PdfObject) -> Pd
     return value.get_object() if isinstance(value, PdfObject) else None
 
 
-def _space(resources: DictionaryObject, name: PdfObject) -> str:
-    if not isinstance(name, NameObject):
-        raise _fail("color space operand is not a name")
-    if name in {"/DeviceGray", "/DeviceRGB"}:
-        return name[1:]
-    value = _resource(resources, "/ColorSpace", name)
-    if isinstance(value, ArrayObject) and len(value) == 1:
-        value = value[0]
-    if isinstance(value, NameObject) and value in {"/DeviceGray", "/DeviceRGB"}:
-        return value[1:]
-    raise _fail("verified page uses an unsupported color space")
+def _resolved(resolve: Callable[[], Space]) -> Space | SpaceError:
+    try:
+        return resolve()
+    except SpaceError as error:
+        return error
 
 
-def _set_color(
+def _initial(space: Space | SpaceError) -> _Color:
+    if isinstance(space, SpaceError):
+        return _Color("Unresolved", (), space)
+    return _Color(family_name(space), initial_components(space), space)
+
+
+def _set_color(  # noqa: PLR0913 - one color operation and its context
     state: _State,
     resources: DictionaryObject,
     operands: list[PdfObject],
     operator: bytes,
+    *,
     raw: tuple[Decimal | None, ...] | None,
+    spaces: SpaceBuilder,
 ) -> None:
     stroke = operator[:1].isupper()
     current = state.stroke if stroke else state.fill
     lower = operator.lower()
-    if lower == b"g":
-        color = _Color("DeviceGray", _numbers(operands, 1, raw))
-    elif lower == b"rg":
-        color = _Color("DeviceRGB", _numbers(operands, 3, raw))
+    if lower in _DEVICE_OPERATORS:
+        family = _DEVICE_OPERATORS[lower]
+        space = _resolved(lambda: spaces.device(resources, family))
+        color = _Color(family, _numbers(operands, _COMPONENTS[family], raw), space)
     elif lower == b"cs":
-        if len(operands) != 1:
+        if len(operands) != 1 or not isinstance(operands[0], NameObject):
             raise _fail("color space operator has invalid operands")
-        family = _space(resources, operands[0])
-        color = _Color(family, (Decimal(0),) * _COMPONENTS[family])
-    elif lower in {b"sc", b"scn"}:
-        if current.family not in _COMPONENTS:
-            raise _fail("glyph color uses the text color space")
-        color = _Color(current.family, _numbers(operands, _COMPONENTS[current.family], raw))
+        name = operands[0].encode("utf-8", "surrogateescape")
+        color = _initial(_resolved(lambda: spaces.named(resources, name)))
+    elif isinstance(current.space, PatternSpace):
+        color = _pattern_color(current, resources, operands, raw)
     else:
-        raise _fail("verified page uses DeviceCMYK")
+        if current.space is None:
+            raise _fail("glyph color uses the text color space")
+        count = len(operands) if isinstance(current.space, SpaceError) else channels(current.space)
+        color = _Color(current.family, _numbers(operands, count, raw), current.space)
     if stroke:
         state.stroke = color
     else:
         state.fill = color
+
+
+def _pattern_color(
+    current: _Color,
+    resources: DictionaryObject,
+    operands: list[PdfObject],
+    raw: tuple[Decimal | None, ...] | None,
+) -> _Color:
+    """Return the color that scn selects: base components, then a tiling pattern name."""
+    if not operands or not isinstance(operands[-1], NameObject):
+        raise _fail("pattern color has no pattern name")
+    entry = _indirect_entry(_dictionary(resources.get("/Pattern")), operands[-1])
+    space = current.space
+    count = channels(space) if isinstance(space, PatternSpace) else 0
+    components = _numbers(operands[:-1], count, None if raw is None else raw[:-1])
+    return _Color("Pattern", components, space, _ref(entry))
 
 
 def _exact_operands(
@@ -388,8 +431,11 @@ def _sequence(scope: _Scope, state: _State, operands: list[PdfObject], operator:
 class _PageModel:
     """Model one page and every Form, soft mask, and glyph it executes, without native records."""
 
-    def __init__(self, decoder: IndependentContentDecoder, *, exact: bool) -> None:
+    def __init__(
+        self, decoder: IndependentContentDecoder, spaces: SpaceBuilder, *, exact: bool
+    ) -> None:
         self._decoder = decoder
+        self._spaces = spaces
         self._exact = exact
         self.instructions: list[_Operation] = []
         self.paints: list[_Paint] = []
@@ -401,6 +447,8 @@ class _PageModel:
         self._fonts: list[DictionaryObject] = []
         self._next_invocation = 0
         self.marks = Marks()
+        self._black = _BLACK
+        self._patterns: set[tuple[ObjectRef, int]] = set()
 
     def _font_identity(self, font: DictionaryObject) -> int:
         for index, known in enumerate(self._fonts):
@@ -419,7 +467,9 @@ class _PageModel:
         operations, decoded = _page_operations(
             reader, self._decoder, page_index, skip_first=skip_canvas
         )
-        self._run(operations, decoded, _Scope(resources), _State())
+        black = _initial(_resolved(lambda: self._spaces.device(resources, "DeviceGray")))
+        self._black = black
+        self._run(operations, decoded, _Scope(resources), _State(black, black))
 
     def _enter(self, ref: ObjectRef, scope: _Scope, state: _State) -> None:
         if ref in self._active or len(self._active) >= _MAX_DEPTH:
@@ -471,7 +521,7 @@ class _PageModel:
         if scope.uncolored:
             raise _fail("uncolored glyph sets a color")
         operands, operator = operation
-        _set_color(state, scope.resources, operands, operator, raw)
+        _set_color(state, scope.resources, operands, operator, raw=raw, spaces=self._spaces)
 
     def _execute(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
@@ -520,11 +570,12 @@ class _PageModel:
         *,
         single: bool = False,
         opaque: bool = False,
+        pattern: bool = False,
     ) -> None:
         self.marks.marks.append(Mark(paint, kind, bounds, opaque, scope.glyph))
         if self.marks.first is not None:
             return
-        fill = paint is not None and kind == "path_fill" and not scope.glyph
+        fill = paint is not None and kind == "path_fill" and not scope.glyph and not pattern
         self.marks.first = FirstMark(
             paint=paint if fill else None,
             fill=fill,
@@ -550,7 +601,44 @@ class _PageModel:
         bounds: tuple[float, float, float, float] | None = None,
         single: bool = False,
     ) -> None:
+        """Record a paint, then run the tiling patterns its colors use."""
+        self._record(scope, state, kind, (fill, stroke), bounds=bounds, single=single)
+        for color in (fill, stroke):
+            if color is not None and color.family == "Pattern":
+                self._pattern(scope, state, color)
+
+    def _pattern(self, scope: _Scope, state: _State, color: _Color) -> None:
+        """Run a pattern cell once per invocation, like the native interpreter."""
+        if color.pattern is None:
+            raise _fail("a paint uses no pattern")
+        if scope.glyph:
+            raise _fail("pattern inside a Type 3 glyph")
+        key = (color.pattern, scope.invocation)
+        if key in self._patterns or color.pattern in self._active:
+            return
+        self._patterns.add(key)
+        reader = self._decoder.reader
+        reference = IndirectObject(color.pattern.number, color.pattern.generation, reader)
+        cell = _dictionary(reference) or DictionaryObject()
+        colored = color.space == PatternSpace()
+        cell_scope = _Scope(
+            _own_resources(cell, scope.resources), protected=scope.protected or not colored
+        )
+        initial = _State(self._black, self._black, known=False, optional=scope.optional(state))
+        self._enter(color.pattern, cell_scope, initial)
+
+    def _record(  # noqa: PLR0913 - a paint, its colors, and its geometry
+        self,
+        scope: _Scope,
+        state: _State,
+        kind: str,
+        colors: tuple[_Color | None, _Color | None],
+        *,
+        bounds: tuple[float, float, float, float] | None,
+        single: bool,
+    ) -> None:
         """Record a paint; a glyph's channels that use the text colors belong to the text."""
+        fill, stroke = colors
         if fill == _INHERITED:
             scope.uses.fill = True
             fill = None
@@ -560,7 +648,9 @@ class _PageModel:
         if scope.protected or (fill is None and stroke is None):
             return
         self.paints.append(_Paint("text" if scope.glyph else kind, fill, stroke))
-        self._mark(scope, state, len(self.paints) - 1, kind, bounds, single=single)
+        # A pattern fill covers like a fill but is never a provable solid background.
+        pattern = fill is not None and fill.family == "Pattern"
+        self._mark(scope, state, len(self.paints) - 1, kind, bounds, single=single, pattern=pattern)
 
     def _graphics_state(self, scope: _Scope, state: _State, name: PdfObject) -> None:
         graphics = _dictionary(_resource(scope.resources, "/ExtGState", name))
@@ -676,11 +766,8 @@ def _target(color: _Color, target: tuple[int, int, int]) -> _Color:
     return _Color("DeviceRGB", tuple(Decimal(item) / 255 for item in (red, green, blue)))
 
 
-def _expected(
-    color: _Color, kind: str, operation: PaintOperation, selector: PaintSelector
-) -> _Color:
-    if not selector.selects(kind):
-        return color
+def _expected(color: _Color, operation: PaintOperation) -> _Color:
+    """Return the color the operation requires for a selected paint."""
     if isinstance(operation, Invert):
         return _Color(
             color.family,
@@ -694,13 +781,87 @@ def _expected(
     return _target(color, operation.target)
 
 
-def _same_color(actual: _Color | None, expected: _Color | None) -> bool:
+def _same_color(actual: _Color | None, expected: _Color | None, tolerance: float) -> bool:
     if actual is None or expected is None:
         return actual is expected
-    return actual.family == expected.family and all(
-        abs(float(a) - float(b)) <= _TOLERANCE
-        for a, b in zip(actual.components, expected.components, strict=True)
+    same_space = (_space_key(actual.space), actual.pattern) == (
+        _space_key(expected.space),
+        expected.pattern,
     )
+    return (
+        actual.family == expected.family
+        and same_space
+        and all(
+            abs(float(a) - float(b)) <= tolerance
+            for a, b in zip(actual.components, expected.components, strict=True)
+        )
+    )
+
+
+def _space_key(space: Space | SpaceError | None) -> object:
+    """Return a key under which equal spaces of the original and candidate compare equal."""
+    if isinstance(space, SpaceError):
+        return ("error", str(space))
+    if space is None or isinstance(space, (DeviceSpace, CieSpace, PatternSpace)):
+        return space
+    if isinstance(space, IndexedSpace):
+        return ("Indexed", space.base, space.hival, space.lookup)
+    # Resource objects are byte-verified, so the tint transform needs no comparison here.
+    return (space.family, space.channels, space.alternate, space.function is None)
+
+
+def _converted(color: _Color | None) -> bool:
+    return (
+        color is not None
+        and color.space is not None
+        and not isinstance(color.space, SpaceError)
+        and bool(cie_specs(color.space))
+    )
+
+
+class _Screens:
+    """Map colors of the original and candidate to equivalent screen colors."""
+
+    def __init__(self, tables: tuple[ScreenTable, ScreenTable]) -> None:
+        self._tables = tables
+
+    @classmethod
+    def load(
+        cls,
+        spaces: tuple[SpaceBuilder, SpaceBuilder],
+        models: tuple[list[_PageModel], list[_PageModel]],
+        policy: InspectionPolicy,
+        canvases: Sequence[tuple[DeviceSpace, tuple[Decimal, ...]]] = (),
+    ) -> _Screens:
+        """Convert paint colors of each side, and candidate canvas colors, in its own data."""
+        tables = []
+        for side_index, (builder, side) in enumerate(zip(spaces, models, strict=True)):
+            colors: list[tuple[Space, tuple[Decimal, ...]]] = [*(canvases if side_index else ())]
+            colors += [
+                (color.space, color.components)
+                for model in side
+                for paint in model.paints
+                for color in (paint.fill, paint.stroke)
+                if color is not None
+                and color.space is not None
+                and not isinstance(color.space, SpaceError)
+            ]
+            table = ScreenTable(policy)
+            load_colors(table, builder, colors)
+            tables.append(table)
+        return cls((tables[0], tables[1]))
+
+    def screen(self, color: _Color, side: int) -> _Color:
+        """Return the equivalent screen color of a resolved color."""
+        if color.space is None or isinstance(color.space, SpaceError):
+            raise _fail("a selected color has no resolved color space")
+        try:
+            value = screen_color(self._tables[side], color.space, color.components)
+        except SpaceError as error:
+            raise _fail(str(error)) from error
+        if value is None:
+            raise _fail("a selected color has no screen color")
+        return _Color(value.family, value.components)
 
 
 def _matrix(values: tuple[float, ...]) -> Matrix:
@@ -758,22 +919,45 @@ def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
 
 
 def _compare_page(
-    original: _PageModel, candidate: _PageModel, plan: TransformPlan, background: int | None
+    models: tuple[_PageModel, _PageModel],
+    plan: TransformPlan,
+    background: int | None,
+    screens: _Screens,
 ) -> None:
     """Compare paints; the background operation changes only the proven background paint."""
+    original, candidate = models
     if candidate.instructions != original.instructions:
         raise _fail("non-color instructions differ")
     operation = plan.operation
     # Equal non-color instructions over unchanged resources yield the same paint uses.
     for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):
-        for source, actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
-            if source is None:
-                expected = None
-            elif isinstance(operation, Background):
-                expected = _target(source, operation.color) if index == background else source
+        # Unselected paints keep their exact color, so they need no screen conversion.
+        kept = (
+            index != background
+            if isinstance(operation, Background)
+            else not plan.selector.selects(before.kind)
+        )
+        for raw_source, raw_actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
+            # A Separation or DeviceN color that names only None paints nothing to change.
+            nothing = (
+                raw_source is not None
+                and raw_source.space is not None
+                and not isinstance(raw_source.space, SpaceError)
+                and has_no_own_color(raw_source.space)
+            )
+            if raw_source is None or kept or nothing:
+                expected, actual, tolerance = raw_source, raw_actual, _TOLERANCE
             else:
-                expected = _expected(source, before.kind, operation, plan.selector)
-            if not _same_color(actual, expected):
+                source = screens.screen(raw_source, 0)
+                expected = (
+                    _target(source, operation.color)
+                    if isinstance(operation, Background)
+                    else _expected(source, operation)
+                )
+                actual = screens.screen(raw_actual, 1) if raw_actual is not None else None
+                converted = _converted(raw_source) or _converted(raw_actual)
+                tolerance = float(SCREEN_TOLERANCE) if converted else _TOLERANCE
+            if not _same_color(actual, expected, tolerance):
                 raise _fail("paint color differs from the requested operation")
 
 
@@ -804,6 +988,41 @@ def _check_canvas(
     check_canvas_program(content, geometry, color, tagged=tagged)
 
 
+def _page_canvas(  # noqa: PLR0913 - one page's canvas and its expectations
+    candidate: tuple[IndependentContentDecoder, SpaceBuilder],
+    page_index: int,
+    canvas: PageCanvas | None,
+    geometry: PageGeometry | None,
+    color: tuple[int, int, int] | None,
+    *,
+    tagged: bool,
+) -> list[tuple[DeviceSpace, tuple[int, int, int]]]:
+    """Check a page's canvas and return its color when a DefaultRGB space remaps it."""
+    if (canvas is None) != (color is None):
+        raise _fail("canvas pages differ from the background classification")
+    if canvas is None or color is None:
+        return []
+    decoder, builder = candidate
+    _check_canvas(decoder, canvas, geometry, color, tagged=tagged)
+    device = _canvas_space(decoder, builder, page_index)
+    return [] if device.default is None else [(device, color)]
+
+
+def _canvas_space(
+    decoder: IndependentContentDecoder, builder: SpaceBuilder, page_index: int
+) -> DeviceSpace:
+    """Return DeviceRGB with the DefaultRGB space of a candidate page, if any."""
+    resources = _dictionary(decoder.reader.pages[page_index].get("/Resources"))
+    try:
+        return builder.device(resources, "DeviceRGB")
+    except SpaceError as error:
+        raise _fail(str(error)) from error
+
+
+def _canvas_components(color: tuple[int, int, int]) -> tuple[Decimal, ...]:
+    return ColorValue.from_rgb8(color, "DeviceRGB").components
+
+
 def _compare_protected(
     original: _PageModel,
     candidate: _PageModel,
@@ -824,30 +1043,60 @@ def _check_contract(
         IndependentContentDecoder(source, inventories[0], policy=policy),
         IndependentContentDecoder(candidate, inventories[1], policy=policy),
     )
+    builders = (
+        SpaceBuilder(decoders[0], plan.cmyk_profile),
+        SpaceBuilder(decoders[1], plan.cmyk_profile),
+    )
     changed = {revision.stream for revision in plan.revisions}
     rebound = {update.page for update in plan.isolation.updates}
     canvases = {canvas.page: canvas for canvas in plan.canvases}
     tagged = inventories[0].catalog_features.structure_tree
     affected = []
+    originals: list[_PageModel] = []
+    updates: list[_PageModel] = []
+    backgrounds: list[int | None] = []
+    # Canvas colors that a DefaultRGB space of the page remaps.
+    remapped: list[tuple[DeviceSpace, tuple[int, int, int]]] = []
     for page_index in range(inventories[0].page_count):
         page = inventories[0].page_refs[page_index]
         geometry = inventories[0].page_geometry[page_index]
         canvas = canvases.get(page)
-        original = _PageModel(decoders[0], exact=True)
+        original = _PageModel(decoders[0], builders[0], exact=True)
         original.run_page(inventories[0], page_index)
         kind, background = classify(original.marks, geometry)
-        color = _canvas_color(plan, kind)
-        if (canvas is None) != (color is None):
-            raise _fail("canvas pages differ from the background classification")
-        if canvas is not None and color is not None:
-            _check_canvas(decoders[1], canvas, geometry, color, tagged=tagged)
-        updated = _PageModel(decoders[1], exact=False)
+        remapped.extend(
+            _page_canvas(
+                (decoders[1], builders[1]),
+                page_index,
+                canvas,
+                geometry,
+                _canvas_color(plan, kind),
+                tagged=tagged,
+            )
+        )
+        updated = _PageModel(decoders[1], builders[1], exact=False)
         updated.run_page(inventories[1], page_index, skip_canvas=canvas is not None)
-        _compare_page(original, updated, plan, background)
         _compare_protected(original, updated, decoders)
+        originals.append(original)
+        updates.append(updated)
+        backgrounds.append(background)
         streams = original.streams | original.protected
         if page in rebound or canvas is not None or changed & streams:
             affected.append(page_index)
+    screens = _Screens.load(
+        builders,
+        (originals, updates),
+        policy,
+        [(device, _canvas_components(color)) for device, color in remapped],
+    )
+    for device, color in remapped:
+        shown = screens.screen(_Color("DeviceRGB", _canvas_components(color), device), 1)
+        if not _same_color(
+            shown, _Color("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
+        ):
+            raise _fail("a default color space remaps the canvas color")
+    for original, updated, background in zip(originals, updates, backgrounds, strict=True):
+        _compare_page((original, updated), plan, background, screens)
     if plan.affected_pages != tuple(affected):
         raise _fail("affected page metadata differs from revised streams")
 

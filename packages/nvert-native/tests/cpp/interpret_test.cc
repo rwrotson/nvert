@@ -355,9 +355,7 @@ TEST(InterpretTest, RejectsUnsupportedColorSpaces) {
       resources);
 
   EXPECT_EQ(BlockerCodes(page),
-            Codes({"MISSING_SOURCE_PROFILE", "MISSING_SOURCE_PROFILE",
-                   "UNSUPPORTED_COLOR_SPACE", "UNSUPPORTED_PATTERN",
-                   "UNSUPPORTED_PATTERN", "UNSUPPORTED_COLOR_SPACE",
+            Codes({"UNSUPPORTED_COLOR_SPACE", "UNSUPPORTED_COLOR_SPACE",
                    "UNSUPPORTED_COLOR_SPACE", "UNSUPPORTED_COLOR_SPACE",
                    "MISSING_RESOURCE"}));
   ASSERT_EQ(page.color_ops.size(), 9);
@@ -391,11 +389,12 @@ TEST(InterpretTest, UnsupportedSpaceSkipsComponentCountCheck) {
 TEST(InterpretTest, RejectsPatternColorsAndDefaultSpaces) {
   EXPECT_EQ(BlockerCodes(InterpretContent("/P0 scn")),
             Codes({"UNSUPPORTED_PATTERN"}));
+  // The services layer resolves default color spaces.
   for (const char* key : {"/DefaultGray", "/DefaultRGB", "/DefaultCMYK"}) {
     EXPECT_EQ(
         BlockerCodes(InterpretWithResources(
             "", std::string("<< /ColorSpace << ") + key + " /DeviceRGB >> >>")),
-        Codes({"UNSUPPORTED_COLOR_SPACE"}))
+        Codes{})
         << key;
   }
   EXPECT_EQ(InterpretWithResources("", "<< /ColorSpace 1 >>").blocker_count, 0);

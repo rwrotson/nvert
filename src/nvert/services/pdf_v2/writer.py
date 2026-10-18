@@ -331,7 +331,7 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         inventory=inventory,
         content_streams=frozenset(
             {ref for contents in inventory.page_contents for ref in contents.streams}
-            | {item.stream for item in inventory.resource_streams if item.kind == "form"}
+            | {item.stream for item in inventory.resource_streams}
             | set(inventory.glyph_streams)
         ),
         policy=policy,

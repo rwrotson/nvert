@@ -5,7 +5,7 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, 2, 3, and 4 complete; Stage 5 is next.
+- Status: Stages 1, 1b, 1c, 2, 3, and 4 complete; Stage 5 is in progress (5a, 5b, and 5c done; 5d and 5e remain).
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -1037,7 +1037,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Complete | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Complete | Explicit-background recognition and authorized canvas handling. |
-| 5 | Not started | Qualified complex color spaces, patterns, functions, and gradients. |
+| 5 | In progress | Qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
 | 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
 
@@ -2521,6 +2521,142 @@ Acceptance:
 - Overprint, special separation names, transparency, and profile provenance are tested and reported.
 
 Suggested handoff: `feat(pdf): support qualified complex color and shading transforms`.
+
+Stage 5 is delivered in parts, each with its own handoff: 5a color spaces (ICCBased first, then
+Indexed, Separation and DeviceN, CalGray, CalRGB, and Lab), 5b DeviceCMYK with a source profile,
+5c tiling patterns, 5d functions and shadings, and 5e qualification and the capability table. In
+the smoke corpus, every file rejected only for a color space used ICCBased, and every profile was
+matrix/TRC: sRGB IEC61966-2.1, Apple Generic RGB, Generic Gray Gamma 2.2, and Dot Gain 20%.
+
+Accepted Stage 5a decisions (2026-10-18): an ICCBased color is converted to its equivalent screen
+color, encoded sRGB for three components or gray with the sRGB tone curve for one, so that the
+operations keep their DeviceRGB and DeviceGray meaning. A changed color is written back into the
+same profile by editing operands only, which keeps the color space and needs no new resource. A
+target that the profile cannot represent uses the existing device setters, where an instruction
+can change family, and is otherwise `UNSUPPORTED_COLOR_CHANGE`, like a named DeviceGray space.
+Local set and restore pairs use DeviceRGB or DeviceGray setters, which are screen sRGB under the
+accepted policy, so the bundled sRGB profile is deferred until a feature needs a new ICC resource.
+
+Progress (2026-10-18), ICCBased colors: the native interpreter resolves `[/ICCBased stream]` with
+`/N` 1 or 3 and an absent or default `/Range`, and records the profile stream on each `cs` and
+`sc` record; other component counts and ranges stay `UNSUPPORTED_COLOR_SPACE`. It tracks `ri` and
+the ExtGState `/RI`, and rejects an ICC paint, or a glyph paint in the showing text's color, under
+`AbsoluteColorimetric`. `nvert_native.isolated` checks that only ICCBased `cs`, `sc`, and `scn`
+records carry a profile and that each `sc` record has the family and profile of its `cs`. The new
+`color.cc` converts colors with Little CMS 2.19: it accepts only input, display, output, or color
+space class profiles with the expected channel count, matrix/TRC tags, and no LUT tags, so every
+non-absolute intent gives the same result; it uses the relative colorimetric intent without
+black-point compensation, caching, or optimization, clamps profile colors to [0, 1], and runs in a
+bounded worker (`convert_colors_isolated`) that takes the decoded profile bytes, not the PDF.
+
+`profiles.py` decodes each profile with the independent pypdf decoder, checks `/N`, converts every
+explicit component value and the initial black of each profile in one worker call, records profile
+hashes, and adds the conversion to the plan assumptions; `TransformPlan.profiles` lists the
+profiles of selected paints and the plan schema is 4. For each changed color it converts the
+screen target back, rounds the result to six places, and converts it forward again; Little CMS
+clips colors outside the profile's gamut, so only this round trip decides whether a target is
+representable. It must reproduce the target within 0.001, a quarter of an 8-bit step, so 8-bit
+targets still quantize exactly; saved profiles store colorants as s15Fixed16 numbers and differ
+from the built-in sRGB by up to about 1.5e-4. A rejected profile blocks only selected paints that
+use it, with its stable code. The contract verifier models ICCBased spaces from pypdf objects,
+converts the original's colors with the original's profile data and the candidate's colors with
+the candidate's, and compares screen colors within the same bound; mutation tests reject a wrong
+encoding and a component edit that breaks the target.
+
+Progress (2026-10-18), remaining 5a spaces: the native interpreter now also resolves `CalGray`,
+`CalRGB`, and `Lab` with a dictionary, `Indexed` with `hival` in [0, 255] and a string or stream
+lookup over a device or CIE-based base, `Separation` with a name, and `DeviceN` with at most 32
+names, each over a device or CIE-based alternate and a function dictionary or stream; a DeviceCMYK
+base or alternate keeps `MISSING_SOURCE_PROFILE`. `DefaultGray` and `DefaultRGB` no longer block;
+`DefaultCMYK` still does until 5b. `color.cc` converts CalGray through a gray profile with its
+gamma, CalRGB through a version 4 matrix/TRC profile whose colorants are the matrix columns
+adapted from the white point to D50 with Bradford, and Lab through D50 XYZ after the same
+adaptation, with a* and b* clamped to the Range; invalid white points (Y must be 1), gammas,
+matrices, and ranges are `UNSUPPORTED_COLOR_SPACE`.
+
+The services layer builds every color space independently with pypdf (`spaces.py`) and checks it
+against the native family and ICC profile, otherwise `PARSER_DISAGREEMENT`. `resolve.py` finds the
+resources of each invocation (a Form's own or its parent's, and the Type 3 font that owns a glyph),
+resolves each color op, and converts all base colors in one worker call. Nonzero CIE black points,
+DeviceN that mixes `None` with colorants, and tint transforms with the wrong dimensions are
+rejected. `functions.py` evaluates functions of types 0 (Order 1, every BitsPerSample, multilinear
+in up to four inputs), 2, 3, and 4, the last with a strict parser and bounded stack for the
+PostScript calculator; 5d reuses it. Indexed colors change by selecting an existing entry whose
+screen color is the target; a fractional index is accepted below one half, where truncating and
+rounding viewers agree. Separation and DeviceN colors are shown through their tint transform; they
+change only by a device setter after a reset or in a local set and restore pair, never when an
+ExtGState of the scope can enable overprint, and a space that names only `None` paints nothing and
+is never edited. Under `DefaultGray` or `DefaultRGB`, device colors convert through the default
+space, operand edits and inserted setters are encoded in it, a restore is rejected when it would
+select another default space, and a canvas is written only when its color encodes to the same
+operands. CIE-based conversions and colorant spaces add their assumptions to the plan.
+
+On the 24 smoke-corpus files rejected only with `UNSUPPORTED_COLOR_SPACE` in Stage 4, inversion
+now publishes and verifies 19. The other five are a non-normal blend mode, DeviceCMYK with CalGray
+and an inline image (5b), a page group color space, and two colors whose complement lies outside
+their space (an Apple RGB profile and an Indexed table without the complement) in instructions
+that cannot change family. `uv run poe check` passes (1,407 tests, 98.53% branch coverage; 114
+GoogleTest tests, 99.27% line and 96.59% branch coverage of the engine sources, under ASan and
+UBSan), as do 252 native Python tests.
+
+Accepted Stage 5b decisions (2026-10-18): DeviceCMYK, as an operator, a `cs` operand, or an
+Indexed base or colorant alternate, converts through the first available of DefaultCMYK in the
+scope (directly used device colors only), the single CMYK destination profile of the output
+intents, and a profile supplied in `TransformPolicy.cmyk_profile` (Stage 7 exposes it as
+`--cmyk-profile`); without one, selected CMYK paints stay `MISSING_SOURCE_PROFILE`. RGB and gray
+output intents are not applied to DeviceRGB and DeviceGray, which keep the screen policy. CMYK
+profiles may be LUT-based, so CMYK colors require the relative colorimetric intent.
+
+Progress (2026-10-18), CMYK with a source profile: the native interpreter no longer blocks
+DeviceCMYK or `DefaultCMYK` and accepts `ICCBased` with `/N 4`; it records each paint's rendering
+intent (unknown names are RelativeColorimetric) and whether `/OP` or `/op`, with `/OP` also setting
+fill overprint when `/op` is absent, enables overprint for its fill and stroke. The interpreter's
+earlier absolute-intent blocker moved to the planner, which now rejects AbsoluteColorimetric for
+every converted color and any intent other than RelativeColorimetric for CMYK colors; a glyph that
+sets an intent while painting in the showing text's color stays a native blocker. `color.cc`
+converts CMYK profiles, including LUT-based ones, through `TYPE_CMYK_DBL` in percent to three
+screen components. A failed inverse conversion, such as a profile without a BToA table, now leaves
+targets unencoded instead of rejecting the profile. A colorant or CMYK color that a selected paint
+shows with overprint enabled for its channel is never edited (`UNSUPPORTED_COLOR_CHANGE`): under
+overprint mode 1, inverting `0 0 0 1 k` to `0 0 0 0 k` would paint nothing. Targets of converted
+colors keep six decimal places, so a device setter does not carry floating-point noise. The plan
+carries the supplied profile so that verification converts the same colors, and lists the output
+intent or DefaultCMYK profile among its profiles.
+
+The tests build a LUT-based v2 CMYK profile in Python whose screen color is R = (1 - C)(1 - K);
+its coarse tables make exact white unreachable, which also exercises the device setter fallback.
+With the macOS Generic CMYK profile supplied, the five smoke-corpus files rejected only with
+`MISSING_SOURCE_PROFILE` now resolve their CMYK colors and stop at inline images (Stage 6),
+overprint, shadings, or a blend mode; the local Mastering book stops at overprinted black text on
+390 pages, which Stage 7's page-atomic partial mode can skip. `uv run poe check` passes (1,424
+tests, 98.51% branch coverage; 116 GoogleTest tests, 99.16% line and 96.76% branch coverage), as
+do 251 native Python tests.
+
+Progress (2026-10-18), tiling patterns (5c): the native interpreter resolves `/Pattern` and
+`[/Pattern]` for colored patterns and `[/Pattern base]` for uncolored ones over a device or
+CIE-based base. `scn` and `SCN` take the base components and the name of a tiling pattern
+(PatternType 1) whose PaintType matches the space; a shading pattern stays `UNSUPPORTED_SHADING`
+until 5d, and a paint with the initial "no pattern" color is `INVALID_CONTENT`. When a paint first
+uses a pattern in an invocation, the interpreter runs the cell in the pattern's resources as a
+`pattern` invocation, with unknown geometry because the pattern matrix is not modeled; an
+uncolored cell defines coverage only and runs protected as `uncolored_pattern`. Patterns inside
+Type 3 glyphs and recursive cells stop, and a pattern fill is never a background candidate.
+`nvert_native.isolated` accepts the two kinds only from painting operators and treats uncolored
+cells as protected.
+
+Uncolored pattern colors change their base components in place, like any color of the base
+space; a target the base cannot show is `UNSUPPORTED_COLOR_CHANGE`, and a local set and restore
+pair is rejected because a solid setter would replace the pattern. Colored pattern colors are not
+edited themselves; the cell's own paints are, selected by their own kinds like Form content.
+A cell starts with its own initial black, so the planner sets it with a local pair inside the
+cell. Routing treats pattern streams like Type 3 glyphs: names in `/Pattern` are never rebound, so
+uses that need different edits of one shared cell are `UNSAFE_RESOURCE_ISOLATION`. The writer
+accepts revisions of inventoried pattern streams, and the contract verifier runs pattern cells at
+the same points and with the same dedupe as the interpreter. All five smoke-corpus files that
+Stage 4 rejected with `UNSUPPORTED_PATTERN` use shading patterns and now stop at
+`UNSUPPORTED_SHADING`. `uv run poe check` passes (1,432 tests, 98.36% branch coverage; 120
+GoogleTest tests, 99.20% line and 96.22% branch coverage), as do 254 native Python tests. The
+smoke render run for 5a to 5c has not been executed yet.
 
 ### Stage 6: optional images and interactive surfaces
 

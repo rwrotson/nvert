@@ -25,11 +25,16 @@ class ColorOp:
     operator_span: int
     space_source: int
     invocation: int
+    profile_object: int
+    profile_generation: int
 
 class PaintUse:
     instruction: int
     kind: str
     render_mode: int
+    intent: str
+    fill_overprint: bool
+    stroke_overprint: bool
     uses_fill: bool
     uses_stroke: bool
     fill_source: int
@@ -95,6 +100,9 @@ class PageInterpretation:
     images: list[ImagePlacement]
 
 def inspect_file(path: str) -> ReaderSummary: ...
+def convert_profile_colors(
+    profile: bytes, channels: int, to_screen: bool, values: list[list[float]]
+) -> list[list[float]]: ...
 def scan_stream(
     path: str,
     object_number: int,
@@ -109,6 +117,14 @@ def scan_page_contents(
     max_tokens: int,
     max_streams: int,
 ) -> list[LexicalSpan]: ...
+def convert_space_colors(
+    kind: str,
+    profile: bytes,
+    channels: int,
+    parameters: list[float],
+    to_screen: bool,
+    values: list[list[float]],
+) -> list[list[float]]: ...
 def interpret_pages(
     path: str,
     page_indexes: list[int],

@@ -229,14 +229,23 @@ def _check_span_sequence(spans: tuple[IsolatedSpan, ...], max_streams: int) -> N
 
 
 _COLOR_OPERATORS = frozenset({"g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"})
+# Operators that select or use a named color space, lowercased.
+_SPACE_OPERATORS = frozenset({"cs", "sc", "scn"})
 _PAINT_KINDS = frozenset(
     {"path_fill", "path_stroke", "path_fill_stroke", "text", "type3_text", "stencil_mask"}
 )
 _TEXT_KINDS = frozenset({"text", "type3_text"})
+_PATTERN_CALLERS = frozenset(
+    {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"Tj", b"TJ", b"'", b'"', b"Do"}
+)
+_PROTECTED_KINDS = frozenset({"soft_mask", "uncolored_pattern"})
 _CALLER_OPERATORS = {
     "form": frozenset({b"Do"}),
     "type3_glyph": frozenset({b"Tj", b"TJ", b"'", b'"'}),
     "soft_mask": frozenset({b"gs"}),
+    # A pattern cell runs when the first paint that uses the pattern does.
+    "pattern": _PATTERN_CALLERS,
+    "uncolored_pattern": _PATTERN_CALLERS,
 }
 _INHERITED_COLOR = -2
 _MAX_OBJECT_NUMBER = 2**31 - 1
@@ -295,6 +304,7 @@ _ZERO_BOX: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)
 # An affine matrix (a, b, c, d, e, f) and an axis-aligned box (x0, y0, x1, y1).
 type Matrix = tuple[float, float, float, float, float, float]
 type Box = tuple[float, float, float, float]
+_INTENTS = frozenset({"AbsoluteColorimetric", "Perceptual", "RelativeColorimetric", "Saturation"})
 _FILL_MODES = frozenset({0, 2, 4, 6})
 _STROKE_MODES = frozenset({1, 2, 5, 6})
 
@@ -313,6 +323,8 @@ class IsolatedColorOp:
     operator_span: int
     space_source: int
     invocation: int
+    # The ICC profile stream of an ICCBased family, otherwise None.
+    profile: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +343,10 @@ class IsolatedPaint:
     invocation: int
     # Default user space bounds of path points or the stencil unit square, when known.
     bbox: Box | None = None
+    intent: str = "RelativeColorimetric"
+    # Overprint is enabled for the channel when the paint runs.
+    fill_overprint: bool = False
+    stroke_overprint: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -591,7 +607,7 @@ def _parse_nested_invocation(
             parent.depth + 1,
             min(parent.depth + 1, policy.interpret.max_form_depth),
         ),
-        protected=parent.protected or kind == "soft_mask",
+        protected=parent.protected or kind in _PROTECTED_KINDS,
     )
     caller = spans[invocation.caller_span]
     if caller.kind != "word" or caller.raw not in _CALLER_OPERATORS[kind]:
@@ -682,9 +698,24 @@ def _parse_color_op(
         operator_span=operator_span,
         space_source=_integer(record, "space_source", -1, index),
         invocation=invocation,
+        profile=_profile(record),
     )
+    if (color_op.family == "ICCBased") != (color_op.profile is not None) or (
+        color_op.profile is not None and op.lower() not in _SPACE_OPERATORS
+    ):
+        raise _protocol("worker color op profile differs from its family")
     _check_space_source(color_op, index, page, previous)
     return color_op
+
+
+def _profile(record: dict[str, object]) -> tuple[int, int] | None:
+    number = _integer(record, "profile_object", 0, _MAX_OBJECT_NUMBER)
+    generation = _integer(record, "profile_generation", 0, _MAX_GENERATION)
+    if number == 0:
+        if generation != 0:
+            raise _protocol("invalid worker profile reference")
+        return None
+    return number, generation
 
 
 def _check_space_source(
@@ -693,6 +724,10 @@ def _check_space_source(
     source = color_op.space_source
     if source == index:
         return
+    if source >= 0 and (
+        previous[source].family != color_op.family or previous[source].profile != color_op.profile
+    ):
+        raise _protocol("worker color op family differs from its space source")
     if source < 0:
         if page.invocations[color_op.invocation].kind == "type3_glyph":
             raise _protocol("worker glyph color op uses the initial color space")
@@ -767,6 +802,9 @@ def _parse_paint(
         operator_span=_integer(record, "operator_span", 0, len(spans) - 1),
         invocation=_integer(record, "invocation", 0, len(page.invocations) - 1),
         bbox=_optional_box(record),
+        intent=_label(record, "intent", _INTENTS),
+        fill_overprint=_boolean(record, "fill_overprint"),
+        stroke_overprint=_boolean(record, "stroke_overprint"),
     )
     if paint.bbox is not None and paint.kind not in _BOUNDED_PAINT_KINDS:
         raise _protocol("worker text paint has bounds")
@@ -819,6 +857,7 @@ def _check_images(images: tuple[IsolatedImage, ...], skipped: int) -> None:
 
 def _first_mark(
     paints: tuple[IsolatedPaint, ...],
+    ops: tuple[IsolatedColorOp, ...],
     images: tuple[IsolatedImage, ...],
     invocations: tuple[IsolatedInvocation, ...],
 ) -> str:
@@ -829,12 +868,15 @@ def _first_mark(
         return "other"
     first = paints[0]
     glyph = invocations[first.invocation].kind == "type3_glyph"
-    return "path_fill" if first.kind == "path_fill" and not glyph else "other"
+    # A pattern fill is never a provable solid background.
+    pattern = first.fill_source >= 0 and ops[first.fill_source].family == "Pattern"
+    return "path_fill" if first.kind == "path_fill" and not glyph and not pattern else "other"
 
 
 def _parse_background(
     value: object,
     paints: tuple[IsolatedPaint, ...],
+    ops: tuple[IsolatedColorOp, ...],
     images: tuple[IsolatedImage, ...],
     invocations: tuple[IsolatedInvocation, ...],
 ) -> IsolatedBackground:
@@ -857,7 +899,7 @@ def _parse_background(
         optional=_boolean(value, "optional"),
         grouped=_boolean(value, "grouped"),
     )
-    if candidate.kind != _first_mark(paints, images, invocations):
+    if candidate.kind != _first_mark(paints, ops, images, invocations):
         raise _protocol("worker background candidate is not the first mark")
     if candidate.paint != (0 if candidate.kind == "path_fill" else -1):
         raise _protocol("worker background candidate names another paint")
@@ -917,7 +959,7 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         images_skipped=images_skipped,
         graphics_state_uses=_integer(value, "graphics_state_uses", 0, len(spans)),
         invocations=invocations,
-        background=_parse_background(value["background"], paints, images, invocations),
+        background=_parse_background(value["background"], paints, ops, images, invocations),
         images=images,
     )
 
@@ -1227,3 +1269,146 @@ def scan_page_isolated(
     except OSError as error:
         raise NativeWorkerError("INPUT_IO", "cannot read input") from error
     return scan_bytes_isolated(source, page_index, limits)
+
+
+# Per-request color rejections; any other failure rejects the whole batch.
+_COLOR_REJECTIONS = ("UNSUPPORTED_COLOR_SPACE:", "RESOURCE_LIMIT:")
+# Channel counts and parameter counts of each CIE-based space kind.
+_SPACE_KINDS: dict[str, tuple[frozenset[int], int]] = {
+    "icc": (frozenset({1, 3, 4}), 0),
+    "calgray": (frozenset({1}), 4),
+    "calrgb": (frozenset({3}), 15),
+    "lab": (frozenset({3}), 7),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ColorRequest:
+    """Convert colors of one CIE-based space to or from screen colors.
+
+    ICC requests carry the profile; CalGray, CalRGB, and Lab requests carry the flat parameters
+    of `nvert_native.convert_space_colors`.
+    """
+
+    profile: bytes
+    channels: int
+    to_screen: bool
+    values: tuple[tuple[float, ...], ...]
+    kind: str = "icc"
+    parameters: tuple[float, ...] = ()
+
+    def __post_init__(self) -> None:
+        channels, count = _SPACE_KINDS.get(self.kind, (frozenset(), -1))
+        if self.channels not in channels:
+            raise ValueError("channel count does not match the color space kind")
+        if len(self.parameters) != count or not all(map(math.isfinite, self.parameters)):
+            raise ValueError("color space parameters do not match the kind")
+        if any(
+            len(color) != self.input_channels or not all(math.isfinite(item) for item in color)
+            for color in self.values
+        ):
+            raise ValueError("color values must be finite components")
+
+    @property
+    def screen_channels(self) -> int:
+        """Return the component count of screen colors: one for gray, three otherwise."""
+        return 1 if self.channels == 1 else 3
+
+    @property
+    def input_channels(self) -> int:
+        """Return the component count of the request's values."""
+        return self.channels if self.to_screen else self.screen_channels
+
+    @property
+    def output_channels(self) -> int:
+        """Return the component count of the converted values."""
+        return self.screen_channels if self.to_screen else self.channels
+
+
+@dataclass(frozen=True, slots=True)
+class ColorResult:
+    """Carry converted colors, or the rejection of their profile."""
+
+    values: tuple[tuple[float, ...], ...]
+    # Empty when converted; otherwise a message that starts with a rejection code.
+    rejection: str = ""
+
+
+def _color_command(path: Path, policy: WorkerPolicy, result: Path, digest: str) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "nvert_native._color_worker",
+        str(path),
+        str(policy.max_cpu_seconds),
+        str(policy.max_memory_bytes or 0),
+        str(policy.max_result_bytes),
+        digest,
+        str(result),
+    ]
+
+
+def _parse_color_result(value: object, request: ColorRequest) -> ColorResult:
+    if not isinstance(value, dict):
+        raise _protocol("invalid worker color result")
+    if set(value) == {"rejection"}:
+        rejection = value["rejection"]
+        if not isinstance(rejection, str) or not rejection.startswith(_COLOR_REJECTIONS):
+            raise _protocol("invalid worker color rejection")
+        return ColorResult((), rejection)
+    colors = value.get("values")
+    if set(value) != {"values"} or not isinstance(colors, list):
+        raise _protocol("invalid worker color result")
+    if len(colors) != len(request.values):
+        raise _protocol("worker returned another color count")
+    record: dict[str, object] = {}
+    parsed = []
+    for color in colors:
+        record["color"] = color
+        parsed.append(_floats(record, "color", request.output_channels))
+    return ColorResult(tuple(parsed))
+
+
+def convert_colors_isolated(
+    requests: Sequence[ColorRequest], policy: WorkerPolicy | None = None
+) -> tuple[ColorResult, ...]:
+    """Convert ICC colors in one bounded worker and validate every result."""
+    limits = policy or WorkerPolicy()
+    if not requests:
+        return ()
+    payload = json.dumps(
+        {
+            "requests": [
+                {
+                    "profile": base64.b64encode(request.profile).decode("ascii"),
+                    "kind": request.kind,
+                    "channels": request.channels,
+                    "parameters": list(request.parameters),
+                    "to_screen": request.to_screen,
+                    "values": [list(color) for color in request.values],
+                }
+                for request in requests
+            ]
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(payload) > limits.max_input_bytes:
+        raise NativeWorkerError("RESOURCE_LIMIT", "color payload exceeds byte limit")
+    digest = hashlib.sha256(payload).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="nvert-color-") as directory:
+        source = Path(directory) / "colors.json"
+        result = Path(directory) / "result.json"
+        try:
+            source.write_bytes(payload)
+        except OSError as error:
+            raise NativeWorkerError("INPUT_IO", "cannot write color payload") from error
+        _run_worker(_color_command(source, limits, result, digest), limits)
+        response = _read_response(result, limits, digest)
+    values = response.get("results")
+    if response.get("status") != "converted" or not isinstance(values, list):
+        raise _protocol("worker result has no colors")
+    if len(values) != len(requests):
+        raise _protocol("worker returned another request count")
+    return tuple(
+        _parse_color_result(value, request) for value, request in zip(values, requests, strict=True)
+    )

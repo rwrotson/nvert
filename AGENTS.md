@@ -172,10 +172,11 @@ Follow the layers in `docs/architecture.md`: commands call use cases in `nvert.s
 
 `packages/nvert-native` is a scikit-build-core/nanobind package. `scan.cc` decodes page `Contents`
 streams and tokenizes them into exact lexical spans with libqpdf; `interpret.cc` interprets the
-graphics state and reports color instructions, paint uses with their defining color op, and
-page blockers with stable codes; `core.cc` holds only the Python bindings. Production callers use
-`nvert_native.isolated`, which runs scans and interpretations in bounded worker processes and
-validates every returned record. The GoogleTest suite lives in `packages/nvert-native/tests/cpp/`
+graphics state, including Form, Type 3 glyph, soft-mask, and tiling-pattern invocations, and reports
+color instructions, paint uses with their defining color op, and page blockers with stable codes; `color.cc` converts colors between matrix/TRC ICC profiles and
+screen sRGB with Little CMS; `core.cc` holds only the Python bindings. Production callers use
+`nvert_native.isolated`, which runs scans, interpretations, and color conversions in bounded worker
+processes and validates every returned record. The GoogleTest suite lives in `packages/nvert-native/tests/cpp/`
 and the Python binding and worker tests in `packages/nvert-native/tests/`.
 
 All C++ follows the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html):
@@ -189,7 +190,7 @@ comment that explains why.
 
 All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
 
-The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is a service-level API that the CLI does not use yet: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`) and plans byte patches, and `apply_transform` appends, verifies (`verify_transform`), and publishes one incremental revision. Never route V2 failures through V1.
+The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is a service-level API that the CLI does not use yet: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches, and `apply_transform` appends, verifies (`verify_transform`), and publishes one incremental revision. Never route V2 failures through V1.
 
 ### Configuration via Environment Variables
 

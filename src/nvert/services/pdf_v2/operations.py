@@ -113,7 +113,11 @@ class TransformPolicy:
     inspection: InspectionPolicy = field(default_factory=InspectionPolicy)
     selector: PaintSelector = field(default_factory=PaintSelector)
     max_pages_per_worker: int = 32
+    # A CMYK ICC profile for DeviceCMYK colors without DefaultCMYK or an output intent.
+    cmyk_profile: bytes | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.cmyk_profile is not None and type(self.cmyk_profile) is not bytes:
+            raise ValueError("CMYK profile must be bytes")
         if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:
             raise ValueError("worker page chunk must be a positive integer")

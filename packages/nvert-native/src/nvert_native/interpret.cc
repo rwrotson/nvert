@@ -45,6 +45,13 @@ struct ColorState {
   bool supported = true;
   std::int64_t space_source = kInitial;
   std::int64_t color_source = kInitial;
+  // The ICC profile stream of an ICCBased space.
+  QPDFObjGen profile;
+  // The tiling pattern and its name that scn or SCN selected in a Pattern
+  // space; uninitialized for the initial "no pattern" color.
+  QPDFObjectHandle pattern;
+  std::string pattern_name;
+  bool pattern_colored = false;
 };
 
 struct GraphicsState {
@@ -61,6 +68,9 @@ struct GraphicsState {
   bool clipped = false;
   double fill_alpha = 1.0;
   bool soft_mask = false;
+  std::string intent = "RelativeColorimetric";
+  bool fill_overprint = false;
+  bool stroke_overprint = false;
   // Inherited from the invoking content: optional content or a /OC Form.
   bool optional = false;
   bool grouped = false;
@@ -90,6 +100,7 @@ struct PageContext {
   std::map<std::tuple<QPDFObjGen, std::size_t, std::size_t, bool>, GlyphUse>
       glyphs;
   std::set<std::pair<QPDFObjGen, std::size_t>> soft_masks;
+  std::set<std::pair<QPDFObjGen, std::size_t>> patterns;
   std::vector<QPDFObjectHandle> fonts;
 
   std::size_t FontIdentity(const QPDFObjectHandle& font) {
@@ -106,6 +117,7 @@ struct SpaceInfo {
   std::string family;
   std::size_t components;
   std::string code;
+  QPDFObjGen profile;
 };
 
 int HexValue(char digit) {
@@ -142,13 +154,12 @@ SpaceInfo DeviceSpace(const std::string& name) {
     return {.family = "DeviceRGB", .components = 3, .code = ""};
   }
   if (name == "/DeviceCMYK") {
-    return {.family = "DeviceCMYK",
-            .components = 4,
-            .code = "MISSING_SOURCE_PROFILE"};
+    // The services layer finds the source profile of CMYK colors.
+    return {.family = "DeviceCMYK", .components = 4, .code = ""};
   }
+  // A Pattern space without a base selects colored patterns.
   if (name == "/Pattern") {
-    return {
-        .family = "Pattern", .components = 0, .code = "UNSUPPORTED_PATTERN"};
+    return {.family = "Pattern", .components = 0, .code = ""};
   }
   return {.family = "", .components = 0, .code = ""};
 }
@@ -160,8 +171,157 @@ SpaceInfo DeviceOperatorSpace(const std::string& lower_op) {
   return DeviceSpace("/DeviceCMYK");
 }
 
+// Viewers use RelativeColorimetric for an intent name they do not know.
+std::string IntentName(const std::string& name) {
+  for (const char* known :
+       {"AbsoluteColorimetric", "Perceptual", "Saturation"}) {
+    if (name == std::string("/") + known) return known;
+  }
+  return "RelativeColorimetric";
+}
+
 SpaceInfo UnsupportedSpace(const std::string& family) {
   return {.family = family, .components = 0, .code = "UNSUPPORTED_COLOR_SPACE"};
+}
+
+// Reports whether an optional ICCBased /Range is the default [0 1 ...].
+bool DefaultRange(const QPDFObjectHandle& range, std::size_t components) {
+  if (range.isNull()) return true;
+  if (!range.isArray() ||
+      static_cast<std::size_t>(range.getArrayNItems()) != 2 * components) {
+    return false;
+  }
+  for (std::size_t index = 0; index < 2 * components; ++index) {
+    const QPDFObjectHandle item = range.getArrayItem(static_cast<int>(index));
+    double value = 0;
+    if (!item.getValueAsNumber(value) || value != (index % 2 == 0 ? 0 : 1)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Resolves [/ICCBased stream] with one, three, or four components and the
+// default range. The services layer validates the profile itself.
+SpaceInfo IccSpace(const QPDFObjectHandle& value) {
+  const QPDFObjectHandle stream = value.getArrayNItems() == 2
+                                      ? value.getArrayItem(1)
+                                      : QPDFObjectHandle::newNull();
+  if (!stream.isStream()) return UnsupportedSpace("ICCBased");
+  const QPDFObjectHandle dictionary = stream.getDict();
+  const QPDFObjectHandle count = dictionary.getKey("/N");
+  if (!count.isInteger() ||
+      (count.getIntValue() != 1 && count.getIntValue() != 3 &&
+       count.getIntValue() != 4)) {
+    return UnsupportedSpace("ICCBased");
+  }
+  const auto components = static_cast<std::size_t>(count.getIntValue());
+  if (!DefaultRange(dictionary.getKey("/Range"), components)) {
+    return UnsupportedSpace("ICCBased");
+  }
+  return {.family = "ICCBased",
+          .components = components,
+          .code = "",
+          .profile = stream.getObjGen()};
+}
+
+// Resolves [/CalGray dict], [/CalRGB dict], or [/Lab dict]. The services
+// layer validates the dictionary.
+SpaceInfo CieSpace(const std::string& family, const QPDFObjectHandle& value) {
+  const std::string label = family.substr(1);
+  if (value.getArrayNItems() != 2 || !value.getArrayItem(1).isDictionary()) {
+    return UnsupportedSpace(label);
+  }
+  return {.family = label,
+          .components = family == "/CalGray" ? std::size_t{1} : 3,
+          .code = ""};
+}
+
+// Resolves a space that can be the base of Indexed or the alternate of
+// Separation and DeviceN: a device space, ICCBased, CalGray, CalRGB, or Lab.
+SpaceInfo BaseSpace(const QPDFObjectHandle& value) {
+  if (value.isName()) {
+    const SpaceInfo device = DeviceSpace(value.getName());
+    return device.family.empty() || device.family == "Pattern"
+               ? UnsupportedSpace("Unknown")
+               : device;
+  }
+  if (!value.isArray() || value.getArrayNItems() == 0 ||
+      !value.getArrayItem(0).isName()) {
+    return UnsupportedSpace("Unknown");
+  }
+  const std::string family = value.getArrayItem(0).getName();
+  if (family == "/ICCBased") return IccSpace(value);
+  if (family == "/CalGray" || family == "/CalRGB" || family == "/Lab") {
+    return CieSpace(family, value);
+  }
+  SpaceInfo device = DeviceSpace(family);
+  if (!device.family.empty() && device.family != "Pattern" &&
+      value.getArrayNItems() == 1) {
+    return device;
+  }
+  return UnsupportedSpace(family.substr(1));
+}
+
+// A special space takes its blocker, if any, from its base or alternate.
+SpaceInfo SpecialSpace(const std::string& family, std::size_t components,
+                       const SpaceInfo& base) {
+  if (base.components == 0) return UnsupportedSpace(family);
+  return {.family = family, .components = components, .code = base.code};
+}
+
+// Resolves [/Indexed base hival lookup] with hival in [0, 255].
+SpaceInfo IndexedSpace(const QPDFObjectHandle& value) {
+  if (value.getArrayNItems() != 4) return UnsupportedSpace("Indexed");
+  const QPDFObjectHandle hival = value.getArrayItem(2);
+  const QPDFObjectHandle lookup = value.getArrayItem(3);
+  if (!hival.isInteger() || hival.getIntValue() < 0 ||
+      hival.getIntValue() > 255 || (!lookup.isString() && !lookup.isStream())) {
+    return UnsupportedSpace("Indexed");
+  }
+  return SpecialSpace("Indexed", 1, BaseSpace(value.getArrayItem(1)));
+}
+
+bool IntegerEquals(const QPDFObjectHandle& value, std::int64_t expected) {
+  return value.isInteger() && value.getIntValue() == expected;
+}
+
+// Resolves [/Pattern] for colored and [/Pattern base] for uncolored patterns.
+SpaceInfo PatternSpace(const QPDFObjectHandle& value) {
+  if (value.getArrayNItems() == 1) return DeviceSpace("/Pattern");
+  if (value.getArrayNItems() != 2) return UnsupportedSpace("Pattern");
+  const SpaceInfo base = BaseSpace(value.getArrayItem(1));
+  return SpecialSpace("Pattern", base.components, base);
+}
+
+bool IsFunction(const QPDFObjectHandle& value) {
+  return value.isDictionary() || value.isStream();
+}
+
+// Resolves [/Separation name alternate tint] and
+// [/DeviceN names alternate tint attributes?] with at most 32 colorants.
+SpaceInfo ColorantSpace(const std::string& family,
+                        const QPDFObjectHandle& value) {
+  const std::string label = family.substr(1);
+  const int items = value.getArrayNItems();
+  const bool separation = family == "/Separation";
+  if (items != 4 && (separation || items != 5)) return UnsupportedSpace(label);
+  const QPDFObjectHandle names = value.getArrayItem(1);
+  std::size_t components = 1;
+  if (separation) {
+    if (!names.isName()) return UnsupportedSpace(label);
+  } else {
+    if (!names.isArray() || names.getArrayNItems() == 0 ||
+        names.getArrayNItems() > 32 ||
+        !std::ranges::all_of(
+            names.getArrayAsVector(),
+            [](const QPDFObjectHandle& name) { return name.isName(); })) {
+      return UnsupportedSpace(label);
+    }
+    components = static_cast<std::size_t>(names.getArrayNItems());
+  }
+  if (!IsFunction(value.getArrayItem(3))) return UnsupportedSpace(label);
+  return SpecialSpace(label, components, BaseSpace(value.getArrayItem(2)));
 }
 
 bool IsNumber(const Operand& operand) {
@@ -302,7 +462,6 @@ class ContentInterpreter {
         current_(std::move(initial)) {}
 
   void Run() {
-    CheckDefaultSpaces();
     const Invocation& invocation = result_->invocations[invocation_];
     const std::size_t first = invocation.first_span;
     const std::size_t end = first + invocation.span_count;
@@ -379,7 +538,7 @@ class ContentInterpreter {
             {"j", &ContentInterpreter::ExecuteStateOnly},
             {"M", &ContentInterpreter::ExecuteStateOnly},
             {"d", &ContentInterpreter::ExecuteStateOnly},
-            {"ri", &ContentInterpreter::ExecuteStateOnly},
+            {"ri", &ContentInterpreter::ExecuteRenderingIntent},
             {"i", &ContentInterpreter::ExecuteStateOnly},
             {"cm", &ContentInterpreter::ExecuteTransform},
             {"Tc", &ContentInterpreter::ExecuteStateOnly},
@@ -501,17 +660,6 @@ class ContentInterpreter {
     return operands_[0].value;
   }
 
-  void CheckDefaultSpaces() {
-    const QPDFObjectHandle spaces = resources_.getKeyIfDict("/ColorSpace");
-    if (!spaces.isDictionary()) return;
-    for (const char* key : {"/DefaultGray", "/DefaultRGB", "/DefaultCMYK"}) {
-      if (spaces.hasKey(key)) {
-        AddBlocker("UNSUPPORTED_COLOR_SPACE", LevelSpan(),
-                   "default color space remaps device colors");
-      }
-    }
-  }
-
   [[nodiscard]] SpaceInfo ResolveSpace(const std::string& name) const {
     SpaceInfo device = DeviceSpace(name);
     if (!device.family.empty()) return device;
@@ -528,12 +676,12 @@ class ContentInterpreter {
       return UnsupportedSpace("Unknown");
     }
     const std::string family = value.getArrayItem(0).getName();
-    device = DeviceSpace(family);
-    if (!device.family.empty() &&
-        (value.getArrayNItems() == 1 || device.family == "Pattern")) {
-      return device;
+    if (family == "/Pattern") return PatternSpace(value);
+    if (family == "/Indexed") return IndexedSpace(value);
+    if (family == "/Separation" || family == "/DeviceN") {
+      return ColorantSpace(family, value);
     }
-    return UnsupportedSpace(family.substr(1));
+    return BaseSpace(value);
   }
 
   [[nodiscard]] bool HasNumbers(std::size_t count) const {
@@ -558,30 +706,40 @@ class ContentInterpreter {
     for (const Operand& operand : operands_) {
       operand_spans.push_back(operand.first_span);
     }
-    result_->color_ops.push_back({.instruction = instruction_,
-                                  .target = target,
-                                  .op = op,
-                                  .family = state.family,
-                                  .resource = resource,
-                                  .operand_spans = std::move(operand_spans),
-                                  .first_span = FirstSpan(operator_span),
-                                  .operator_span = operator_span,
-                                  .space_source = state.space_source,
-                                  .invocation = invocation_});
+    result_->color_ops.push_back(
+        {.instruction = instruction_,
+         .target = target,
+         .op = op,
+         .family = state.family,
+         .resource = resource,
+         .operand_spans = std::move(operand_spans),
+         .first_span = FirstSpan(operator_span),
+         .operator_span = operator_span,
+         .space_source = state.space_source,
+         .invocation = invocation_,
+         .profile_object = state.profile.getObj(),
+         .profile_generation = state.profile.getGen()});
   }
 
   // Records a paint. Inside a glyph, channels that use the showing text's
   // colors belong to the text paint, and a paint with no other channel is
   // recorded only there.
-  void AddPaint(const std::string& kind, bool uses_fill, bool uses_stroke,
-                std::size_t start_span, std::size_t operator_span,
-                bool has_bbox = false, const Box& bbox = {}) {
+  void RecordPaint(const std::string& kind, bool uses_fill, bool uses_stroke,
+                   std::size_t start_span, std::size_t operator_span,
+                   bool has_bbox, const Box& bbox) {
     const bool inherited_fill =
         uses_fill && current_.fill.color_source == kInheritedColor;
     const bool inherited_stroke =
         uses_stroke && current_.stroke.color_source == kInheritedColor;
     glyph_use_.inherits_fill = glyph_use_.inherits_fill || inherited_fill;
     glyph_use_.inherits_stroke = glyph_use_.inherits_stroke || inherited_stroke;
+    // A glyph paint in the showing text's color is recorded with the text
+    // paint, whose intent the services layer checks.
+    if ((inherited_fill || inherited_stroke) &&
+        current_.intent != "RelativeColorimetric") {
+      Block("UNSUPPORTED_COLOR_SPACE", operator_span,
+            "glyph sets a rendering intent for the text color");
+    }
     if (protected_ || ((!uses_fill || inherited_fill) &&
                        (!uses_stroke || inherited_stroke))) {
       return;
@@ -591,6 +749,9 @@ class ContentInterpreter {
         {.instruction = instruction_,
          .kind = kind,
          .render_mode = text ? current_.render_mode : -1,
+         .intent = current_.intent,
+         .fill_overprint = current_.fill_overprint,
+         .stroke_overprint = current_.stroke_overprint,
          .uses_fill = uses_fill,
          .uses_stroke = uses_stroke,
          .fill_source = current_.fill.color_source,
@@ -600,8 +761,26 @@ class ContentInterpreter {
          .invocation = invocation_,
          .has_bbox = has_bbox && AllFinite(bbox),
          .bbox = has_bbox && AllFinite(bbox) ? bbox : Box{}});
-    RecordCandidate(kind == "path_fill",
+    // A pattern fill is never a provable solid background.
+    RecordCandidate(kind == "path_fill" && current_.fill.family != "Pattern",
                     static_cast<std::int64_t>(result_->paints.size() - 1));
+  }
+
+  // Records a paint, then runs the patterns its channels use.
+  void AddPaint(const std::string& kind, bool uses_fill, bool uses_stroke,
+                std::size_t start_span, std::size_t operator_span,
+                bool has_bbox = false, const Box& bbox = {}) {
+    RecordPaint(kind, uses_fill, uses_stroke, start_span, operator_span,
+                has_bbox, bbox);
+    // Copies: running a cell appends spans and can reallocate state.
+    const ColorState fill = current_.fill;
+    const ColorState stroke = current_.stroke;
+    if (uses_fill && fill.family == "Pattern" && fill.supported) {
+      RunPattern(fill, operator_span);
+    }
+    if (uses_stroke && stroke.family == "Pattern" && stroke.supported) {
+      RunPattern(stroke, operator_span);
+    }
   }
 
   [[nodiscard]] bool Optional() const {
@@ -657,6 +836,14 @@ class ContentInterpreter {
 
   void ExecuteStateOnly(const std::string& /*op*/,
                         std::size_t /*operator_span*/) {}
+
+  // Tracks ri; other operands leave the intent unchanged.
+  void ExecuteRenderingIntent(const std::string& /*op*/,
+                              std::size_t /*operator_span*/) {
+    if (operands_.size() == 1 && operands_[0].kind == "name") {
+      current_.intent = IntentName(operands_[0].value);
+    }
+  }
 
   // Reads the numeric operands of the current instruction.
   template <std::size_t N>
@@ -864,7 +1051,8 @@ class ContentInterpreter {
              .components = space.components,
              .supported = space.code.empty(),
              .space_source = index,
-             .color_source = index};
+             .color_source = index,
+             .profile = space.profile};
     AddColorOp(TargetName(op), op, state, name, operator_span);
   }
 
@@ -873,11 +1061,15 @@ class ContentInterpreter {
                               std::size_t operator_span) {
     BlockColorInPath(operator_span);
     if (BlockGlyphColor(operator_span)) return;
+    ColorState& state = TargetState(op);
+    if (state.family == "Pattern" && state.supported) {
+      ExecutePatternColor(op, operator_span, state);
+      return;
+    }
     if (!operands_.empty() && operands_.back().kind == "name") {
       Block("UNSUPPORTED_PATTERN", operator_span, "pattern color");
       return;
     }
-    ColorState& state = TargetState(op);
     if (state.space_source == kInheritedColor) {
       Block("UNSUPPORTED_TYPE3_FONT", operator_span,
             "glyph color uses the text color space");
@@ -889,6 +1081,73 @@ class ContentInterpreter {
     }
     state.color_source = NextColorOpIndex();
     AddColorOp(TargetName(op), op, state, "", operator_span);
+  }
+
+  // Applies scn or SCN in a Pattern space: the base components of an
+  // uncolored pattern, then the name of a tiling pattern.
+  void ExecutePatternColor(const std::string& op, std::size_t operator_span,
+                           ColorState& state) {
+    const std::size_t components = state.components;
+    if (operands_.size() != components + 1 || operands_.back().kind != "name" ||
+        !std::all_of(operands_.begin(), operands_.end() - 1, IsNumber)) {
+      Block("INVALID_CONTENT", operator_span, "invalid pattern operands");
+      return;
+    }
+    const std::string name = operands_.back().value;
+    const QPDFObjectHandle pattern = Lookup("/Pattern", name);
+    if (!pattern.isDictionary() && !pattern.isStream()) {
+      Block("MISSING_RESOURCE", operator_span, "missing pattern resource");
+      return;
+    }
+    const QPDFObjectHandle dictionary =
+        pattern.isStream() ? pattern.getDict() : pattern;
+    if (IntegerEquals(dictionary.getKey("/PatternType"), 2)) {
+      Block("UNSUPPORTED_SHADING", operator_span, "shading pattern");
+      state.supported = false;
+      return;
+    }
+    const QPDFObjectHandle paint = dictionary.getKey("/PaintType");
+    const bool colored = IntegerEquals(paint, 1);
+    if (!pattern.isStream() ||
+        !IntegerEquals(dictionary.getKey("/PatternType"), 1) ||
+        (!colored && !IntegerEquals(paint, 2)) ||
+        colored != (components == 0)) {
+      Block("INVALID_CONTENT", operator_span,
+            "pattern does not match its color space");
+      return;
+    }
+    state.color_source = NextColorOpIndex();
+    state.pattern = pattern;
+    state.pattern_name = name;
+    state.pattern_colored = colored;
+    AddColorOp(TargetName(op), op, state, name, operator_span);
+  }
+
+  // Runs the cell of a tiling pattern that a paint uses, once per pattern in
+  // each invocation. The pattern matrix is not modeled, so cell geometry is
+  // unknown. Uncolored cells define coverage only and run protected.
+  void RunPattern(const ColorState& color, std::size_t operator_span) {
+    if (!color.pattern.isStream()) {
+      Block("INVALID_CONTENT", operator_span, "paint uses no pattern");
+      return;
+    }
+    if (kind_ == ContentKind::kGlyph) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "pattern inside a Type 3 glyph");
+      return;
+    }
+    const QPDFObjGen id = color.pattern.getObjGen();
+    if (std::ranges::find(context_->active_forms, id) !=
+            context_->active_forms.end() ||
+        !context_->patterns.insert({id, invocation_}).second) {
+      return;
+    }
+    GraphicsState initial;
+    initial.geometry_known = false;
+    initial.optional = Optional();
+    RunForm(color.pattern_colored ? "pattern" : "uncolored_pattern",
+            color.pattern_name, color.pattern, operator_span, initial,
+            protected_ || !color.pattern_colored);
   }
 
   void ExecuteSave(const std::string& /*op*/, std::size_t /*operator_span*/) {
@@ -1256,6 +1515,9 @@ class ContentInterpreter {
             "non-normal blend mode is not qualified");
     }
     ApplyTransparency(state);
+    const QPDFObjectHandle intent = state.getKey("/RI");
+    if (intent.isName()) current_.intent = IntentName(intent.getName());
+    ApplyOverprint(state);
     RunSoftMask(state, operator_span);
     if (state.hasKey("/Font")) {
       const QPDFObjectHandle font = state.getKey("/Font");
@@ -1279,6 +1541,17 @@ class ContentInterpreter {
     if (state.hasKey("/SMask")) {
       current_.soft_mask = !state.getKey("/SMask").isNameAndEquals("/None");
     }
+  }
+
+  // /OP sets stroke overprint, and fill overprint unless /op is present.
+  void ApplyOverprint(const QPDFObjectHandle& state) {
+    const QPDFObjectHandle stroke = state.getKey("/OP");
+    const QPDFObjectHandle fill = state.getKey("/op");
+    if (stroke.isBool()) {
+      current_.stroke_overprint = stroke.getBoolValue();
+      if (!fill.isBool()) current_.fill_overprint = stroke.getBoolValue();
+    }
+    if (fill.isBool()) current_.fill_overprint = fill.getBoolValue();
   }
 
   static bool IsNormalBlendName(const QPDFObjectHandle& name) {
