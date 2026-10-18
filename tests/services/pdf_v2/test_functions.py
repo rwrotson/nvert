@@ -90,6 +90,7 @@ def test_exponential_functions_default_to_black_and_white() -> None:
         {"Domain": _array(0, 1), "N": NameObject("/One")},
         {"Domain": _array(0, 1), "N": BooleanObject(value=True)},
         {"Domain": _array(0, 1), "N": FloatObject(math.inf)},
+        {"Domain": _array(0, 1), "N": NumberObject(10**400)},
         {"Domain": _array(0, 1), "N": NumberObject(1), "C0": _array(0, 0)},
         {"Domain": _array(-1, 1), "N": FloatObject(0.5)},
         {"Domain": _array(-1, 1), "N": NumberObject(-1)},
@@ -267,6 +268,7 @@ def test_sampled_functions_must_be_streams() -> None:
     [
         (NumberObject(1), "dictionary"),
         (_dictionary(FunctionType=NumberObject(7), Domain=_array(0, 1)), "type"),
+        (_dictionary(FunctionType=FloatObject(2.0), Domain=_array(0, 1)), "type"),
         (_dictionary(FunctionType=NumberObject(2), Domain=_array(1, 0)), "Domain"),
         (_dictionary(FunctionType=NumberObject(2), Domain=_array(0)), "Domain"),
         (_dictionary(FunctionType=NumberObject(2), Domain=NumberObject(1)), "Domain"),
@@ -275,6 +277,7 @@ def test_sampled_functions_must_be_streams() -> None:
             "Domain",
         ),
         (_dictionary(FunctionType=NumberObject(2), Domain=_array(0, math.inf)), "Domain"),
+        (_dictionary(FunctionType=NumberObject(2), Domain=_array(0, 10**400)), "Domain"),
         (_dictionary(FunctionType=NumberObject(2), Domain=_array(*[0, 1] * 5)), "input count"),
         (_dictionary(FunctionType=NumberObject(4), Domain=_array(0, 1)), "stream"),
     ],
@@ -295,6 +298,34 @@ def test_functions_reject_deep_nesting_and_wrong_inputs() -> None:
         parse_function(function, _read, MAX_DEPTH + 1)
     with pytest.raises(FunctionError, match="input count"):
         parse_function(function, _read)((0.1, 0.2))
+
+
+@pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf, 10**400, True])
+def test_functions_reject_nonfinite_or_nonnumeric_inputs(value: float) -> None:
+    function = parse_function(
+        _dictionary(FunctionType=NumberObject(2), Domain=_array(0, 1), N=NumberObject(1)),
+        _read,
+    )
+
+    with pytest.raises(FunctionError, match="input"):
+        function((value,))
+
+
+def test_sampled_function_rejects_overflowing_interpolation_span() -> None:
+    function = parse_function(
+        _stream(
+            bytes([0, 255]),
+            FunctionType=NumberObject(0),
+            Domain=_array(-1e308, 1e308),
+            Range=_array(0, 1),
+            Size=_array(2),
+            BitsPerSample=NumberObject(8),
+        ),
+        _read,
+    )
+
+    with pytest.raises(FunctionError, match="interpolation span"):
+        function((0.0,))
 
 
 @pytest.mark.parametrize(

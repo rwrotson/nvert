@@ -2679,6 +2679,12 @@ service converts that color using the declared gamma. The inversion and independ
 checks pass, but render qualification for this space remains open. Stage 5e must resolve how to
 qualify calibrated colors across the required viewers before claiming their render tier passes.
 
+Stage 5d groundwork: the existing function evaluator now rejects oversized numeric objects,
+nonfinite or invalid inputs, noninteger function types, and interpolation spans that overflow
+instead of leaking an exception or silently evaluating the wrong value. Shading transforms are
+still unsupported; their resource edits, writer support, and independent verification remain to
+be implemented together.
+
 ### Stage 6: optional images and interactive surfaces
 
 Implement lossless pixel recoloring for qualified formats, palette handling, protected alpha/masks,

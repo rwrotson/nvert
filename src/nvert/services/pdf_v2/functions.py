@@ -3,7 +3,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from pypdf.generic import ArrayObject, DictionaryObject, PdfObject, StreamObject
+from pypdf.generic import ArrayObject, DictionaryObject, NumberObject, PdfObject, StreamObject
 
 # Bounds on untrusted function definitions and their evaluation.
 MAX_INPUTS = 4
@@ -27,19 +27,29 @@ class FunctionError(ValueError):
     """Report a function definition or evaluation that is not supported."""
 
 
+def _finite_number(value: object, name: str) -> float:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        raise FunctionError(f"function {name} is invalid")
+    try:
+        number = float(value)
+    except (OverflowError, ValueError) as error:
+        raise FunctionError(f"function {name} is invalid") from error
+    if not math.isfinite(number):
+        raise FunctionError(f"function {name} is invalid")
+    return number
+
+
+def _function_kind(value: object) -> int:
+    if not isinstance(value, NumberObject):
+        raise FunctionError("function type is invalid")
+    return int(value)
+
+
 def _numbers(value: PdfObject | None, name: str, count: int | None = None) -> list[float]:
     resolved = value.get_object() if value is not None else None
     if not isinstance(resolved, ArrayObject) or (count is not None and len(resolved) != count):
         raise FunctionError(f"function {name} is invalid")
-    result = []
-    for item in resolved:
-        number = item.get_object()
-        if not isinstance(number, (int, float)) or isinstance(number, bool):
-            raise FunctionError(f"function {name} is invalid")
-        if not math.isfinite(float(number)):
-            raise FunctionError(f"function {name} is invalid")
-        result.append(float(number))
-    return result
+    return [_finite_number(item.get_object(), name) for item in resolved]
 
 
 def _integers(value: PdfObject | None, name: str, count: int) -> list[int]:
@@ -79,6 +89,8 @@ def _interpolate(value: float, source: tuple[float, float], target: tuple[float,
     span = source[1] - source[0]
     if span == 0:
         return target[0]
+    if not math.isfinite(span):
+        raise FunctionError("function interpolation span is not finite")
     return target[0] + (value - source[0]) * (target[1] - target[0]) / span
 
 
@@ -100,7 +112,10 @@ class PdfFunction:
         """Evaluate the function at clipped inputs."""
         if len(values) != self.inputs:
             raise FunctionError("function input count differs")
-        clipped = [_clip(value, bounds) for value, bounds in zip(values, self.domain, strict=True)]
+        clipped = [
+            _clip(_finite_number(value, "input"), bounds)
+            for value, bounds in zip(values, self.domain, strict=True)
+        ]
         result = self._evaluate(clipped)
         if len(result) != self.outputs or not all(math.isfinite(item) for item in result):
             raise FunctionError("function output is invalid")
@@ -118,7 +133,7 @@ def parse_function(value: PdfObject, read: StreamReader, depth: int = 0) -> PdfF
     function = value.get_object()
     if not isinstance(function, DictionaryObject):
         raise FunctionError("function is not a dictionary or stream")
-    kind = function.get("/FunctionType")
+    kind = _function_kind(function.get("/FunctionType"))
     domain = tuple(_pairs(_numbers(function.get("/Domain"), "Domain"), "Domain"))
     bounds = (
         tuple(_pairs(_numbers(function.get("/Range"), "Range"), "Range"))
@@ -237,15 +252,9 @@ def _exponential(
     first = _numbers(function["/C0"], "C0") if "/C0" in function else [0.0]
     last = _numbers(function["/C1"], "C1") if "/C1" in function else [1.0]
     exponent = function.get("/N")
-    if (
-        len(first) != len(last)
-        or not 1 <= len(first) <= MAX_OUTPUTS
-        or not isinstance(exponent, (int, float))
-        or isinstance(exponent, bool)
-        or not math.isfinite(float(exponent))
-    ):
+    if len(first) != len(last) or not 1 <= len(first) <= MAX_OUTPUTS:
         raise FunctionError("exponential function is invalid")
-    power = float(exponent)
+    power = _finite_number(exponent, "exponent")
     low, high = domain[0]
     if (not power.is_integer() and low < 0) or (power < 0 and low <= 0 <= high):
         raise FunctionError("exponential function domain is invalid")
