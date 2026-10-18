@@ -184,10 +184,11 @@ def test_fractional_indexes_are_accepted_below_one_half() -> None:
     assert _codes(plan_bytes(ambiguous, _INVERT)) == [RejectionCode.UNSUPPORTED_COLOR_SPACE]
 
 
-def test_separation_colors_change_family_after_a_reset() -> None:
+@pytest.mark.parametrize("name", ["/Spot", "/All"])
+def test_separation_colors_change_family_after_a_reset(name: str) -> None:
     source = _pdf(
         b"/Sp cs 0 0 10 10 re f",
-        {"/Sp": _separation(pikepdf.Name.DeviceRGB, _linear([1, 1, 1], [1, 0, 0]))},
+        {"/Sp": _separation(pikepdf.Name.DeviceRGB, _linear([1, 1, 1], [1, 0, 0]), name)},
     )
 
     plan = plan_bytes(source, _INVERT)
@@ -217,10 +218,11 @@ def test_unchanged_separation_colors_verify() -> None:
     _verified(source, plan)
 
 
-def test_overprint_blocks_replacing_colorant_colors() -> None:
+@pytest.mark.parametrize("name", ["/Spot", "/All"])
+def test_overprint_blocks_replacing_colorant_colors(name: str) -> None:
     source = _pdf(
         b"/Op gs /Sp cs 0 0 10 10 re f",
-        {"/Sp": _separation(pikepdf.Name.DeviceRGB, _linear([1, 1, 1], [1, 0, 0]))},
+        {"/Sp": _separation(pikepdf.Name.DeviceRGB, _linear([1, 1, 1], [1, 0, 0]), name)},
         {"/ExtGState": lambda _pdf: pikepdf.Dictionary(Op=pikepdf.Dictionary(op=True))},
     )
 

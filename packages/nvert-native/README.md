@@ -16,8 +16,10 @@ the page's lexical spans, every color-setting instruction (`g`, `rg`, `k`, `cs`,
 their stroking forms) with its operand spans and the instruction that selected the current color
 space, every paint use (path fill or stroke, text by rendering mode, image-mask stencil) with the
 color instructions that define its fill and stroke colors, and page blockers with stable codes.
-Index `-1` means the initial DeviceGray black. Blockers cover unsupported color spaces, CMYK
-without a profile, patterns, shadings, inline images, unknown operators
+Index `-1` means the initial DeviceGray black. The interpreter records device, calibrated,
+ICCBased, Indexed, Separation, DeviceN, and tiling-pattern colors. The V2 service resolves their
+screen colors and requires a source profile for CMYK paints. Blockers cover unsupported color
+spaces and patterns, shadings, inline images, unknown operators
 outside `BX`/`EX`, missing resources, and invalid content; at most 64 are recorded per page while
 `blocker_count` counts all of them. `InterpretPolicy` adds a 256-entry graphics-state and operand
 nesting limit and a 4,096-operand stack limit to `ScanPolicy`. `IsolatedDocument.interpret_pages()`

@@ -57,11 +57,14 @@ edits. It is a service-level API; the CLI still runs the V1 processor above.
 2. `native.interpret_document` runs the C++ interpreter of `nvert-native` in bounded worker
    processes. It returns each page's lexical spans, color instructions, paint uses, and blockers;
    it is the only module that imports `nvert_native`.
-3. `plan_transform` resolves DeviceGray and DeviceRGB colors exactly, applies `Invert`, `Replace`,
-   `SetColor`, or `Background` to the paint uses a `PaintSelector` chooses, and plans byte patches: changed
-   numeric operands,
-   explicit setters for implicit colors, or local set and restore pairs. Any blocker rejects the
-   whole plan with stable codes. Form XObjects, soft-mask groups, and Type 3 glyphs run as
+3. `plan_transform` resolves device, calibrated, ICCBased, Indexed, Separation, DeviceN, and
+   tiling-pattern colors in their resource contexts. CMYK colors require a source profile from
+   DefaultCMYK, an output intent, or the transform policy; tint functions are evaluated for
+   Separation and DeviceN. Shadings remain unsupported. The planner applies `Invert`, `Replace`,
+   `SetColor`, or `Background` to the paint uses a `PaintSelector` chooses and plans byte patches:
+   changed numeric operands, explicit setters for implicit colors, or local set and restore pairs.
+   Any blocker rejects the whole plan with stable codes. Form XObjects, soft-mask groups, Type 3
+   glyphs, and tiling-pattern cells run as
    invocations of their page; `routing.py` edits a shared stream in place when its uses agree and
    otherwise routes a use to a clone through a copy-on-write `/Resources` dictionary.
    `background.py` classifies each page from the interpreter's geometry facts: an explicit

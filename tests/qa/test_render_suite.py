@@ -381,6 +381,54 @@ def test_planned_inversion_inside_forms_and_glyphs(
     _assert_inverted(original, _planned_inversion(original, tmp_path), 72)
 
 
+@pytest.mark.parametrize("paint_type", [1, 2], ids=["colored", "uncolored"])
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_inversion_of_tiling_patterns(tmp_path: Path, paint_type: int, dpi: int) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        cell = pdf.make_stream(
+            (b"1 0 0 rg " if paint_type == 1 else b"") + b"0 0 5 5 re f",
+            PatternType=1,
+            PaintType=paint_type,
+            TilingType=1,
+            BBox=[0, 0, 10, 10],
+            XStep=10,
+            YStep=10,
+            Resources=pikepdf.Dictionary(),
+        )
+        spaces = (
+            pikepdf.Dictionary()
+            if paint_type == 1
+            else pikepdf.Dictionary(Cs=[pikepdf.Name.Pattern, pikepdf.Name.DeviceRGB])
+        )
+        return pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P=cell), ColorSpace=spaces)
+
+    color = b"/Pattern cs /P scn" if paint_type == 1 else b"/Cs cs 1 0 0 /P scn"
+    original = _page(color + b" 72 72 200 100 re f", resources=resources)
+
+    _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_calgray_renderer_mismatch_is_visible_to_the_oracle(tmp_path: Path, dpi: int) -> None:
+    def resources(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        space = pikepdf.Array(
+            [
+                pikepdf.Name.CalGray,
+                pikepdf.Dictionary(WhitePoint=[0.9505, 1, 1.089], Gamma=2.2),
+            ]
+        )
+        return pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(Cg=space))
+
+    original = _page(b"/Cg cs 0.1 sc 72 72 200 100 re f", resources=resources)
+    inverted = _planned_inversion(original, tmp_path)
+
+    # Both local renderers use raw CalGray components, while V2 applies its specified gamma.
+    for engine in ENGINES:
+        result = color_tier(_render(original, engine, dpi), _render(inverted, engine, dpi))
+        assert result.status == "FAIL", engine
+        assert result.failing_pixels > 0, engine
+
+
 @pytest.mark.parametrize("page", [_form_page, _glyph_page])
 def test_off_by_levels_mutants_inside_forms_and_glyphs_fail_the_color_tier(
     page: Callable[[bytes], bytes],

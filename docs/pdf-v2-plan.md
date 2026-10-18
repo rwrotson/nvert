@@ -2656,7 +2656,28 @@ the same points and with the same dedupe as the interpreter. All five smoke-corp
 Stage 4 rejected with `UNSUPPORTED_PATTERN` use shading patterns and now stop at
 `UNSUPPORTED_SHADING`. `uv run poe check` passes (1,432 tests, 98.36% branch coverage; 120
 GoogleTest tests, 99.20% line and 96.22% branch coverage), as do 254 native Python tests. The
-smoke render run for 5a to 5c has not been executed yet.
+5a–5c smoke run (`structure,render`, 300 files, at most 20 pages per file) publishes 127 files,
+18 more than the Stage 4 baseline. The other 166 are rejected, and the same seven files fail
+because MuPDF cannot render their originals (`RENDER_UNAVAILABLE`); there are no new failures.
+Inversion pages pass 2,176 T1, 2,176 T2, and 1,088 T3 checks, with no inversion `FAIL`, `CRASH`,
+`TIMEOUT`, or `UNSTABLE`. Synthetic colored and uncolored tiling patterns pass both local renderers
+at 72 and 144 DPI.
+
+Current Stage 5 capability and qualification status:
+
+| Feature | Implemented and tested | Remaining qualification or blocker |
+| --- | --- | --- |
+| CalGray, CalRGB, Lab, ICCBased, Indexed | Operand-level inversion and contract verification | CalGray gamma display differs in the local PDFium and MuPDF renderers |
+| Separation and DeviceN | Tint transforms, `/None` and `/All` handling, overprint rejection | Selected colors that cannot be represented remain `UNSUPPORTED_COLOR_CHANGE` |
+| DeviceCMYK and DefaultCMYK | Explicit source profile, output intent, or DefaultCMYK; profile provenance in the plan | A selected CMYK color without a source profile remains `MISSING_SOURCE_PROFILE` |
+| Colored and uncolored tiling patterns | Cell and base-color inversion, contract verification, synthetic rendering | Shading patterns remain `UNSUPPORTED_SHADING` |
+| Functions and shadings | Function evaluation supports colorant transforms | Function rewrites and affine shading transforms are Stage 5d |
+
+The CalGray render check deliberately records a failure of the current T1 oracle: both local
+renderers display the raw gray component for a `/CalGray` space with `/Gamma 2.2`, while the
+service converts that color using the declared gamma. The inversion and independent contract
+checks pass, but render qualification for this space remains open. Stage 5e must resolve how to
+qualify calibrated colors across the required viewers before claiming their render tier passes.
 
 ### Stage 6: optional images and interactive surfaces
 
