@@ -129,6 +129,7 @@ _ANNOTATION_ENTRIES = {
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/FreeText": (("/DA", "text"),),
+    "/Widget": (("/MK", "path_fill"),),
 }
 
 type _Operation = tuple[list[PdfObject], bytes]
@@ -1982,6 +1983,8 @@ def _selected_annotation_entries(
 def _check_annotation_color(
     before: DictionaryObject, after: DictionaryObject, name: str, operation: PaintOperation
 ) -> bool:
+    if name == "/MK":
+        return _check_widget_colors(before.raw_get(name), after.raw_get(name), operation)
     if name == "/DA":
         try:
             original = parse_default_appearance(before.raw_get(name))
@@ -2007,6 +2010,50 @@ def _check_annotation_color(
     return target != source
 
 
+def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintOperation) -> bool:
+    if not isinstance(source, DictionaryObject) or not isinstance(target, DictionaryObject):
+        raise _fail("widget appearance characteristics are not direct dictionaries")
+    if set(source.keys()) != set(target.keys()):
+        raise _fail("widget appearance characteristics keys changed")
+    changed = False
+    for name in ("/BC", "/BG"):
+        if name not in source:
+            continue
+        original, updated = source.raw_get(name), target.raw_get(name)
+        if isinstance(original, ArrayObject) and not original:
+            if not isinstance(updated, ArrayObject) or updated:
+                raise _fail("transparent widget color changed")
+            continue
+        before = _annotation_color(original)
+        after = _annotation_color(updated)
+        expected = operation.apply(before)
+        if expected.family != after.family or any(
+            abs(x - y) > Decimal("0.000001")
+            for x, y in zip(expected.components, after.components, strict=True)
+        ):
+            raise _fail("widget color differs from the requested operation")
+        changed |= expected != before
+    return changed
+
+
+def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
+    if node.get("/FT") != "/Tx" or "/Parent" in node:
+        raise _fail("widget is not a merged text field")
+    root = reader.trailer["/Root"]
+    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
+    if not isinstance(form, DictionaryObject) or any(
+        key in form for key in ("/XFA", "/AA", "/NeedAppearances")
+    ):
+        raise _fail("widget AcroForm is not qualified")
+    fields = form.get("/Fields")
+    if not isinstance(fields, ArrayObject) or not any(
+        isinstance(item, IndirectObject)
+        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        for item in fields
+    ):
+        raise _fail("widget is not a root AcroForm field")
+
+
 def _annotation_has_dynamic_actions(annotation: DictionaryObject) -> bool:
     action = annotation.get("/A")
     return "/AA" in annotation or (
@@ -2021,6 +2068,19 @@ def _expected_annotation_names(
     operation: PaintOperation,
 ) -> set[str]:
     return {name for name in selected if _check_annotation_color(before, after, name, operation)}
+
+
+def _check_annotation_qualification(
+    reader: PdfReader, annotation: AnnotationInventory, before: DictionaryObject
+) -> None:
+    if "/AP" in before:
+        raise _fail("selected annotation color has an appearance")
+    if _annotation_has_dynamic_actions(before):
+        raise _fail("selected annotation color has dynamic actions")
+    if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
+        raise _fail("selected annotation uses rich text")
+    if annotation.subtype == "/Widget":
+        _check_widget_field(reader, before, annotation.ref)
 
 
 def _check_annotation(
@@ -2040,12 +2100,7 @@ def _check_annotation(
     ).get_object()
     if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
         raise _fail("annotation is not a dictionary")
-    if "/AP" in before:
-        raise _fail("selected annotation color has an appearance")
-    if _annotation_has_dynamic_actions(before):
-        raise _fail("selected annotation color has dynamic actions")
-    if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
-        raise _fail("selected annotation uses rich text")
+    _check_annotation_qualification(decoders[0].reader, annotation, before)
     expected_names = _expected_annotation_names(before, after, selected, plan.operation)
     if not expected_names:
         return False

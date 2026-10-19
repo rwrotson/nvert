@@ -1,0 +1,265 @@
+from collections.abc import Callable
+from dataclasses import replace
+from io import BytesIO
+
+import pikepdf
+import pytest
+from pypdf.generic import ArrayObject, DictionaryObject, NameObject
+
+from nvert.services.pdf_v2 import (
+    Invert,
+    PaintSelector,
+    RejectionCode,
+    Replace,
+    SetColor,
+    TransformPlan,
+    TransformPolicy,
+    plan_bytes,
+    verify_transform,
+)
+from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.verify_transform import _check_widget_colors
+from nvert.services.pdf_v2.writer import append_content_batch_revision
+
+type Build = Callable[..., bytes]
+
+
+def _widget(
+    content_pdf: Build, *, transparent_border: bool = False, indirect_mk: bool = False
+) -> bytes:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"")))
+    mk = pikepdf.Dictionary(
+        BC=pikepdf.Array([] if transparent_border else [0.2, 0.4, 0.6]),
+        BG=pikepdf.Array([0.1]),
+        R=90,
+    )
+    widget = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot,
+            Subtype=pikepdf.Name.Widget,
+            Rect=pikepdf.Array([0, 0, 50, 20]),
+            FT=pikepdf.Name.Tx,
+            T="Name",
+            V="Ada",
+            DA=pikepdf.String("/Helv 12 Tf 0 g"),
+            MK=pdf.make_indirect(mk) if indirect_mk else mk,
+        )
+    )
+    pdf.pages[0].obj.Annots = pikepdf.Array([widget])
+    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([widget]))
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+def _candidate(source: bytes, plan: TransformPlan) -> bytes:
+    return append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+
+
+def test_direct_widget_mk_colors_are_revised_without_field_changes(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/MK"]
+    assert plan.affected_pages == (0,)
+
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        assert [float(value) for value in widget.MK.BC] == pytest.approx([0.8, 0.6, 0.4])
+        assert [float(value) for value in widget.MK.BG] == pytest.approx([0.9])
+        assert widget.MK.R == 90
+        assert str(widget.V) == "Ada"
+        assert pdf.Root.AcroForm.Fields[0].objgen == widget.objgen
+
+
+def test_transparent_widget_border_stays_transparent(content_pdf: Build) -> None:
+    source = _widget(content_pdf, transparent_border=True)
+    plan = plan_bytes(source, SetColor((255, 0, 128)))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        mk = pdf.pages[0].Annots[0].MK
+        assert list(mk.BC) == []
+        assert [float(value) for value in mk.BG] == pytest.approx([1, 0, 128 / 255], abs=1e-6)
+
+
+def test_widget_mk_follows_path_selector_and_replace(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    assert plan_bytes(source, Invert(canvas="preserve"), policy).unchanged
+
+    plan = plan_bytes(source, Replace((51, 102, 153), (255, 0, 0)))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        mk = pdf.pages[0].Annots[0].MK
+        assert [float(value) for value in mk.BC] == pytest.approx([1, 0, 0])
+        assert [float(value) for value in mk.BG] == pytest.approx([0.1])
+
+
+def test_widget_mk_without_matching_color_is_unchanged(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    plan = plan_bytes(source, Replace((0, 0, 0), (255, 255, 255)))
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
+def test_widget_mk_with_only_background_recolors(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        del pdf.pages[0].Annots[0].MK["/BC"]
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        mk = pdf.pages[0].Annots[0].MK
+        assert "/BC" not in mk
+        assert [float(value) for value in mk.BG] == pytest.approx([0.9])
+
+
+def test_widget_mk_without_colors_is_unchanged(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        mk = pdf.pages[0].Annots[0].MK
+        del mk["/BC"]
+        del mk["/BG"]
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
+def test_unregistered_widget_field_is_blocked(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.Root.AcroForm.Fields = pikepdf.Array([])
+        output = BytesIO()
+        with pytest.warns(pikepdf.PageCopyWarning):
+            pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
+def test_widget_mk_contract_rejects_changed_rotation(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    raw = plan.object_revisions[0].entries[0][1].replace(b"/R 90", b"/R 180")
+    assert raw != plan.object_revisions[0].entries[0][1]
+    wrong = replace(
+        plan, object_revisions=(replace(plan.object_revisions[0], entries=(("/MK", raw),)),)
+    )
+    with pytest.raises(VerificationError, match="characteristics changed"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+@pytest.mark.parametrize("raw", [b"42", b"<< /BC [0.8 0.6 0.4] /BG [0.9] /R 90 /CA (x) >>"])
+def test_widget_mk_contract_rejects_changed_structure(content_pdf: Build, raw: bytes) -> None:
+    source = _widget(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    wrong = replace(
+        plan, object_revisions=(replace(plan.object_revisions[0], entries=(("/MK", raw),)),)
+    )
+    with pytest.raises(VerificationError, match="widget appearance characteristics"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+def test_widget_color_verifier_rejects_missing_dictionary_or_entry() -> None:
+    source = DictionaryObject({NameObject("/BC"): ArrayObject()})
+    with pytest.raises(VerificationError, match="direct dictionaries"):
+        _check_widget_colors(source, ArrayObject(), Invert(canvas="preserve"))
+    with pytest.raises(VerificationError, match="keys changed"):
+        _check_widget_colors(source, DictionaryObject(), Invert(canvas="preserve"))
+
+
+def test_widget_mk_contract_rejects_forged_color(content_pdf: Build) -> None:
+    source = _widget(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    raw = plan.object_revisions[0].entries[0][1].replace(b"[0.9]", b"[0]")
+    assert raw != plan.object_revisions[0].entries[0][1]
+    wrong = replace(
+        plan, object_revisions=(replace(plan.object_revisions[0], entries=(("/MK", raw),)),)
+    )
+    with pytest.raises(VerificationError, match="widget color differs"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+def test_widget_mk_contract_rejects_new_color_on_transparent_border(content_pdf: Build) -> None:
+    source = _widget(content_pdf, transparent_border=True)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    raw = plan.object_revisions[0].entries[0][1].replace(b"/BC [ ]", b"/BC [0]")
+    assert raw != plan.object_revisions[0].entries[0][1]
+    wrong = replace(
+        plan, object_revisions=(replace(plan.object_revisions[0], entries=(("/MK", raw),)),)
+    )
+    with pytest.raises(VerificationError, match="transparent widget color changed"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+@pytest.mark.parametrize(
+    "alteration",
+    [
+        "indirect",
+        "cmyk",
+        "xfa",
+        "form_action",
+        "need_appearances",
+        "parent",
+        "button",
+    ],
+)
+def test_unqualified_widget_mk_is_blocked(content_pdf: Build, alteration: str) -> None:
+    source = _widget(content_pdf, indirect_mk=alteration == "indirect")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        if alteration == "cmyk":
+            widget.MK.BC = pikepdf.Array([0.2, 0.3, 0.4, 0.5])
+        elif alteration == "xfa":
+            pdf.Root.AcroForm.XFA = pikepdf.String("dynamic")
+        elif alteration == "form_action":
+            pdf.Root.AcroForm.AA = pikepdf.Dictionary()
+        elif alteration == "need_appearances":
+            pdf.Root.AcroForm.NeedAppearances = True
+        elif alteration == "parent":
+            widget.Parent = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Tx))
+        elif alteration == "button":
+            widget.FT = pikepdf.Name.Btn
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
+@pytest.mark.parametrize("alteration", ["appearance", "annotation_action", "javascript"])
+def test_widget_appearance_or_actions_are_blocked(content_pdf: Build, alteration: str) -> None:
+    source = _widget(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        if alteration == "appearance":
+            widget.AP = pikepdf.Dictionary(N=pdf.make_stream(b"q Q"))
+        elif alteration == "annotation_action":
+            widget.AA = pikepdf.Dictionary()
+        else:
+            widget.A = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS="alert(1)")
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    expected = [RejectionCode.UNSUPPORTED_ANNOTATION_COLOR]
+    if alteration == "appearance":
+        expected.insert(0, RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE)
+    assert [blocker.code for blocker in plan.blockers] == expected

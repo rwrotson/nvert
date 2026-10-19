@@ -300,7 +300,7 @@ def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -
         return {"/C", "/IC"} & set(original.keys())
     if annotation_subtype == "/FreeText" and "/RC" not in original and "/DS" not in original:
         return {"/DA"} & set(original.keys())
-    return set()
+    return {"/MK"} & set(original.keys()) if annotation_subtype == "/Widget" else set()
 
 
 def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
@@ -319,6 +319,31 @@ def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> 
     return set()
 
 
+def _check_widget_characteristics(
+    original: pikepdf.Dictionary | pikepdf.Stream,
+    updated: pikepdf.Dictionary | pikepdf.Stream,
+    names: set[str],
+    known: _KnownObjects,
+) -> None:
+    if "/MK" not in names:
+        return
+    source_mk, target_mk = original.get("/MK"), updated.get("/MK")
+    if not isinstance(source_mk, pikepdf.Dictionary) or not isinstance(
+        target_mk, pikepdf.Dictionary
+    ):
+        raise VerificationError(
+            "widget appearance characteristics differ", check="existing_objects"
+        )
+    if set(source_mk.keys()) != set(target_mk.keys()) or any(
+        not _same_value(source_mk[str(key)], target_mk[str(key)], known)
+        for key in source_mk
+        if key not in ("/BC", "/BG")
+    ):
+        raise VerificationError(
+            "widget appearance characteristics changed", check="existing_objects"
+        )
+
+
 def _check_revision_entries(
     original: pikepdf.Dictionary | pikepdf.Stream,
     updated: pikepdf.Dictionary | pikepdf.Stream,
@@ -331,6 +356,7 @@ def _check_revision_entries(
         raise VerificationError(
             "object revision edits unsupported entries", check="existing_objects"
         )
+    _check_widget_characteristics(original, updated, names, known)
     ignored = (
         {"/Length", "/Filter", "/DecodeParms"} if isinstance(original, pikepdf.Stream) else set()
     )

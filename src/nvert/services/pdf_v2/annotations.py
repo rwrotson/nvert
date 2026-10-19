@@ -27,6 +27,14 @@ from nvert.services.pdf_v2.types import (
     ObjectRef,
     ObjectRevision,
 )
+from nvert.services.pdf_v2.writer import (
+    _entry,
+    _name_text,
+    _object_entries,
+    _open_source,
+    _raw_entries_at,
+    _SourceSnapshot,
+)
 
 _RGB_CHANNELS = 3
 _GRAY_CHANNELS = 1
@@ -40,6 +48,7 @@ _COLOR_ENTRIES = {
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/FreeText": (("/DA", "text"),),
+    "/Widget": (("/MK", "path_fill"),),
 }
 
 
@@ -152,21 +161,91 @@ def _dynamic_actions(node: DictionaryObject) -> bool:
     )
 
 
-def _revision(
+def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
+    if node.get("/FT") != "/Tx" or "/Parent" in node:
+        raise ValueError("widget must be a merged text field")
+    root = reader.trailer["/Root"]
+    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
+    if not isinstance(form, DictionaryObject) or any(
+        key in form for key in ("/XFA", "/AA", "/NeedAppearances")
+    ):
+        raise ValueError("widget AcroForm is not qualified")
+    fields = form.get("/Fields")
+    if not isinstance(fields, ArrayObject) or not any(
+        isinstance(item, IndirectObject)
+        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        for item in fields
+    ):
+        raise ValueError("widget is not a root AcroForm field")
+
+
+def _widget_replacements(mk: DictionaryObject, operation: PaintOperation) -> dict[str, bytes]:
+    replacements: dict[str, bytes] = {}
+    for name in ("/BC", "/BG"):
+        if name not in mk:
+            continue
+        value = mk.raw_get(name)
+        if isinstance(value, ArrayObject) and not value:
+            continue
+        current = _color(value)
+        target = operation.apply(current)
+        if target != current:
+            replacements[name] = b"[" + target.operands() + b"]"
+    return replacements
+
+
+def _widget_mk(
     reader: PdfReader,
-    annotation: AnnotationInventory,
-    selected: tuple[str, ...],
+    node: DictionaryObject,
+    ref: ObjectRef,
+    snapshot: _SourceSnapshot,
     operation: PaintOperation,
-) -> ObjectRevision | None:
-    node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
-    if not isinstance(node, DictionaryObject):
-        raise ValueError("annotation is not a dictionary")
+) -> bytes | None:
+    _widget_field(reader, node, ref)
+    mk = node.raw_get("/MK")
+    if not isinstance(mk, DictionaryObject):
+        raise ValueError("widget appearance characteristics must be a direct dictionary")
+    raw = _entry(_object_entries(snapshot, ref), "/MK")
+    if raw is None or not raw.startswith(b"<<"):
+        raise ValueError("widget appearance characteristics are not direct")
+    entries = _raw_entries_at(raw, 0)
+    if len({_name_text(key) for key, _ in entries}) != len(entries):
+        raise ValueError("widget appearance characteristics repeat an entry")
+    replacements = _widget_replacements(mk, operation)
+    if not replacements:
+        return None
+    return (
+        b"<< "
+        + b" ".join(key + b" " + replacements.get(_name_text(key), value) for key, value in entries)
+        + b" >>"
+    )
+
+
+def _qualified_annotation(node: DictionaryObject, annotation: AnnotationInventory) -> None:
     if "/AP" in node:
         raise ValueError("annotation color has an appearance")
     if _dynamic_actions(node):
         raise ValueError("annotation has dynamic actions")
     if annotation.subtype == "/FreeText" and any(key in node for key in ("/RC", "/DS")):
         raise ValueError("rich text appearance is unsupported")
+
+
+def _revision(
+    reader: PdfReader,
+    annotation: AnnotationInventory,
+    selected: tuple[str, ...],
+    operation: PaintOperation,
+    snapshot: _SourceSnapshot | None,
+) -> ObjectRevision | None:
+    node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
+    if not isinstance(node, DictionaryObject):
+        raise ValueError("annotation is not a dictionary")
+    _qualified_annotation(node, annotation)
+    if "/MK" in selected:
+        if snapshot is None:
+            raise ValueError("widget source snapshot is missing")
+        revised_mk = _widget_mk(reader, node, annotation.ref, snapshot, operation)
+        return ObjectRevision(annotation.ref, (("/MK", revised_mk),)) if revised_mk else None
     entries = []
     for name in selected:
         appearance = parse_default_appearance(node.raw_get(name)) if name == "/DA" else None
@@ -189,6 +268,7 @@ def plan_annotations(
     if isinstance(operation, Background):
         return AnnotationEdits((), (), ())
     reader = strict_pypdf_reader(source, policy.inspection.password)
+    snapshot: _SourceSnapshot | None = None
     revisions: dict[ObjectRef, ObjectRevision] = {}
     affected: set[int] = set()
     failures: list[AnnotationFailure] = []
@@ -201,8 +281,10 @@ def plan_annotations(
             )
             if not selected:
                 continue
+            if "/MK" in selected and snapshot is None:
+                snapshot = _open_source(source, inventory.input_sha256, policy.inspection)
             try:
-                revision = _revision(reader, annotation, selected, operation)
+                revision = _revision(reader, annotation, selected, operation, snapshot)
             except ValueError as error:
                 failures.append(AnnotationFailure(page_index, annotation.ref, str(error)))
                 continue

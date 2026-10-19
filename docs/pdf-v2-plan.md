@@ -2750,8 +2750,12 @@ preserving actions and other annotation entries. Dynamic actions and malformed s
 the request. A FreeText annotation without `/AP`, `/RC`, or `/DS` can recolor a direct `/DA` string
 containing exactly one `Tf` font selection and one DeviceGray `g` or DeviceRGB `rg` fill color,
 in either order. The text selector controls this edit. The verifier preserves the font and command
-order while checking the requested color. Other `/DA` programs are explicit blockers. Inline images,
-annotation appearances, widget `/DA`, and `/MK` remain for later Stage 6 work.
+order while checking the requested color. Other `/DA` programs are explicit blockers. A merged
+AcroForm text-field Widget without `/AP` can recolor the direct `/MK` dictionary's DeviceGray or
+DeviceRGB `/BC` border and `/BG` background arrays. Empty arrays remain transparent. The field
+reference, value, and other `/MK` entries stay unchanged. Indirect `/MK`, CMYK entries, XFA,
+`NeedAppearances`, and parented widgets remain unsupported for this edit. Inline images,
+annotation appearances, widget `/DA`, and other `/MK` cases remain for later Stage 6 work.
 
 Acceptance:
 
