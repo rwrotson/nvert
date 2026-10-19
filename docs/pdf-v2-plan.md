@@ -2741,8 +2741,10 @@ its original masked or visible state after recoloring. Packed mask bounds use th
 bit depth and are checked before `/Decode`; row padding is excluded. Image-stream masks,
 conflicting masks, and color-key collisions remain blocked.
 Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
-their original bytes. Static Link annotations without `/AP` can recolor their direct RGB `/C` border;
-static Square and Circle annotations without `/AP` can recolor direct RGB `/C` and `/IC` entries.
+their original bytes. Static Link annotations without `/AP` can recolor their direct DeviceGray or
+DeviceRGB `/C` border; static Square and Circle annotations without `/AP` can recolor direct
+DeviceGray or DeviceRGB `/C` and `/IC` entries. A non-gray target may replace a DeviceGray entry
+with a DeviceRGB array.
 The operation and path selection apply to these colors, and the verifier checks their values while
 preserving actions and other annotation entries. Dynamic actions and malformed selected colors block
 the request. Inline images, annotation appearances, `/DA`, and `/MK` remain for later Stage 6 work.

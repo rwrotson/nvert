@@ -10,6 +10,7 @@ from nvert.services.pdf_v2 import (
     PaintSelector,
     RejectionCode,
     Replace,
+    SetColor,
     TransformPolicy,
     plan_bytes,
     verify_transform,
@@ -20,18 +21,20 @@ from nvert.services.pdf_v2.writer import append_content_batch_revision
 type Build = Callable[..., bytes]
 
 
-def _annotated(content_pdf: Build, subtype: str = "Link", *, appearance: bool = False) -> bytes:
+def _annotated(
+    content_pdf: Build, subtype: str = "Link", *, appearance: bool = False, gray: bool = False
+) -> bytes:
     pdf = pikepdf.open(BytesIO(content_pdf(b"")))
     annotation = pikepdf.Dictionary(
         Type=pikepdf.Name.Annot,
         Subtype=pikepdf.Name(f"/{subtype}"),
         Rect=pikepdf.Array([0, 0, 10, 10]),
-        C=pikepdf.Array([0.2, 0.4, 0.6]),
+        C=pikepdf.Array([0.2] if gray else [0.2, 0.4, 0.6]),
     )
     if subtype == "Link":
         annotation.A = pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.org")
     else:
-        annotation.IC = pikepdf.Array([0.1, 0.3, 0.5])
+        annotation.IC = pikepdf.Array([0.1] if gray else [0.1, 0.3, 0.5])
     if appearance:
         form = pdf.make_stream(b"0.2 0.4 0.6 RG 0 0 m 1 1 l S")
         form.Type = pikepdf.Name.XObject
@@ -65,6 +68,56 @@ def test_static_annotation_colors_are_revised_and_verified(
             assert str(annotation.A.URI) == "https://example.org"
         else:
             assert [float(value) for value in annotation.IC] == pytest.approx([0.9, 0.7, 0.5])
+
+
+@pytest.mark.parametrize("subtype", ["Link", "Square", "Circle"])
+def test_gray_annotation_colors_invert_in_own_space(content_pdf: Build, subtype: str) -> None:
+    source = _annotated(content_pdf, subtype, gray=True)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        annotation = pdf.pages[0].Annots[0]
+        assert [float(value) for value in annotation.C] == pytest.approx([0.8])
+        if subtype != "Link":
+            assert [float(value) for value in annotation.IC] == pytest.approx([0.9])
+
+
+def test_gray_annotation_can_expand_to_rgb_for_non_gray_target(content_pdf: Build) -> None:
+    source = _annotated(content_pdf, "Square", gray=True)
+    plan = plan_bytes(source, SetColor((255, 0, 128)))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        annotation = pdf.pages[0].Annots[0]
+        assert [float(value) for value in annotation.C] == pytest.approx(
+            [1, 0, 128 / 255], abs=1e-6
+        )
+        assert [float(value) for value in annotation.IC] == pytest.approx(
+            [1, 0, 128 / 255], abs=1e-6
+        )
+
+
+def test_gray_annotation_contract_rejects_wrong_color_family(content_pdf: Build) -> None:
+    source = _annotated(content_pdf, gray=True)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    wrong = replace(
+        plan,
+        object_revisions=(replace(plan.object_revisions[0], entries=(("/C", b"[0.8 0.8 0.8]"),)),),
+    )
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+    with pytest.raises(VerificationError, match="annotation color differs"):
+        verify_transform(source, candidate, wrong)
 
 
 def test_annotation_color_follows_selector_and_replace(content_pdf: Build) -> None:

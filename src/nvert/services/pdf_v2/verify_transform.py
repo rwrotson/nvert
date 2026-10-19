@@ -122,6 +122,7 @@ _STROKE_MODES = frozenset({1, 2, 5, 6})
 _MAX_DEPTH = 12
 _MAX_CODE = 255
 _RGB_CHANNELS = 3
+_GRAY_CHANNELS = 1
 _ANNOTATION_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
@@ -1951,9 +1952,9 @@ def _check_image_revisions(
         _check_image_pixels(decoders, ref, plan.operation)
 
 
-def _annotation_components(value: object) -> tuple[Decimal, ...]:
-    if not isinstance(value, ArrayObject) or len(value) != _RGB_CHANNELS:
-        raise _fail("annotation color is not an RGB triple")
+def _annotation_color(value: object) -> ColorValue:
+    if not isinstance(value, ArrayObject) or len(value) not in (_GRAY_CHANNELS, _RGB_CHANNELS):
+        raise _fail("annotation color is not a Gray or RGB array")
     components = []
     for item in value:
         if isinstance(item, IndirectObject) or not isinstance(item, (NumberObject, FloatObject)):
@@ -1962,7 +1963,8 @@ def _annotation_components(value: object) -> tuple[Decimal, ...]:
         if not component.is_finite() or not 0 <= component <= 1:
             raise _fail("annotation color component is outside [0, 1]")
         components.append(component)
-    return tuple(components)
+    family: ColorFamily = "DeviceGray" if len(components) == _GRAY_CHANNELS else "DeviceRGB"
+    return ColorValue(family, tuple(components))
 
 
 def _selected_annotation_entries(
@@ -1978,11 +1980,12 @@ def _selected_annotation_entries(
 def _check_annotation_color(
     before: DictionaryObject, after: DictionaryObject, name: str, operation: PaintOperation
 ) -> bool:
-    source = ColorValue("DeviceRGB", _annotation_components(before.raw_get(name)))
+    source = _annotation_color(before.raw_get(name))
     target = operation.apply(source)
-    actual = _annotation_components(after.raw_get(name))
-    if any(
-        abs(x - y) > Decimal("0.000001") for x, y in zip(target.components, actual, strict=True)
+    actual = _annotation_color(after.raw_get(name))
+    if target.family != actual.family or any(
+        abs(x - y) > Decimal("0.000001")
+        for x, y in zip(target.components, actual.components, strict=True)
     ):
         raise _fail("annotation color differs from the requested operation")
     return target != source

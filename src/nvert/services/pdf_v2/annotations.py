@@ -4,7 +4,7 @@ from decimal import Decimal
 from pypdf import PdfReader
 from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, IndirectObject, NumberObject
 
-from nvert.services.pdf_v2.colors import ColorValue
+from nvert.services.pdf_v2.colors import ColorFamily, ColorValue
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -20,6 +20,7 @@ from nvert.services.pdf_v2.types import (
 )
 
 _RGB_CHANNELS = 3
+_GRAY_CHANNELS = 1
 
 _COLOR_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
@@ -46,9 +47,9 @@ class AnnotationEdits:
     failures: tuple[AnnotationFailure, ...]
 
 
-def _components(value: object) -> tuple[Decimal, ...]:
-    if not isinstance(value, ArrayObject) or len(value) != _RGB_CHANNELS:
-        raise ValueError("annotation color must be a direct RGB triple")
+def _color(value: object) -> ColorValue:
+    if not isinstance(value, ArrayObject) or len(value) not in (_GRAY_CHANNELS, _RGB_CHANNELS):
+        raise ValueError("annotation color must be a direct Gray or RGB array")
     result = []
     for item in value:
         if isinstance(item, IndirectObject) or not isinstance(item, (NumberObject, FloatObject)):
@@ -57,7 +58,8 @@ def _components(value: object) -> tuple[Decimal, ...]:
         if not component.is_finite() or not 0 <= component <= 1:
             raise ValueError("annotation color component is outside [0, 1]")
         result.append(component)
-    return tuple(result)
+    family: ColorFamily = "DeviceGray" if len(result) == _GRAY_CHANNELS else "DeviceRGB"
+    return ColorValue(family, tuple(result))
 
 
 def _dynamic_actions(node: DictionaryObject) -> bool:
@@ -82,7 +84,7 @@ def _revision(
         raise ValueError("annotation has dynamic actions")
     entries = []
     for name in selected:
-        current = ColorValue("DeviceRGB", _components(node.raw_get(name)))
+        current = _color(node.raw_get(name))
         target = operation.apply(current)
         if target != current:
             entries.append((name, b"[" + target.operands() + b"]"))
