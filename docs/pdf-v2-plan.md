@@ -2721,6 +2721,8 @@ pixel indices when every used target color already exists in the palette. The lo
 missing target colors and out-of-range indices block recoloring.
 An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image. Its decoded alpha
 samples and reference must remain identical in the output; unsupported mask formats still block recoloring.
+An 8-bit color-key `/Mask` array is qualified only when every pixel keeps its original masked or
+visible state after recoloring. Image-stream masks, conflicting masks, and color-key collisions block it.
 Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
 their original bytes. Inline images and annotation appearance editing remain for later Stage 6 work.
 

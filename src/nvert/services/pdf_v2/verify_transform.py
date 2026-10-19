@@ -1589,7 +1589,7 @@ def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int, tuple[in
     ) != _IMAGE_BITS:
         raise _fail("revised image has an unqualified sample format")
     _qualified_image_filter(source)
-    if any(key in source for key in ("/Mask", "/Matte", "/SMaskInData", "/Decode")):
+    if any(key in source for key in ("/Matte", "/SMaskInData", "/Decode")):
         raise _fail("revised image has an unqualified mask or Decode mapping")
     channels = 1 if palette is not None or family == "/DeviceGray" else 3
     width, height = source.get("/Width"), source.get("/Height")
@@ -1681,6 +1681,42 @@ def _check_image_mask_pixels(
         raise _fail("revised image soft mask pixels differ")
 
 
+def _image_color_key(source: StreamObject, channels: int) -> tuple[tuple[int, int], ...] | None:
+    if "/Mask" not in source:
+        return None
+    if "/SMask" in source:
+        raise _fail("revised image has conflicting masks")
+    raw = source.raw_get("/Mask")
+    if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
+        raise _fail("revised image color key mask is unqualified")
+    if any(
+        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= _MAX_CODE
+        for value in raw
+    ):
+        raise _fail("revised image color key mask has invalid bounds")
+    ranges = tuple((int(raw[index]), int(raw[index + 1])) for index in range(0, len(raw), 2))
+    if any(low > high for low, high in ranges):
+        raise _fail("revised image color key mask has reversed bounds")
+    return ranges
+
+
+def _check_image_color_key(
+    source: StreamObject, before: bytes, after: bytes, channels: int
+) -> None:
+    ranges = _image_color_key(source, channels)
+    if ranges is None:
+        return
+    for offset in range(0, len(before), channels):
+        masked_before = all(
+            low <= before[offset + index] <= high for index, (low, high) in enumerate(ranges)
+        )
+        masked_after = all(
+            low <= after[offset + index] <= high for index, (low, high) in enumerate(ranges)
+        )
+        if masked_before != masked_after:
+            raise _fail("revised image color key transparency differs")
+
+
 def _check_image_pixels(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
@@ -1704,6 +1740,7 @@ def _check_image_pixels(
     )
     if after != expected:
         raise _fail("revised image pixels differ from the requested operation")
+    _check_image_color_key(source, before, after, channels)
     if mask_ref is not None:
         _check_image_mask_pixels(decoders, ref, mask_ref, expected_count // channels)
 

@@ -22,6 +22,7 @@ _BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
 _ASCII_FILTERS = frozenset({"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"})
 _PLAIN_FILTERS = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
 _BITS_PER_SAMPLE = 8
+_MAX_SAMPLE = 255
 _CHAIN_LENGTH = 2
 _INDEXED_SPACE_LENGTH = 4
 _SIMPLE_SPACES: dict[str, ColorFamily] = {
@@ -142,7 +143,7 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     )
     if family is None or stream.get("/BitsPerComponent") != _BITS_PER_SAMPLE:
         raise ValueError("image color space or bit depth is not qualified")
-    if any(key in stream for key in ("/Mask", "/Matte", "/SMaskInData")):
+    if any(key in stream for key in ("/Matte", "/SMaskInData")):
         raise ValueError("image alpha or mask needs dedicated qualification")
     if "/Decode" in stream:
         raise ValueError("image Decode mapping needs dedicated qualification")
@@ -233,6 +234,40 @@ def _recolor_indices(data: bytes, palette: _IndexedPalette, operation: ColorOper
     return bytes(replacements[index] for index in data)
 
 
+def _color_key_ranges(stream: StreamObject, channels: int) -> tuple[tuple[int, int], ...] | None:
+    if "/Mask" not in stream:
+        return None
+    if "/SMask" in stream:
+        raise ValueError("image has conflicting mask definitions")
+    raw = stream.raw_get("/Mask")
+    if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
+        raise ValueError("image color key mask is not qualified")
+    if any(
+        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= _MAX_SAMPLE
+        for value in raw
+    ):
+        raise ValueError("image color key mask has invalid bounds")
+    ranges = tuple((int(raw[index]), int(raw[index + 1])) for index in range(0, len(raw), 2))
+    if any(low > high for low, high in ranges):
+        raise ValueError("image color key mask has reversed bounds")
+    return ranges
+
+
+def _preserve_color_key(stream: StreamObject, before: bytes, after: bytes, channels: int) -> None:
+    ranges = _color_key_ranges(stream, channels)
+    if ranges is None:
+        return
+    for offset in range(0, len(before), channels):
+        masked_before = all(
+            low <= before[offset + index] <= high for index, (low, high) in enumerate(ranges)
+        )
+        masked_after = all(
+            low <= after[offset + index] <= high for index, (low, high) in enumerate(ranges)
+        )
+        if masked_before != masked_after:
+            raise ValueError("image color key transparency would change")
+
+
 def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory) -> set[ObjectRef]:
     roles: set[ObjectRef] = set()
     for ref in inventory.reachable_refs:
@@ -279,6 +314,8 @@ def _recolor_use(
         if isinstance(family, _IndexedPalette)
         else recolor_samples(decoded, family, context.operation)
     )
+    channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
+    _preserve_color_key(value, decoded, updated, channels)
     if updated == decoded:
         return None
     return ObjectRevision(ref, (), hashlib.sha256(decoded).hexdigest(), updated)

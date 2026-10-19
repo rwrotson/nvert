@@ -283,6 +283,78 @@ def test_recolor_rejects_masked_image(content_pdf: Build) -> None:
     ]
 
 
+@pytest.mark.parametrize("gray", [False, True])
+def test_recolor_preserves_color_key_transparency(content_pdf: Build, gray: bool) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        samples = b"\x78\x00\x00\x0a\x00\x00" if not gray else b"\x78\x0a"
+        image = _image(pdf, samples, gray=gray)
+        image.Width = 2
+        image.Mask = pikepdf.Array([100, 155] if gray else [100, 155, 0, 255, 0, 255])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == (b"\x87\xff\xff\xf5\xff\xff" if not gray else b"\x87\xf5")
+        assert list(image.Mask) == ([100, 155] if gray else [100, 155, 0, 255, 0, 255])
+
+
+@pytest.mark.parametrize("sample", [b"\x00", b"\xff"])
+def test_recolor_rejects_color_key_transparency_change(content_pdf: Build, sample: bytes) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, sample, gray=True)
+        image.Mask = pikepdf.Array([0, 0])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+    assert "transparency would change" in plan.blockers[0].message
+
+
+@pytest.mark.parametrize("mask", [[0], [0, 1.5], [False, 0], [155, 100], [0, 256]])
+def test_recolor_rejects_invalid_color_key_ranges(content_pdf: Build, mask: list[object]) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x78", gray=True)
+        image.Mask = pikepdf.Array(mask)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+@pytest.mark.parametrize("image_mask", [False, True])
+def test_recolor_rejects_image_mask_or_conflicting_masks(
+    content_pdf: Build, image_mask: bool
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x78", gray=True)
+        mask = _image(pdf, b"\x40", gray=True)
+        if image_mask:
+            image.Mask = mask
+        else:
+            image.Mask = pikepdf.Array([100, 155])
+            image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
 def test_recolor_preserves_soft_mask_pixels(content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         mask = _image(pdf, b"\x40", gray=True)
