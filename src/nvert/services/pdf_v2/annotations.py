@@ -1,10 +1,19 @@
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 
 from pypdf import PdfReader
-from pypdf.generic import ArrayObject, DictionaryObject, FloatObject, IndirectObject, NumberObject
+from pypdf.generic import (
+    ArrayObject,
+    ByteStringObject,
+    DictionaryObject,
+    FloatObject,
+    IndirectObject,
+    NumberObject,
+    TextStringObject,
+)
 
-from nvert.services.pdf_v2.colors import ColorFamily, ColorValue
+from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, parse_number
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -21,12 +30,34 @@ from nvert.services.pdf_v2.types import (
 
 _RGB_CHANNELS = 3
 _GRAY_CHANNELS = 1
+_DA_LIMIT = 4096
+_DA_WHITESPACE = b"\x00\t\n\f\r "
+_FONT_NAME = re.compile(rb"/[A-Za-z0-9_.+#-]+\Z")
+_FONT_OPCODE_INDEX = 2
 
 _COLOR_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
+    "/FreeText": (("/DA", "text"),),
 }
+
+
+@dataclass(frozen=True, slots=True)
+class DefaultAppearance:
+    """Describe a qualified FreeText font and fill color program."""
+
+    font_name: bytes
+    font_size: bytes
+    color: ColorValue
+    color_first: bool
+
+    def render(self, color: ColorValue) -> bytes:
+        """Write the same font and instruction order with a new fill color."""
+        font = b" ".join((self.font_name, self.font_size, b"Tf"))
+        op = b"g" if color.family == "DeviceGray" else b"rg"
+        fill = color.operands() + b" " + op
+        return fill + b" " + font if self.color_first else font + b" " + fill
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +93,58 @@ def _color(value: object) -> ColorValue:
     return ColorValue(family, tuple(result))
 
 
+def _appearance_bytes(value: object) -> bytes:
+    if isinstance(value, ByteStringObject):
+        return bytes(value)
+    if isinstance(value, TextStringObject):
+        return value.original_bytes
+    raise ValueError("default appearance must be a direct PDF string")
+
+
+def _default_fill(tokens: list[bytes]) -> ColorValue:
+    op = tokens[-1]
+    if op not in (b"g", b"rg") or len(tokens) != (2 if op == b"g" else 4):
+        raise ValueError("unsupported default appearance color operator")
+    try:
+        components = tuple(parse_number(token) for token in tokens[:-1])
+    except ValueError as error:
+        raise ValueError("default appearance has invalid operands") from error
+    if any(not 0 <= component <= 1 for component in components):
+        raise ValueError("default appearance color is outside [0, 1]")
+    family: ColorFamily = "DeviceGray" if op == b"g" else "DeviceRGB"
+    return ColorValue(family, components)
+
+
+def parse_default_appearance(value: object) -> DefaultAppearance:
+    """Parse a FreeText default appearance with one font and one device fill color."""
+    raw = _appearance_bytes(value)
+    if len(raw) > _DA_LIMIT:
+        raise ValueError("default appearance exceeds the supported length")
+    tokens = re.split(rb"[\x00\t\n\f\r ]+", raw.strip(_DA_WHITESPACE))
+    if len(tokens) not in (5, 7) or b"Tf" not in tokens:
+        raise ValueError("default appearance needs one font and one device fill color")
+    font_index = tokens.index(b"Tf")
+    if font_index not in (_FONT_OPCODE_INDEX, len(tokens) - 1):
+        raise ValueError("default appearance has unsupported instructions")
+    font = tokens[font_index - _FONT_OPCODE_INDEX : font_index + 1]
+    fill = (
+        tokens[font_index + 1 :]
+        if font_index == _FONT_OPCODE_INDEX
+        else tokens[: font_index - _FONT_OPCODE_INDEX]
+    )
+    if _FONT_NAME.fullmatch(font[0]) is None:
+        raise ValueError("default appearance font name is unsupported")
+    try:
+        font_size = parse_number(font[1])
+        if font_size < 0:
+            raise ValueError("negative font size")
+    except ValueError as error:
+        raise ValueError("default appearance has invalid operands") from error
+    return DefaultAppearance(
+        font[0], font[1], _default_fill(fill), font_index != _FONT_OPCODE_INDEX
+    )
+
+
 def _dynamic_actions(node: DictionaryObject) -> bool:
     action = node.get("/A")
     return "/AA" in node or (
@@ -82,19 +165,27 @@ def _revision(
         raise ValueError("annotation color has an appearance")
     if _dynamic_actions(node):
         raise ValueError("annotation has dynamic actions")
+    if annotation.subtype == "/FreeText" and any(key in node for key in ("/RC", "/DS")):
+        raise ValueError("rich text appearance is unsupported")
     entries = []
     for name in selected:
-        current = _color(node.raw_get(name))
+        appearance = parse_default_appearance(node.raw_get(name)) if name == "/DA" else None
+        current = appearance.color if appearance is not None else _color(node.raw_get(name))
         target = operation.apply(current)
         if target != current:
-            entries.append((name, b"[" + target.operands() + b"]"))
+            raw = (
+                b"<" + appearance.render(target).hex().encode("ascii") + b">"
+                if appearance is not None
+                else b"[" + target.operands() + b"]"
+            )
+            entries.append((name, raw))
     return ObjectRevision(annotation.ref, tuple(entries)) if entries else None
 
 
 def plan_annotations(
     source: bytes, inventory: DocumentInventory, operation: ColorOperation, policy: TransformPolicy
 ) -> AnnotationEdits:
-    """Plan RGB color entries for static annotations without appearances."""
+    """Plan typed colors for static annotations without appearance streams."""
     if isinstance(operation, Background):
         return AnnotationEdits((), (), ())
     reader = strict_pypdf_reader(source, policy.inspection.password)

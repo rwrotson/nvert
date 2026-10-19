@@ -24,6 +24,7 @@ from pypdf.generic import (
     read_object,
 )
 
+from nvert.services.pdf_v2.annotations import parse_default_appearance
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, format_number, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
@@ -127,6 +128,7 @@ _ANNOTATION_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
+    "/FreeText": (("/DA", "text"),),
 }
 
 type _Operation = tuple[list[PdfObject], bytes]
@@ -1980,9 +1982,23 @@ def _selected_annotation_entries(
 def _check_annotation_color(
     before: DictionaryObject, after: DictionaryObject, name: str, operation: PaintOperation
 ) -> bool:
-    source = _annotation_color(before.raw_get(name))
+    if name == "/DA":
+        try:
+            original = parse_default_appearance(before.raw_get(name))
+            updated = parse_default_appearance(after.raw_get(name))
+        except ValueError as error:
+            raise _fail("default appearance is unsupported") from error
+        if (
+            original.font_name != updated.font_name
+            or original.font_size != updated.font_size
+            or original.color_first != updated.color_first
+        ):
+            raise _fail("default appearance changed its font or instruction order")
+        source, actual = original.color, updated.color
+    else:
+        source = _annotation_color(before.raw_get(name))
+        actual = _annotation_color(after.raw_get(name))
     target = operation.apply(source)
-    actual = _annotation_color(after.raw_get(name))
     if target.family != actual.family or any(
         abs(x - y) > Decimal("0.000001")
         for x, y in zip(target.components, actual.components, strict=True)
@@ -2028,6 +2044,8 @@ def _check_annotation(
         raise _fail("selected annotation color has an appearance")
     if _annotation_has_dynamic_actions(before):
         raise _fail("selected annotation color has dynamic actions")
+    if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
+        raise _fail("selected annotation uses rich text")
     expected_names = _expected_annotation_names(before, after, selected, plan.operation)
     if not expected_names:
         return False

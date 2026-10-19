@@ -287,18 +287,26 @@ def _check_existing_objects(
             _check_untouched_object(item, updated, ref, known)
 
 
-def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
+def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
     annotation_subtype = original.get("/Subtype")
     action = original.get("/A")
-    if (
-        not isinstance(original, pikepdf.Stream)
-        and "/AP" not in original
-        and "/AA" not in original
-        and not (isinstance(action, pikepdf.Dictionary) and action.get("/S") == "/JavaScript")
-        and annotation_subtype in {"/Link", "/Square", "/Circle"}
-    ):
-        allowed = {"/C"} if original.get("/Subtype") == "/Link" else {"/C", "/IC"}
-        return allowed & set(original.keys())
+    if isinstance(original, pikepdf.Stream) or "/AP" in original or "/AA" in original:
+        return set()
+    if isinstance(action, pikepdf.Dictionary) and action.get("/S") == "/JavaScript":
+        return set()
+    if annotation_subtype == "/Link":
+        return {"/C"} & set(original.keys())
+    if annotation_subtype in {"/Square", "/Circle"}:
+        return {"/C", "/IC"} & set(original.keys())
+    if annotation_subtype == "/FreeText" and "/RC" not in original and "/DS" not in original:
+        return {"/DA"} & set(original.keys())
+    return set()
+
+
+def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
+    annotation_allowed = _allowed_annotation_entries(original)
+    if annotation_allowed:
+        return annotation_allowed
     if original.get("/ShadingType") is not None:
         return {"/Decode", "/Function", "/Background"}
     function_type = original.get("/FunctionType")

@@ -2747,7 +2747,11 @@ DeviceGray or DeviceRGB `/C` and `/IC` entries. A non-gray target may replace a 
 with a DeviceRGB array.
 The operation and path selection apply to these colors, and the verifier checks their values while
 preserving actions and other annotation entries. Dynamic actions and malformed selected colors block
-the request. Inline images, annotation appearances, `/DA`, and `/MK` remain for later Stage 6 work.
+the request. A FreeText annotation without `/AP`, `/RC`, or `/DS` can recolor a direct `/DA` string
+containing exactly one `Tf` font selection and one DeviceGray `g` or DeviceRGB `rg` fill color,
+in either order. The text selector controls this edit. The verifier preserves the font and command
+order while checking the requested color. Other `/DA` programs are explicit blockers. Inline images,
+annotation appearances, widget `/DA`, and `/MK` remain for later Stage 6 work.
 
 Acceptance:
 
