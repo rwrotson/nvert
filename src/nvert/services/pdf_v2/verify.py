@@ -288,6 +288,17 @@ def _check_existing_objects(
 
 
 def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
+    annotation_subtype = original.get("/Subtype")
+    action = original.get("/A")
+    if (
+        not isinstance(original, pikepdf.Stream)
+        and "/AP" not in original
+        and "/AA" not in original
+        and not (isinstance(action, pikepdf.Dictionary) and action.get("/S") == "/JavaScript")
+        and annotation_subtype in {"/Link", "/Square", "/Circle"}
+    ):
+        allowed = {"/C"} if original.get("/Subtype") == "/Link" else {"/C", "/IC"}
+        return allowed & set(original.keys())
     if original.get("/ShadingType") is not None:
         return {"/Decode", "/Function", "/Background"}
     function_type = original.get("/FunctionType")

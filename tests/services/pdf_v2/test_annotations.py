@@ -1,0 +1,156 @@
+from collections.abc import Callable
+from dataclasses import replace
+from io import BytesIO
+
+import pikepdf
+import pytest
+
+from nvert.services.pdf_v2 import (
+    Invert,
+    PaintSelector,
+    RejectionCode,
+    Replace,
+    TransformPolicy,
+    plan_bytes,
+    verify_transform,
+)
+from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.writer import append_content_batch_revision
+
+type Build = Callable[..., bytes]
+
+
+def _annotated(content_pdf: Build, subtype: str = "Link", *, appearance: bool = False) -> bytes:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"")))
+    annotation = pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot,
+        Subtype=pikepdf.Name(f"/{subtype}"),
+        Rect=pikepdf.Array([0, 0, 10, 10]),
+        C=pikepdf.Array([0.2, 0.4, 0.6]),
+    )
+    if subtype == "Link":
+        annotation.A = pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.org")
+    else:
+        annotation.IC = pikepdf.Array([0.1, 0.3, 0.5])
+    if appearance:
+        form = pdf.make_stream(b"0.2 0.4 0.6 RG 0 0 m 1 1 l S")
+        form.Type = pikepdf.Name.XObject
+        form.Subtype = pikepdf.Name.Form
+        form.BBox = pikepdf.Array([0, 0, 1, 1])
+        annotation.AP = pikepdf.Dictionary(N=form)
+    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(annotation)])
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("subtype", ["Link", "Square", "Circle"])
+def test_static_annotation_colors_are_revised_and_verified(
+    content_pdf: Build, subtype: str
+) -> None:
+    source = _annotated(content_pdf, subtype)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert len(plan.object_revisions) == 1
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        annotation = pdf.pages[0].Annots[0]
+        assert [float(value) for value in annotation.C] == pytest.approx([0.8, 0.6, 0.4])
+        if subtype == "Link":
+            assert str(annotation.A.URI) == "https://example.org"
+        else:
+            assert [float(value) for value in annotation.IC] == pytest.approx([0.9, 0.7, 0.5])
+
+
+def test_annotation_color_follows_selector_and_replace(content_pdf: Build) -> None:
+    source = _annotated(content_pdf, "Square")
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    assert not plan_bytes(source, Invert(canvas="preserve"), policy).object_revisions
+
+    plan = plan_bytes(source, Replace((51, 102, 153), (255, 0, 0)))
+    assert not plan.rejected
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/C"]
+
+
+def test_annotation_color_replace_without_match_is_unchanged(content_pdf: Build) -> None:
+    source = _annotated(content_pdf)
+    plan = plan_bytes(source, Replace((0, 0, 0), (255, 255, 255)))
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
+def test_annotation_color_contract_rejects_forged_target(content_pdf: Build) -> None:
+    source = _annotated(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    wrong = replace(
+        plan,
+        object_revisions=(replace(plan.object_revisions[0], entries=(("/C", b"[0 0 0]"),)),),
+    )
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+    with pytest.raises(VerificationError, match="annotation color differs"):
+        verify_transform(source, candidate, wrong)
+
+
+def test_annotation_color_contract_requires_revision(content_pdf: Build) -> None:
+    source = _annotated(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    missing = replace(plan, object_revisions=())
+    with pytest.raises(VerificationError, match="annotation color differs"):
+        verify_transform(source, source, missing)
+
+
+def test_annotation_with_appearance_is_blocked(content_pdf: Build) -> None:
+    source = _annotated(content_pdf, appearance=True)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
+        blocker.code for blocker in plan.blockers
+    }
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_COLOR in {blocker.code for blocker in plan.blockers}
+
+
+def test_malformed_annotation_color_is_blocked(content_pdf: Build) -> None:
+    source = _annotated(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].C = pikepdf.Array([0.2, 0.4])
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
+@pytest.mark.parametrize("color", [[0.2, pikepdf.Name.Bad, 0.6], [0.2, 1.2, 0.6]])
+def test_invalid_annotation_color_component_is_blocked(
+    content_pdf: Build, color: list[object]
+) -> None:
+    source = _annotated(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].C = pikepdf.Array(color)
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
+def test_dynamic_annotation_action_is_blocked(content_pdf: Build) -> None:
+    source = _annotated(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].A = pikepdf.Dictionary(
+            S=pikepdf.Name.JavaScript, JS="app.alert('changed')"
+        )
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]

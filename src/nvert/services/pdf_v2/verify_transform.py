@@ -53,9 +53,11 @@ from nvert.services.pdf_v2.spaces import (
     initial_components,
 )
 from nvert.services.pdf_v2.types import (
+    AnnotationInventory,
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
+    ObjectRevision,
     PageCanvas,
     PageGeometry,
     VerificationReport,
@@ -119,6 +121,12 @@ _STROKE_MODES = frozenset({1, 2, 5, 6})
 # Nested Form, soft-mask, and glyph executions; deeper content is not verified.
 _MAX_DEPTH = 12
 _MAX_CODE = 255
+_RGB_CHANNELS = 3
+_ANNOTATION_ENTRIES = {
+    "/Link": (("/C", "path_stroke"),),
+    "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
+    "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
+}
 
 type _Operation = tuple[list[PdfObject], bytes]
 type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
@@ -1943,6 +1951,105 @@ def _check_image_revisions(
         _check_image_pixels(decoders, ref, plan.operation)
 
 
+def _annotation_components(value: object) -> tuple[Decimal, ...]:
+    if not isinstance(value, ArrayObject) or len(value) != _RGB_CHANNELS:
+        raise _fail("annotation color is not an RGB triple")
+    components = []
+    for item in value:
+        if isinstance(item, IndirectObject) or not isinstance(item, (NumberObject, FloatObject)):
+            raise _fail("annotation color contains a nonnumeric component")
+        component = Decimal(str(item))
+        if not component.is_finite() or not 0 <= component <= 1:
+            raise _fail("annotation color component is outside [0, 1]")
+        components.append(component)
+    return tuple(components)
+
+
+def _selected_annotation_entries(
+    annotation: AnnotationInventory, plan: TransformPlan
+) -> tuple[str, ...]:
+    return tuple(
+        name
+        for name, kind in _ANNOTATION_ENTRIES.get(annotation.subtype or "", ())
+        if name in annotation.color_entries and plan.selector.selects(kind)
+    )
+
+
+def _check_annotation_color(
+    before: DictionaryObject, after: DictionaryObject, name: str, operation: PaintOperation
+) -> bool:
+    source = ColorValue("DeviceRGB", _annotation_components(before.raw_get(name)))
+    target = operation.apply(source)
+    actual = _annotation_components(after.raw_get(name))
+    if any(
+        abs(x - y) > Decimal("0.000001") for x, y in zip(target.components, actual, strict=True)
+    ):
+        raise _fail("annotation color differs from the requested operation")
+    return target != source
+
+
+def _annotation_has_dynamic_actions(annotation: DictionaryObject) -> bool:
+    action = annotation.get("/A")
+    return "/AA" in annotation or (
+        isinstance(action, DictionaryObject) and action.get("/S") == "/JavaScript"
+    )
+
+
+def _expected_annotation_names(
+    before: DictionaryObject,
+    after: DictionaryObject,
+    selected: tuple[str, ...],
+    operation: PaintOperation,
+) -> set[str]:
+    return {name for name in selected if _check_annotation_color(before, after, name, operation)}
+
+
+def _check_annotation(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    annotation: AnnotationInventory,
+    plan: TransformPlan,
+    revised: dict[ObjectRef, ObjectRevision],
+) -> bool:
+    selected = _selected_annotation_entries(annotation, plan)
+    if not selected or isinstance(plan.operation, Background):
+        return False
+    before = IndirectObject(
+        annotation.ref.number, annotation.ref.generation, decoders[0].reader
+    ).get_object()
+    after = IndirectObject(
+        annotation.ref.number, annotation.ref.generation, decoders[1].reader
+    ).get_object()
+    if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
+        raise _fail("annotation is not a dictionary")
+    if "/AP" in before:
+        raise _fail("selected annotation color has an appearance")
+    if _annotation_has_dynamic_actions(before):
+        raise _fail("selected annotation color has dynamic actions")
+    expected_names = _expected_annotation_names(before, after, selected, plan.operation)
+    if not expected_names:
+        return False
+    revision = revised.get(annotation.ref)
+    if revision is None or {name for name, _ in revision.entries} != expected_names:
+        raise _fail("annotation color revision is missing or has extra entries")
+    return True
+
+
+def _check_annotation_revisions(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    inventory: DocumentInventory,
+    plan: TransformPlan,
+) -> tuple[set[ObjectRef], set[int]]:
+    revised = {item.ref: item for item in plan.object_revisions}
+    changed: set[ObjectRef] = set()
+    affected: set[int] = set()
+    for page_index, page in enumerate(inventory.page_annotations):
+        for annotation in page.annotations:
+            if _check_annotation(decoders, annotation, plan, revised):
+                changed.add(annotation.ref)
+                affected.add(page_index)
+    return changed, affected
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
@@ -1962,6 +2069,9 @@ def _check_contract(
         for revision in plan.object_revisions
         if _is_image_revision(decoders[0], revision.ref)
     }
+    annotation_revisions, annotation_pages = _check_annotation_revisions(
+        decoders, inventories[0], plan
+    )
     rebound = {update.page for update in plan.isolation.updates}
     canvases = {canvas.page: canvas for canvas in plan.canvases}
     tagged = inventories[0].catalog_features.structure_tree
@@ -2005,6 +2115,7 @@ def _check_contract(
             or changed & streams
             or shading_changed
             or image_revisions & original.images
+            or page_index in annotation_pages
         ):
             affected.append(page_index)
     screens = _Screens.load(
@@ -2022,8 +2133,8 @@ def _check_contract(
     for original, updated, background in zip(originals, updates, backgrounds, strict=True):
         _compare_page((original, updated), plan, background, screens)
     _check_image_revisions(decoders, originals, inventories[0], plan, image_revisions)
-    if not changed_objects <= selected_shading_refs | image_revisions:
-        raise _fail("object revision is outside selected shadings")
+    if not changed_objects <= selected_shading_refs | image_revisions | annotation_revisions:
+        raise _fail("object revision is outside selected color surfaces")
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):
         raise _fail("affected page metadata differs from revised streams")

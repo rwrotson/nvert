@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from nvert.services.pdf_v2.annotations import plan_annotations
 from nvert.services.pdf_v2.background import (
     PageBackground,
     canvas_failure,
@@ -923,6 +924,7 @@ def plan_bytes(
             )
         pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
         image_result = plan_images(source, inventory, native.pages, operation, policy)
+        annotation_result = plan_annotations(source, inventory, operation, policy)
         images_recolored = image_result.recolored
         blockers.extend(
             PlanBlocker(
@@ -935,6 +937,16 @@ def plan_bytes(
             for item in image_result.failures
         )
         blockers.extend(_appearance_blockers(source, inventory, policy))
+        blockers.extend(
+            PlanBlocker(
+                RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
+                item.page_index,
+                item.ref,
+                None,
+                item.message,
+            )
+            for item in annotation_result.failures
+        )
         for page in native.pages:
             pages.add(page)
         blockers.extend(pages.blockers)
@@ -945,7 +957,11 @@ def plan_bytes(
                 for code, ref, message in routing.blockers
             )
             revisions, isolation = routing.revisions, routing.isolation
-            object_revisions = (*shading_result.revisions, *image_result.revisions)
+            object_revisions = (
+                *shading_result.revisions,
+                *image_result.revisions,
+                *annotation_result.revisions,
+            )
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             affected = tuple(
                 sorted(
@@ -953,6 +969,7 @@ def plan_bytes(
                         *routing.affected_pages,
                         *shading_result.affected_pages,
                         *image_result.affected_pages,
+                        *annotation_result.affected_pages,
                         *(index for index, _ in pages.canvases),
                     }
                 )
