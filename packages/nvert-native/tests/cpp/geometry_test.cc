@@ -269,6 +269,9 @@ TEST(GeometryTest, ImagesRecordPlacementAndOpacity) {
   EXPECT_TRUE(image.has_bbox);
   EXPECT_EQ(image.bbox, (Box{5, 6, 105, 56}));
   EXPECT_TRUE(image.opaque);
+  EXPECT_GT(image.object_number, 0);
+  EXPECT_EQ(image.generation, 0);
+  EXPECT_EQ(image.resource, "/X");
   EXPECT_EQ(image.invocation, 0);
   EXPECT_EQ(image.instruction, 2);
   EXPECT_LT(image.instruction, page.paints.at(0).instruction);

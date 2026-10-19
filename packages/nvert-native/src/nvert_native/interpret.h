@@ -76,6 +76,9 @@ struct ImagePlacement {
   std::size_t instruction;
   std::size_t operator_span;
   std::size_t invocation;
+  int object_number;
+  int generation;
+  std::string resource;
   // The unit square under the CTM, valid when has_bbox is set.
   bool has_bbox;
   Box bbox;

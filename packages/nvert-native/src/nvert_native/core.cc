@@ -261,6 +261,13 @@ NB_MODULE(_core, module) {
       .def_ro("instruction", &ImagePlacement::instruction)
       .def_ro("operator_span", &ImagePlacement::operator_span)
       .def_ro("invocation", &ImagePlacement::invocation)
+      .def_ro("object_number", &ImagePlacement::object_number)
+      .def_ro("generation", &ImagePlacement::generation)
+      .def_prop_ro("resource",
+                   [](const ImagePlacement& image) {
+                     return nb::bytes(image.resource.data(),
+                                      image.resource.size());
+                   })
       .def_ro("has_bbox", &ImagePlacement::has_bbox)
       .def_ro("bbox", &ImagePlacement::bbox)
       .def_ro("opaque", &ImagePlacement::opaque);

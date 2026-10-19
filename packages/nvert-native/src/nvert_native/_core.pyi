@@ -81,6 +81,9 @@ class ImagePlacement:
     instruction: int
     operator_span: int
     invocation: int
+    object_number: int
+    generation: int
+    resource: bytes
     has_bbox: bool
     bbox: list[float]
     opaque: bool

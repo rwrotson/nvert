@@ -1400,12 +1400,20 @@ class ContentInterpreter {
       Block("UNSUPPORTED_TYPE3_FONT", operator_span,
             "image in an uncolored glyph");
     } else if (!protected_) {
-      ++result_->images_skipped;
-      AddImage(dictionary, operator_span);
+      AddImage(xobject, name, operator_span);
     }
   }
 
-  void AddImage(const QPDFObjectHandle& dictionary, std::size_t operator_span) {
+  void AddImage(const QPDFObjectHandle& image, const std::string& name,
+                std::size_t operator_span) {
+    const QPDFObjectHandle dictionary = image.getDict();
+    const QPDFObjGen id = image.getObjGen();
+    if (id.getObj() <= 0) {
+      Block("UNSUPPORTED_FORM_CONTEXT", operator_span,
+            "image XObject is not indirect");
+      return;
+    }
+    ++result_->images_skipped;
     const QPDFObjectHandle alpha_in_data = dictionary.getKey("/SMaskInData");
     const bool opaque =
         dictionary.getKey("/SMask").isNull() &&
@@ -1418,6 +1426,9 @@ class ContentInterpreter {
     result_->images.push_back({.instruction = instruction_,
                                .operator_span = operator_span,
                                .invocation = invocation_,
+                               .object_number = id.getObj(),
+                               .generation = id.getGen(),
+                               .resource = name,
                                .has_bbox = has_bbox,
                                .bbox = has_bbox ? bbox : Box{},
                                .opaque = opaque});

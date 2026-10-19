@@ -400,6 +400,9 @@ class IsolatedImage:
     instruction: int
     operator_span: int
     invocation: int
+    object_number: int
+    generation: int
+    resource: bytes
     bbox: Box | None
     opaque: bool
 
@@ -855,6 +858,9 @@ def _parse_image(record: dict[str, object], page: _PageRecords) -> IsolatedImage
         instruction=_integer(record, "instruction", 0, len(page.spans)),
         operator_span=_integer(record, "operator_span", 0, len(page.spans) - 1),
         invocation=_integer(record, "invocation", 0, len(page.invocations) - 1),
+        object_number=_integer(record, "object_number", 1, _MAX_OBJECT_NUMBER),
+        generation=_integer(record, "generation", 0, _MAX_GENERATION),
+        resource=_resource(record, "resource"),
         bbox=_optional_box(record),
         opaque=_boolean(record, "opaque"),
     )
@@ -863,6 +869,7 @@ def _parse_image(record: dict[str, object], page: _PageRecords) -> IsolatedImage
         invocation.protected
         or not invocation.owns(image.operator_span)
         or not _is_operator(page.spans, image.operator_span, "Do")
+        or not image.resource.startswith(b"/")
     ):
         raise _protocol("invalid worker image placement")
     return image

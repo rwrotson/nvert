@@ -83,7 +83,10 @@ def _read(tmp_path: Path, response: dict[str, object]) -> IsolatedPage:
 
 
 def test_isolated_interpretation_reports_background_facts(tmp_path: Path) -> None:
-    source = _make_pdf(tmp_path / "input.pdf", _FORM_FIRST)
+    path = tmp_path / "input.pdf"
+    source = _make_pdf(path, _FORM_FIRST)
+    with pikepdf.open(path) as pdf:
+        image_number, image_generation = pdf.pages[0].Resources.XObject.Im.objgen
 
     with open_isolated_document(source) as document:
         (page,) = document.interpret_pages([0])
@@ -104,11 +107,29 @@ def test_isolated_interpretation_reports_background_facts(tmp_path: Path) -> Non
         instruction=image.instruction,
         operator_span=image.operator_span,
         invocation=0,
+        object_number=image_number,
+        generation=image_generation,
+        resource=b"/Im",
         bbox=(0.0, 0.0, 10.0, 10.0),
         opaque=True,
     )
     assert page.spans[image.operator_span].raw == b"Do"
     assert image.instruction > page.paints[0].instruction
+
+
+@pytest.mark.parametrize("field", ["object_number", "resource"])
+def test_protocol_rejects_invalid_image_identity(
+    tmp_path: Path, image_response: dict[str, object], field: str
+) -> None:
+    response = copy.deepcopy(image_response)
+    images = _page(response)["images"]
+    assert isinstance(images, list)
+    image = images[0]
+    assert isinstance(image, dict)
+    image[field] = 0 if field == "object_number" else ""
+
+    with pytest.raises(NativeWorkerError, match="invalid worker"):
+        _read(tmp_path, response)
 
 
 def test_image_before_any_paint_is_another_mark(
