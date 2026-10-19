@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import zlib
 from collections.abc import Callable
 from dataclasses import replace
@@ -10,6 +11,7 @@ import pytest
 
 from nvert.services.pdf_v2 import Invert, RejectionCode, SetColor, TransformPolicy, plan_bytes
 from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import verify_transform
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
@@ -281,6 +283,118 @@ def test_recolor_rejects_masked_image(content_pdf: Build) -> None:
     ]
 
 
+def test_recolor_preserves_soft_mask_pixels(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _image(pdf, b"\x40", gray=True)
+        image = _image(pdf, b"\x0a\x14\x1e")
+        image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == b"\xf5\xeb\xe1"
+        assert image.SMask.read_bytes() == b"\x40"
+
+
+def test_recolor_verifier_rejects_changed_soft_mask_pixels(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _image(pdf, b"\x40", gray=True)
+        image = _image(pdf, b"\x00", gray=True)
+        image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    with pikepdf.open(BytesIO(source)) as pdf:
+        mask_ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.SMask.objgen)
+    changed_mask = ObjectRevision(mask_ref, (), hashlib.sha256(b"\x40").hexdigest(), b"\x80")
+    candidate = append_content_batch_revision(
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        object_revisions=(*plan.object_revisions, changed_mask),
+    )
+    with pytest.raises(VerificationError, match="stream bytes changed"):
+        verify_transform(source, candidate, plan)
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("BitsPerComponent", 4),
+        ("ColorSpace", pikepdf.Name.DeviceRGB),
+        ("Width", 2),
+        ("Height", 2),
+        ("Subtype", pikepdf.Name.Form),
+        ("ImageMask", True),
+        ("Decode", pikepdf.Array([0, 1])),
+        ("Matte", pikepdf.Array([0])),
+        ("SMaskInData", 1),
+    ],
+)
+def test_recolor_rejects_unqualified_soft_mask(content_pdf: Build, key: str, value: object) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _image(pdf, b"\x40", gray=True)
+        image = _image(pdf, b"\x0a\x14\x1e")
+        mask["/" + key] = value
+        image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+    assert "soft mask" in plan.blockers[0].message
+
+
+@pytest.mark.parametrize("codec", [False, True])
+def test_recolor_rejects_soft_mask_codec_or_sample_count(content_pdf: Build, codec: bool) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _image(pdf, b"\x40", gray=True)
+        image = _image(pdf, b"\x0a\x14\x1e")
+        if codec:
+            mask.write(b"invalid", filter=pikepdf.Name.DCTDecode)
+        else:
+            mask.write(zlib.compress(b"\x40\x80"), filter=pikepdf.Name.FlateDecode)
+        image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+    assert ("image filter chain" if codec else "soft mask") in plan.blockers[0].message
+
+
+@pytest.mark.parametrize("indirect", [False, True])
+def test_recolor_rejects_soft_mask_without_image_stream(content_pdf: Build, indirect: bool) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.SMask = (
+            pdf.make_indirect(pikepdf.Dictionary(Subtype=pikepdf.Name.Image))
+            if indirect
+            else pikepdf.Name.None_
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+    assert "soft mask" in plan.blockers[0].message
+
+
 def test_recolor_rejects_image_used_as_another_images_mask(content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         mask = _image(pdf, b"\x00", gray=True)
@@ -347,6 +461,47 @@ def test_recolor_rejects_unqualified_filter_chain_or_parameters(
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
     ]
+
+
+@pytest.mark.parametrize("kind", ["scalar", "unknown_key", "chain_mismatch", "plain_parameters"])
+def test_recolor_rejects_invalid_filter_parameter_shapes(content_pdf: Build, kind: str) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        if kind == "scalar":
+            image.DecodeParms = 1
+        elif kind == "unknown_key":
+            image.DecodeParms = pikepdf.Dictionary(Columns=1)
+        elif kind == "chain_mismatch":
+            image.write(
+                _encode(b"\x00", ("ASCII85Decode", "FlateDecode")),
+                filter=pikepdf.Array([pikepdf.Name.ASCII85Decode, pikepdf.Name.FlateDecode]),
+            )
+            image.DecodeParms = pikepdf.Array([pikepdf.Dictionary()])
+        else:
+            image.write(_encode(b"\x00", ("ASCIIHexDecode",)), filter=pikepdf.Name.ASCIIHexDecode)
+            image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+def test_recolor_accepts_explicit_default_filter_parameters(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
 
 
 def test_image_policy_rejects_unknown_mode() -> None:

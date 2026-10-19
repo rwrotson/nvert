@@ -1589,7 +1589,7 @@ def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int, tuple[in
     ) != _IMAGE_BITS:
         raise _fail("revised image has an unqualified sample format")
     _qualified_image_filter(source)
-    if any(key in source for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode")):
+    if any(key in source for key in ("/Mask", "/Matte", "/SMaskInData", "/Decode")):
         raise _fail("revised image has an unqualified mask or Decode mapping")
     channels = 1 if palette is not None or family == "/DeviceGray" else 3
     width, height = source.get("/Width"), source.get("/Height")
@@ -1607,6 +1607,29 @@ def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int, tuple[in
     )
     palette_data = (palette[1], palette[2]) if palette is not None else None
     return color_family, channels, width * height * channels, palette_data
+
+
+def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
+    if "/SMask" not in source:
+        return None
+    raw = source.raw_get("/SMask")
+    if not isinstance(raw, IndirectObject):
+        raise _fail("revised image soft mask is not indirect")
+    mask = raw.get_object()
+    if not isinstance(mask, StreamObject):
+        raise _fail("revised image soft mask is not a stream")
+    if (
+        mask.get("/Subtype") != "/Image"
+        or mask.get("/ImageMask")
+        or mask.get("/ColorSpace") != "/DeviceGray"
+        or mask.get("/BitsPerComponent") != _IMAGE_BITS
+        or mask.get("/Width") != source.get("/Width")
+        or mask.get("/Height") != source.get("/Height")
+        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode"))
+    ):
+        raise _fail("revised image soft mask format is unqualified")
+    _qualified_image_filter(mask)
+    return ObjectRef(raw.idnum, raw.generation)
 
 
 def _expected_indexed_bytes(
@@ -1642,6 +1665,22 @@ def _expected_image_bytes(before: bytes, family: ColorFamily, operation: PaintOp
     return bytes(expected)
 
 
+def _check_image_mask_pixels(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    mask_ref: ObjectRef,
+    pixels: int,
+) -> None:
+    candidate = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
+    if not isinstance(candidate, StreamObject) or _image_soft_mask(candidate) != mask_ref:
+        raise _fail("revised image soft mask reference differs")
+    mask_before, mask_after = (decoder.decode_stream(mask_ref) for decoder in decoders)
+    if len(mask_before) != pixels:
+        raise _fail("revised image soft mask sample count differs")
+    if mask_after != mask_before:
+        raise _fail("revised image soft mask pixels differ")
+
+
 def _check_image_pixels(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
@@ -1653,7 +1692,8 @@ def _check_image_pixels(
     source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
     if not isinstance(source, StreamObject):
         raise _fail("revised image is not a stream")
-    family, _, expected_count, palette = _image_format(source)
+    family, channels, expected_count, palette = _image_format(source)
+    mask_ref = _image_soft_mask(source)
     before, after = (decoder.decode_stream(ref) for decoder in decoders)
     if len(before) != expected_count or len(after) != len(before):
         raise _fail("revised image dimensions or sample count differ")
@@ -1664,6 +1704,8 @@ def _check_image_pixels(
     )
     if after != expected:
         raise _fail("revised image pixels differ from the requested operation")
+    if mask_ref is not None:
+        _check_image_mask_pixels(decoders, ref, mask_ref, expected_count // channels)
 
 
 def _check_image_revisions(

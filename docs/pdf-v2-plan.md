@@ -2719,6 +2719,8 @@ device-space remapping are not qualified. Shared uses of one image receive one s
 For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string, recoloring can remap
 pixel indices when every used target color already exists in the palette. The lookup stays unchanged;
 missing target colors and out-of-range indices block recoloring.
+An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image. Its decoded alpha
+samples and reference must remain identical in the output; unsupported mask formats still block recoloring.
 Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
 their original bytes. Inline images and annotation appearance editing remain for later Stage 6 work.
 

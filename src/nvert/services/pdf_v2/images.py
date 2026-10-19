@@ -142,7 +142,7 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     )
     if family is None or stream.get("/BitsPerComponent") != _BITS_PER_SAMPLE:
         raise ValueError("image color space or bit depth is not qualified")
-    if any(key in stream for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData")):
+    if any(key in stream for key in ("/Mask", "/Matte", "/SMaskInData")):
         raise ValueError("image alpha or mask needs dedicated qualification")
     if "/Decode" in stream:
         raise ValueError("image Decode mapping needs dedicated qualification")
@@ -160,11 +160,38 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     return family, width * height * channels
 
 
+def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels: int) -> None:
+    if "/SMask" not in stream:
+        return
+    raw = stream.raw_get("/SMask")
+    if not isinstance(raw, IndirectObject):
+        raise ValueError("image soft mask must be indirect")
+    mask = raw.get_object()
+    if not isinstance(mask, StreamObject):
+        raise ValueError("image soft mask is not a stream")
+    if (
+        mask.get("/Subtype") != "/Image"
+        or mask.get("/ImageMask")
+        or mask.get("/ColorSpace") != "/DeviceGray"
+        or mask.get("/BitsPerComponent") != _BITS_PER_SAMPLE
+        or mask.get("/Width") != stream.get("/Width")
+        or mask.get("/Height") != stream.get("/Height")
+        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode"))
+    ):
+        raise ValueError("image soft mask format is not qualified")
+    _qualified_filters(mask)
+    decoded = decoder.decode_stream(ObjectRef(raw.idnum, raw.generation))
+    if len(decoded) != pixels:
+        raise ValueError("image soft mask sample count differs from its dimensions")
+
+
 def _samples(
     stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
 ) -> tuple[bytes, ColorFamily | _IndexedPalette]:
     """Decode an unmasked, byte-aligned image whose colors have device screen semantics."""
     family, expected = _shape(stream)
+    pixels = expected // (3 if family == "DeviceRGB" else 1)
+    _soft_mask(stream, decoder, pixels)
     decoded = decoder.decode_stream(ref)
     if len(decoded) != expected:
         raise ValueError("image sample count differs from its dimensions")
