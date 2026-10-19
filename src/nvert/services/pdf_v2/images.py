@@ -145,8 +145,6 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
         raise ValueError("image color space or bit depth is not qualified")
     if any(key in stream for key in ("/Matte", "/SMaskInData")):
         raise ValueError("image alpha or mask needs dedicated qualification")
-    if "/Decode" in stream:
-        raise ValueError("image Decode mapping needs dedicated qualification")
     width, height = stream.get("/Width"), stream.get("/Height")
     if (
         not isinstance(width, int)
@@ -159,6 +157,24 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
         raise ValueError("image dimensions are invalid")
     channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
     return family, width * height * channels
+
+
+def _decode_map(stream: StreamObject, indexed: bool, channels: int) -> tuple[bool, ...]:
+    if "/Decode" not in stream:
+        return ()
+    raw = stream.raw_get("/Decode")
+    if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
+        raise ValueError("image Decode mapping is not qualified")
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in raw):
+        raise ValueError("image Decode mapping has invalid bounds")
+    if indexed:
+        if tuple(raw) != (0, _MAX_SAMPLE):
+            raise ValueError("indexed image Decode mapping is not qualified")
+        return ()
+    pairs = tuple((raw[index], raw[index + 1]) for index in range(0, len(raw), 2))
+    if any(pair not in ((0, 1), (1, 0)) for pair in pairs):
+        raise ValueError("image Decode mapping is not qualified")
+    return tuple(pair == (1, 0) for pair in pairs)
 
 
 def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels: int) -> None:
@@ -188,31 +204,42 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
 
 def _samples(
     stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
-) -> tuple[bytes, ColorFamily | _IndexedPalette]:
+) -> tuple[bytes, ColorFamily | _IndexedPalette, tuple[bool, ...]]:
     """Decode an unmasked, byte-aligned image whose colors have device screen semantics."""
     family, expected = _shape(stream)
     pixels = expected // (3 if family == "DeviceRGB" else 1)
+    reversals = _decode_map(stream, isinstance(family, _IndexedPalette), expected // pixels)
     _soft_mask(stream, decoder, pixels)
     decoded = decoder.decode_stream(ref)
     if len(decoded) != expected:
         raise ValueError("image sample count differs from its dimensions")
-    return decoded, family
+    return decoded, family, reversals
 
 
-def recolor_samples(data: bytes, family: ColorFamily, operation: ColorOperation) -> bytes:
+def recolor_samples(
+    data: bytes, family: ColorFamily, operation: ColorOperation, reversals: tuple[bool, ...] = ()
+) -> bytes:
     """Apply one color operation to byte-aligned device image samples."""
     if isinstance(operation, Background):
         return data
     channels = 1 if family == "DeviceGray" else 3
     updated = bytearray()
+    flags = reversals or (False,) * channels
     for offset in range(0, len(data), channels):
         source = ColorValue(
-            family, tuple(channel(value) for value in data[offset : offset + channels])
+            family,
+            tuple(
+                channel(_MAX_SAMPLE - value if flags[index] else value)
+                for index, value in enumerate(data[offset : offset + channels])
+            ),
         )
         target = operation.apply(source)
         if target.family != family:
             raise ValueError("target color cannot be represented in the image color space")
-        updated.extend(quantize(value) for value in target.components)
+        updated.extend(
+            _MAX_SAMPLE - quantize(value) if flags[index] else quantize(value)
+            for index, value in enumerate(target.components)
+        )
     return bytes(updated)
 
 
@@ -308,11 +335,11 @@ def _recolor_use(
     value = IndirectObject(ref.number, ref.generation, context.decoder.reader).get_object()
     if not isinstance(value, StreamObject):
         raise ValueError("image reference does not name a stream")
-    decoded, family = _samples(value, context.decoder, ref)
+    decoded, family, reversals = _samples(value, context.decoder, ref)
     updated = (
         _recolor_indices(decoded, family, context.operation)
         if isinstance(family, _IndexedPalette)
-        else recolor_samples(decoded, family, context.operation)
+        else recolor_samples(decoded, family, context.operation, reversals)
     )
     channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
     _preserve_color_key(value, decoded, updated, channels)

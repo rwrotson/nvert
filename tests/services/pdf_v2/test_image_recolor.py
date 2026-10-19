@@ -9,7 +9,14 @@ from typing import Any, cast
 import pikepdf
 import pytest
 
-from nvert.services.pdf_v2 import Invert, RejectionCode, SetColor, TransformPolicy, plan_bytes
+from nvert.services.pdf_v2 import (
+    Invert,
+    RejectionCode,
+    Replace,
+    SetColor,
+    TransformPolicy,
+    plan_bytes,
+)
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import verify_transform
@@ -107,6 +114,98 @@ def test_skip_keeps_image_bytes_and_recolor_inverts_samples(content_pdf: Build) 
     verify_transform(source, candidate, plan)
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert pdf.pages[0].Resources.XObject.Im.read_bytes() == b"\xf5\xeb\xe1"
+
+
+@pytest.mark.parametrize(
+    ("gray", "decode", "sample", "expected"),
+    [
+        (True, [0, 1], b"\x20", b"\x00"),
+        (True, [1, 0], b"\x20", b"\xff"),
+        (False, [0, 1, 0, 1, 0, 1], b"\x0a\x14\x1e", b"\xff\x00\x00"),
+        (False, [1, 0, 0, 1, 1, 0], b"\x0a\x14\x1e", b"\x00\x00\xff"),
+    ],
+)
+def test_explicit_image_decode_mapping_recolors_and_verifies(
+    content_pdf: Build,
+    gray: bool,
+    decode: list[int],
+    sample: bytes,
+    expected: bytes,
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, sample, gray=gray)
+        image.Decode = pikepdf.Array(decode)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    target = (0, 0, 0) if gray else (255, 0, 0)
+    plan = plan_bytes(source, SetColor(target), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert list(image.Decode) == decode
+
+
+def test_indexed_image_accepts_explicit_default_decode(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, pikepdf.String(b"\x00\xff")]
+        )
+        image.Decode = pikepdf.Array([0, 255])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == b"\x01"
+
+
+def test_reversed_gray_decode_matches_replace_by_displayed_color(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.Decode = pikepdf.Array([1, 0])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(
+        source,
+        Replace((255, 255, 255), (0, 0, 0)),
+        TransformPolicy(images="recolor"),
+    )
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == b"\xff"
+
+
+@pytest.mark.parametrize("decode", [[0], [0, 2], [0.1, 1], [True, 1], ["bad", 1]])
+def test_recolor_rejects_unqualified_decode_mapping(
+    content_pdf: Build, decode: list[object]
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x20", gray=True)
+        image.Decode = pikepdf.Array(decode)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
 
 
 def test_shared_image_is_recolored_once_for_both_pages(content_pdf: Build) -> None:
