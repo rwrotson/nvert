@@ -1648,8 +1648,8 @@ def _image_format(
     if bits != _IMAGE_BITS:
         if family != "/DeviceGray" and palette is None:
             raise _fail("revised packed image color space is unqualified")
-        if any(key in source for key in ("/Mask", "/DecodeParms")):
-            raise _fail("revised packed image format or mask is unqualified")
+        if "/DecodeParms" in source:
+            raise _fail("revised packed image filter parameters are unqualified")
         _qualified_image_filter(source, width, 1)
         return color_family, 1, ((width * bits + 7) // 8) * height, palette_data, (bits, width)
     _qualified_image_filter(source, width, channels)
@@ -1820,7 +1820,9 @@ def _check_image_mask_pixels(
         raise _fail("revised image soft mask pixels differ")
 
 
-def _image_color_key(source: StreamObject, channels: int) -> tuple[tuple[int, int], ...] | None:
+def _image_color_key(
+    source: StreamObject, channels: int, max_code: int = _MAX_CODE
+) -> tuple[tuple[int, int], ...] | None:
     if "/Mask" not in source:
         return None
     if "/SMask" in source:
@@ -1829,7 +1831,7 @@ def _image_color_key(source: StreamObject, channels: int) -> tuple[tuple[int, in
     if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
         raise _fail("revised image color key mask is unqualified")
     if any(
-        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= _MAX_CODE
+        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= max_code
         for value in raw
     ):
         raise _fail("revised image color key mask has invalid bounds")
@@ -1856,6 +1858,27 @@ def _check_image_color_key(
             raise _fail("revised image color key transparency differs")
 
 
+def _check_packed_image_color_key(
+    source: StreamObject, before: bytes, after: bytes, packed: tuple[int, int]
+) -> None:
+    bits, width = packed
+    ranges = _image_color_key(source, 1, (1 << bits) - 1)
+    if ranges is None:
+        return
+    low, high = ranges[0]
+    row_bytes = (width * bits + 7) // 8
+    mask = (1 << bits) - 1
+    for row in range(len(before) // row_bytes):
+        for column in range(width):
+            bit = column * bits
+            offset = row * row_bytes + bit // 8
+            shift = 8 - bits - bit % 8
+            original = (before[offset] >> shift) & mask
+            revised = (after[offset] >> shift) & mask
+            if (low <= original <= high) != (low <= revised <= high):
+                raise _fail("revised image color key transparency differs")
+
+
 def _check_image_pixels(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
@@ -1879,6 +1902,8 @@ def _check_image_pixels(
         raise _fail("revised image pixels differ from the requested operation")
     if packed is None:
         _check_image_color_key(source, before, after, channels)
+    else:
+        _check_packed_image_color_key(source, before, after, packed)
     if mask_ref is not None:
         if packed is None:
             pixels = expected_count // channels

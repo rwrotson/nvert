@@ -204,8 +204,8 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _Packe
     if bits != _BITS_PER_SAMPLE:
         if family != "DeviceGray" and not isinstance(family, _IndexedPalette):
             raise ValueError("packed image color space is not qualified")
-        if any(key in stream for key in ("/Mask", "/DecodeParms")):
-            raise ValueError("packed image mask or filter parameters are not qualified")
+        if "/DecodeParms" in stream:
+            raise ValueError("packed image filter parameters are not qualified")
         _qualified_filters(stream, width, 1)
         palette = family if isinstance(family, _IndexedPalette) else None
         return _PackedImage(bits, width, height, palette), ((width * bits + 7) // 8) * height
@@ -365,7 +365,9 @@ def _recolor_indices(data: bytes, palette: _IndexedPalette, operation: ColorOper
     return bytes(replacements[index] for index in data)
 
 
-def _color_key_ranges(stream: StreamObject, channels: int) -> tuple[tuple[int, int], ...] | None:
+def _color_key_ranges(
+    stream: StreamObject, channels: int, max_code: int = _MAX_SAMPLE
+) -> tuple[tuple[int, int], ...] | None:
     if "/Mask" not in stream:
         return None
     if "/SMask" in stream:
@@ -374,7 +376,7 @@ def _color_key_ranges(stream: StreamObject, channels: int) -> tuple[tuple[int, i
     if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
         raise ValueError("image color key mask is not qualified")
     if any(
-        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= _MAX_SAMPLE
+        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= max_code
         for value in raw
     ):
         raise ValueError("image color key mask has invalid bounds")
@@ -399,6 +401,26 @@ def _preserve_color_key(stream: StreamObject, before: bytes, after: bytes, chann
             raise ValueError("image color key transparency would change")
 
 
+def _preserve_packed_color_key(
+    stream: StreamObject, before: bytes, after: bytes, shape: _PackedImage
+) -> None:
+    ranges = _color_key_ranges(stream, 1, (1 << shape.bits) - 1)
+    if ranges is None:
+        return
+    low, high = ranges[0]
+    row_bytes = (shape.width * shape.bits + 7) // 8
+    mask = (1 << shape.bits) - 1
+    for row in range(shape.height):
+        for column in range(shape.width):
+            bit = column * shape.bits
+            offset = row * row_bytes + bit // 8
+            shift = 8 - shape.bits - bit % 8
+            source = (before[offset] >> shift) & mask
+            target = (after[offset] >> shift) & mask
+            if (low <= source <= high) != (low <= target <= high):
+                raise ValueError("image color key transparency would change")
+
+
 def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory) -> set[ObjectRef]:
     roles: set[ObjectRef] = set()
     for ref in inventory.reachable_refs:
@@ -420,7 +442,9 @@ def _updated_image_samples(
     reversals: tuple[bool, ...],
 ) -> bytes:
     if isinstance(family, _PackedImage):
-        return _recolor_packed(decoded, family, operation, reversals)
+        updated = _recolor_packed(decoded, family, operation, reversals)
+        _preserve_packed_color_key(stream, decoded, updated, family)
+        return updated
     if isinstance(family, _IndexedPalette):
         updated = _recolor_indices(decoded, family, operation)
     else:

@@ -22,7 +22,9 @@ from nvert.services.pdf_v2 import (
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import (
+    _check_packed_image_color_key,
     _expected_packed_bytes,
+    _image_color_key,
     _image_format,
     _image_soft_mask,
     verify_transform,
@@ -136,6 +138,8 @@ def test_packed_gray_rejects_unqualified_format(content_pdf: Build, field: str) 
             image.ColorSpace = pikepdf.Name.DeviceRGB
         elif field == "DecodeParms":
             image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+        elif field == "Mask":
+            image.Mask = pikepdf.Array([0, 2])
         else:
             image["/" + field] = pikepdf.Array([0, 1])
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
@@ -155,6 +159,8 @@ def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, fie
             image.ColorSpace = pikepdf.Name.DeviceRGB
         elif field == "DecodeParms":
             image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+        elif field == "Mask":
+            image.Mask = pikepdf.Array([0, 2])
         else:
             image["/" + field] = pikepdf.Array([0, 1])
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
@@ -167,8 +173,17 @@ def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, fie
     assert isinstance(xobjects, DictionaryObject)
     stream = xobjects["/Im"]
     assert isinstance(stream, StreamObject)
+
+    def check_format() -> None:
+        if field == "SMask":
+            _image_soft_mask(stream)
+        elif field == "Mask":
+            _image_color_key(stream, 1, 1)
+        else:
+            _image_format(stream)
+
     with pytest.raises(VerificationError):
-        _image_soft_mask(stream) if field == "SMask" else _image_format(stream)
+        check_format()
 
 
 def test_packed_gray_verifier_rejects_unrepresentable_target() -> None:
@@ -337,6 +352,88 @@ def test_packed_image_rejects_soft_mask_with_wrong_pixel_count(content_pdf: Buil
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
     ]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (1, b"\x5f\xa7", b"\xbf\x47", [0, 1]),
+        (2, b"\x1b\xe4", b"\xe7\x18", [1, 2]),
+        (4, b"\x5a\x3a\x6b\x4d", b"\xa5\xca\x94\xbd", [5, 10]),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_packed_image_preserves_color_key_coverage(
+    content_pdf: Build,
+    case: tuple[int, bytes, bytes, list[int]],
+    indexed: bool,
+) -> None:
+    bits, source_bytes, expected, mask = case
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, source_bytes, bits, 3, 2)
+        if indexed:
+            max_index = (1 << bits) - 1
+            lookup = bytes(index * (255 // max_index) for index in range(max_index + 1))
+            image.ColorSpace = pikepdf.Array(
+                [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, max_index, pikepdf.String(lookup)]
+            )
+        image.Mask = pikepdf.Array(mask)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert list(image.Mask) == mask
+
+
+@pytest.mark.parametrize("indexed", [False, True])
+def test_packed_image_rejects_color_key_collision(content_pdf: Build, indexed: bool) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x1b", 2, 3)
+        if indexed:
+            image.ColorSpace = pikepdf.Array(
+                [
+                    pikepdf.Name.Indexed,
+                    pikepdf.Name.DeviceGray,
+                    3,
+                    pikepdf.String(b"\x00\x55\xaa\xff"),
+                ]
+            )
+        image.Mask = pikepdf.Array([0, 0])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+    assert "transparency would change" in plan.blockers[0].message
+
+
+def test_packed_image_verifier_detects_color_key_collision(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x1b", 2, 3)
+        image.Mask = pikepdf.Array([0, 0])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    reader = PdfReader(BytesIO(source))
+    page_resources = reader.pages[0]["/Resources"]
+    assert isinstance(page_resources, DictionaryObject)
+    xobjects = page_resources["/XObject"]
+    assert isinstance(xobjects, DictionaryObject)
+    stream = xobjects["/Im"]
+    assert isinstance(stream, StreamObject)
+    with pytest.raises(VerificationError, match="transparency differs"):
+        _check_packed_image_color_key(stream, b"\x1b", b"\xe7", (2, 3))
 
 
 def _encode(samples: bytes, filters: tuple[str, ...]) -> bytes:

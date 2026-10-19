@@ -2732,8 +2732,9 @@ passes indices unchanged; target indices must fit the original bit depth.
 An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image, including
 packed DeviceGray or Indexed images. Its decoded alpha samples and reference must remain identical
 in the output; unsupported mask formats still block recoloring.
-An 8-bit color-key `/Mask` array is qualified only when every pixel keeps its original masked or
-visible state after recoloring. Packed images with color-key `/Mask`, image-stream masks,
+A color-key `/Mask` array is qualified for 8-bit and packed images only when every pixel keeps
+its original masked or visible state after recoloring. Packed mask bounds use the original sample
+bit depth and are checked before `/Decode`; row padding is excluded. Image-stream masks,
 conflicting masks, and color-key collisions remain blocked.
 Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
 their original bytes. Inline images and annotation appearance editing remain for later Stage 6 work.
