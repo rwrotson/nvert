@@ -97,7 +97,34 @@ def _indexed_palette(raw: object) -> _IndexedPalette | None:
     return _IndexedPalette(family, hival, data)
 
 
-def _filter_parameters(name: str, raw: object) -> None:
+def _integer_parameter_is(value: DictionaryObject, name: str, default: int, expected: int) -> bool:
+    item = value.get(name, default)
+    return isinstance(item, int) and not isinstance(item, bool) and item == expected
+
+
+def _flate_parameters(value: DictionaryObject, width: int, channels: int) -> None:
+    predictor = value.get("/Predictor", 1)
+    if not isinstance(predictor, int) or isinstance(predictor, bool):
+        raise ValueError("image predictor is not qualified")
+    if predictor == 1:
+        if any(str(key) != "/Predictor" for key in value):
+            raise ValueError("image filter parameters are not qualified")
+        return
+    if predictor not in (2, 15):
+        raise ValueError("image predictor is not qualified")
+    if (
+        any(
+            str(key) not in {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
+            for key in value
+        )
+        or not _integer_parameter_is(value, "/Columns", 1, width)
+        or not _integer_parameter_is(value, "/Colors", 1, channels)
+        or not _integer_parameter_is(value, "/BitsPerComponent", _BITS_PER_SAMPLE, _BITS_PER_SAMPLE)
+    ):
+        raise ValueError("image predictor dimensions are not qualified")
+
+
+def _filter_parameters(name: str, raw: object, width: int, channels: int) -> None:
     value = raw.get_object() if isinstance(raw, IndirectObject) else raw
     if value is None or isinstance(value, NullObject):
         return
@@ -105,14 +132,19 @@ def _filter_parameters(name: str, raw: object) -> None:
         raise ValueError("image filter parameters are invalid")
     if name in _PLAIN_FILTERS and value:
         raise ValueError("plain image filter has parameters")
-    allowed = {"/Predictor", "/EarlyChange"} if name in ("/LZWDecode", "/LZW") else {"/Predictor"}
-    if any(str(key) not in allowed for key in value) or value.get("/Predictor", 1) != 1:
-        raise ValueError("image filter parameters are not qualified")
-    if name in ("/LZWDecode", "/LZW") and value.get("/EarlyChange", 1) != 1:
-        raise ValueError("LZW early change is not qualified")
+    if name in ("/LZWDecode", "/LZW"):
+        if (
+            any(str(key) not in {"/Predictor", "/EarlyChange"} for key in value)
+            or not _integer_parameter_is(value, "/Predictor", 1, 1)
+            or not _integer_parameter_is(value, "/EarlyChange", 1, 1)
+        ):
+            raise ValueError("LZW filter parameters are not qualified")
+        return
+    if name in _BASE_FILTERS:
+        _flate_parameters(value, width, channels)
 
 
-def _qualified_filters(stream: StreamObject) -> None:
+def _qualified_filters(stream: StreamObject, width: int, channels: int) -> None:
     raw = stream.get("/Filter")
     names = tuple(str(item) for item in raw) if isinstance(raw, ArrayObject) else (str(raw),)
     single = len(names) == 1 and names[0] in _BASE_FILTERS | _PLAIN_FILTERS
@@ -128,13 +160,12 @@ def _qualified_filters(stream: StreamObject) -> None:
     if len(values) != len(names):
         raise ValueError("image filter parameters do not match the chain")
     for name, value in zip(names, values, strict=True):
-        _filter_parameters(name, value)
+        _filter_parameters(name, value, width, channels)
 
 
 def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
         raise ValueError("object is not a color image")
-    _qualified_filters(stream)
     space = stream.get("/ColorSpace")
     family = (
         _indexed_palette(space)
@@ -156,6 +187,7 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     ):
         raise ValueError("image dimensions are invalid")
     channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
+    _qualified_filters(stream, width, channels)
     return family, width * height * channels
 
 
@@ -186,17 +218,23 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
     mask = raw.get_object()
     if not isinstance(mask, StreamObject):
         raise ValueError("image soft mask is not a stream")
+    width = mask.get("/Width")
+    if not isinstance(width, int) or isinstance(width, bool):
+        raise ValueError("image soft mask width is invalid")
+    height = mask.get("/Height")
+    if not isinstance(height, int) or isinstance(height, bool):
+        raise ValueError("image soft mask height is invalid")
     if (
         mask.get("/Subtype") != "/Image"
         or mask.get("/ImageMask")
         or mask.get("/ColorSpace") != "/DeviceGray"
         or mask.get("/BitsPerComponent") != _BITS_PER_SAMPLE
         or mask.get("/Width") != stream.get("/Width")
-        or mask.get("/Height") != stream.get("/Height")
+        or height != stream.get("/Height")
         or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode"))
     ):
         raise ValueError("image soft mask format is not qualified")
-    _qualified_filters(mask)
+    _qualified_filters(mask, width, 1)
     decoded = decoder.decode_stream(ObjectRef(raw.idnum, raw.generation))
     if len(decoded) != pixels:
         raise ValueError("image soft mask sample count differs from its dimensions")
