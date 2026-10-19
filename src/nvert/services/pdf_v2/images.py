@@ -70,6 +70,7 @@ class _IndexedPalette:
 class _PackedImage:
     bits: int
     width: int
+    height: int
     palette: _IndexedPalette | None = None
 
 
@@ -203,11 +204,11 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _Packe
     if bits != _BITS_PER_SAMPLE:
         if family != "DeviceGray" and not isinstance(family, _IndexedPalette):
             raise ValueError("packed image color space is not qualified")
-        if any(key in stream for key in ("/Mask", "/SMask", "/DecodeParms")):
+        if any(key in stream for key in ("/Mask", "/DecodeParms")):
             raise ValueError("packed image mask or filter parameters are not qualified")
         _qualified_filters(stream, width, 1)
         palette = family if isinstance(family, _IndexedPalette) else None
-        return _PackedImage(bits, width, palette), ((width * bits + 7) // 8) * height
+        return _PackedImage(bits, width, height, palette), ((width * bits + 7) // 8) * height
     _qualified_filters(stream, width, channels)
     return family, width * height * channels
 
@@ -269,7 +270,6 @@ def _samples(
     """Decode a qualified image whose colors have device screen semantics."""
     family, expected = _shape(stream)
     channels = 3 if family == "DeviceRGB" else 1
-    packed = isinstance(family, _PackedImage)
     indexed = (
         family.palette is not None
         if isinstance(family, _PackedImage)
@@ -277,8 +277,10 @@ def _samples(
     )
     max_index = (1 << family.bits) - 1 if isinstance(family, _PackedImage) else _MAX_SAMPLE
     reversals = _decode_map(stream, indexed, channels, max_index)
-    if not packed:
-        _soft_mask(stream, decoder, expected // channels)
+    pixels = (
+        family.width * family.height if isinstance(family, _PackedImage) else expected // channels
+    )
+    _soft_mask(stream, decoder, pixels)
     decoded = decoder.decode_stream(ref)
     if len(decoded) != expected:
         raise ValueError("image sample count differs from its dimensions")

@@ -24,6 +24,7 @@ from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import (
     _expected_packed_bytes,
     _image_format,
+    _image_soft_mask,
     verify_transform,
 )
 from nvert.services.pdf_v2.writer import append_content_batch_revision
@@ -167,7 +168,7 @@ def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, fie
     stream = xobjects["/Im"]
     assert isinstance(stream, StreamObject)
     with pytest.raises(VerificationError):
-        _image_format(stream)
+        _image_soft_mask(stream) if field == "SMask" else _image_format(stream)
 
 
 def test_packed_gray_verifier_rejects_unrepresentable_target() -> None:
@@ -272,6 +273,63 @@ def test_packed_indexed_rejects_nonidentity_decode(content_pdf: Build) -> None:
             [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, pikepdf.String(b"\x00\xff")]
         )
         image.Decode = pikepdf.Array([1, 0])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+@pytest.mark.parametrize(
+    ("bits", "source_bytes", "expected"),
+    [
+        (1, b"\x5f\xa7", b"\xbf\x47"),
+        (2, b"\x1b\xe4", b"\xe7\x18"),
+        (4, b"\x12\x3a\xfe\xd5", b"\xed\xca\x01\x25"),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_packed_image_preserves_indirect_soft_mask(
+    content_pdf: Build, bits: int, source_bytes: bytes, expected: bytes, indexed: bool
+) -> None:
+    alpha = b"\x00\x40\x80\xff\x80\x40"
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _image(pdf, alpha, gray=True)
+        mask.Width = 3
+        mask.Height = 2
+        image = _packed_image(pdf, source_bytes, bits, 3, 2)
+        if indexed:
+            max_index = (1 << bits) - 1
+            lookup = bytes(index * (255 // max_index) for index in range(max_index + 1))
+            image.ColorSpace = pikepdf.Array(
+                [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, max_index, pikepdf.String(lookup)]
+            )
+        image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert image.SMask.read_bytes() == alpha
+
+
+def test_packed_image_rejects_soft_mask_with_wrong_pixel_count(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _image(pdf, b"\x00\x40\x80\xff\x80", gray=True)
+        mask.Width = 3
+        mask.Height = 2
+        image = _packed_image(pdf, b"\x5f\xa7", 1, 3, 2)
+        image.SMask = mask
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
 
     source = content_pdf(b"/Im Do", resources=resources)
@@ -910,10 +968,13 @@ def test_recolor_preserves_predicted_soft_mask_pixels(content_pdf: Build) -> Non
         assert image.SMask.read_bytes() == b"\x40\x80"
 
 
-def test_recolor_verifier_rejects_changed_soft_mask_pixels(content_pdf: Build) -> None:
+@pytest.mark.parametrize("packed", [False, True])
+def test_recolor_verifier_rejects_changed_soft_mask_pixels(
+    content_pdf: Build, packed: bool
+) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         mask = _image(pdf, b"\x40", gray=True)
-        image = _image(pdf, b"\x00", gray=True)
+        image = _packed_image(pdf, b"\x00", 1, 1) if packed else _image(pdf, b"\x00", gray=True)
         image.SMask = mask
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
 

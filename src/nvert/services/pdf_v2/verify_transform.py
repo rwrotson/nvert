@@ -1648,7 +1648,7 @@ def _image_format(
     if bits != _IMAGE_BITS:
         if family != "/DeviceGray" and palette is None:
             raise _fail("revised packed image color space is unqualified")
-        if any(key in source for key in ("/Mask", "/SMask", "/DecodeParms")):
+        if any(key in source for key in ("/Mask", "/DecodeParms")):
             raise _fail("revised packed image format or mask is unqualified")
         _qualified_image_filter(source, width, 1)
         return color_family, 1, ((width * bits + 7) // 8) * height, palette_data, (bits, width)
@@ -1880,7 +1880,12 @@ def _check_image_pixels(
     if packed is None:
         _check_image_color_key(source, before, after, channels)
     if mask_ref is not None:
-        _check_image_mask_pixels(decoders, ref, mask_ref, expected_count // channels)
+        if packed is None:
+            pixels = expected_count // channels
+        else:
+            bits, width = packed
+            pixels = width * (expected_count // ((width * bits + 7) // 8))
+        _check_image_mask_pixels(decoders, ref, mask_ref, pixels)
 
 
 def _check_image_revisions(

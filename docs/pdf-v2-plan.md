@@ -2712,7 +2712,7 @@ Implement lossless pixel recoloring for qualified formats, palette handling, pro
 and supported annotation appearance/default-appearance color edits.
 
 Stage 6a adds the service-level `images=skip|recolor` policy. The qualified recolor subset is
-unmasked, 8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDecode,
+8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDecode,
 RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
 Flate or LZW. Flate streams may use TIFF predictor 2 or adaptive PNG predictor 15 when Columns,
 Colors, and BitsPerComponent match the image exactly; output streams drop the source DecodeParms
@@ -2723,16 +2723,18 @@ mappings remain blockers. Shared uses of one image receive one stream revision.
 For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string, recoloring can remap
 pixel indices when every used target color already exists in the palette. The lookup stays unchanged;
 missing target colors and out-of-range indices block recoloring.
-Unmasked DeviceGray images with 1, 2, or 4 bits per sample are qualified when they have no
+DeviceGray images with 1, 2, or 4 bits per sample are qualified when they have no
 `/DecodeParms` and each recolored value is exactly representable at the original bit depth.
 Packed rows retain their original padding bits; identity and reversed `/Decode` pairs are supported.
 Indexed images with 1, 2, or 4 bits per sample may also remap used indices to existing colors
 in a direct DeviceGray or DeviceRGB palette. Their default or explicit identity `/Decode`
 passes indices unchanged; target indices must fit the original bit depth.
-An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image. Its decoded alpha
-samples and reference must remain identical in the output; unsupported mask formats still block recoloring.
+An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image, including
+packed DeviceGray or Indexed images. Its decoded alpha samples and reference must remain identical
+in the output; unsupported mask formats still block recoloring.
 An 8-bit color-key `/Mask` array is qualified only when every pixel keeps its original masked or
-visible state after recoloring. Image-stream masks, conflicting masks, and color-key collisions block it.
+visible state after recoloring. Packed images with color-key `/Mask`, image-stream masks,
+conflicting masks, and color-key collisions remain blocked.
 Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
 their original bytes. Inline images and annotation appearance editing remain for later Stage 6 work.
 
