@@ -66,6 +66,12 @@ class _IndexedPalette:
     lookup: bytes
 
 
+@dataclass(frozen=True, slots=True)
+class _PackedGray:
+    bits: int
+    width: int
+
+
 def _indexed_palette(raw: object) -> _IndexedPalette | None:
     if (
         not isinstance(raw, ArrayObject)
@@ -163,7 +169,7 @@ def _qualified_filters(stream: StreamObject, width: int, channels: int) -> None:
         _filter_parameters(name, value, width, channels)
 
 
-def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
+def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _PackedGray, int]:
     if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
         raise ValueError("object is not a color image")
     space = stream.get("/ColorSpace")
@@ -172,7 +178,13 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
         if isinstance(space, ArrayObject)
         else _SIMPLE_SPACES.get(str(space))
     )
-    if family is None or stream.get("/BitsPerComponent") != _BITS_PER_SAMPLE:
+    bits = stream.get("/BitsPerComponent")
+    if (
+        family is None
+        or not isinstance(bits, int)
+        or isinstance(bits, bool)
+        or bits not in (1, 2, 4, 8)
+    ):
         raise ValueError("image color space or bit depth is not qualified")
     if any(key in stream for key in ("/Matte", "/SMaskInData")):
         raise ValueError("image alpha or mask needs dedicated qualification")
@@ -187,6 +199,13 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     ):
         raise ValueError("image dimensions are invalid")
     channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
+    if bits != _BITS_PER_SAMPLE:
+        if family != "DeviceGray" or any(
+            key in stream for key in ("/Mask", "/SMask", "/DecodeParms")
+        ):
+            raise ValueError("packed image format or mask is not qualified")
+        _qualified_filters(stream, width, 1)
+        return _PackedGray(bits, width), ((width * bits + 7) // 8) * height
     _qualified_filters(stream, width, channels)
     return family, width * height * channels
 
@@ -242,16 +261,44 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
 
 def _samples(
     stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
-) -> tuple[bytes, ColorFamily | _IndexedPalette, tuple[bool, ...]]:
-    """Decode an unmasked, byte-aligned image whose colors have device screen semantics."""
+) -> tuple[bytes, ColorFamily | _IndexedPalette | _PackedGray, tuple[bool, ...]]:
+    """Decode a qualified image whose colors have device screen semantics."""
     family, expected = _shape(stream)
-    pixels = expected // (3 if family == "DeviceRGB" else 1)
-    reversals = _decode_map(stream, isinstance(family, _IndexedPalette), expected // pixels)
-    _soft_mask(stream, decoder, pixels)
+    channels = 3 if family == "DeviceRGB" else 1
+    reversals = _decode_map(stream, isinstance(family, _IndexedPalette), channels)
+    if not isinstance(family, _PackedGray):
+        _soft_mask(stream, decoder, expected // channels)
     decoded = decoder.decode_stream(ref)
     if len(decoded) != expected:
         raise ValueError("image sample count differs from its dimensions")
     return decoded, family, reversals
+
+
+def _recolor_packed_gray(
+    data: bytes, shape: _PackedGray, operation: ColorOperation, reversals: tuple[bool, ...]
+) -> bytes:
+    max_code = (1 << shape.bits) - 1
+    step = _MAX_SAMPLE // max_code
+    row_bytes = (shape.width * shape.bits + 7) // 8
+    replacements: dict[int, int] = {}
+    updated = bytearray(data)
+    for row in range(len(data) // row_bytes):
+        for column in range(shape.width):
+            bit = column * shape.bits
+            offset = row * row_bytes + bit // 8
+            shift = 8 - shape.bits - bit % 8
+            code = (data[offset] >> shift) & max_code
+            if code not in replacements:
+                target = recolor_samples(bytes((code * step,)), "DeviceGray", operation, reversals)[
+                    0
+                ]
+                if target % step:
+                    raise ValueError("target color cannot be represented at image bit depth")
+                replacements[code] = target // step
+            updated[offset] = (updated[offset] & ~(max_code << shift)) | (
+                replacements[code] << shift
+            )
+    return bytes(updated)
 
 
 def recolor_samples(
@@ -346,6 +393,24 @@ def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory
     return roles
 
 
+def _updated_image_samples(
+    stream: StreamObject,
+    decoded: bytes,
+    family: ColorFamily | _IndexedPalette | _PackedGray,
+    operation: ColorOperation,
+    reversals: tuple[bool, ...],
+) -> bytes:
+    if isinstance(family, _PackedGray):
+        return _recolor_packed_gray(decoded, family, operation, reversals)
+    if isinstance(family, _IndexedPalette):
+        updated = _recolor_indices(decoded, family, operation)
+    else:
+        updated = recolor_samples(decoded, family, operation, reversals)
+    channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
+    _preserve_color_key(stream, decoded, updated, channels)
+    return updated
+
+
 def _recolor_use(
     image: NativeImage,
     page: NativePage,
@@ -374,13 +439,7 @@ def _recolor_use(
     if not isinstance(value, StreamObject):
         raise ValueError("image reference does not name a stream")
     decoded, family, reversals = _samples(value, context.decoder, ref)
-    updated = (
-        _recolor_indices(decoded, family, context.operation)
-        if isinstance(family, _IndexedPalette)
-        else recolor_samples(decoded, family, context.operation, reversals)
-    )
-    channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
-    _preserve_color_key(value, decoded, updated, channels)
+    updated = _updated_image_samples(value, decoded, family, context.operation, reversals)
     if updated == decoded:
         return None
     return ObjectRevision(ref, (), hashlib.sha256(decoded).hexdigest(), updated)

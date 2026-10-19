@@ -21,7 +21,11 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
-from nvert.services.pdf_v2.verify_transform import _image_format, verify_transform
+from nvert.services.pdf_v2.verify_transform import (
+    _expected_packed_gray_bytes,
+    _image_format,
+    verify_transform,
+)
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -37,6 +41,138 @@ def _image(pdf: pikepdf.Pdf, samples: bytes, *, gray: bool = False) -> pikepdf.S
     stream.ColorSpace = pikepdf.Name.DeviceGray if gray else pikepdf.Name.DeviceRGB
     stream.write(zlib.compress(samples), filter=pikepdf.Name.FlateDecode)
     return stream
+
+
+def _packed_image(
+    pdf: pikepdf.Pdf, samples: bytes, bits: int, width: int, height: int = 1
+) -> pikepdf.Stream:
+    image = _image(pdf, samples, gray=True)
+    image.BitsPerComponent = bits
+    image.Width = width
+    image.Height = height
+    return image
+
+
+@pytest.mark.parametrize(
+    ("bits", "source_bytes", "expected"),
+    [
+        (1, b"\x5f\xa7", b"\xbf\x47"),
+        (2, b"\x1b\xe4", b"\xe7\x18"),
+        (4, b"\x12\x3a\xfe\xd5", b"\xed\xca\x01\x25"),
+    ],
+)
+def test_packed_gray_recolors_each_row_and_preserves_padding(
+    content_pdf: Build, bits: int, source_bytes: bytes, expected: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, source_bytes, bits, 3, 2)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert image.BitsPerComponent == bits
+
+
+@pytest.mark.parametrize(("decode", "expected"), [([0, 1], b"\x1f"), ([1, 0], b"\xff")])
+def test_packed_gray_set_color_respects_decode(
+    content_pdf: Build, decode: list[int], expected: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x5f", 1, 3)
+        image.Decode = pikepdf.Array(decode)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, SetColor((0, 0, 0)), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == expected
+
+
+def test_packed_gray_rejects_unrepresentable_target(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=_packed_image(pdf, b"\x5f", 1, 3)))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, SetColor((128, 128, 128)), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+def test_packed_gray_contract_rejects_changed_padding(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=_packed_image(pdf, b"\x5f", 1, 3)))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    wrong = replace(plan, object_revisions=(replace(plan.object_revisions[0], decoded=b"\xbe"),))
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+    with pytest.raises(VerificationError, match="image pixels"):
+        verify_transform(source, candidate, wrong)
+
+
+@pytest.mark.parametrize("field", ["ColorSpace", "Mask", "SMask", "DecodeParms"])
+def test_packed_gray_rejects_unqualified_format(content_pdf: Build, field: str) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x5f", 1, 3)
+        if field == "ColorSpace":
+            image.ColorSpace = pikepdf.Name.DeviceRGB
+        elif field == "DecodeParms":
+            image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+        else:
+            image["/" + field] = pikepdf.Array([0, 1])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+@pytest.mark.parametrize("field", ["ColorSpace", "Mask", "SMask", "DecodeParms"])
+def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, field: str) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x5f", 1, 3)
+        if field == "ColorSpace":
+            image.ColorSpace = pikepdf.Name.DeviceRGB
+        elif field == "DecodeParms":
+            image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+        else:
+            image["/" + field] = pikepdf.Array([0, 1])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    reader = PdfReader(BytesIO(source))
+    page_resources = reader.pages[0]["/Resources"]
+    assert isinstance(page_resources, DictionaryObject)
+    xobjects = page_resources["/XObject"]
+    assert isinstance(xobjects, DictionaryObject)
+    stream = xobjects["/Im"]
+    assert isinstance(stream, StreamObject)
+    with pytest.raises(VerificationError):
+        _image_format(stream)
+
+
+def test_packed_gray_verifier_rejects_unrepresentable_target() -> None:
+    with pytest.raises(VerificationError, match="not representable"):
+        _expected_packed_gray_bytes(b"\x5f", 1, 3, SetColor((128, 128, 128)), ())
 
 
 def _encode(samples: bytes, filters: tuple[str, ...]) -> bytes:

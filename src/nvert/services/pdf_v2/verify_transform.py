@@ -1614,13 +1614,19 @@ def _image_palette(source: StreamObject) -> tuple[ColorFamily, int, bytes] | Non
     return family, hival, data
 
 
-def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int, tuple[int, bytes] | None]:
+def _image_format(
+    source: StreamObject,
+) -> tuple[ColorFamily, int, int, tuple[int, bytes] | None, tuple[int, int] | None]:
     space = source.get("/ColorSpace")
     palette = _image_palette(source) if isinstance(space, ArrayObject) else None
     family = str(space)
-    if (palette is None and family not in ("/DeviceGray", "/DeviceRGB")) or source.get(
-        "/BitsPerComponent"
-    ) != _IMAGE_BITS:
+    bits = source.get("/BitsPerComponent")
+    if (
+        (palette is None and family not in ("/DeviceGray", "/DeviceRGB"))
+        or not isinstance(bits, int)
+        or isinstance(bits, bool)
+        or bits not in (1, 2, 4, 8)
+    ):
         raise _fail("revised image has an unqualified sample format")
     if any(key in source for key in ("/Matte", "/SMaskInData")):
         raise _fail("revised image has an unqualified mask or Decode mapping")
@@ -1639,8 +1645,15 @@ def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int, tuple[in
         palette[0] if palette is not None else "DeviceGray" if channels == 1 else "DeviceRGB"
     )
     palette_data = (palette[1], palette[2]) if palette is not None else None
+    if bits != _IMAGE_BITS:
+        if family != "/DeviceGray" or any(
+            key in source for key in ("/Mask", "/SMask", "/DecodeParms")
+        ):
+            raise _fail("revised packed image format or mask is unqualified")
+        _qualified_image_filter(source, width, 1)
+        return color_family, 1, ((width * bits + 7) // 8) * height, None, (bits, width)
     _qualified_image_filter(source, width, channels)
-    return color_family, channels, width * height * channels, palette_data
+    return color_family, channels, width * height * channels, palette_data, None
 
 
 def _image_decode(source: StreamObject, indexed: bool, channels: int) -> tuple[bool, ...]:
@@ -1736,6 +1749,51 @@ def _expected_image_bytes(
     return bytes(expected)
 
 
+def _expected_packed_gray_bytes(
+    before: bytes,
+    bits: int,
+    width: int,
+    operation: PaintOperation,
+    reversals: tuple[bool, ...],
+) -> bytes:
+    max_code = (1 << bits) - 1
+    step = _MAX_CODE // max_code
+    row_bytes = (width * bits + 7) // 8
+    replacements: dict[int, int] = {}
+    expected = bytearray(before)
+    for row in range(len(before) // row_bytes):
+        for column in range(width):
+            bit = column * bits
+            offset = row * row_bytes + bit // 8
+            shift = 8 - bits - bit % 8
+            code = (before[offset] >> shift) & max_code
+            if code not in replacements:
+                target = _expected_image_bytes(
+                    bytes((code * step,)), "DeviceGray", operation, reversals
+                )[0]
+                if target % step:
+                    raise _fail("revised packed image target is not representable")
+                replacements[code] = target // step
+            expected[offset] = (expected[offset] & ~(max_code << shift)) | (
+                replacements[code] << shift
+            )
+    return bytes(expected)
+
+
+def _expected_recolored_image(
+    before: bytes,
+    image_format: tuple[ColorFamily, tuple[int, bytes] | None, tuple[int, int] | None],
+    operation: PaintOperation,
+    reversals: tuple[bool, ...],
+) -> bytes:
+    family, palette, packed = image_format
+    if packed is not None:
+        return _expected_packed_gray_bytes(before, *packed, operation, reversals)
+    if palette is not None:
+        return _expected_indexed_bytes(before, family, *palette, operation)
+    return _expected_image_bytes(before, family, operation, reversals)
+
+
 def _check_image_mask_pixels(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
@@ -1799,20 +1857,17 @@ def _check_image_pixels(
     source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
     if not isinstance(source, StreamObject):
         raise _fail("revised image is not a stream")
-    family, channels, expected_count, palette = _image_format(source)
+    family, channels, expected_count, palette, packed = _image_format(source)
     reversals = _image_decode(source, palette is not None, channels)
     mask_ref = _image_soft_mask(source)
     before, after = (decoder.decode_stream(ref) for decoder in decoders)
     if len(before) != expected_count or len(after) != len(before):
         raise _fail("revised image dimensions or sample count differ")
-    expected = (
-        _expected_indexed_bytes(before, family, *palette, operation)
-        if palette is not None
-        else _expected_image_bytes(before, family, operation, reversals)
-    )
+    expected = _expected_recolored_image(before, (family, palette, packed), operation, reversals)
     if after != expected:
         raise _fail("revised image pixels differ from the requested operation")
-    _check_image_color_key(source, before, after, channels)
+    if packed is None:
+        _check_image_color_key(source, before, after, channels)
     if mask_ref is not None:
         _check_image_mask_pixels(decoders, ref, mask_ref, expected_count // channels)
 
