@@ -67,9 +67,10 @@ class _IndexedPalette:
 
 
 @dataclass(frozen=True, slots=True)
-class _PackedGray:
+class _PackedImage:
     bits: int
     width: int
+    palette: _IndexedPalette | None = None
 
 
 def _indexed_palette(raw: object) -> _IndexedPalette | None:
@@ -169,7 +170,7 @@ def _qualified_filters(stream: StreamObject, width: int, channels: int) -> None:
         _filter_parameters(name, value, width, channels)
 
 
-def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _PackedGray, int]:
+def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _PackedImage, int]:
     if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
         raise ValueError("object is not a color image")
     space = stream.get("/ColorSpace")
@@ -200,17 +201,20 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _Packe
         raise ValueError("image dimensions are invalid")
     channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
     if bits != _BITS_PER_SAMPLE:
-        if family != "DeviceGray" or any(
-            key in stream for key in ("/Mask", "/SMask", "/DecodeParms")
-        ):
-            raise ValueError("packed image format or mask is not qualified")
+        if family != "DeviceGray" and not isinstance(family, _IndexedPalette):
+            raise ValueError("packed image color space is not qualified")
+        if any(key in stream for key in ("/Mask", "/SMask", "/DecodeParms")):
+            raise ValueError("packed image mask or filter parameters are not qualified")
         _qualified_filters(stream, width, 1)
-        return _PackedGray(bits, width), ((width * bits + 7) // 8) * height
+        palette = family if isinstance(family, _IndexedPalette) else None
+        return _PackedImage(bits, width, palette), ((width * bits + 7) // 8) * height
     _qualified_filters(stream, width, channels)
     return family, width * height * channels
 
 
-def _decode_map(stream: StreamObject, indexed: bool, channels: int) -> tuple[bool, ...]:
+def _decode_map(
+    stream: StreamObject, indexed: bool, channels: int, max_index: int = _MAX_SAMPLE
+) -> tuple[bool, ...]:
     if "/Decode" not in stream:
         return ()
     raw = stream.raw_get("/Decode")
@@ -219,7 +223,7 @@ def _decode_map(stream: StreamObject, indexed: bool, channels: int) -> tuple[boo
     if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in raw):
         raise ValueError("image Decode mapping has invalid bounds")
     if indexed:
-        if tuple(raw) != (0, _MAX_SAMPLE):
+        if tuple(raw) != (0, max_index):
             raise ValueError("indexed image Decode mapping is not qualified")
         return ()
     pairs = tuple((raw[index], raw[index + 1]) for index in range(0, len(raw), 2))
@@ -261,12 +265,19 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
 
 def _samples(
     stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
-) -> tuple[bytes, ColorFamily | _IndexedPalette | _PackedGray, tuple[bool, ...]]:
+) -> tuple[bytes, ColorFamily | _IndexedPalette | _PackedImage, tuple[bool, ...]]:
     """Decode a qualified image whose colors have device screen semantics."""
     family, expected = _shape(stream)
     channels = 3 if family == "DeviceRGB" else 1
-    reversals = _decode_map(stream, isinstance(family, _IndexedPalette), channels)
-    if not isinstance(family, _PackedGray):
+    packed = isinstance(family, _PackedImage)
+    indexed = (
+        family.palette is not None
+        if isinstance(family, _PackedImage)
+        else isinstance(family, _IndexedPalette)
+    )
+    max_index = (1 << family.bits) - 1 if isinstance(family, _PackedImage) else _MAX_SAMPLE
+    reversals = _decode_map(stream, indexed, channels, max_index)
+    if not packed:
         _soft_mask(stream, decoder, expected // channels)
     decoded = decoder.decode_stream(ref)
     if len(decoded) != expected:
@@ -274,8 +285,8 @@ def _samples(
     return decoded, family, reversals
 
 
-def _recolor_packed_gray(
-    data: bytes, shape: _PackedGray, operation: ColorOperation, reversals: tuple[bool, ...]
+def _recolor_packed(
+    data: bytes, shape: _PackedImage, operation: ColorOperation, reversals: tuple[bool, ...]
 ) -> bytes:
     max_code = (1 << shape.bits) - 1
     step = _MAX_SAMPLE // max_code
@@ -289,12 +300,18 @@ def _recolor_packed_gray(
             shift = 8 - shape.bits - bit % 8
             code = (data[offset] >> shift) & max_code
             if code not in replacements:
-                target = recolor_samples(bytes((code * step,)), "DeviceGray", operation, reversals)[
-                    0
-                ]
-                if target % step:
-                    raise ValueError("target color cannot be represented at image bit depth")
-                replacements[code] = target // step
+                if shape.palette is None:
+                    target = recolor_samples(
+                        bytes((code * step,)), "DeviceGray", operation, reversals
+                    )[0]
+                    if target % step:
+                        raise ValueError("target color cannot be represented at image bit depth")
+                    replacements[code] = target // step
+                else:
+                    target = _recolor_indices(bytes((code,)), shape.palette, operation)[0]
+                    if target > max_code:
+                        raise ValueError("target palette index exceeds image bit depth")
+                    replacements[code] = target
             updated[offset] = (updated[offset] & ~(max_code << shift)) | (
                 replacements[code] << shift
             )
@@ -396,12 +413,12 @@ def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory
 def _updated_image_samples(
     stream: StreamObject,
     decoded: bytes,
-    family: ColorFamily | _IndexedPalette | _PackedGray,
+    family: ColorFamily | _IndexedPalette | _PackedImage,
     operation: ColorOperation,
     reversals: tuple[bool, ...],
 ) -> bytes:
-    if isinstance(family, _PackedGray):
-        return _recolor_packed_gray(decoded, family, operation, reversals)
+    if isinstance(family, _PackedImage):
+        return _recolor_packed(decoded, family, operation, reversals)
     if isinstance(family, _IndexedPalette):
         updated = _recolor_indices(decoded, family, operation)
     else:

@@ -22,7 +22,7 @@ from nvert.services.pdf_v2 import (
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import (
-    _expected_packed_gray_bytes,
+    _expected_packed_bytes,
     _image_format,
     verify_transform,
 )
@@ -172,7 +172,113 @@ def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, fie
 
 def test_packed_gray_verifier_rejects_unrepresentable_target() -> None:
     with pytest.raises(VerificationError, match="not representable"):
-        _expected_packed_gray_bytes(b"\x5f", 1, 3, SetColor((128, 128, 128)), ())
+        _expected_packed_bytes(b"\x5f", (1, 3), SetColor((128, 128, 128)), ())
+
+
+@pytest.mark.parametrize(
+    ("bits", "source_bytes", "expected"),
+    [
+        (1, b"\x5f\xa7", b"\xbf\x47"),
+        (2, b"\x1b\xe4", b"\xe7\x18"),
+        (4, b"\x12\x3a\xfe\xd5", b"\xed\xca\x01\x25"),
+    ],
+)
+def test_packed_indexed_recolors_with_existing_palette_entries(
+    content_pdf: Build, bits: int, source_bytes: bytes, expected: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, source_bytes, bits, 3, 2)
+        max_index = (1 << bits) - 1
+        lookup = bytes(index * (255 // max_index) for index in range(max_index + 1))
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, max_index, pikepdf.String(lookup)]
+        )
+        image.Decode = pikepdf.Array([0, max_index])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert list(image.Decode) == [0, (1 << bits) - 1]
+
+
+@pytest.mark.parametrize(
+    ("bits", "lookup", "hival", "sample"),
+    [
+        (1, b"\x00\x40", 1, b"\x1f"),
+        (2, b"\x00\xff", 1, b"\x9f"),
+        (1, b"\x00\x80\xff", 2, b"\x1f"),
+    ],
+)
+def test_packed_indexed_rejects_missing_or_unencodable_palette_target(
+    content_pdf: Build, bits: int, lookup: bytes, hival: int, sample: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, sample, bits, 3)
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, hival, pikepdf.String(lookup)]
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+@pytest.mark.parametrize("decode", [None, [0, 1]])
+def test_packed_indexed_rgb_uses_direct_palette_without_decode_change(
+    content_pdf: Build, decode: list[int] | None
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x5f", 1, 3)
+        image.ColorSpace = pikepdf.Array(
+            [
+                pikepdf.Name.Indexed,
+                pikepdf.Name.DeviceRGB,
+                1,
+                pikepdf.String(b"\x00\x00\x00\xff\xff\xff"),
+            ]
+        )
+        if decode is not None:
+            image.Decode = pikepdf.Array(decode)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == b"\xbf"
+        assert (list(image.Decode) if "/Decode" in image else None) == decode
+
+
+def test_packed_indexed_rejects_nonidentity_decode(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x5f", 1, 3)
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, pikepdf.String(b"\x00\xff")]
+        )
+        image.Decode = pikepdf.Array([1, 0])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
 
 
 def _encode(samples: bytes, filters: tuple[str, ...]) -> bytes:
@@ -652,7 +758,7 @@ def test_indexed_image_rejects_indirect_lookup(content_pdf: Build) -> None:
         ("Height", 1.5),
         ("Width", True),
         ("Height", True),
-        ("BitsPerComponent", 4),
+        ("BitsPerComponent", 3),
         ("Decode", pikepdf.Array([0, 1])),
         ("Width", 2),
     ],

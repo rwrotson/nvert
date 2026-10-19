@@ -2726,6 +2726,9 @@ missing target colors and out-of-range indices block recoloring.
 Unmasked DeviceGray images with 1, 2, or 4 bits per sample are qualified when they have no
 `/DecodeParms` and each recolored value is exactly representable at the original bit depth.
 Packed rows retain their original padding bits; identity and reversed `/Decode` pairs are supported.
+Indexed images with 1, 2, or 4 bits per sample may also remap used indices to existing colors
+in a direct DeviceGray or DeviceRGB palette. Their default or explicit identity `/Decode`
+passes indices unchanged; target indices must fit the original bit depth.
 An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image. Its decoded alpha
 samples and reference must remain identical in the output; unsupported mask formats still block recoloring.
 An 8-bit color-key `/Mask` array is qualified only when every pixel keeps its original masked or
