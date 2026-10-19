@@ -1,7 +1,15 @@
 import hashlib
 from dataclasses import dataclass
 
-from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
+from pypdf.generic import (
+    ArrayObject,
+    ByteStringObject,
+    DictionaryObject,
+    IndirectObject,
+    NullObject,
+    StreamObject,
+    TextStringObject,
+)
 
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
@@ -15,6 +23,7 @@ _ASCII_FILTERS = frozenset({"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"}
 _PLAIN_FILTERS = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
 _BITS_PER_SAMPLE = 8
 _CHAIN_LENGTH = 2
+_INDEXED_SPACE_LENGTH = 4
 _SIMPLE_SPACES: dict[str, ColorFamily] = {
     "/DeviceGray": "DeviceGray",
     "/DeviceRGB": "DeviceRGB",
@@ -47,6 +56,44 @@ class _Context:
     decoder: IndependentContentDecoder
     protected: set[ObjectRef]
     operation: ColorOperation
+
+
+@dataclass(frozen=True, slots=True)
+class _IndexedPalette:
+    family: ColorFamily
+    hival: int
+    lookup: bytes
+
+
+def _indexed_palette(raw: object) -> _IndexedPalette | None:
+    if (
+        not isinstance(raw, ArrayObject)
+        or len(raw) != _INDEXED_SPACE_LENGTH
+        or str(raw[0]) != "/Indexed"
+    ):
+        return None
+    family = _SIMPLE_SPACES.get(str(raw[1]))
+    hival = raw[2]
+    lookup = raw[3]
+    if isinstance(lookup, IndirectObject):
+        raise ValueError("indexed image lookup must be a direct string")
+    data = (
+        bytes(lookup)
+        if isinstance(lookup, ByteStringObject)
+        else lookup.original_bytes
+        if isinstance(lookup, TextStringObject)
+        else None
+    )
+    if (
+        family is None
+        or not isinstance(hival, int)
+        or isinstance(hival, bool)
+        or not 0 <= hival <= 255  # noqa: PLR2004 - the largest 8-bit index
+        or data is None
+        or len(data) != (hival + 1) * (1 if family == "DeviceGray" else 3)
+    ):
+        raise ValueError("indexed image palette is not qualified")
+    return _IndexedPalette(family, hival, data)
 
 
 def _filter_parameters(name: str, raw: object) -> None:
@@ -83,11 +130,16 @@ def _qualified_filters(stream: StreamObject) -> None:
         _filter_parameters(name, value)
 
 
-def _shape(stream: StreamObject) -> tuple[ColorFamily, int]:
+def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette, int]:
     if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
         raise ValueError("object is not a color image")
     _qualified_filters(stream)
-    family = _SIMPLE_SPACES.get(str(stream.get("/ColorSpace")))
+    space = stream.get("/ColorSpace")
+    family = (
+        _indexed_palette(space)
+        if isinstance(space, ArrayObject)
+        else _SIMPLE_SPACES.get(str(space))
+    )
     if family is None or stream.get("/BitsPerComponent") != _BITS_PER_SAMPLE:
         raise ValueError("image color space or bit depth is not qualified")
     if any(key in stream for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData")):
@@ -104,12 +156,13 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily, int]:
         or height <= 0
     ):
         raise ValueError("image dimensions are invalid")
-    return family, width * height * (1 if family == "DeviceGray" else 3)
+    channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
+    return family, width * height * channels
 
 
 def _samples(
     stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
-) -> tuple[bytes, ColorFamily]:
+) -> tuple[bytes, ColorFamily | _IndexedPalette]:
     """Decode an unmasked, byte-aligned image whose colors have device screen semantics."""
     family, expected = _shape(stream)
     decoded = decoder.decode_stream(ref)
@@ -133,6 +186,24 @@ def recolor_samples(data: bytes, family: ColorFamily, operation: ColorOperation)
             raise ValueError("target color cannot be represented in the image color space")
         updated.extend(quantize(value) for value in target.components)
     return bytes(updated)
+
+
+def _recolor_indices(data: bytes, palette: _IndexedPalette, operation: ColorOperation) -> bytes:
+    channels = 1 if palette.family == "DeviceGray" else 3
+    entries = tuple(
+        palette.lookup[offset : offset + channels]
+        for offset in range(0, len(palette.lookup), channels)
+    )
+    replacements: dict[int, int] = {}
+    for index in set(data):
+        if index > palette.hival:
+            raise ValueError("indexed image sample exceeds the palette")
+        target = recolor_samples(entries[index], palette.family, operation)
+        try:
+            replacements[index] = entries.index(target)
+        except ValueError as error:
+            raise ValueError("indexed image palette lacks a target color") from error
+    return bytes(replacements[index] for index in data)
 
 
 def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory) -> set[ObjectRef]:
@@ -176,7 +247,11 @@ def _recolor_use(
     if not isinstance(value, StreamObject):
         raise ValueError("image reference does not name a stream")
     decoded, family = _samples(value, context.decoder, ref)
-    updated = recolor_samples(decoded, family, context.operation)
+    updated = (
+        _recolor_indices(decoded, family, context.operation)
+        if isinstance(family, _IndexedPalette)
+        else recolor_samples(decoded, family, context.operation)
+    )
     if updated == decoded:
         return None
     return ObjectRevision(ref, (), hashlib.sha256(decoded).hexdigest(), updated)

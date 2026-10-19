@@ -85,6 +85,7 @@ _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
+_INDEXED_SPACE_LENGTH = 4
 _IMAGE_CHAIN_LENGTH = 2
 _IMAGE_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
 _IMAGE_PLAIN_FILTERS = frozenset(
@@ -1546,17 +1547,51 @@ def _qualified_image_filter(source: StreamObject) -> None:
         _check_image_filter_parameters(name, entry)
 
 
-def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int]:
-    family = str(source.get("/ColorSpace"))
+def _image_palette(source: StreamObject) -> tuple[ColorFamily, int, bytes] | None:
+    space = source.get("/ColorSpace")
     if (
-        family not in ("/DeviceGray", "/DeviceRGB")
-        or source.get("/BitsPerComponent") != _IMAGE_BITS
+        not isinstance(space, ArrayObject)
+        or len(space) != _INDEXED_SPACE_LENGTH
+        or str(space[0]) != "/Indexed"
     ):
+        return None
+    base = str(space[1])
+    hival = space[2]
+    lookup = space[3]
+    if isinstance(lookup, IndirectObject):
+        raise _fail("revised indexed image has an indirect lookup")
+    data = (
+        bytes(lookup)
+        if isinstance(lookup, ByteStringObject)
+        else lookup.original_bytes
+        if isinstance(lookup, TextStringObject)
+        else None
+    )
+    if (
+        base not in ("/DeviceGray", "/DeviceRGB")
+        or not isinstance(hival, int)
+        or isinstance(hival, bool)
+        or not 0 <= hival <= 255  # noqa: PLR2004 - the largest 8-bit index
+        or data is None
+        or len(data) != (hival + 1) * (1 if base == "/DeviceGray" else 3)
+    ):
+        raise _fail("revised indexed image has an invalid palette")
+    family: ColorFamily = "DeviceGray" if base == "/DeviceGray" else "DeviceRGB"
+    return family, hival, data
+
+
+def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int, tuple[int, bytes] | None]:
+    space = source.get("/ColorSpace")
+    palette = _image_palette(source) if isinstance(space, ArrayObject) else None
+    family = str(space)
+    if (palette is None and family not in ("/DeviceGray", "/DeviceRGB")) or source.get(
+        "/BitsPerComponent"
+    ) != _IMAGE_BITS:
         raise _fail("revised image has an unqualified sample format")
     _qualified_image_filter(source)
     if any(key in source for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode")):
         raise _fail("revised image has an unqualified mask or Decode mapping")
-    channels = 1 if family == "/DeviceGray" else 3
+    channels = 1 if palette is not None or family == "/DeviceGray" else 3
     width, height = source.get("/Width"), source.get("/Height")
     if (
         not isinstance(width, int)
@@ -1567,8 +1602,30 @@ def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int]:
         or height <= 0
     ):
         raise _fail("revised image has invalid dimensions")
-    color_family: ColorFamily = "DeviceGray" if channels == 1 else "DeviceRGB"
-    return color_family, channels, width * height * channels
+    color_family: ColorFamily = (
+        palette[0] if palette is not None else "DeviceGray" if channels == 1 else "DeviceRGB"
+    )
+    palette_data = (palette[1], palette[2]) if palette is not None else None
+    return color_family, channels, width * height * channels, palette_data
+
+
+def _expected_indexed_bytes(
+    before: bytes, family: ColorFamily, hival: int, lookup: bytes, operation: PaintOperation
+) -> bytes:
+    channels = 1 if family == "DeviceGray" else 3
+    entries = tuple(
+        lookup[offset : offset + channels] for offset in range(0, len(lookup), channels)
+    )
+    replacements: dict[int, int] = {}
+    for index in set(before):
+        if index > hival:
+            raise _fail("indexed image sample exceeds the palette")
+        target = _expected_image_bytes(entries[index], family, operation)
+        try:
+            replacements[index] = entries.index(target)
+        except ValueError as error:
+            raise _fail("indexed image palette lacks a target color") from error
+    return bytes(replacements[index] for index in before)
 
 
 def _expected_image_bytes(before: bytes, family: ColorFamily, operation: PaintOperation) -> bytes:
@@ -1596,11 +1653,16 @@ def _check_image_pixels(
     source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
     if not isinstance(source, StreamObject):
         raise _fail("revised image is not a stream")
-    family, _, expected_count = _image_format(source)
+    family, _, expected_count, palette = _image_format(source)
     before, after = (decoder.decode_stream(ref) for decoder in decoders)
     if len(before) != expected_count or len(after) != len(before):
         raise _fail("revised image dimensions or sample count differ")
-    if after != _expected_image_bytes(before, family, operation):
+    expected = (
+        _expected_indexed_bytes(before, family, *palette, operation)
+        if palette is not None
+        else _expected_image_bytes(before, family, operation)
+    )
+    if after != expected:
         raise _fail("revised image pixels differ from the requested operation")
 
 

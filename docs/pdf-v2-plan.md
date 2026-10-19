@@ -2716,6 +2716,9 @@ unmasked, 8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDec
 RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
 Flate or LZW. Predictors other than 1, LZW EarlyChange other than 1, custom `Decode`, and
 device-space remapping are not qualified. Shared uses of one image receive one stream revision.
+For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string, recoloring can remap
+pixel indices when every used target color already exists in the palette. The lookup stays unchanged;
+missing target colors and out-of-range indices block recoloring.
 Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
 their original bytes. Inline images and annotation appearance editing remain for later Stage 6 work.
 

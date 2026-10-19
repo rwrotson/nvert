@@ -118,6 +118,156 @@ def test_shared_image_is_recolored_once_for_both_pages(content_pdf: Build) -> No
     assert plan.affected_pages == (0, 1)
 
 
+@pytest.mark.parametrize(
+    ("palette", "samples", "expected"),
+    [
+        (b"\x00\xff", b"\x00\x01", b"\x01\x00"),
+        (b"\x00\x00\x00\xff\xff\xff", b"\x01\x00", b"\x00\x01"),
+    ],
+)
+def test_indexed_image_remaps_samples_to_existing_palette_colors(
+    content_pdf: Build, palette: bytes, samples: bytes, expected: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, samples, gray=True)
+        image.Width = len(samples)
+        image.ColorSpace = pikepdf.Array(
+            [
+                pikepdf.Name.Indexed,
+                pikepdf.Name.DeviceGray if len(palette) == 2 else pikepdf.Name.DeviceRGB,
+                1,
+                pikepdf.String(palette),
+            ]
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == expected
+
+
+@pytest.mark.parametrize("samples", [b"\x01", b"\x02"])
+def test_indexed_image_rejects_missing_target_or_invalid_index(
+    content_pdf: Build, samples: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, samples, gray=True)
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, pikepdf.String(b"\x00\x80")]
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+def test_indexed_image_contract_rejects_wrong_indices(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, pikepdf.String(b"\x00\xff")]
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    wrong = replace(plan, object_revisions=(replace(plan.object_revisions[0], decoded=b"\x00"),))
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+    with pytest.raises(VerificationError, match="image pixels"):
+        verify_transform(source, candidate, wrong)
+
+
+@pytest.mark.parametrize(
+    ("base", "hival", "lookup"),
+    [
+        ("DeviceCMYK", 1, b"\x00" * 8),
+        ("DeviceGray", 1.5, b"\x00\xff"),
+        ("DeviceGray", True, b"\x00\xff"),
+        ("DeviceGray", 256, b"\x00" * 257),
+        ("DeviceGray", 1, 7),
+        ("DeviceGray", 1, b"\x00"),
+    ],
+)
+def test_indexed_image_rejects_invalid_palette(
+    content_pdf: Build, base: str, hival: object, lookup: bytes | int
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.ColorSpace = pikepdf.Array(
+            [
+                pikepdf.Name.Indexed,
+                pikepdf.Name("/" + base),
+                hival,
+                pikepdf.String(lookup) if isinstance(lookup, bytes) else lookup,
+            ]
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+def test_indexed_image_rejects_indirect_lookup(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        lookup = pdf.make_indirect(pikepdf.String(b"\x00\xff"))
+        image.ColorSpace = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, lookup])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("Width", 0),
+        ("Height", 0),
+        ("Width", 1.5),
+        ("Height", 1.5),
+        ("Width", True),
+        ("Height", True),
+        ("BitsPerComponent", 4),
+        ("Decode", pikepdf.Array([0, 1])),
+        ("Width", 2),
+    ],
+)
+def test_recolor_rejects_invalid_image_sample_shape(
+    content_pdf: Build, key: str, value: object
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, pikepdf.String(b"\x00\xff")]
+        )
+        image["/" + key] = value
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
 def test_recolor_rejects_masked_image(content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         image = _image(pdf, b"\x00")
