@@ -14,6 +14,7 @@ def _check_rgb8(value: RGB8) -> None:
 
 
 type CanvasPolicy = Literal["invert", "preserve"]
+type ImagePolicy = Literal["skip", "recolor"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,11 +116,14 @@ class TransformPolicy:
 
     inspection: InspectionPolicy = field(default_factory=InspectionPolicy)
     selector: PaintSelector = field(default_factory=PaintSelector)
+    images: ImagePolicy = "skip"
     max_pages_per_worker: int = 32
     # A CMYK ICC profile for DeviceCMYK colors without DefaultCMYK or an output intent.
     cmyk_profile: bytes | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        if self.images not in ("skip", "recolor"):
+            raise ValueError("image policy must be 'skip' or 'recolor'")
         if self.cmyk_profile is not None and type(self.cmyk_profile) is not bytes:
             raise ValueError("CMYK profile must be bytes")
         if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:

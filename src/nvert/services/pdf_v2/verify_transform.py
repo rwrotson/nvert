@@ -24,7 +24,7 @@ from pypdf.generic import (
     read_object,
 )
 
-from nvert.services.pdf_v2.colors import ColorValue, format_number
+from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, format_number, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.functions import FunctionError, parse_function
@@ -84,6 +84,7 @@ _STITCHING_FUNCTION = 3
 _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
+_IMAGE_BITS = 8
 _MESH_TYPES = frozenset({4, 5, 6, 7})
 _MESH_COORDINATE_VALUES = 4
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
@@ -457,6 +458,8 @@ class _PageModel:
         self.instructions: list[_Operation] = []
         self.paints: list[_Paint] = []
         self.shadings: list[_Shading] = []
+        self.images: set[ObjectRef] = set()
+        self.protected_images: set[ObjectRef] = set()
         self.shading_patterns: set[ObjectRef] = set()
         self.streams: set[ObjectRef] = set()
         self.protected: set[ObjectRef] = set()
@@ -736,6 +739,7 @@ class _PageModel:
         if not isinstance(xobject, StreamObject):
             raise _fail("XObject is not a stream")
         if xobject.get("/Subtype") == "/Image":
+            (self.protected_images if scope.protected else self.images).add(_ref(entry))
             square = unit_square(state.ctm) if state.known else None
             if _stencil(xobject):
                 self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
@@ -1412,6 +1416,11 @@ def _compare_protected(
     candidate: _PageModel,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
 ) -> None:
+    if (
+        original.images != candidate.images
+        or original.protected_images != candidate.protected_images
+    ):
+        raise _fail("image uses or protected roles changed")
     if original.protected != candidate.protected:
         raise _fail("soft-mask content references differ")
     for ref in sorted(original.protected, key=lambda item: (item.number, item.generation)):
@@ -1491,6 +1500,94 @@ def _check_calculator_revisions(
             raise _fail("calculator program differs from affine rewrite")
 
 
+def _is_image_revision(decoder: IndependentContentDecoder, ref: ObjectRef) -> bool:
+    value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
+    return isinstance(value, StreamObject) and value.get("/Subtype") == "/Image"
+
+
+def _image_format(source: StreamObject) -> tuple[ColorFamily, int, int]:
+    family = str(source.get("/ColorSpace"))
+    if (
+        family not in ("/DeviceGray", "/DeviceRGB")
+        or source.get("/BitsPerComponent") != _IMAGE_BITS
+    ):
+        raise _fail("revised image has an unqualified sample format")
+    if source.get("/Filter") not in ("/FlateDecode", "/Fl"):
+        raise _fail("revised image has an unqualified filter")
+    if any(key in source for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode")):
+        raise _fail("revised image has an unqualified mask or Decode mapping")
+    parameters = source.get("/DecodeParms")
+    if parameters is not None and (
+        not isinstance(parameters, DictionaryObject) or parameters.get("/Predictor", 1) != 1
+    ):
+        raise _fail("revised image has unqualified filter parameters")
+    channels = 1 if family == "/DeviceGray" else 3
+    width, height = source.get("/Width"), source.get("/Height")
+    if (
+        not isinstance(width, int)
+        or isinstance(width, bool)
+        or not isinstance(height, int)
+        or isinstance(height, bool)
+        or width <= 0
+        or height <= 0
+    ):
+        raise _fail("revised image has invalid dimensions")
+    color_family: ColorFamily = "DeviceGray" if channels == 1 else "DeviceRGB"
+    return color_family, channels, width * height * channels
+
+
+def _expected_image_bytes(before: bytes, family: ColorFamily, operation: PaintOperation) -> bytes:
+    channels = 1 if family == "DeviceGray" else 3
+    expected = bytearray()
+    for offset in range(0, len(before), channels):
+        value = ColorValue(
+            family, tuple(channel(item) for item in before[offset : offset + channels])
+        )
+        target = operation.apply(value)
+        if target.family != family:
+            raise _fail("image color changed to another family")
+        expected.extend(quantize(item) for item in target.components)
+    return bytes(expected)
+
+
+def _check_image_pixels(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    operation: ColorOperation,
+) -> None:
+    """Check an image's decoded samples against the requested color operation."""
+    if isinstance(operation, Background):
+        raise _fail("background operation revised image pixels")
+    source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+    if not isinstance(source, StreamObject):
+        raise _fail("revised image is not a stream")
+    family, _, expected_count = _image_format(source)
+    before, after = (decoder.decode_stream(ref) for decoder in decoders)
+    if len(before) != expected_count or len(after) != len(before):
+        raise _fail("revised image dimensions or sample count differ")
+    if after != _expected_image_bytes(before, family, operation):
+        raise _fail("revised image pixels differ from the requested operation")
+
+
+def _check_image_revisions(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    originals: list[_PageModel],
+    inventory: DocumentInventory,
+    plan: TransformPlan,
+    refs: set[ObjectRef],
+) -> None:
+    image_uses = set().union(*(model.images for model in originals))
+    protected_images = set().union(*(model.protected_images for model in originals))
+    if refs & protected_images or not refs <= image_uses:
+        raise _fail("revised image has no unprotected page use")
+    if refs and inventory.catalog_features.output_intents:
+        raise _fail("revised image may be remapped by an output intent")
+    if plan.images != "recolor" and refs:
+        raise _fail("image data changed under skip policy")
+    for ref in refs:
+        _check_image_pixels(decoders, ref, plan.operation)
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
@@ -1505,6 +1602,11 @@ def _check_contract(
     )
     changed = {revision.stream for revision in plan.revisions}
     changed_objects = {revision.ref for revision in plan.object_revisions}
+    image_revisions = {
+        revision.ref
+        for revision in plan.object_revisions
+        if _is_image_revision(decoders[0], revision.ref)
+    }
     rebound = {update.page for update in plan.isolation.updates}
     canvases = {canvas.page: canvas for canvas in plan.canvases}
     tagged = inventories[0].catalog_features.structure_tree
@@ -1542,7 +1644,13 @@ def _check_contract(
         shading_changed = _check_page_shadings(
             (original, updated), plan, decoders, (selected_shading_refs, changed_objects)
         )
-        if page in rebound or canvas is not None or changed & streams or shading_changed:
+        if (
+            page in rebound
+            or canvas is not None
+            or changed & streams
+            or shading_changed
+            or image_revisions & original.images
+        ):
             affected.append(page_index)
     screens = _Screens.load(
         builders,
@@ -1558,7 +1666,8 @@ def _check_contract(
             raise _fail("a default color space remaps the canvas color")
     for original, updated, background in zip(originals, updates, backgrounds, strict=True):
         _compare_page((original, updated), plan, background, screens)
-    if not changed_objects <= selected_shading_refs:
+    _check_image_revisions(decoders, originals, inventories[0], plan, image_revisions)
+    if not changed_objects <= selected_shading_refs | image_revisions:
         raise _fail("object revision is outside selected shadings")
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):

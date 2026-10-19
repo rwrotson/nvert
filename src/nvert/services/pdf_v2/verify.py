@@ -368,6 +368,7 @@ def _check_revised_object(
             raise VerificationError(f"revised stream data differs: {ref}", check="existing_objects")
         if (
             original.get("/FunctionType") != _CALCULATOR_FUNCTION
+            and original.get("/Subtype") != "/Image"
             and decoded != original.read_bytes()
         ):
             raise VerificationError("mesh or sampled data changed", check="existing_objects")

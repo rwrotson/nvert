@@ -14,6 +14,7 @@ from nvert.services.pdf_v2.background import (
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, format_number, parse_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
+from nvert.services.pdf_v2.images import plan_images
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.native import (
     NativeColorOp,
@@ -25,6 +26,7 @@ from nvert.services.pdf_v2.native import (
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
+    ImagePolicy,
     Invert,
     PaintOperation,
     PaintSelector,
@@ -48,7 +50,7 @@ from nvert.services.pdf_v2.types import (
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 5
+PLAN_SCHEMA_VERSION = 6
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -101,6 +103,7 @@ class PlanCounts:
     instructions_replaced: int = 0
     insertions: int = 0
     images_skipped: int = 0
+    images_recolored: int = 0
     text_paints_in_forms: int = 0
     clones: int = 0
     resource_copies: int = 0
@@ -118,6 +121,7 @@ class TransformPlan:
     input_sha256: str
     operation: ColorOperation
     selector: PaintSelector
+    images: ImagePolicy
     assumptions: tuple[str, ...]
     qpdf_version: str
     lcms_version: int
@@ -748,7 +752,8 @@ class _Pages:
     def add(self, page: NativePage) -> None:
         """Plan one page's paint edits and background."""
         tally = self.tally
-        tally.images_skipped += page.images_skipped
+        if self.policy.images == "skip":
+            tally.images_skipped += page.images_skipped
         tally.text_paints_in_forms += _text_paints_in_forms(page)
         geometry = self.inventory.page_geometry[page.page_index]
         background = classify(page, geometry)
@@ -894,6 +899,7 @@ def plan_bytes(
     qpdf_version, lcms_version = "", 0
     revisions: tuple[ContentRevision, ...] = ()
     object_revisions: tuple[ObjectRevision, ...] = ()
+    images_recolored = 0
     isolation = ResourceIsolation()
     canvases: tuple[PageCanvas, ...] = ()
     affected: tuple[int, ...] = ()
@@ -916,6 +922,18 @@ def plan_bytes(
                 )
             )
         pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
+        image_result = plan_images(source, inventory, native.pages, operation, policy)
+        images_recolored = image_result.recolored
+        blockers.extend(
+            PlanBlocker(
+                RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM,
+                item.page_index,
+                item.ref,
+                item.offset,
+                item.message,
+            )
+            for item in image_result.failures
+        )
         blockers.extend(_appearance_blockers(source, inventory, policy))
         for page in native.pages:
             pages.add(page)
@@ -927,13 +945,14 @@ def plan_bytes(
                 for code, ref, message in routing.blockers
             )
             revisions, isolation = routing.revisions, routing.isolation
-            object_revisions = shading_result.revisions
+            object_revisions = (*shading_result.revisions, *image_result.revisions)
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             affected = tuple(
                 sorted(
                     {
                         *routing.affected_pages,
                         *shading_result.affected_pages,
+                        *image_result.affected_pages,
                         *(index for index, _ in pages.canvases),
                     }
                 )
@@ -952,6 +971,7 @@ def plan_bytes(
         input_sha256=inventory.input_sha256,
         operation=operation,
         selector=policy.selector,
+        images=policy.images,
         assumptions=(
             *(_ASSUMPTIONS[family] for family in sorted(tally.families)),
             *(
@@ -977,6 +997,7 @@ def plan_bytes(
             instructions_replaced=tally.instructions_replaced,
             insertions=tally.insertions,
             images_skipped=tally.images_skipped,
+            images_recolored=images_recolored if not blockers else 0,
             text_paints_in_forms=tally.text_paints_in_forms,
             clones=len(isolation.clones),
             resource_copies=len(isolation.copies),
