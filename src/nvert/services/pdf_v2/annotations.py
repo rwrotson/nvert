@@ -48,13 +48,13 @@ _COLOR_ENTRIES = {
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/FreeText": (("/DA", "text"),),
-    "/Widget": (("/MK", "path_fill"),),
+    "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
 
 
 @dataclass(frozen=True, slots=True)
 class DefaultAppearance:
-    """Describe a qualified FreeText font and fill color program."""
+    """Describe a qualified font and fill color program."""
 
     font_name: bytes
     font_size: bytes
@@ -125,7 +125,7 @@ def _default_fill(tokens: list[bytes]) -> ColorValue:
 
 
 def parse_default_appearance(value: object) -> DefaultAppearance:
-    """Parse a FreeText default appearance with one font and one device fill color."""
+    """Parse a default appearance with one font and one device fill color."""
     raw = _appearance_bytes(value)
     if len(raw) > _DA_LIMIT:
         raise ValueError("default appearance exceeds the supported length")
@@ -195,13 +195,11 @@ def _widget_replacements(mk: DictionaryObject, operation: PaintOperation) -> dic
 
 
 def _widget_mk(
-    reader: PdfReader,
     node: DictionaryObject,
     ref: ObjectRef,
     snapshot: _SourceSnapshot,
     operation: PaintOperation,
 ) -> bytes | None:
-    _widget_field(reader, node, ref)
     mk = node.raw_get("/MK")
     if not isinstance(mk, DictionaryObject):
         raise ValueError("widget appearance characteristics must be a direct dictionary")
@@ -230,6 +228,26 @@ def _qualified_annotation(node: DictionaryObject, annotation: AnnotationInventor
         raise ValueError("rich text appearance is unsupported")
 
 
+def _direct_colors(
+    node: DictionaryObject, selected: tuple[str, ...], operation: PaintOperation
+) -> list[tuple[str, bytes]]:
+    entries = []
+    for name in selected:
+        if name == "/MK":
+            continue
+        appearance = parse_default_appearance(node.raw_get(name)) if name == "/DA" else None
+        current = appearance.color if appearance is not None else _color(node.raw_get(name))
+        target = operation.apply(current)
+        if target != current:
+            raw = (
+                b"<" + appearance.render(target).hex().encode("ascii") + b">"
+                if appearance is not None
+                else b"[" + target.operands() + b"]"
+            )
+            entries.append((name, raw))
+    return entries
+
+
 def _revision(
     reader: PdfReader,
     annotation: AnnotationInventory,
@@ -241,23 +259,16 @@ def _revision(
     if not isinstance(node, DictionaryObject):
         raise ValueError("annotation is not a dictionary")
     _qualified_annotation(node, annotation)
+    if annotation.subtype == "/Widget":
+        _widget_field(reader, node, annotation.ref)
+    entries: list[tuple[str, bytes]] = []
     if "/MK" in selected:
         if snapshot is None:
             raise ValueError("widget source snapshot is missing")
-        revised_mk = _widget_mk(reader, node, annotation.ref, snapshot, operation)
-        return ObjectRevision(annotation.ref, (("/MK", revised_mk),)) if revised_mk else None
-    entries = []
-    for name in selected:
-        appearance = parse_default_appearance(node.raw_get(name)) if name == "/DA" else None
-        current = appearance.color if appearance is not None else _color(node.raw_get(name))
-        target = operation.apply(current)
-        if target != current:
-            raw = (
-                b"<" + appearance.render(target).hex().encode("ascii") + b">"
-                if appearance is not None
-                else b"[" + target.operands() + b"]"
-            )
-            entries.append((name, raw))
+        revised_mk = _widget_mk(node, annotation.ref, snapshot, operation)
+        if revised_mk is not None:
+            entries.append(("/MK", revised_mk))
+    entries.extend(_direct_colors(node, selected, operation))
     return ObjectRevision(annotation.ref, tuple(entries)) if entries else None
 
 

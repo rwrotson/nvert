@@ -129,7 +129,7 @@ _ANNOTATION_ENTRIES = {
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/FreeText": (("/DA", "text"),),
-    "/Widget": (("/MK", "path_fill"),),
+    "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
 
 type _Operation = tuple[list[PdfObject], bytes]

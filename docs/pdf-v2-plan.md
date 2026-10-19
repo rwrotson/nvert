@@ -2754,8 +2754,12 @@ order while checking the requested color. Other `/DA` programs are explicit bloc
 AcroForm text-field Widget without `/AP` can recolor the direct `/MK` dictionary's DeviceGray or
 DeviceRGB `/BC` border and `/BG` background arrays. Empty arrays remain transparent. The field
 reference, value, and other `/MK` entries stay unchanged. Indirect `/MK`, CMYK entries, XFA,
-`NeedAppearances`, and parented widgets remain unsupported for this edit. Inline images,
-annotation appearances, widget `/DA`, and other `/MK` cases remain for later Stage 6 work.
+`NeedAppearances`, and parented widgets remain unsupported for this edit. The same Widget can
+recolor a direct `/DA` string with the restricted font and DeviceGray or DeviceRGB fill grammar
+used for FreeText. The text selector controls `/DA` independently of the path selector for `/MK`;
+both edits share one object revision when selected together. The verifier preserves the font,
+instruction order, field value, and inherited AcroForm `/DA`. Inline images, annotation
+appearances, inherited widget `/DA` edits, and other `/MK` cases remain for later Stage 6 work.
 
 Acceptance:
 

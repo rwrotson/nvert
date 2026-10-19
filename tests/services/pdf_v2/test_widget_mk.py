@@ -25,7 +25,11 @@ type Build = Callable[..., bytes]
 
 
 def _widget(
-    content_pdf: Build, *, transparent_border: bool = False, indirect_mk: bool = False
+    content_pdf: Build,
+    *,
+    transparent_border: bool = False,
+    indirect_mk: bool = False,
+    appearance: str | None = None,
 ) -> bytes:
     pdf = pikepdf.open(BytesIO(content_pdf(b"")))
     mk = pikepdf.Dictionary(
@@ -41,12 +45,15 @@ def _widget(
             FT=pikepdf.Name.Tx,
             T="Name",
             V="Ada",
-            DA=pikepdf.String("/Helv 12 Tf 0 g"),
             MK=pdf.make_indirect(mk) if indirect_mk else mk,
         )
     )
+    if appearance is not None:
+        widget.DA = pikepdf.String(appearance)
     pdf.pages[0].obj.Annots = pikepdf.Array([widget])
-    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([widget]))
+    pdf.Root.AcroForm = pikepdf.Dictionary(
+        Fields=pikepdf.Array([widget]), DA=pikepdf.String("/Helv 12 Tf 0 g")
+    )
     output = BytesIO()
     pdf.save(output)
     return output.getvalue()
@@ -141,6 +148,65 @@ def test_widget_mk_without_colors_is_unchanged(content_pdf: Build) -> None:
     verify_transform(source, source, plan)
 
 
+def test_widget_mk_and_default_appearance_share_a_revision(content_pdf: Build) -> None:
+    source = _widget(content_pdf, appearance="/Helv 12 Tf 0.2 g")
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/MK", "/DA"]
+    assert plan.affected_pages == (0,)
+
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        assert str(widget.DA) == "/Helv 12 Tf 0.8 g"
+        assert [float(value) for value in widget.MK.BG] == pytest.approx([0.9])
+        assert str(widget.V) == "Ada"
+        assert str(pdf.Root.AcroForm.DA) == "/Helv 12 Tf 0 g"
+
+
+@pytest.mark.parametrize(
+    ("paths", "text", "expected"),
+    [(False, True, ["/DA"]), (True, False, ["/MK"]), (False, False, [])],
+)
+def test_widget_selectors_keep_mk_and_default_appearance_independent(
+    content_pdf: Build, paths: bool, text: bool, expected: list[str]
+) -> None:
+    source = _widget(content_pdf, appearance="0.2 0.4 0.6 rg /Helv 12 Tf")
+    policy = TransformPolicy(selector=PaintSelector(paths=paths, text=text))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert not plan.rejected, plan.blockers
+    if not expected:
+        assert plan.unchanged
+        verify_transform(source, source, plan)
+        return
+    assert [name for name, _ in plan.object_revisions[0].entries] == expected
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        assert str(widget.DA) == (
+            "0.8 0.6 0.4 rg /Helv 12 Tf" if text else "0.2 0.4 0.6 rg /Helv 12 Tf"
+        )
+        assert [float(value) for value in widget.MK.BG] == pytest.approx([0.9] if paths else [0.1])
+
+
+def test_widget_default_appearance_without_mk_recolors(content_pdf: Build) -> None:
+    source = _widget(content_pdf, appearance="/Helv 12 Tf 0.2 g")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        del pdf.pages[0].Annots[0]["/MK"]
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, SetColor((255, 0, 128)))
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/DA"]
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert str(pdf.pages[0].Annots[0].DA) == "/Helv 12 Tf 1 0 0.501961 rg"
+
+
 def test_unregistered_widget_field_is_blocked(content_pdf: Build) -> None:
     source = _widget(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
@@ -194,6 +260,23 @@ def test_widget_mk_contract_rejects_forged_color(content_pdf: Build) -> None:
         plan, object_revisions=(replace(plan.object_revisions[0], entries=(("/MK", raw),)),)
     )
     with pytest.raises(VerificationError, match="widget color differs"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+def test_widget_default_appearance_contract_rejects_font_change(content_pdf: Build) -> None:
+    source = _widget(content_pdf, appearance="/Helv 12 Tf 0.2 g")
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    revision = plan.object_revisions[0]
+    wrong = replace(
+        plan,
+        object_revisions=(
+            replace(
+                revision,
+                entries=(revision.entries[0], ("/DA", b"<2f463220313220546620302e382067>")),
+            ),
+        ),
+    )
+    with pytest.raises(VerificationError, match="font or instruction order"):
         verify_transform(source, _candidate(source, wrong), wrong)
 
 
@@ -263,3 +346,37 @@ def test_widget_appearance_or_actions_are_blocked(content_pdf: Build, alteration
     if alteration == "appearance":
         expected.insert(0, RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE)
     assert [blocker.code for blocker in plan.blockers] == expected
+
+
+@pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 k", "/Helv 12 Tf 0.2 g q"])
+def test_unqualified_widget_default_appearance_is_blocked(
+    content_pdf: Build, appearance: str
+) -> None:
+    source = _widget(content_pdf, appearance=appearance)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
+@pytest.mark.parametrize("alteration", ["indirect", "unregistered"])
+def test_widget_default_appearance_requires_direct_qualified_field(
+    content_pdf: Build, alteration: str
+) -> None:
+    source = _widget(content_pdf, appearance="/Helv 12 Tf 0.2 g")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        del pdf.pages[0].Annots[0]["/MK"]
+        if alteration == "indirect":
+            pdf.pages[0].Annots[0].DA = pdf.make_indirect(pikepdf.String("/Helv 12 Tf 0.2 g"))
+        else:
+            pdf.Root.AcroForm.Fields = pikepdf.Array([])
+        output = BytesIO()
+        if alteration == "unregistered":
+            with pytest.warns(pikepdf.PageCopyWarning):
+                pdf.save(output)
+        else:
+            pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
