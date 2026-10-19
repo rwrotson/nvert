@@ -2711,11 +2711,13 @@ limitation.
 Implement lossless pixel recoloring for qualified formats, palette handling, protected alpha/masks,
 and supported annotation appearance/default-appearance color edits.
 
-Stage 6a adds the service-level `images=skip|recolor` policy. The first qualified recolor subset is
-unmasked, 8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode and no custom `Decode` or
-device-space remapping. Shared uses of one image receive one stream revision. Other image formats and
-protected roles are explicit blockers in recolor mode; skip mode keeps their original bytes. Inline
-images and annotation appearance editing remain for later Stage 6 work.
+Stage 6a adds the service-level `images=skip|recolor` policy. The qualified recolor subset is
+unmasked, 8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDecode,
+RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
+Flate or LZW. Predictors other than 1, LZW EarlyChange other than 1, custom `Decode`, and
+device-space remapping are not qualified. Shared uses of one image receive one stream revision.
+Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
+their original bytes. Inline images and annotation appearance editing remain for later Stage 6 work.
 
 Acceptance:
 

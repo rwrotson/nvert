@@ -1,7 +1,9 @@
+import base64
 import zlib
 from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
+from typing import Any, cast
 
 import pikepdf
 import pytest
@@ -24,6 +26,63 @@ def _image(pdf: pikepdf.Pdf, samples: bytes, *, gray: bool = False) -> pikepdf.S
     stream.ColorSpace = pikepdf.Name.DeviceGray if gray else pikepdf.Name.DeviceRGB
     stream.write(zlib.compress(samples), filter=pikepdf.Name.FlateDecode)
     return stream
+
+
+def _encode(samples: bytes, filters: tuple[str, ...]) -> bytes:
+    encoded = samples
+    for name in reversed(filters):
+        if name == "FlateDecode":
+            encoded = zlib.compress(encoded)
+        elif name == "LZWDecode":
+            codes = (256, *(int(value) for value in encoded), 257)
+            bits = "".join(f"{code:09b}" for code in codes)
+            encoded = int(bits.ljust((len(bits) + 7) // 8 * 8, "0"), 2).to_bytes(
+                (len(bits) + 7) // 8, "big"
+            )
+        elif name == "RunLengthDecode":
+            encoded = bytes((len(encoded) - 1,)) + encoded + b"\x80"
+        elif name == "ASCII85Decode":
+            encoded = base64.a85encode(encoded) + b"~>"
+        elif name == "ASCIIHexDecode":
+            encoded = encoded.hex().encode("ascii") + b">"
+    return encoded
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        ("FlateDecode",),
+        ("LZWDecode",),
+        ("RunLengthDecode",),
+        ("ASCII85Decode",),
+        ("ASCIIHexDecode",),
+        ("ASCII85Decode", "FlateDecode"),
+        ("ASCIIHexDecode", "LZWDecode"),
+        ("RunLengthDecode", "FlateDecode"),
+    ],
+)
+def test_lossless_image_filter_chains_recolor_and_verify(
+    content_pdf: Build, filters: tuple[str, ...]
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x0a", gray=True)
+        filter_value = (
+            pikepdf.Name("/" + filters[0])
+            if len(filters) == 1
+            else pikepdf.Array([pikepdf.Name("/" + item) for item in filters])
+        )
+        image.write(_encode(b"\x0a", filters), filter=filter_value)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == b"\xf5"
 
 
 def test_skip_keeps_image_bytes_and_recolor_inverts_samples(content_pdf: Build) -> None:
@@ -109,9 +168,40 @@ def test_recolor_rejects_unqualified_codec_and_non_gray_target(content_pdf: Buil
     ]
 
 
+@pytest.mark.parametrize(
+    ("filters", "parameters"),
+    [
+        (("FlateDecode", "ASCII85Decode"), None),
+        (("FlateDecode",), pikepdf.Dictionary(Predictor=2)),
+        (("LZWDecode",), pikepdf.Dictionary(EarlyChange=0)),
+        (("ASCIIHexDecode",), pikepdf.Dictionary(Predictor=1)),
+    ],
+)
+def test_recolor_rejects_unqualified_filter_chain_or_parameters(
+    content_pdf: Build, filters: tuple[str, ...], parameters: pikepdf.Dictionary | None
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x0a", gray=True)
+        filter_value = (
+            pikepdf.Name("/" + filters[0])
+            if len(filters) == 1
+            else pikepdf.Array([pikepdf.Name("/" + item) for item in filters])
+        )
+        image.write(b"invalid", filter=filter_value)
+        if parameters is not None:
+            image.DecodeParms = parameters
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
 def test_image_policy_rejects_unknown_mode() -> None:
     with pytest.raises(ValueError, match="image policy"):
-        TransformPolicy(images="pixels")  # type: ignore[arg-type] - invalid input is under test
+        TransformPolicy(images=cast(Any, "pixels"))
 
 
 def test_contract_rejects_wrong_image_pixels(content_pdf: Build) -> None:

@@ -1,7 +1,7 @@
 import hashlib
 from dataclasses import dataclass
 
-from pypdf.generic import DictionaryObject, IndirectObject, StreamObject
+from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
 
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
@@ -10,8 +10,11 @@ from nvert.services.pdf_v2.native import NativeImage, NativePage
 from nvert.services.pdf_v2.operations import Background, ColorOperation, TransformPolicy
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef, ObjectRevision
 
-_SIMPLE_FILTERS = frozenset({"/FlateDecode", "/Fl"})
+_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
+_ASCII_FILTERS = frozenset({"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"})
+_PLAIN_FILTERS = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
 _BITS_PER_SAMPLE = 8
+_CHAIN_LENGTH = 2
 _SIMPLE_SPACES: dict[str, ColorFamily] = {
     "/DeviceGray": "DeviceGray",
     "/DeviceRGB": "DeviceRGB",
@@ -46,16 +49,44 @@ class _Context:
     operation: ColorOperation
 
 
+def _filter_parameters(name: str, raw: object) -> None:
+    value = raw.get_object() if isinstance(raw, IndirectObject) else raw
+    if value is None or isinstance(value, NullObject):
+        return
+    if not isinstance(value, DictionaryObject):
+        raise ValueError("image filter parameters are invalid")
+    if name in _PLAIN_FILTERS and value:
+        raise ValueError("plain image filter has parameters")
+    allowed = {"/Predictor", "/EarlyChange"} if name in ("/LZWDecode", "/LZW") else {"/Predictor"}
+    if any(str(key) not in allowed for key in value) or value.get("/Predictor", 1) != 1:
+        raise ValueError("image filter parameters are not qualified")
+    if name in ("/LZWDecode", "/LZW") and value.get("/EarlyChange", 1) != 1:
+        raise ValueError("LZW early change is not qualified")
+
+
+def _qualified_filters(stream: StreamObject) -> None:
+    raw = stream.get("/Filter")
+    names = tuple(str(item) for item in raw) if isinstance(raw, ArrayObject) else (str(raw),)
+    single = len(names) == 1 and names[0] in _BASE_FILTERS | _PLAIN_FILTERS
+    chained = (
+        len(names) == _CHAIN_LENGTH and names[0] in _PLAIN_FILTERS and names[1] in _BASE_FILTERS
+    )
+    if not (single or chained):
+        raise ValueError("image filter chain is not qualified")
+    parameters = stream.get("/DecodeParms")
+    if parameters is None:
+        return
+    values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
+    if len(values) != len(names):
+        raise ValueError("image filter parameters do not match the chain")
+    for name, value in zip(names, values, strict=True):
+        _filter_parameters(name, value)
+
+
 def _shape(stream: StreamObject) -> tuple[ColorFamily, int]:
     if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
         raise ValueError("object is not a color image")
-    if stream.get("/Filter") not in _SIMPLE_FILTERS:
-        raise ValueError("image filter is not qualified")
-    parameters = stream.get("/DecodeParms")
-    if parameters is not None and (
-        not isinstance(parameters, DictionaryObject) or parameters.get("/Predictor", 1) != 1
-    ):
-        raise ValueError("image filter parameters are not qualified")
+    _qualified_filters(stream)
     family = _SIMPLE_SPACES.get(str(stream.get("/ColorSpace")))
     if family is None or stream.get("/BitsPerComponent") != _BITS_PER_SAMPLE:
         raise ValueError("image color space or bit depth is not qualified")
