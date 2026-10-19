@@ -137,7 +137,7 @@ def test_packed_gray_rejects_unqualified_format(content_pdf: Build, field: str) 
         if field == "ColorSpace":
             image.ColorSpace = pikepdf.Name.DeviceRGB
         elif field == "DecodeParms":
-            image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+            image.DecodeParms = pikepdf.Dictionary(Predictor=2, BitsPerComponent=1)
         elif field == "Mask":
             image.Mask = pikepdf.Array([0, 2])
         else:
@@ -158,7 +158,7 @@ def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, fie
         if field == "ColorSpace":
             image.ColorSpace = pikepdf.Name.DeviceRGB
         elif field == "DecodeParms":
-            image.DecodeParms = pikepdf.Dictionary(Predictor=1)
+            image.DecodeParms = pikepdf.Dictionary(Predictor=2, BitsPerComponent=1)
         elif field == "Mask":
             image.Mask = pikepdf.Array([0, 2])
         else:
@@ -434,6 +434,99 @@ def test_packed_image_verifier_detects_color_key_collision(content_pdf: Build) -
     assert isinstance(stream, StreamObject)
     with pytest.raises(VerificationError, match="transparency differs"):
         _check_packed_image_color_key(stream, b"\x1b", b"\xe7", (2, 3))
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        (1, b"\x00\x5f\x02\x48", b"\xbf\x47"),
+        (2, b"\x00\x1b\x02\xc9", b"\xe7\x18"),
+        (4, b"\x00\x12\x3a\x02\xec\x9b", b"\xed\xca\x01\x25"),
+    ],
+)
+@pytest.mark.parametrize("indexed", [False, True])
+def test_packed_png_predictor_recolors_and_drops_source_parameters(
+    content_pdf: Build, case: tuple[int, bytes, bytes], indexed: bool
+) -> None:
+    bits, encoded, expected = case
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"", bits, 3, 2)
+        if indexed:
+            max_index = (1 << bits) - 1
+            lookup = bytes(index * (255 // max_index) for index in range(max_index + 1))
+            image.ColorSpace = pikepdf.Array(
+                [pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, max_index, pikepdf.String(lookup)]
+            )
+        image.write(zlib.compress(encoded), filter=pikepdf.Name.FlateDecode)
+        image.DecodeParms = pikepdf.Dictionary(
+            Predictor=15, Columns=3, Colors=1, BitsPerComponent=bits
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert "/DecodeParms" not in image
+
+
+def test_packed_png_predictor_rejects_decoder_disagreement(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"", 4, 3, 2)
+        image.write(
+            zlib.compress(b"\x01\x12\x28\x02\xec\x9b"),
+            filter=pikepdf.Name.FlateDecode,
+        )
+        image.DecodeParms = pikepdf.Dictionary(
+            Predictor=15, Columns=3, Colors=1, BitsPerComponent=4
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert plan.rejected
+    assert "decoders disagree" in plan.blockers[0].message
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        pikepdf.Dictionary(Predictor=2, Columns=3, Colors=1, BitsPerComponent=2),
+        pikepdf.Dictionary(Predictor=15, Columns=2, Colors=1, BitsPerComponent=2),
+        pikepdf.Dictionary(Predictor=15, Columns=3, Colors=2, BitsPerComponent=2),
+        pikepdf.Dictionary(Predictor=15, Columns=3, Colors=1, BitsPerComponent=8),
+        pikepdf.Dictionary(Predictor=15, Columns=3, Colors=1),
+    ],
+)
+def test_packed_predictor_rejects_unqualified_parameters(
+    content_pdf: Build, parameters: pikepdf.Dictionary
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"\x1b\xe4", 2, 3, 2)
+        image.DecodeParms = parameters
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+    reader = PdfReader(BytesIO(source))
+    page_resources = reader.pages[0]["/Resources"]
+    assert isinstance(page_resources, DictionaryObject)
+    xobjects = page_resources["/XObject"]
+    assert isinstance(xobjects, DictionaryObject)
+    stream = xobjects["/Im"]
+    assert isinstance(stream, StreamObject)
+    with pytest.raises(VerificationError):
+        _image_format(stream)
 
 
 def _encode(samples: bytes, filters: tuple[str, ...]) -> bytes:

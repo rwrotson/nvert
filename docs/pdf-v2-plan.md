@@ -2714,17 +2714,19 @@ and supported annotation appearance/default-appearance color edits.
 Stage 6a adds the service-level `images=skip|recolor` policy. The qualified recolor subset is
 8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDecode,
 RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
-Flate or LZW. Flate streams may use TIFF predictor 2 or adaptive PNG predictor 15 when Columns,
-Colors, and BitsPerComponent match the image exactly; output streams drop the source DecodeParms
-before Flate recompression. Other predictors, LZW EarlyChange other than 1, and device-space
+Flate or LZW. For 8-bit images, Flate streams may use TIFF predictor 2 or adaptive PNG predictor 15
+when Columns, Colors, and BitsPerComponent match the image exactly. Packed images may use PNG
+predictor 15 with matching parameters; rows that the two decoders reconstruct differently are
+blocked. Output streams drop the source DecodeParms before Flate recompression. Other predictors,
+LZW EarlyChange other than 1, and device-space
 remapping are not qualified. Explicit identity or reversed per-channel `/Decode` pairs are supported for 8-bit
 DeviceGray and DeviceRGB; Indexed images accept only their explicit `[0 255]` default. Other Decode
 mappings remain blockers. Shared uses of one image receive one stream revision.
 For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string, recoloring can remap
 pixel indices when every used target color already exists in the palette. The lookup stays unchanged;
 missing target colors and out-of-range indices block recoloring.
-DeviceGray images with 1, 2, or 4 bits per sample are qualified when they have no
-`/DecodeParms` and each recolored value is exactly representable at the original bit depth.
+DeviceGray images with 1, 2, or 4 bits per sample are qualified when each recolored value is
+exactly representable at the original bit depth.
 Packed rows retain their original padding bits; identity and reversed `/Decode` pairs are supported.
 Indexed images with 1, 2, or 4 bits per sample may also remap used indices to existing colors
 in a direct DeviceGray or DeviceRGB palette. Their default or explicit identity `/Decode`

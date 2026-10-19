@@ -1518,7 +1518,9 @@ def _image_integer_parameter_is(
     return isinstance(item, int) and not isinstance(item, bool) and item == expected
 
 
-def _check_flate_image_parameters(entry: DictionaryObject, width: int, channels: int) -> None:
+def _check_flate_image_parameters(
+    entry: DictionaryObject, width: int, channels: int, bits: int
+) -> None:
     predictor = entry.get("/Predictor", 1)
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise _fail("revised image predictor is unqualified")
@@ -1526,7 +1528,7 @@ def _check_flate_image_parameters(entry: DictionaryObject, width: int, channels:
         if any(str(key) != "/Predictor" for key in entry):
             raise _fail("revised image filter parameters are unqualified")
         return
-    if predictor not in (2, 15):
+    if predictor not in ((2, 15) if bits == _IMAGE_BITS else (15,)):
         raise _fail("revised image predictor is unqualified")
     if (
         any(
@@ -1535,12 +1537,14 @@ def _check_flate_image_parameters(entry: DictionaryObject, width: int, channels:
         )
         or not _image_integer_parameter_is(entry, "/Columns", 1, width)
         or not _image_integer_parameter_is(entry, "/Colors", 1, channels)
-        or not _image_integer_parameter_is(entry, "/BitsPerComponent", _IMAGE_BITS, _IMAGE_BITS)
+        or not _image_integer_parameter_is(entry, "/BitsPerComponent", _IMAGE_BITS, bits)
     ):
         raise _fail("revised image predictor dimensions are unqualified")
 
 
-def _check_image_filter_parameters(name: str, raw: object, width: int, channels: int) -> None:
+def _check_image_filter_parameters(
+    name: str, raw: object, width: int, channels: int, bits: int
+) -> None:
     entry = raw.get_object() if isinstance(raw, IndirectObject) else raw
     if entry is None or isinstance(entry, NullObject):
         return
@@ -1557,10 +1561,12 @@ def _check_image_filter_parameters(name: str, raw: object, width: int, channels:
             raise _fail("revised LZW parameters are unqualified")
         return
     if name in _IMAGE_BASE_FILTERS:
-        _check_flate_image_parameters(entry, width, channels)
+        _check_flate_image_parameters(entry, width, channels, bits)
 
 
-def _qualified_image_filter(source: StreamObject, width: int, channels: int) -> None:
+def _qualified_image_filter(
+    source: StreamObject, width: int, channels: int, bits: int = _IMAGE_BITS
+) -> None:
     value = source.get("/Filter")
     names = tuple(str(item) for item in value) if isinstance(value, ArrayObject) else (str(value),)
     single = len(names) == 1 and names[0] in _IMAGE_BASE_FILTERS | _IMAGE_PLAIN_FILTERS
@@ -1578,7 +1584,7 @@ def _qualified_image_filter(source: StreamObject, width: int, channels: int) -> 
     if len(values) != len(names):
         raise _fail("revised image filter parameters differ from the chain")
     for name, entry in zip(names, values, strict=True):
-        _check_image_filter_parameters(name, entry, width, channels)
+        _check_image_filter_parameters(name, entry, width, channels, bits)
 
 
 def _image_palette(source: StreamObject) -> tuple[ColorFamily, int, bytes] | None:
@@ -1648,9 +1654,7 @@ def _image_format(
     if bits != _IMAGE_BITS:
         if family != "/DeviceGray" and palette is None:
             raise _fail("revised packed image color space is unqualified")
-        if "/DecodeParms" in source:
-            raise _fail("revised packed image filter parameters are unqualified")
-        _qualified_image_filter(source, width, 1)
+        _qualified_image_filter(source, width, 1, bits)
         return color_family, 1, ((width * bits + 7) // 8) * height, palette_data, (bits, width)
     _qualified_image_filter(source, width, channels)
     return color_family, channels, width * height * channels, palette_data, None

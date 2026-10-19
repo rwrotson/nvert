@@ -110,7 +110,7 @@ def _integer_parameter_is(value: DictionaryObject, name: str, default: int, expe
     return isinstance(item, int) and not isinstance(item, bool) and item == expected
 
 
-def _flate_parameters(value: DictionaryObject, width: int, channels: int) -> None:
+def _flate_parameters(value: DictionaryObject, width: int, channels: int, bits: int) -> None:
     predictor = value.get("/Predictor", 1)
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise ValueError("image predictor is not qualified")
@@ -118,7 +118,7 @@ def _flate_parameters(value: DictionaryObject, width: int, channels: int) -> Non
         if any(str(key) != "/Predictor" for key in value):
             raise ValueError("image filter parameters are not qualified")
         return
-    if predictor not in (2, 15):
+    if predictor not in ((2, 15) if bits == _BITS_PER_SAMPLE else (15,)):
         raise ValueError("image predictor is not qualified")
     if (
         any(
@@ -127,12 +127,12 @@ def _flate_parameters(value: DictionaryObject, width: int, channels: int) -> Non
         )
         or not _integer_parameter_is(value, "/Columns", 1, width)
         or not _integer_parameter_is(value, "/Colors", 1, channels)
-        or not _integer_parameter_is(value, "/BitsPerComponent", _BITS_PER_SAMPLE, _BITS_PER_SAMPLE)
+        or not _integer_parameter_is(value, "/BitsPerComponent", _BITS_PER_SAMPLE, bits)
     ):
         raise ValueError("image predictor dimensions are not qualified")
 
 
-def _filter_parameters(name: str, raw: object, width: int, channels: int) -> None:
+def _filter_parameters(name: str, raw: object, width: int, channels: int, bits: int) -> None:
     value = raw.get_object() if isinstance(raw, IndirectObject) else raw
     if value is None or isinstance(value, NullObject):
         return
@@ -149,10 +149,12 @@ def _filter_parameters(name: str, raw: object, width: int, channels: int) -> Non
             raise ValueError("LZW filter parameters are not qualified")
         return
     if name in _BASE_FILTERS:
-        _flate_parameters(value, width, channels)
+        _flate_parameters(value, width, channels, bits)
 
 
-def _qualified_filters(stream: StreamObject, width: int, channels: int) -> None:
+def _qualified_filters(
+    stream: StreamObject, width: int, channels: int, bits: int = _BITS_PER_SAMPLE
+) -> None:
     raw = stream.get("/Filter")
     names = tuple(str(item) for item in raw) if isinstance(raw, ArrayObject) else (str(raw),)
     single = len(names) == 1 and names[0] in _BASE_FILTERS | _PLAIN_FILTERS
@@ -168,7 +170,7 @@ def _qualified_filters(stream: StreamObject, width: int, channels: int) -> None:
     if len(values) != len(names):
         raise ValueError("image filter parameters do not match the chain")
     for name, value in zip(names, values, strict=True):
-        _filter_parameters(name, value, width, channels)
+        _filter_parameters(name, value, width, channels, bits)
 
 
 def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _PackedImage, int]:
@@ -204,9 +206,7 @@ def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _Packe
     if bits != _BITS_PER_SAMPLE:
         if family != "DeviceGray" and not isinstance(family, _IndexedPalette):
             raise ValueError("packed image color space is not qualified")
-        if "/DecodeParms" in stream:
-            raise ValueError("packed image filter parameters are not qualified")
-        _qualified_filters(stream, width, 1)
+        _qualified_filters(stream, width, 1, bits)
         palette = family if isinstance(family, _IndexedPalette) else None
         return _PackedImage(bits, width, height, palette), ((width * bits + 7) // 8) * height
     _qualified_filters(stream, width, channels)

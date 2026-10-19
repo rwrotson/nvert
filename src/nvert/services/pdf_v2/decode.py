@@ -15,6 +15,7 @@ from nvert.services.pdf_v2.readers import strict_pypdf_reader
 from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
 
 _PREDICTOR_BITS = 8
+_TIFF_PREDICTOR = 2
 _MAX_PREDICTOR_COLORS = 16
 _RUN_LENGTH_END = 128
 _DOUBLE_FILTER_CHAIN = 2
@@ -259,18 +260,23 @@ def _apply_predictor(data: bytes, parameters: DictionaryObject, remaining: int) 
     columns = _parameter(parameters, "/Columns", 1)
     colors = _parameter(parameters, "/Colors", 1)
     bits = _parameter(parameters, "/BitsPerComponent", _PREDICTOR_BITS)
-    if bits != _PREDICTOR_BITS or colors > _MAX_PREDICTOR_COLORS:
+    if bits not in (1, 2, 4, _PREDICTOR_BITS) or colors > _MAX_PREDICTOR_COLORS:
         raise InspectionError(
             RejectionCode.UNSUPPORTED_FILTER, "content predictor format is not qualified"
         )
-    row_width = columns * colors
+    if predictor == _TIFF_PREDICTOR and bits != _PREDICTOR_BITS:
+        raise InspectionError(
+            RejectionCode.UNSUPPORTED_FILTER, "content TIFF predictor bit depth is not qualified"
+        )
+    row_width = (columns * colors * bits + 7) // 8
+    bytes_per_pixel = max(1, (colors * bits + 7) // 8)
     if row_width > remaining:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder byte limit")
     match predictor:
         case 2:
             return _decode_tiff(data, row_width, colors)
         case 10 | 11 | 12 | 13 | 14 | 15:
-            return _decode_png(data, row_width, colors, remaining)
+            return _decode_png(data, row_width, bytes_per_pixel, remaining)
         case _:
             raise InspectionError(
                 RejectionCode.UNSUPPORTED_FILTER, "content predictor is not qualified"
