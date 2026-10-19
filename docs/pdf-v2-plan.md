@@ -2722,14 +2722,16 @@ LZW EarlyChange other than 1, and device-space
 remapping are not qualified. Explicit identity or reversed per-channel `/Decode` pairs are supported for 8-bit
 DeviceGray and DeviceRGB; Indexed images accept only their explicit `[0 255]` default. Other Decode
 mappings remain blockers. Shared uses of one image receive one stream revision.
-For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string, recoloring can remap
-pixel indices when every used target color already exists in the palette. The lookup stays unchanged;
-missing target colors and out-of-range indices block recoloring.
+For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string or an indirect lookup
+stream, recoloring can remap pixel indices when every used target color already exists in the
+palette. Lookup streams use qualified lossless decoding and must have the exact table length.
+The lookup stays unchanged; missing target colors and out-of-range indices block recoloring.
 DeviceGray images with 1, 2, or 4 bits per sample are qualified when each recolored value is
 exactly representable at the original bit depth.
 Packed rows retain their original padding bits; identity and reversed `/Decode` pairs are supported.
 Indexed images with 1, 2, or 4 bits per sample may also remap used indices to existing colors
-in a direct DeviceGray or DeviceRGB palette. Their default or explicit identity `/Decode`
+in a DeviceGray or DeviceRGB palette stored as a direct string or an indirect stream.
+Their default or explicit identity `/Decode`
 passes indices unchanged; target indices must fit the original bit depth.
 An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image, including
 packed DeviceGray or Indexed images. Its decoded alpha samples and reference must remain identical

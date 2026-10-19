@@ -74,7 +74,7 @@ class _PackedImage:
     palette: _IndexedPalette | None = None
 
 
-def _indexed_palette(raw: object) -> _IndexedPalette | None:
+def _indexed_palette(raw: object, decoder: IndependentContentDecoder) -> _IndexedPalette | None:
     if (
         not isinstance(raw, ArrayObject)
         or len(raw) != _INDEXED_SPACE_LENGTH
@@ -84,15 +84,20 @@ def _indexed_palette(raw: object) -> _IndexedPalette | None:
     family = _SIMPLE_SPACES.get(str(raw[1]))
     hival = raw[2]
     lookup = raw[3]
+    data: bytes | None
     if isinstance(lookup, IndirectObject):
-        raise ValueError("indexed image lookup must be a direct string")
-    data = (
-        bytes(lookup)
-        if isinstance(lookup, ByteStringObject)
-        else lookup.original_bytes
-        if isinstance(lookup, TextStringObject)
-        else None
-    )
+        value = lookup.get_object()
+        if not isinstance(value, StreamObject):
+            raise ValueError("indexed image indirect lookup must be a stream")
+        data = decoder.decode_stream(ObjectRef(lookup.idnum, lookup.generation))
+    else:
+        data = (
+            bytes(lookup)
+            if isinstance(lookup, ByteStringObject)
+            else lookup.original_bytes
+            if isinstance(lookup, TextStringObject)
+            else None
+        )
     if (
         family is None
         or not isinstance(hival, int)
@@ -173,12 +178,14 @@ def _qualified_filters(
         _filter_parameters(name, value, width, channels, bits)
 
 
-def _shape(stream: StreamObject) -> tuple[ColorFamily | _IndexedPalette | _PackedImage, int]:
+def _shape(
+    stream: StreamObject, decoder: IndependentContentDecoder
+) -> tuple[ColorFamily | _IndexedPalette | _PackedImage, int]:
     if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
         raise ValueError("object is not a color image")
     space = stream.get("/ColorSpace")
     family = (
-        _indexed_palette(space)
+        _indexed_palette(space, decoder)
         if isinstance(space, ArrayObject)
         else _SIMPLE_SPACES.get(str(space))
     )
@@ -268,7 +275,7 @@ def _samples(
     stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
 ) -> tuple[bytes, ColorFamily | _IndexedPalette | _PackedImage, tuple[bool, ...]]:
     """Decode a qualified image whose colors have device screen semantics."""
-    family, expected = _shape(stream)
+    family, expected = _shape(stream, decoder)
     channels = 3 if family == "DeviceRGB" else 1
     indexed = (
         family.palette is not None

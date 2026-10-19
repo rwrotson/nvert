@@ -998,6 +998,88 @@ def test_indexed_image_rejects_indirect_lookup(content_pdf: Build) -> None:
 
 
 @pytest.mark.parametrize(
+    "case",
+    [
+        (8, 2, b"\x00\x01", b"\x01\x00", b"\x00\xff", False),
+        (1, 3, b"\x5f", b"\xbf", b"\x00\xff", True),
+        (
+            2,
+            3,
+            b"\x1b",
+            b"\xe7",
+            b"\x00" * 3 + b"\x55" * 3 + b"\xaa" * 3 + b"\xff" * 3,
+            True,
+        ),
+    ],
+)
+def test_indexed_image_recolors_with_unchanged_lookup_stream(
+    content_pdf: Build, case: tuple[int, int, bytes, bytes, bytes, bool]
+) -> None:
+    bits, width, source_bytes, expected, lookup_bytes, compressed = case
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, source_bytes, bits, width)
+        lookup = pdf.make_stream(lookup_bytes)
+        if compressed:
+            lookup.write(zlib.compress(lookup_bytes), filter=pikepdf.Name.FlateDecode)
+        base = pikepdf.Name.DeviceRGB if len(lookup_bytes) > 4 else pikepdf.Name.DeviceGray
+        hival = (1 << bits) - 1 if bits != 8 else 1
+        image.ColorSpace = pikepdf.Array([pikepdf.Name.Indexed, base, hival, lookup])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == expected
+        assert image.ColorSpace[3].read_bytes() == lookup_bytes
+
+
+def test_indexed_image_rejects_lookup_stream_with_wrong_length(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        lookup = pdf.make_stream(b"\x00")
+        image.ColorSpace = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, lookup])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+def test_indexed_image_verifier_rejects_modified_lookup_stream(content_pdf: Build) -> None:
+    lookup_bytes = b"\x00\xff"
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x00", gray=True)
+        lookup = pdf.make_stream(lookup_bytes)
+        image.ColorSpace = pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceGray, 1, lookup])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    with pikepdf.open(BytesIO(source)) as pdf:
+        lookup_ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.ColorSpace[3].objgen)
+    altered = ObjectRevision(lookup_ref, (), hashlib.sha256(lookup_bytes).hexdigest(), b"\x00\x80")
+    candidate = append_content_batch_revision(
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        object_revisions=(*plan.object_revisions, altered),
+    )
+    with pytest.raises(VerificationError):
+        verify_transform(source, candidate, plan)
+
+
+@pytest.mark.parametrize(
     ("key", "value"),
     [
         ("Width", 0),

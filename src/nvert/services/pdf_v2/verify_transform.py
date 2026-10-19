@@ -1587,7 +1587,9 @@ def _qualified_image_filter(
         _check_image_filter_parameters(name, entry, width, channels, bits)
 
 
-def _image_palette(source: StreamObject) -> tuple[ColorFamily, int, bytes] | None:
+def _image_palette(
+    source: StreamObject, decoder: IndependentContentDecoder | None
+) -> tuple[ColorFamily, int, bytes] | None:
     space = source.get("/ColorSpace")
     if (
         not isinstance(space, ArrayObject)
@@ -1598,15 +1600,20 @@ def _image_palette(source: StreamObject) -> tuple[ColorFamily, int, bytes] | Non
     base = str(space[1])
     hival = space[2]
     lookup = space[3]
+    data: bytes | None
     if isinstance(lookup, IndirectObject):
-        raise _fail("revised indexed image has an indirect lookup")
-    data = (
-        bytes(lookup)
-        if isinstance(lookup, ByteStringObject)
-        else lookup.original_bytes
-        if isinstance(lookup, TextStringObject)
-        else None
-    )
+        value = lookup.get_object()
+        if decoder is None or not isinstance(value, StreamObject):
+            raise _fail("revised indexed image has an unqualified indirect lookup")
+        data = decoder.decode_stream(ObjectRef(lookup.idnum, lookup.generation))
+    else:
+        data = (
+            bytes(lookup)
+            if isinstance(lookup, ByteStringObject)
+            else lookup.original_bytes
+            if isinstance(lookup, TextStringObject)
+            else None
+        )
     if (
         base not in ("/DeviceGray", "/DeviceRGB")
         or not isinstance(hival, int)
@@ -1621,10 +1628,10 @@ def _image_palette(source: StreamObject) -> tuple[ColorFamily, int, bytes] | Non
 
 
 def _image_format(
-    source: StreamObject,
+    source: StreamObject, decoder: IndependentContentDecoder | None = None
 ) -> tuple[ColorFamily, int, int, tuple[int, bytes] | None, tuple[int, int] | None]:
     space = source.get("/ColorSpace")
-    palette = _image_palette(source) if isinstance(space, ArrayObject) else None
+    palette = _image_palette(source, decoder) if isinstance(space, ArrayObject) else None
     family = str(space)
     bits = source.get("/BitsPerComponent")
     if (
@@ -1894,7 +1901,7 @@ def _check_image_pixels(
     source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
     if not isinstance(source, StreamObject):
         raise _fail("revised image is not a stream")
-    family, channels, expected_count, palette, packed = _image_format(source)
+    family, channels, expected_count, palette, packed = _image_format(source, decoders[0])
     max_index = (1 << packed[0]) - 1 if packed is not None else _MAX_CODE
     reversals = _image_decode(source, palette is not None, channels, max_index)
     mask_ref = _image_soft_mask(source)
