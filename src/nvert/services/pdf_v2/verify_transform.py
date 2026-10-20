@@ -2145,13 +2145,9 @@ def _check_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     raise _fail("widget field tree exceeds the supported depth")
 
 
-def _check_widget_field(
-    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, selected: tuple[str, ...]
-) -> None:
+def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
     root_ref = ref
     if "/Parent" in node:
-        if selected != ("/DA",):
-            raise _fail("parented widget supports only default appearance color")
         root_ref = _check_field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise _fail("widget is not a merged text or pushbutton field")
@@ -2205,7 +2201,6 @@ def _check_annotation_qualification(
     reader: PdfReader,
     annotation: AnnotationInventory,
     before: DictionaryObject,
-    selected: tuple[str, ...],
 ) -> None:
     if "/AP" in before:
         raise _fail("selected annotation color has an appearance")
@@ -2214,7 +2209,7 @@ def _check_annotation_qualification(
     if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
         raise _fail("selected annotation uses rich text")
     if annotation.subtype == "/Widget":
-        _check_widget_field(reader, before, annotation.ref, selected)
+        _check_widget_field(reader, before, annotation.ref)
 
 
 def _check_annotation(
@@ -2234,7 +2229,7 @@ def _check_annotation(
     ).get_object()
     if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
         raise _fail("annotation is not a dictionary")
-    _check_annotation_qualification(decoders[0].reader, annotation, before, selected)
+    _check_annotation_qualification(decoders[0].reader, annotation, before)
     expected_names = _expected_annotation_names(
         before, after, selected, plan.operation, (decoders[0].reader, decoders[1].reader)
     )

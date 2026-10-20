@@ -98,6 +98,17 @@ def _parented_widget(
     return output.getvalue()
 
 
+def _parented_widget_with_mk(content_pdf: Build, *, depth: int = 1) -> bytes:
+    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g", depth=depth)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].MK = pikepdf.Dictionary(
+            BC=pikepdf.Array([0.2, 0.4, 0.6]), BG=pikepdf.Array([]), R=90
+        )
+        output = BytesIO()
+        pdf.save(output)
+    return output.getvalue()
+
+
 def test_direct_widget_mk_colors_are_revised_without_field_changes(content_pdf: Build) -> None:
     source = _widget(content_pdf)
     plan = plan_bytes(source, Invert(canvas="preserve"))
@@ -490,13 +501,43 @@ def test_unqualified_parented_widget_appearance_is_blocked(
         verify_transform(output.getvalue(), output.getvalue(), replace(plan, blockers=()))
 
 
-def test_parented_widget_mk_remains_blocked(content_pdf: Build) -> None:
-    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
+@pytest.mark.parametrize(
+    ("paths", "text", "expected_entries"),
+    [(True, True, ["/MK", "/DA"]), (True, False, ["/MK"]), (False, True, ["/DA"])],
+)
+def test_parented_widget_mk_and_appearance_follow_selectors(
+    content_pdf: Build, paths: bool, text: bool, expected_entries: list[str]
+) -> None:
+    source = _parented_widget_with_mk(content_pdf, depth=3)
+    policy = TransformPolicy(selector=PaintSelector(paths=paths, text=text))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == expected_entries
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        root = widget.Parent.Parent.Parent
+        assert [float(value) for value in widget.MK.BC] == pytest.approx(
+            [0.8, 0.6, 0.4] if paths else [0.2, 0.4, 0.6]
+        )
+        assert list(widget.MK.BG) == []
+        assert widget.MK.R == 90
+        assert (str(widget.DA) if "/DA" in widget else None) == (
+            "/Helv 12 Tf 0.8 g" if text else None
+        )
+        assert str(root.DA) == "/Helv 12 Tf 0.2 g"
+        assert str(root.V) == "Ada"
+
+
+def test_parented_widget_mk_requires_qualified_field_tree(content_pdf: Build) -> None:
+    source = _parented_widget_with_mk(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
-        pdf.pages[0].Annots[0].MK = pikepdf.Dictionary(BC=pikepdf.Array([0.2]))
+        pdf.pages[0].Annots[0].Parent.FT = pikepdf.Name.Btn
         output = BytesIO()
         pdf.save(output)
-    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    policy = TransformPolicy(selector=PaintSelector(text=False))
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"), policy)
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
     ]

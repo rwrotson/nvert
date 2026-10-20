@@ -212,13 +212,9 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     raise ValueError("widget field tree exceeds the supported depth")
 
 
-def _widget_field(
-    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, selected: tuple[str, ...]
-) -> None:
+def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
     root_ref = ref
     if "/Parent" in node:
-        if selected != ("/DA",):
-            raise ValueError("parented widget supports only default appearance color")
         root_ref = _field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise ValueError("widget must be a merged text or pushbutton field")
@@ -383,7 +379,7 @@ def _revision(
         raise ValueError("annotation is not a dictionary")
     _qualified_annotation(node, annotation)
     if annotation.subtype == "/Widget":
-        _widget_field(reader, node, annotation.ref, selected)
+        _widget_field(reader, node, annotation.ref)
     entries: list[tuple[str, bytes]] = []
     if "/MK" in selected:
         if snapshot is None:

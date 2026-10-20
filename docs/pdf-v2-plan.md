@@ -2755,7 +2755,7 @@ order while checking the requested color. Other `/DA` programs are explicit bloc
 AcroForm text-field Widget without `/AP` can recolor the direct `/MK` dictionary's DeviceGray or
 DeviceRGB `/BC` border and `/BG` background arrays. Empty arrays remain transparent. The field
 reference, value, and other `/MK` entries stay unchanged. Indirect `/MK`, CMYK entries, XFA,
-`NeedAppearances`, and parented widgets remain unsupported for this edit. The same Widget can
+and `NeedAppearances` remain unsupported for this edit. The same Widget can
 recolor a direct `/DA` string with the restricted font and DeviceGray or DeviceRGB fill grammar
 used for FreeText. The text selector controls `/DA` independently of the path selector for `/MK`;
 both edits share one object revision when selected together. The verifier preserves the font,
@@ -2766,8 +2766,9 @@ the inherited source color against each field's override. Malformed or indirect 
 blocks the edit. A text Widget in a field tree can inherit the nearest direct ancestor `/DA`,
 falling back to AcroForm `/DA` when no ancestor defines one. The planner adds the override to
 the Widget only after checking each `/Parent` and `/Kids` link and the root `/Fields`
-registration. Cycles and trees exceeding 32 field nodes block the edit. Parented Widget `/MK`
-edits remain unsupported.
+registration. Cycles and trees exceeding 32 field nodes block the edit. Qualified text Widgets
+in these trees can also recolor direct `/MK` colors; path and text selectors control `/MK` and
+`/DA` independently, and both edits share one Widget revision when selected together.
 A merged pushbutton Widget without
 `/AP`, `/V`, `/DV`, `/AS`, or `/DA` can also recolor direct `/MK` Gray or RGB `/BC` and `/BG`;
 its caption and static action remain unchanged. Checkbox and radio-button `/MK` colors remain
