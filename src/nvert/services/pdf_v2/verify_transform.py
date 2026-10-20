@@ -1982,11 +1982,25 @@ def _selected_annotation_entries(
     )
 
 
+def _transparent_annotation_color(
+    before: DictionaryObject, after: DictionaryObject, name: str
+) -> bool:
+    original_color = before.raw_get(name)
+    if not isinstance(original_color, ArrayObject) or original_color:
+        return False
+    updated_color = after.raw_get(name)
+    if not isinstance(updated_color, ArrayObject) or updated_color:
+        raise _fail("transparent annotation color changed")
+    return True
+
+
 def _check_annotation_color(
     before: DictionaryObject, after: DictionaryObject, name: str, operation: PaintOperation
 ) -> bool:
     if name == "/MK":
         return _check_widget_colors(before.raw_get(name), after.raw_get(name), operation)
+    if name in ("/C", "/IC") and _transparent_annotation_color(before, after, name):
+        return False
     if name == "/DA":
         try:
             original = parse_default_appearance(before.raw_get(name))

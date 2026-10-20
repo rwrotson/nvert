@@ -250,6 +250,10 @@ def _direct_colors(
     for name in selected:
         if name == "/MK":
             continue
+        if name in ("/C", "/IC"):
+            value = node.raw_get(name)
+            if isinstance(value, ArrayObject) and not value:
+                continue
         appearance = parse_default_appearance(node.raw_get(name)) if name == "/DA" else None
         current = appearance.color if appearance is not None else _color(node.raw_get(name))
         target = operation.apply(current)

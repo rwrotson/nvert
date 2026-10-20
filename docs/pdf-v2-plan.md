@@ -2744,7 +2744,8 @@ Other image formats and protected roles are explicit blockers in recolor mode; s
 their original bytes. Static Link annotations without `/AP` can recolor their direct DeviceGray or
 DeviceRGB `/C` border; static Square and Circle annotations without `/AP` can recolor direct
 DeviceGray or DeviceRGB `/C` and `/IC` entries. A non-gray target may replace a DeviceGray entry
-with a DeviceRGB array.
+with a DeviceRGB array. Empty `/C` and `/IC` arrays remain transparent while another colored
+entry on the same annotation may still be recolored.
 The operation and path selection apply to these colors, and the verifier checks their values while
 preserving actions and other annotation entries. Dynamic actions and malformed selected colors block
 the request. A FreeText annotation without `/AP`, `/RC`, or `/DS` can recolor a direct `/DA` string

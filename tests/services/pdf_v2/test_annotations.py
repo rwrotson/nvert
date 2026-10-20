@@ -137,6 +137,64 @@ def test_annotation_color_replace_without_match_is_unchanged(content_pdf: Build)
     verify_transform(source, source, plan)
 
 
+@pytest.mark.parametrize("subtype", ["Link", "Square", "Circle"])
+def test_transparent_annotation_colors_stay_unchanged(content_pdf: Build, subtype: str) -> None:
+    source = _annotated(content_pdf, subtype)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        annotation = pdf.pages[0].Annots[0]
+        annotation.C = pikepdf.Array([])
+        if subtype != "Link":
+            annotation.IC = pikepdf.Array([])
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
+@pytest.mark.parametrize("transparent", ["/C", "/IC"])
+def test_transparent_square_color_preserves_other_color(
+    content_pdf: Build, transparent: str
+) -> None:
+    source = _annotated(content_pdf, "Square")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0][transparent] = pikepdf.Array([])
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    expected_name = "/IC" if transparent == "/C" else "/C"
+    assert [name for name, _ in plan.object_revisions[0].entries] == [expected_name]
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert list(pdf.pages[0].Annots[0][transparent]) == []
+
+
+def test_annotation_contract_rejects_color_on_transparent_entry(content_pdf: Build) -> None:
+    source = _annotated(content_pdf, "Square")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].C = pikepdf.Array([])
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    revised = plan.object_revisions[0]
+    wrong = replace(
+        plan,
+        object_revisions=(replace(revised, entries=(("/C", b"[0]"), *revised.entries)),),
+    )
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+    with pytest.raises(VerificationError, match="transparent annotation color changed"):
+        verify_transform(source, candidate, wrong)
+
+
 def test_annotation_color_contract_rejects_forged_target(content_pdf: Build) -> None:
     source = _annotated(content_pdf)
     plan = plan_bytes(source, Invert(canvas="preserve"))
