@@ -233,6 +233,7 @@ def _alter_widget_parent_field(pdf: pikepdf.Pdf, alteration: str) -> None:
         parent.DA = pdf.make_indirect(pikepdf.String("/Helv 12 Tf 0.2 g"))
     elif alteration == "wrong_ft":
         parent.FT = pikepdf.Name.Btn
+        pdf.pages[0].Annots[0].MK = pikepdf.Dictionary(BC=pikepdf.Array([0.2]))
     elif alteration == "no_ft":
         del parent["/FT"]
     else:
@@ -492,7 +493,7 @@ def test_unqualified_parented_widget_appearance_is_blocked(
                 pdf.save(output)
         else:
             pdf.save(output)
-    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    policy = TransformPolicy(selector=PaintSelector(paths=alteration == "wrong_ft"))
     plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"), policy)
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_ANNOTATION_COLOR

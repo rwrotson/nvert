@@ -215,10 +215,15 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
 def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
     root_ref = ref
     if "/Parent" in node:
-        root_ref = _field_root(node, ref)
+        parent_ref, parent = _field_parent(node, ref)
+        if parent.get("/FT") == "/Btn" and "/Parent" not in parent:
+            _parented_pushbutton_field(node, parent)
+            root_ref = parent_ref
+        else:
+            root_ref = _field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise ValueError("widget must be a merged text or pushbutton field")
-    if node.get("/FT") == "/Btn":
+    if "/Parent" not in node and node.get("/FT") == "/Btn":
         _pushbutton_field(node)
     form = _acroform(reader)
     if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
@@ -241,6 +246,32 @@ def _pushbutton_field(node: DictionaryObject) -> None:
         or any(key in node for key in ("/V", "/DV", "/AS", "/DA"))
     ):
         raise ValueError("widget button is not a qualified pushbutton")
+
+
+def _parented_pushbutton_field(node: DictionaryObject, parent: DictionaryObject) -> None:
+    if (
+        node.get("/FT") not in (None, "/Btn")
+        or any(key in node for key in ("/Ff", "/V", "/DV", "/AS", "/DA"))
+        or any(key in parent for key in ("/Subtype", "/AP"))
+    ):
+        raise ValueError("parented widget is not a qualified pushbutton")
+    _pushbutton_field(parent)
+
+
+def _inherited_field_type(node: DictionaryObject) -> object | None:
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        if "/FT" in current:
+            field_type: object = current.get("/FT")
+            return field_type
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            break
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            break
+        current = parent
+    return None
 
 
 def _widget_replacements(mk: DictionaryObject, operation: PaintOperation) -> dict[str, bytes]:
@@ -329,7 +360,7 @@ def _annotation_entries(
         node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
         if (
             isinstance(node, DictionaryObject)
-            and node.get("/FT") in (None, "/Tx")
+            and _inherited_field_type(node) != "/Btn"
             and _inherited_default_appearance(reader, node) is not None
         ):
             selected.append("/DA")
