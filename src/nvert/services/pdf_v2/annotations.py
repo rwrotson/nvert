@@ -42,6 +42,8 @@ _DA_LIMIT = 4096
 _DA_WHITESPACE = b"\x00\t\n\f\r "
 _FONT_NAME = re.compile(rb"/[A-Za-z0-9_.+#-]+\Z")
 _FONT_OPCODE_INDEX = 2
+_PUSHBUTTON_FLAG = 1 << 16
+_RADIO_FLAG = 1 << 15
 
 _COLOR_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
@@ -162,8 +164,10 @@ def _dynamic_actions(node: DictionaryObject) -> bool:
 
 
 def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
-    if node.get("/FT") != "/Tx" or "/Parent" in node:
-        raise ValueError("widget must be a merged text field")
+    if "/Parent" in node or node.get("/FT") not in ("/Tx", "/Btn"):
+        raise ValueError("widget must be a merged text or pushbutton field")
+    if node.get("/FT") == "/Btn":
+        _pushbutton_field(node)
     root = reader.trailer["/Root"]
     form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
     if not isinstance(form, DictionaryObject) or any(
@@ -177,6 +181,17 @@ def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> 
         for item in fields
     ):
         raise ValueError("widget is not a root AcroForm field")
+
+
+def _pushbutton_field(node: DictionaryObject) -> None:
+    flags = node.raw_get("/Ff") if "/Ff" in node else None
+    if (
+        not isinstance(flags, NumberObject)
+        or not int(flags) & _PUSHBUTTON_FLAG
+        or int(flags) & _RADIO_FLAG
+        or any(key in node for key in ("/V", "/DV", "/AS", "/DA"))
+    ):
+        raise ValueError("widget button is not a qualified pushbutton")
 
 
 def _widget_replacements(mk: DictionaryObject, operation: PaintOperation) -> dict[str, bytes]:

@@ -2758,8 +2758,11 @@ reference, value, and other `/MK` entries stay unchanged. Indirect `/MK`, CMYK e
 recolor a direct `/DA` string with the restricted font and DeviceGray or DeviceRGB fill grammar
 used for FreeText. The text selector controls `/DA` independently of the path selector for `/MK`;
 both edits share one object revision when selected together. The verifier preserves the font,
-instruction order, field value, and inherited AcroForm `/DA`. Inline images, annotation
-appearances, inherited widget `/DA` edits, and other `/MK` cases remain for later Stage 6 work.
+instruction order, field value, and inherited AcroForm `/DA`. A merged pushbutton Widget without
+`/AP`, `/V`, `/DV`, `/AS`, or `/DA` can also recolor direct `/MK` Gray or RGB `/BC` and `/BG`;
+its caption and static action remain unchanged. Checkbox and radio-button `/MK` colors remain
+unsupported. Inline images, annotation appearances, inherited widget `/DA` edits, and other
+`/MK` cases remain for later Stage 6 work.
 
 Acceptance:
 

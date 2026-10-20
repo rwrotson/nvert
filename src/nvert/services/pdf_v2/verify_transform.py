@@ -88,6 +88,8 @@ _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
+_PUSHBUTTON_FLAG = 1 << 16
+_RADIO_FLAG = 1 << 15
 _INDEXED_SPACE_LENGTH = 4
 _IMAGE_CHAIN_LENGTH = 2
 _IMAGE_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
@@ -2037,8 +2039,10 @@ def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintO
 
 
 def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
-    if node.get("/FT") != "/Tx" or "/Parent" in node:
-        raise _fail("widget is not a merged text field")
+    if "/Parent" in node or node.get("/FT") not in ("/Tx", "/Btn"):
+        raise _fail("widget is not a merged text or pushbutton field")
+    if node.get("/FT") == "/Btn":
+        _check_pushbutton_field(node)
     root = reader.trailer["/Root"]
     form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
     if not isinstance(form, DictionaryObject) or any(
@@ -2052,6 +2056,17 @@ def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRe
         for item in fields
     ):
         raise _fail("widget is not a root AcroForm field")
+
+
+def _check_pushbutton_field(node: DictionaryObject) -> None:
+    flags = node.raw_get("/Ff") if "/Ff" in node else None
+    if (
+        not isinstance(flags, NumberObject)
+        or not int(flags) & _PUSHBUTTON_FLAG
+        or int(flags) & _RADIO_FLAG
+        or any(key in node for key in ("/V", "/DV", "/AS", "/DA"))
+    ):
+        raise _fail("widget button is not a qualified pushbutton")
 
 
 def _annotation_has_dynamic_actions(annotation: DictionaryObject) -> bool:
