@@ -443,6 +443,20 @@ std::string StringValue(const std::string& raw) {
   return QPDFObjectHandle::parse(raw).getStringValue();
 }
 
+std::vector<LexicalSpan> ScanForInterpretation(
+    const std::string& decoded, const std::vector<StreamSegment>& segments,
+    std::size_t max_tokens) {
+  try {
+    return ScanDecoded(decoded, segments, max_tokens);
+  } catch (const std::runtime_error& error) {
+    if (!std::string(error.what()).starts_with("UNSUPPORTED_INLINE_IMAGE:")) {
+      throw;
+    }
+    bool stopped = false;
+    return ScanDecoded(decoded, segments, max_tokens, &stopped);
+  }
+}
+
 // Interprets the instructions of one invocation in content order.
 class ContentInterpreter {
  public:
@@ -468,6 +482,11 @@ class ContentInterpreter {
     for (std::size_t index = first; index < end; ++index) {
       const std::string& kind = result_->spans[index].kind;
       if (kind == "space" || kind == "comment") continue;
+      if (kind == "word" && result_->spans[index].raw == "BI") {
+        if (!ReadToken(index)) return;
+        index = InlineEnd(index, end);
+        continue;
+      }
       if (!ReadToken(index)) return;
     }
     if (!operands_.empty() || depth_ != 0) {
@@ -480,6 +499,19 @@ class ContentInterpreter {
 
  private:
   using Handler = void (ContentInterpreter::*)(const std::string&, std::size_t);
+
+  [[nodiscard]] std::size_t InlineEnd(std::size_t start,
+                                      std::size_t end) const {
+    for (std::size_t index = start + 1; index < end; ++index) {
+      if (result_->spans[index].kind != "inline_image") continue;
+      for (++index; index < end; ++index) {
+        const LexicalSpan& span = result_->spans[index];
+        if (span.kind == "space" || span.kind == "comment") continue;
+        return index;
+      }
+    }
+    return start;
+  }
 
   static const std::unordered_map<std::string, Handler>& Handlers() {
     static const auto* const kHandlers =
@@ -1346,14 +1378,13 @@ class ContentInterpreter {
       throw std::runtime_error("RESOURCE_LIMIT: content tokens");
     }
     const QPDFObjGen id = stream.getObjGen();
-    bool stopped = false;
     std::vector<LexicalSpan> spans =
-        ScanDecoded(decoded,
-                    {{.object_number = id.getObj(),
-                      .generation = id.getGen(),
-                      .start = 0,
-                      .end = decoded.size()}},
-                    limits_.max_tokens - first, &stopped);
+        ScanForInterpretation(decoded,
+                              {{.object_number = id.getObj(),
+                                .generation = id.getGen(),
+                                .start = 0,
+                                .end = decoded.size()}},
+                              limits_.max_tokens - first);
     const std::size_t count = spans.size();
     result_->spans.insert(result_->spans.end(),
                           std::make_move_iterator(spans.begin()),
@@ -1727,9 +1758,8 @@ std::vector<PageInterpretation> InterpretPages(
         DecodePageContents(page, limits.max_decoded_bytes, limits.max_streams);
     PageInterpretation result{};
     result.page_index = page_index;
-    bool stopped = false;
-    result.spans = ScanDecoded(decoded.decoded, decoded.segments,
-                               limits.max_tokens, &stopped);
+    result.spans = ScanForInterpretation(decoded.decoded, decoded.segments,
+                                         limits.max_tokens);
     result.invocations.push_back({.kind = "page",
                                   .parent = -1,
                                   .object_number = 0,

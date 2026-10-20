@@ -114,6 +114,20 @@ def test_isolated_interpretation_reports_blockers(tmp_path: Path) -> None:
     ]
 
 
+def test_isolated_interpretation_continues_after_inline_image(tmp_path: Path) -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI 0.5 g 0 0 1 1 re f"
+    source = _make_pdf(tmp_path / "inline.pdf", contents=(content,))
+
+    (page,) = _interpret_isolated(source, [0])
+
+    assert [(blocker.code, page.spans[blocker.span].raw) for blocker in page.blockers] == [
+        ("UNSUPPORTED_INLINE_IMAGE", b"BI")
+    ]
+    assert [span.raw for span in page.spans if span.kind == "inline_image"] == [b"x"]
+    assert [op.op for op in page.color_ops] == ["g"]
+    assert page.spans[page.paints[0].operator_span].raw == b"f"
+
+
 def test_isolated_interpretation_records_direct_and_pattern_shadings(tmp_path: Path) -> None:
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(20, 20))

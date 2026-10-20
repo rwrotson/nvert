@@ -143,6 +143,21 @@ TEST(InvocationTest, FormWithoutResourcesUsesTheCallerResources) {
   EXPECT_EQ(page.color_ops[page.paints[0].fill_source].family, "DeviceRGB");
 }
 
+TEST(InvocationTest, FormContinuesAfterFixedLengthInlineImage) {
+  InvocationPdf pdf;
+  pdf.Form("/Fm",
+           "BI /W 1 /H 1 /CS /G /BPC 8 ID x EI "
+           "0.5 g 0 0 1 1 re f");
+
+  const PageInterpretation page = pdf.Interpret("/Fm Do");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_INLINE_IMAGE"}));
+  ASSERT_EQ(page.color_ops.size(), 1);
+  EXPECT_EQ(page.color_ops[0].invocation, 1);
+  EXPECT_EQ(Raw(page, page.paints[0].operator_span), "f");
+  EXPECT_EQ(page.spans[page.blockers[0].span].raw, "BI");
+}
+
 TEST(InvocationTest, NestedFormsRecordTheirParentsAndDepth) {
   InvocationPdf pdf;
   const QPDFObjectHandle inner =

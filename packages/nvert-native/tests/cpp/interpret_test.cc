@@ -461,6 +461,26 @@ TEST(InterpretTest, RejectsShadingsInlineImagesAndUnknownOperators) {
   EXPECT_EQ(Raw(inline_image, inline_image.spans.size() - 1), "BI");
 }
 
+TEST(InterpretTest, ContinuesAfterFixedLengthInlineImage) {
+  const PageInterpretation page = InterpretContent(
+      "1 g BI /W 1 /H 1 /CS /G /BPC 8 ID x % image end\nEI "
+      "0.5 g 0 0 1 1 re f");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_INLINE_IMAGE"}));
+  ASSERT_EQ(page.color_ops.size(), 2);
+  EXPECT_EQ(page.color_ops[1].op, "g");
+  ASSERT_EQ(page.paints.size(), 1);
+  EXPECT_EQ(Raw(page, page.spans.size() - 1), "f");
+  EXPECT_EQ(page.spans[page.blockers[0].span].raw, "BI");
+}
+
+TEST(InterpretTest, RejectsInlineImageInsideAnOperand) {
+  const PageInterpretation page =
+      InterpretContent("[ BI /W 1 /H 1 /CS /G /BPC 8 ID x EI ]");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
+}
+
 TEST(InterpretTest, RecordsExecutedShadingsAndRenderingState) {
   TestPdf pdf;
   const QPDFObjectHandle shading = pdf.Pdf().makeIndirectObject(
