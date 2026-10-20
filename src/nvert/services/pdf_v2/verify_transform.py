@@ -2164,12 +2164,11 @@ def _check_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
 def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
     root_ref = ref
     if "/Parent" in node:
-        parent_ref, parent = _check_field_parent(node, ref)
-        if parent.get("/FT") == "/Btn" and "/Parent" not in parent:
-            _check_parented_pushbutton_field(node, parent)
-            root_ref = parent_ref
-        else:
-            root_ref = _check_field_root(node, ref)
+        root_ref = (
+            _check_button_root(node, ref)
+            if _inherited_field_type(node) == "/Btn"
+            else _check_field_root(node, ref)
+        )
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise _fail("widget is not a merged text or pushbutton field")
     if "/Parent" not in node and node.get("/FT") == "/Btn":
@@ -2197,14 +2196,29 @@ def _check_pushbutton_field(node: DictionaryObject) -> None:
         raise _fail("widget button is not a qualified pushbutton")
 
 
-def _check_parented_pushbutton_field(node: DictionaryObject, parent: DictionaryObject) -> None:
-    if (
-        node.get("/FT") not in (None, "/Btn")
-        or any(key in node for key in ("/Ff", "/V", "/DV", "/AS", "/DA"))
-        or any(key in parent for key in ("/Subtype", "/AP"))
-    ):
-        raise _fail("parented widget is not a qualified pushbutton")
-    _check_pushbutton_field(parent)
+def _check_button_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    current, current_ref = node, ref
+    seen = {ref}
+    for _ in range(_MAX_FIELD_DEPTH):
+        if current.get("/FT") not in (None, "/Btn") or any(
+            key in current for key in ("/V", "/DV", "/AS", "/DA")
+        ):
+            raise _fail("widget field tree is not a static button")
+        if current is not node and any(key in current for key in ("/Subtype", "/AP")):
+            raise _fail("widget button parent is not a plain field")
+        if "/Parent" not in current:
+            if current.get("/FT") != "/Btn":
+                raise _fail("widget field tree has no button field type")
+            _check_pushbutton_field(current)
+            return current_ref
+        if "/Ff" in current:
+            raise _fail("widget button flags must belong to the root field")
+        current_ref, parent = _check_field_parent(current, current_ref)
+        if current_ref in seen:
+            raise _fail("widget button field tree has a cycle")
+        seen.add(current_ref)
+        current = parent
+    raise _fail("widget button field tree exceeds the supported depth")
 
 
 def _annotation_has_dynamic_actions(annotation: DictionaryObject) -> bool:

@@ -2771,9 +2771,10 @@ in these trees can also recolor direct `/MK` colors; path and text selectors con
 `/DA` independently, and both edits share one Widget revision when selected together.
 A merged pushbutton Widget without
 `/AP`, `/V`, `/DV`, `/AS`, or `/DA` can also recolor direct `/MK` Gray or RGB `/BC` and `/BG`;
-its caption and static action remain unchanged. A Widget whose root parent is a pushbutton field
-can make the same `/MK` edit when the parent holds the pushbutton flag and neither field nor
-Widget has state or value entries. An AcroForm `/DA` does not select text color on this button.
+its caption and static action remain unchanged. A Widget in a pushbutton field tree can make
+the same `/MK` edit when the root holds the pushbutton flag and no node has state or value
+entries. Each parent link is checked, and cycles or trees exceeding 32 field nodes block the edit.
+An AcroForm `/DA` does not select text color on this button.
 Checkbox and radio-button `/MK` colors remain
 unsupported. Inline images, annotation appearances, and other
 `/MK` cases remain for later Stage 6 work.

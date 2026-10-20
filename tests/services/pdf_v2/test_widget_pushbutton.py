@@ -46,23 +46,25 @@ def _pushbutton(content_pdf: Build) -> bytes:
     return output.getvalue()
 
 
-def _parented_pushbutton(content_pdf: Build, *, form_appearance: bool = False) -> bytes:
+def _parented_pushbutton(
+    content_pdf: Build, *, form_appearance: bool = False, depth: int = 1
+) -> bytes:
     source = _pushbutton(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
         button = pdf.pages[0].Annots[0]
-        parent = pdf.make_indirect(
-            pikepdf.Dictionary(
-                FT=pikepdf.Name.Btn,
-                Ff=_PUSHBUTTON_FLAG,
-                T="Open",
-                Kids=pikepdf.Array([button]),
-            )
-        )
-        button.Parent = parent
+        child = button
+        for level in range(depth):
+            parent = pdf.make_indirect(pikepdf.Dictionary(Kids=pikepdf.Array([child])))
+            if level == depth - 1:
+                parent.FT = pikepdf.Name.Btn
+                parent.Ff = _PUSHBUTTON_FLAG
+                parent.T = "Open"
+            child.Parent = parent
+            child = parent
         del button["/FT"]
         del button["/Ff"]
         del button["/T"]
-        pdf.Root.AcroForm.Fields = pikepdf.Array([parent])
+        pdf.Root.AcroForm.Fields = pikepdf.Array([child])
         if form_appearance:
             pdf.Root.AcroForm.DA = pikepdf.String("/Helv 12 Tf 0.2 g")
         output = BytesIO()
@@ -132,6 +134,59 @@ def test_parented_pushbutton_mk_obeys_path_selector(content_pdf: Build) -> None:
     plan = plan_bytes(source, Invert(canvas="preserve"), policy)
     assert plan.unchanged
     verify_transform(source, source, plan)
+
+
+@pytest.mark.parametrize("depth", [3, 31])
+def test_nested_pushbutton_mk_preserves_field_tree(content_pdf: Build, depth: int) -> None:
+    source = _parented_pushbutton(content_pdf, form_appearance=True, depth=depth)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/MK"]
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        button = pdf.pages[0].Annots[0]
+        root = button
+        for _ in range(depth):
+            root = root.Parent
+        assert [float(value) for value in button.MK.BC] == pytest.approx([0.8, 0.6, 0.4])
+        assert str(button.A.URI) == "https://example.test/"
+        assert "/DA" not in button
+        assert root.Ff == _PUSHBUTTON_FLAG
+        assert pdf.Root.AcroForm.Fields[0].objgen == root.objgen
+
+
+@pytest.mark.parametrize(
+    "alteration",
+    ["too_deep", "middle_value", "middle_flags", "middle_type", "broken_kids", "cycle"],
+)
+def test_unqualified_nested_pushbutton_is_blocked(content_pdf: Build, alteration: str) -> None:
+    source = _parented_pushbutton(content_pdf, depth=32 if alteration == "too_deep" else 3)
+    if alteration != "too_deep":
+        with pikepdf.open(BytesIO(source)) as pdf:
+            nearest = pdf.pages[0].Annots[0].Parent
+            middle = nearest.Parent
+            if alteration == "middle_value":
+                middle.V = pikepdf.Name.Yes
+            elif alteration == "middle_flags":
+                middle.Ff = _PUSHBUTTON_FLAG
+            elif alteration == "middle_type":
+                middle.FT = pikepdf.Name.Tx
+            elif alteration == "broken_kids":
+                middle.Kids = pikepdf.Array([])
+            else:
+                root = middle.Parent
+                root.Parent = nearest
+                nearest.Kids.append(root)
+            output = BytesIO()
+            pdf.save(output)
+        source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+    with pytest.raises(VerificationError, match="widget"):
+        verify_transform(source, source, replace(plan, blockers=()))
 
 
 @pytest.mark.parametrize("alteration", ["checkbox", "radio", "value", "child_state", "dynamic"])
