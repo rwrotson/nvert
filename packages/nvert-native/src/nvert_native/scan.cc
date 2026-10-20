@@ -3,10 +3,14 @@
 
 #include "nvert_native/scan.h"
 
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include <qpdf/BufferInputSource.hh>
@@ -15,6 +19,7 @@
 #include <qpdf/QPDFObjGen.hh>
 #include <qpdf/QPDFObjectHandle.hh>
 #include <qpdf/QPDFTokenizer.hh>
+#include <qpdf/Types.h>
 
 namespace nvert_native {
 namespace {
@@ -76,8 +81,7 @@ std::string TokenKind(QPDFTokenizer::token_type_e type) {
       return "space";
     case QPDFTokenizer::tt_comment:
       return "comment";
-    // The scanner handles bad tokens and EOF before naming a token, and never
-    // requests inline image data.
+    // The scanner handles bad tokens and EOF before naming a token.
     case QPDFTokenizer::tt_bad:
     case QPDFTokenizer::tt_eof:
     case QPDFTokenizer::tt_inline_image:
@@ -85,6 +89,164 @@ std::string TokenKind(QPDFTokenizer::token_type_e type) {
   }
   throw std::runtime_error("MALFORMED_INPUT: unexpected token type");
 }
+
+bool IsWhite(char value) {
+  return value == '\0' || value == '\t' || value == '\n' || value == '\f' ||
+         value == '\r' || value == ' ';
+}
+
+std::size_t PositiveInteger(const std::string& value) {
+  std::size_t result = 0;
+  const auto [end, error] =
+      std::from_chars(value.data(), value.data() + value.size(), result);
+  if (error != std::errc() || end != value.data() + value.size() ||
+      result == 0) {
+    throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image dimension");
+  }
+  return result;
+}
+
+struct InlineHeader {
+  std::size_t width = 0;
+  std::size_t height = 0;
+  std::size_t channels = 0;
+  bool bits_eight = false;
+
+  void SetValue(const std::string& key, const QPDFTokenizer::Token& token) {
+    const auto type = token.getType();
+    const std::string& value = token.getValue();
+    if (key == "/W" || key == "/Width") {
+      if (type != QPDFTokenizer::tt_integer || width != 0) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image width");
+      }
+      width = PositiveInteger(value);
+    } else if (key == "/H" || key == "/Height") {
+      if (type != QPDFTokenizer::tt_integer || height != 0) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image height");
+      }
+      height = PositiveInteger(value);
+    } else if (key == "/BPC" || key == "/BitsPerComponent") {
+      if (type != QPDFTokenizer::tt_integer || bits_eight || value != "8") {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image bit depth");
+      }
+      bits_eight = true;
+    } else if (key == "/CS" || key == "/ColorSpace") {
+      SetColorSpace(type, value);
+    } else {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image parameter");
+    }
+  }
+
+  void SetColorSpace(QPDFTokenizer::token_type_e type,
+                     const std::string& value) {
+    if (type != QPDFTokenizer::tt_name || channels != 0) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
+    }
+    if (value == "/G" || value == "/DeviceGray") {
+      channels = 1;
+    } else if (value == "/RGB" || value == "/DeviceRGB") {
+      channels = 3;
+    } else {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
+    }
+  }
+
+  [[nodiscard]] std::size_t DataLength(std::size_t remaining) const {
+    if (width == 0 || height == 0 || channels == 0 || !bits_eight) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
+    }
+    if (width > remaining / channels ||
+        height > remaining / (width * channels)) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image data length");
+    }
+    return width * height * channels;
+  }
+};
+
+class InlineScanner {
+ public:
+  InlineScanner(const std::string& content, const StreamSegment& segment,
+                std::size_t max_tokens, BufferInputSource* input,
+                std::vector<LexicalSpan>* spans)
+      : content_(content),
+        segment_(segment),
+        max_tokens_(max_tokens),
+        input_(input),
+        spans_(spans) {}
+
+  void Consume(const QPDFTokenizer::Token& token, std::size_t end,
+               std::size_t* previous_end) {
+    const auto type = token.getType();
+    if (type == QPDFTokenizer::tt_space || type == QPDFTokenizer::tt_comment) {
+      return;
+    }
+    if (state_ == State::kEnd) {
+      if (type != QPDFTokenizer::tt_word || token.getValue() != "EI") {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: missing EI");
+      }
+      state_ = State::kOutside;
+    } else if (state_ == State::kKey) {
+      if (type == QPDFTokenizer::tt_word && token.getValue() == "ID") {
+        ReadData(end, previous_end);
+      } else if (type == QPDFTokenizer::tt_name) {
+        key_ = token.getValue();
+        state_ = State::kValue;
+      } else {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
+      }
+    } else if (state_ == State::kValue) {
+      header_.SetValue(key_, token);
+      state_ = State::kKey;
+    } else if (type == QPDFTokenizer::tt_word && token.getValue() == "BI") {
+      header_ = {};
+      state_ = State::kKey;
+    }
+  }
+
+  [[nodiscard]] bool Complete() const { return state_ == State::kOutside; }
+
+ private:
+  enum class State : std::uint8_t { kOutside, kKey, kValue, kEnd };
+
+  void AddSpan(std::size_t start, std::size_t length, const std::string& kind) {
+    if (spans_->size() >= max_tokens_) {
+      throw std::runtime_error("RESOURCE_LIMIT: content tokens");
+    }
+    spans_->push_back({.object_number = segment_.object_number,
+                       .generation = segment_.generation,
+                       .offset = start,
+                       .length = length,
+                       .kind = kind,
+                       .raw = content_.substr(start, length)});
+  }
+
+  void ReadData(std::size_t end, std::size_t* previous_end) {
+    if (end >= content_.size() || !IsWhite(content_[end])) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
+    }
+    const std::size_t data_start = end + 1;
+    const std::size_t length = header_.DataLength(content_.size() - data_start);
+    const std::size_t data_end = data_start + length;
+    if (data_end >= content_.size() || !IsWhite(content_[data_end])) {
+      throw std::runtime_error(
+          "UNSUPPORTED_INLINE_IMAGE: missing EI separator");
+    }
+    AddSpan(end, 1, "space");
+    AddSpan(data_start, length, "inline_image");
+    input_->seek(static_cast<qpdf_offset_t>(data_end), SEEK_SET);
+    *previous_end = data_end;
+    state_ = State::kEnd;
+  }
+
+  const std::string& content_;
+  const StreamSegment& segment_;
+  std::size_t max_tokens_;
+  BufferInputSource* input_;
+  std::vector<LexicalSpan>* spans_;
+  State state_ = State::kOutside;
+  InlineHeader header_;
+  std::string key_;
+};
 
 // Tokenizes one content stream on its own: viewers treat the boundary between
 // the streams of a Contents array as whitespace. Returns true after an inline
@@ -99,11 +261,15 @@ bool ScanSegment(const std::string& decoded, const StreamSegment& segment,
   tokenizer.allowEOF();
   tokenizer.includeIgnorable();
   std::size_t previous_end = 0;
+  InlineScanner inline_scanner(content, segment, max_tokens, &input, spans);
   while (true) {
     const QPDFTokenizer::Token token =
         tokenizer.readToken(input, "content stream", true);
     const QPDFTokenizer::token_type_e type = token.getType();
     if (type == QPDFTokenizer::tt_eof) {
+      if (!inline_scanner.Complete()) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: missing EI");
+      }
       break;
     }
     if (type == QPDFTokenizer::tt_bad) {
@@ -111,9 +277,6 @@ bool ScanSegment(const std::string& decoded, const StreamSegment& segment,
     }
     const bool inline_image =
         type == QPDFTokenizer::tt_word && token.getValue() == "BI";
-    if (inline_image && !stop_at_inline_image) {
-      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: lexical scan");
-    }
     const auto start = static_cast<std::size_t>(input.getLastOffset());
     const auto end = static_cast<std::size_t>(input.tell());
     if (start != previous_end || end < start || end > content.size()) {
@@ -130,9 +293,8 @@ bool ScanSegment(const std::string& decoded, const StreamSegment& segment,
                       .kind = TokenKind(type),
                       .raw = content.substr(start, end - start)});
     previous_end = end;
-    if (inline_image) {
-      return true;
-    }
+    if (inline_image && stop_at_inline_image) return true;
+    inline_scanner.Consume(token, end, &previous_end);
   }
   if (previous_end != content.size()) {
     throw std::runtime_error("MALFORMED_INPUT: unscanned content bytes");

@@ -3,6 +3,7 @@
 
 #include "nvert_native/scan.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -113,10 +114,111 @@ TEST(ScanTest, RejectsMalformedAndOversizedInput) {
             "RESOURCE_LIMIT: content tokens");
 }
 
-TEST(ScanTest, InlineImagesStopOnlyWhenRequested) {
-  EXPECT_EQ(ErrorMessage([] { ScanOne("BI /W 1 ID x EI"); }),
-            "UNSUPPORTED_INLINE_IMAGE: lexical scan");
+TEST(ScanTest, ScansFixedLengthInlineImagesWithoutSearchingForEi) {
+  const std::string content =
+      "q BI /W 6 /H 1 /CS /G /BPC 8 ID a EI b EI 0.5 g Q";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::string joined;
+  for (const LexicalSpan& span : spans) joined += span.raw;
+  EXPECT_EQ(joined, content);
+  const auto data = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(data, spans.end());
+  EXPECT_EQ(data->raw, "a EI b");
+  EXPECT_EQ((data + 2)->raw, "EI");
+  EXPECT_EQ(spans.back().raw, "Q");
+}
 
+TEST(ScanTest, RejectsInlineImagesWithUnknownLengthsOrMissingEnd) {
+  for (const std::string& content :
+       {"BI /W 1 /H 1 /CS /G ID x EI",
+        "BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID x EI",
+        "BI /W 1 /H 1 /CS /G /BPC 8 ID x EX"}) {
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(content);
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+  }
+}
+
+TEST(ScanTest, ScansMultipleInlineImagesInOneStream) {
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 ID x EI "
+      "BI /W 1 /H 1 /CS /RGB /BPC 8 ID abc EI Q";
+
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> samples;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") samples.push_back(span.raw);
+  }
+  EXPECT_EQ(samples, std::vector<std::string>({"x", "abc"}));
+
+  const std::string binary =
+      std::string("BI /W 1 /H 1 /CS /G /BPC 8 ID\t") + '\0' + " EI";
+  const std::vector<LexicalSpan> binary_spans = ScanOne(binary);
+  EXPECT_EQ(binary_spans[binary_spans.size() - 3].raw, std::string(1, '\0'));
+}
+
+TEST(ScanTest, RejectsInvalidFixedLengthInlineImageHeaders) {
+  const std::vector<std::string> contents = {
+      "BI",
+      "BI /W",
+      "BI 1 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8",
+      "BI /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /G ID x EI",
+      "BI /W 0 /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W -1 /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W /Bad /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /W 1 /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 0 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H /Bad /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS 1 /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /CMYK /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /G /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC /Bad ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 4 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 IDx EI",
+      "BI /W 4 /H 1 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 4 /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 ID xEI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 ID x /Bad",
+  };
+  for (const std::string& content : contents) {
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(content);
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"))
+        << content;
+  }
+}
+
+TEST(ScanTest, AcceptsFullNamesAndPdfWhitespaceInInlineImages) {
+  const std::string content =
+      std::string(
+          "BI /Width 1 /Height 1 /ColorSpace /DeviceGray "
+          "/BitsPerComponent 8 ID") +
+      '\0' + "x\rEI BI /W 1 /H 1 /CS /RGB /BPC 8 ID\nabc\fEI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> samples;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") samples.push_back(span.raw);
+  }
+  EXPECT_EQ(samples, std::vector<std::string>({"x", "abc"}));
+}
+
+TEST(ScanTest, LimitsInlineImageDataSpans) {
+  const std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 ID x EI";
+  const std::size_t total = ScanOne(content).size();
+
+  EXPECT_EQ(ErrorMessage([&] { ScanOne(content, total - 2); }),
+            "RESOURCE_LIMIT: content tokens");
+}
+
+TEST(ScanTest, InlineImagesStopOnlyWhenRequested) {
   bool stopped = true;
   const std::vector<LexicalSpan> plain = ScanOne("1 g", 100, &stopped);
   EXPECT_FALSE(stopped);

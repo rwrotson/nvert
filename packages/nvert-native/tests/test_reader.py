@@ -1078,12 +1078,15 @@ def test_native_scan_rejects_non_stream_reference(tmp_path: Path) -> None:
         scan_stream(str(source), 3, 0, 1024, 100)
 
 
-def test_native_scan_rejects_inline_images(tmp_path: Path) -> None:
+def test_native_scan_preserves_fixed_length_inline_images(tmp_path: Path) -> None:
     source = tmp_path / "inline.pdf"
-    _make_pdf(source, b"BI /W 1 /H 1 ID \x00 EI\n")
+    content = b"BI /W 4 /H 1 /CS /G /BPC 8 ID EI x EI 0.5 g\n"
+    _make_pdf(source, content)
 
-    with pytest.raises(RuntimeError, match="UNSUPPORTED_INLINE_IMAGE"):
-        scan_stream(str(source), 4, 0, 1024, 100)
+    spans = scan_stream(str(source), 4, 0, 1024, 100)
+
+    assert b"".join(span.raw for span in spans) == content
+    assert [span.raw for span in spans if span.kind == "inline_image"] == [b"EI x"]
 
 
 def test_page_contents_preserve_stream_ownership(tmp_path: Path) -> None:

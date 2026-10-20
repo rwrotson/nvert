@@ -46,9 +46,8 @@ DecodedPage DecodePageContents(const QPDFObjectHandle& page,
                                std::size_t max_decoded_bytes,
                                std::size_t max_streams);
 
-// Tokenizes decoded content. A non-null stop flag ends the scan after an
-// inline image's BI operator instead of rejecting it, because inline image
-// data needs a separate scanner.
+// Tokenizes decoded content, including fixed-length unfiltered inline images.
+// A non-null stop flag ends the scan after an inline image's BI operator.
 std::vector<LexicalSpan> ScanDecoded(const std::string& decoded,
                                      const std::vector<StreamSegment>& segments,
                                      std::size_t max_tokens,

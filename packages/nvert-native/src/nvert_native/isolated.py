@@ -18,6 +18,7 @@ from pathlib import Path
 from nvert_native import InterpretPolicy, ScanPolicy
 
 _MIN_RESULT_BYTES = 256
+_INLINE_PREFIX_LENGTH = 2
 _SPAN_KINDS = frozenset(
     {
         "array_close",
@@ -29,6 +30,7 @@ _SPAN_KINDS = frozenset(
         "dict_close",
         "dict_open",
         "integer",
+        "inline_image",
         "name",
         "null",
         "real",
@@ -215,7 +217,7 @@ def _check_span_sequence(spans: tuple[IsolatedSpan, ...], max_streams: int) -> N
     current_ref: tuple[int, int] | None = None
     expected_offset = 0
     stream_count = 0
-    for span in spans:
+    for index, span in enumerate(spans):
         ref = (span.object_number, span.generation)
         if ref != current_ref or (span.offset == 0 and expected_offset != 0):
             stream_count += 1
@@ -223,6 +225,14 @@ def _check_span_sequence(spans: tuple[IsolatedSpan, ...], max_streams: int) -> N
             expected_offset = 0
         if span.offset != expected_offset:
             raise NativeWorkerError("WORKER_PROTOCOL", "worker spans have a gap or overlap")
+        if span.kind == "inline_image" and (
+            index < _INLINE_PREFIX_LENGTH
+            or spans[index - 1].kind != "space"
+            or spans[index - 1].length != 1
+            or spans[index - 2].kind != "word"
+            or spans[index - 2].raw != b"ID"
+        ):
+            raise NativeWorkerError("WORKER_PROTOCOL", "invalid worker span")
         expected_offset += span.length
     if stream_count > max_streams:
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded stream limit")
