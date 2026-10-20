@@ -29,7 +29,7 @@ def _widget(
     *,
     transparent_border: bool = False,
     indirect_mk: bool = False,
-    appearance: str | None = None,
+    appearance: str | None = "/Helv 12 Tf 0.5 g",
 ) -> bytes:
     pdf = pikepdf.open(BytesIO(content_pdf(b"")))
     mk = pikepdf.Dictionary(
@@ -207,6 +207,80 @@ def test_widget_default_appearance_without_mk_recolors(content_pdf: Build) -> No
         assert str(pdf.pages[0].Annots[0].DA) == "/Helv 12 Tf 1 0 0.501961 rg"
 
 
+@pytest.mark.parametrize("indirect_form", [False, True])
+def test_inherited_widget_appearance_adds_field_override(
+    content_pdf: Build, indirect_form: bool
+) -> None:
+    source = _widget(content_pdf, appearance=None)
+    if indirect_form:
+        with pikepdf.open(BytesIO(source)) as pdf:
+            pdf.Root.AcroForm = pdf.make_indirect(pdf.Root.AcroForm)
+            output = BytesIO()
+            pdf.save(output)
+        source = output.getvalue()
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/DA"]
+    assert plan.affected_pages == (0,)
+
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        assert str(widget.DA) == "/Helv 12 Tf 1 g"
+        assert str(pdf.Root.AcroForm.DA) == "/Helv 12 Tf 0 g"
+        assert str(widget.V) == "Ada"
+
+
+@pytest.mark.parametrize("second_appearance", [None, "/Helv 12 Tf 0.5 g"])
+def test_inherited_widget_appearance_isolates_fields(
+    content_pdf: Build, second_appearance: str | None
+) -> None:
+    source = _widget(content_pdf, appearance=None)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        second_field = pdf.make_indirect(
+            pikepdf.Dictionary(
+                Type=pikepdf.Name.Annot,
+                Subtype=pikepdf.Name.Widget,
+                Rect=pikepdf.Array([60, 0, 110, 20]),
+                FT=pikepdf.Name.Tx,
+                T="Second",
+                V="Bee",
+            )
+        )
+        if second_appearance is not None:
+            second_field.DA = pikepdf.String(second_appearance)
+        pdf.pages[0].obj.Annots.append(second_field)
+        pdf.Root.AcroForm.Fields.append(second_field)
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert not plan.rejected, plan.blockers
+    assert len(plan.object_revisions) == (2 if second_appearance is None else 1)
+
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        first, second_widget = pdf.pages[0].Annots
+        assert str(first.DA) == "/Helv 12 Tf 1 g"
+        assert str(second_widget.DA) == (
+            "/Helv 12 Tf 1 g" if second_appearance is None else second_appearance
+        )
+        assert str(second_widget.V) == "Bee"
+        assert str(pdf.Root.AcroForm.DA) == "/Helv 12 Tf 0 g"
+
+
+def test_inherited_widget_appearance_obeys_text_selector(content_pdf: Build) -> None:
+    source = _widget(content_pdf, appearance=None)
+    policy = TransformPolicy(selector=PaintSelector(paths=False, text=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
 def test_unregistered_widget_field_is_blocked(content_pdf: Build) -> None:
     source = _widget(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
@@ -278,6 +352,15 @@ def test_widget_default_appearance_contract_rejects_font_change(content_pdf: Bui
     )
     with pytest.raises(VerificationError, match="font or instruction order"):
         verify_transform(source, _candidate(source, wrong), wrong)
+
+
+def test_inherited_widget_appearance_contract_requires_override(content_pdf: Build) -> None:
+    source = _widget(content_pdf, appearance=None)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    missing = replace(plan, object_revisions=())
+    with pytest.raises(VerificationError, match="annotation color differs"):
+        verify_transform(source, source, missing)
 
 
 def test_widget_mk_contract_rejects_new_color_on_transparent_border(content_pdf: Build) -> None:
@@ -377,6 +460,23 @@ def test_widget_default_appearance_requires_direct_qualified_field(
         else:
             pdf.save(output)
     plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
+@pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 k", "indirect"])
+def test_unqualified_inherited_widget_appearance_is_blocked(
+    content_pdf: Build, appearance: str
+) -> None:
+    source = _widget(content_pdf, appearance=None)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        value = pikepdf.String("/Helv 12 Tf 0.2 g" if appearance == "indirect" else appearance)
+        pdf.Root.AcroForm.DA = pdf.make_indirect(value) if appearance == "indirect" else value
+        output = BytesIO()
+        pdf.save(output)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"), policy)
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
     ]

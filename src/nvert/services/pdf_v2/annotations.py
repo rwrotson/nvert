@@ -163,16 +163,21 @@ def _dynamic_actions(node: DictionaryObject) -> bool:
     )
 
 
+def _acroform(reader: PdfReader) -> DictionaryObject | None:
+    root = reader.trailer["/Root"]
+    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
+    if isinstance(form, IndirectObject):
+        form = form.get_object()
+    return form if isinstance(form, DictionaryObject) else None
+
+
 def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
     if "/Parent" in node or node.get("/FT") not in ("/Tx", "/Btn"):
         raise ValueError("widget must be a merged text or pushbutton field")
     if node.get("/FT") == "/Btn":
         _pushbutton_field(node)
-    root = reader.trailer["/Root"]
-    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
-    if not isinstance(form, DictionaryObject) or any(
-        key in form for key in ("/XFA", "/AA", "/NeedAppearances")
-    ):
+    form = _acroform(reader)
+    if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise ValueError("widget AcroForm is not qualified")
     fields = form.get("/Fields")
     if not isinstance(fields, ArrayObject) or not any(
@@ -243,8 +248,36 @@ def _qualified_annotation(node: DictionaryObject, annotation: AnnotationInventor
         raise ValueError("rich text appearance is unsupported")
 
 
+def _form_default_appearance(reader: PdfReader) -> object | None:
+    form = _acroform(reader)
+    return form.raw_get("/DA") if form is not None and "/DA" in form else None
+
+
+def _annotation_entries(
+    reader: PdfReader, annotation: AnnotationInventory, policy: TransformPolicy
+) -> tuple[str, ...]:
+    selected = [
+        name
+        for name, kind in _COLOR_ENTRIES.get(annotation.subtype or "", ())
+        if name in annotation.color_entries and policy.selector.selects(kind)
+    ]
+    if (
+        annotation.subtype == "/Widget"
+        and "/DA" not in annotation.color_entries
+        and policy.selector.text
+        and _form_default_appearance(reader) is not None
+    ):
+        node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
+        if isinstance(node, DictionaryObject) and node.get("/FT") == "/Tx":
+            selected.append("/DA")
+    return tuple(selected)
+
+
 def _direct_colors(
-    node: DictionaryObject, selected: tuple[str, ...], operation: PaintOperation
+    node: DictionaryObject,
+    selected: tuple[str, ...],
+    operation: PaintOperation,
+    inherited_da: object | None,
 ) -> list[tuple[str, bytes]]:
     entries = []
     for name in selected:
@@ -254,7 +287,11 @@ def _direct_colors(
             value = node.raw_get(name)
             if isinstance(value, ArrayObject) and not value:
                 continue
-        appearance = parse_default_appearance(node.raw_get(name)) if name == "/DA" else None
+        appearance = (
+            parse_default_appearance(node.raw_get(name) if "/DA" in node else inherited_da)
+            if name == "/DA"
+            else None
+        )
         current = appearance.color if appearance is not None else _color(node.raw_get(name))
         target = operation.apply(current)
         if target != current:
@@ -287,7 +324,12 @@ def _revision(
         revised_mk = _widget_mk(node, annotation.ref, snapshot, operation)
         if revised_mk is not None:
             entries.append(("/MK", revised_mk))
-    entries.extend(_direct_colors(node, selected, operation))
+    inherited_da = (
+        _form_default_appearance(reader)
+        if annotation.subtype == "/Widget" and "/DA" in selected and "/DA" not in node
+        else None
+    )
+    entries.extend(_direct_colors(node, selected, operation, inherited_da))
     return ObjectRevision(annotation.ref, tuple(entries)) if entries else None
 
 
@@ -304,11 +346,7 @@ def plan_annotations(
     failures: list[AnnotationFailure] = []
     for page_index, page in enumerate(inventory.page_annotations):
         for annotation in page.annotations:
-            selected = tuple(
-                name
-                for name, kind in _COLOR_ENTRIES.get(annotation.subtype or "", ())
-                if name in annotation.color_entries and policy.selector.selects(kind)
-            )
+            selected = _annotation_entries(reader, annotation, policy)
             if not selected:
                 continue
             if "/MK" in selected and snapshot is None:

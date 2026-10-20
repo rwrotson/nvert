@@ -1973,13 +1973,40 @@ def _annotation_color(value: object) -> ColorValue:
 
 
 def _selected_annotation_entries(
-    annotation: AnnotationInventory, plan: TransformPlan
+    annotation: AnnotationInventory, plan: TransformPlan, reader: PdfReader
 ) -> tuple[str, ...]:
-    return tuple(
+    selected = [
         name
         for name, kind in _ANNOTATION_ENTRIES.get(annotation.subtype or "", ())
         if name in annotation.color_entries and plan.selector.selects(kind)
-    )
+    ]
+    if (
+        annotation.subtype == "/Widget"
+        and "/DA" not in annotation.color_entries
+        and plan.selector.text
+        and _form_default_appearance(reader) is not None
+    ):
+        node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
+        if isinstance(node, DictionaryObject) and node.get("/FT") == "/Tx":
+            selected.append("/DA")
+    return tuple(selected)
+
+
+def _acroform(reader: PdfReader) -> DictionaryObject | None:
+    root = reader.trailer["/Root"]
+    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
+    if isinstance(form, IndirectObject):
+        form = form.get_object()
+    return form if isinstance(form, DictionaryObject) else None
+
+
+def _form_default_appearance(reader: PdfReader) -> PdfObject | None:
+    form = _acroform(reader)
+    return form.raw_get("/DA") if form is not None and "/DA" in form else None
+
+
+def _effective_default_appearance(reader: PdfReader, node: DictionaryObject) -> object:
+    return node.raw_get("/DA") if "/DA" in node else _form_default_appearance(reader)
 
 
 def _transparent_annotation_color(
@@ -1995,7 +2022,11 @@ def _transparent_annotation_color(
 
 
 def _check_annotation_color(
-    before: DictionaryObject, after: DictionaryObject, name: str, operation: PaintOperation
+    before: DictionaryObject,
+    after: DictionaryObject,
+    name: str,
+    operation: PaintOperation,
+    readers: tuple[PdfReader, PdfReader],
 ) -> bool:
     if name == "/MK":
         return _check_widget_colors(before.raw_get(name), after.raw_get(name), operation)
@@ -2003,8 +2034,8 @@ def _check_annotation_color(
         return False
     if name == "/DA":
         try:
-            original = parse_default_appearance(before.raw_get(name))
-            updated = parse_default_appearance(after.raw_get(name))
+            original = parse_default_appearance(_effective_default_appearance(readers[0], before))
+            updated = parse_default_appearance(_effective_default_appearance(readers[1], after))
         except ValueError as error:
             raise _fail("default appearance is unsupported") from error
         if (
@@ -2057,11 +2088,8 @@ def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRe
         raise _fail("widget is not a merged text or pushbutton field")
     if node.get("/FT") == "/Btn":
         _check_pushbutton_field(node)
-    root = reader.trailer["/Root"]
-    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
-    if not isinstance(form, DictionaryObject) or any(
-        key in form for key in ("/XFA", "/AA", "/NeedAppearances")
-    ):
+    form = _acroform(reader)
+    if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise _fail("widget AcroForm is not qualified")
     fields = form.get("/Fields")
     if not isinstance(fields, ArrayObject) or not any(
@@ -2095,8 +2123,13 @@ def _expected_annotation_names(
     after: DictionaryObject,
     selected: tuple[str, ...],
     operation: PaintOperation,
+    readers: tuple[PdfReader, PdfReader],
 ) -> set[str]:
-    return {name for name in selected if _check_annotation_color(before, after, name, operation)}
+    return {
+        name
+        for name in selected
+        if _check_annotation_color(before, after, name, operation, readers)
+    }
 
 
 def _check_annotation_qualification(
@@ -2118,7 +2151,7 @@ def _check_annotation(
     plan: TransformPlan,
     revised: dict[ObjectRef, ObjectRevision],
 ) -> bool:
-    selected = _selected_annotation_entries(annotation, plan)
+    selected = _selected_annotation_entries(annotation, plan, decoders[0].reader)
     if not selected or isinstance(plan.operation, Background):
         return False
     before = IndirectObject(
@@ -2130,7 +2163,9 @@ def _check_annotation(
     if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
         raise _fail("annotation is not a dictionary")
     _check_annotation_qualification(decoders[0].reader, annotation, before)
-    expected_names = _expected_annotation_names(before, after, selected, plan.operation)
+    expected_names = _expected_annotation_names(
+        before, after, selected, plan.operation, (decoders[0].reader, decoders[1].reader)
+    )
     if not expected_names:
         return False
     revision = revised.get(annotation.ref)

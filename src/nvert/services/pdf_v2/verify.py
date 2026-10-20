@@ -300,7 +300,7 @@ def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -
         return {"/C", "/IC"} & set(original.keys())
     if annotation_subtype == "/FreeText" and "/RC" not in original and "/DS" not in original:
         return {"/DA"} & set(original.keys())
-    return {"/MK", "/DA"} & set(original.keys()) if annotation_subtype == "/Widget" else set()
+    return ({"/MK"} & set(original.keys())) | {"/DA"} if annotation_subtype == "/Widget" else set()
 
 
 def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
