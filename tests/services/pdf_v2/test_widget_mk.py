@@ -697,10 +697,9 @@ def test_widget_appearance_or_actions_are_blocked(content_pdf: Build, alteration
         output = BytesIO()
         pdf.save(output)
     plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
-    expected = [RejectionCode.UNSUPPORTED_ANNOTATION_COLOR]
-    if alteration == "appearance":
-        expected.insert(0, RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE)
-    assert [blocker.code for blocker in plan.blockers] == expected
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
 
 
 @pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 k", "/Helv 12 Tf 0.2 g q"])

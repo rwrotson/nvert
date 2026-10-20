@@ -61,6 +61,8 @@ _COMPONENT_OPERATORS = frozenset({"sc", "SC", "scn", "SCN"})
 _FAMILIES: dict[str, ColorFamily] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
 _WHITE: RGB8 = (255, 255, 255)
 _BLACK: RGB8 = (0, 0, 0)
+_PDF_WHITESPACE = frozenset(b"\x00\t\n\f\r ")
+_AP_STACK_LIMIT = 64
 _ASSUMPTIONS: dict[ColorFamily, str] = {
     "DeviceGray": "DeviceGray is interpreted as neutral screen gray",
     "DeviceRGB": "DeviceRGB is interpreted as encoded sRGB",
@@ -634,6 +636,32 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
     return blockers
 
 
+def _nonpainting_appearance(data: bytes) -> bool:
+    """Recognize balanced graphics-state saves with no painting instructions."""
+    offset = 0
+    depth = 0
+    while offset < len(data):
+        current = data[offset]
+        if current in _PDF_WHITESPACE:
+            offset += 1
+            continue
+        if current == ord("%"):
+            while offset < len(data) and data[offset] not in (ord("\r"), ord("\n")):
+                offset += 1
+            continue
+        if current not in (ord("q"), ord("Q")) or (
+            offset + 1 < len(data)
+            and data[offset + 1] not in _PDF_WHITESPACE
+            and data[offset + 1] != ord("%")
+        ):
+            return False
+        depth += 1 if current == ord("q") else -1
+        if depth < 0 or depth > _AP_STACK_LIMIT:
+            return False
+        offset += 1
+    return depth == 0
+
+
 def _appearance_blockers(
     source: bytes, inventory: DocumentInventory, policy: TransformPolicy
 ) -> list[PlanBlocker]:
@@ -652,10 +680,10 @@ def _appearance_blockers(
             page_index,
             stream,
             None,
-            "annotation appearance paints content",
+            "annotation appearance has unsupported content",
         )
         for page_index, stream in appearances
-        if decoder.decode_stream(stream).strip()
+        if not _nonpainting_appearance(decoder.decode_stream(stream))
     ]
 
 

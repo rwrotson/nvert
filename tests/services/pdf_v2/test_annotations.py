@@ -47,6 +47,72 @@ def _annotated(
     return output.getvalue()
 
 
+def _appearance_only(content_pdf: Build, normal: bytes, rollover: bytes | None = None) -> bytes:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"0.2 g 0 0 1 1 re f")))
+
+    def form(content: bytes) -> pikepdf.Stream:
+        return pdf.make_stream(
+            content,
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+
+    appearance = pikepdf.Dictionary(N=form(normal))
+    if rollover is not None:
+        appearance.R = form(rollover)
+    annotation = pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot,
+        Subtype=pikepdf.Name.Link,
+        Rect=pikepdf.Array([0, 0, 1, 1]),
+        AP=appearance,
+    )
+    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(annotation)])
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"q Q", b"% no paint\r\nq % nested\nQ", b" \x00\tq\fQ\r\n"],
+)
+def test_nonpainting_appearance_does_not_block_page_recolor(
+    content_pdf: Build, content: bytes
+) -> None:
+    source = _appearance_only(content_pdf, content)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected
+    assert plan.counts.paints_changed == 1
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.read_bytes() == content
+
+
+@pytest.mark.parametrize("content", [b"q", b"Q", b"qQ", b"q 0 g Q", b"q 0 0 1 1 re f Q"])
+def test_other_appearance_programs_remain_blocked(content_pdf: Build, content: bytes) -> None:
+    source = _appearance_only(content_pdf, content)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
+        blocker.code for blocker in plan.blockers
+    }
+
+
+def test_rollover_appearance_is_checked_even_if_normal_is_nonpainting(content_pdf: Build) -> None:
+    source = _appearance_only(content_pdf, b"q Q", b"0 g 0 0 1 1 re f")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
+        blocker.code for blocker in plan.blockers
+    }
+
+
 @pytest.mark.parametrize("subtype", ["Link", "Square", "Circle"])
 def test_static_annotation_colors_are_revised_and_verified(
     content_pdf: Build, subtype: str
