@@ -466,12 +466,15 @@ TEST(InterpretTest, ContinuesAfterFixedLengthInlineImage) {
       "1 g BI /W 1 /H 1 /CS /G /BPC 8 ID x % image end\nEI "
       "0.5 g 0 0 1 1 re f");
 
-  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_INLINE_IMAGE"}));
+  EXPECT_TRUE(page.blockers.empty());
+  EXPECT_EQ(page.images_skipped, 1);
+  ASSERT_EQ(page.images.size(), 1);
+  EXPECT_EQ(page.images[0].object_number, 0);
+  EXPECT_EQ(Raw(page, page.images[0].operator_span), "BI");
   ASSERT_EQ(page.color_ops.size(), 2);
   EXPECT_EQ(page.color_ops[1].op, "g");
   ASSERT_EQ(page.paints.size(), 1);
   EXPECT_EQ(Raw(page, page.spans.size() - 1), "f");
-  EXPECT_EQ(page.spans[page.blockers[0].span].raw, "BI");
 }
 
 TEST(InterpretTest, RejectsInlineImageInsideAnOperand) {
@@ -479,6 +482,20 @@ TEST(InterpretTest, RejectsInlineImageInsideAnOperand) {
       InterpretContent("[ BI /W 1 /H 1 /CS /G /BPC 8 ID x EI ]");
 
   EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
+  EXPECT_EQ(
+      BlockerCodes(InterpretContent("1 BI /W 1 /H 1 /CS /G /BPC 8 ID x EI")),
+      Codes({"INVALID_CONTENT"}));
+}
+
+TEST(InterpretTest, InlineImageUsesGraphicsStateTransparency) {
+  const PageInterpretation page =
+      InterpretWithResources("/Half gs BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
+                             "<< /ExtGState << /Half << /ca 0.5 >> >> >>");
+
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.images.size(), 1);
+  EXPECT_FALSE(page.images[0].opaque);
+  EXPECT_TRUE(page.images[0].has_bbox);
 }
 
 TEST(InterpretTest, RecordsExecutedShadingsAndRenderingState) {

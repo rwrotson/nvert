@@ -151,11 +151,14 @@ TEST(InvocationTest, FormContinuesAfterFixedLengthInlineImage) {
 
   const PageInterpretation page = pdf.Interpret("/Fm Do");
 
-  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_INLINE_IMAGE"}));
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.images.size(), 1);
+  EXPECT_EQ(page.images[0].invocation, 1);
+  EXPECT_EQ(page.images_skipped, 1);
   ASSERT_EQ(page.color_ops.size(), 1);
   EXPECT_EQ(page.color_ops[0].invocation, 1);
   EXPECT_EQ(Raw(page, page.paints[0].operator_span), "f");
-  EXPECT_EQ(page.spans[page.blockers[0].span].raw, "BI");
+  EXPECT_EQ(Raw(page, page.images[0].operator_span), "BI");
 }
 
 TEST(InvocationTest, NestedFormsRecordTheirParentsAndDepth) {
@@ -554,6 +557,9 @@ TEST(InvocationTest, RejectsUnqualifiedType3Use) {
        .content = "(a) Tj",
        .codes = {"UNSUPPORTED_TYPE3_FONT"}},
       {.glyph = "0 0 0 0 1 1 d1 /Im Do",
+       .content = "(a) Tj",
+       .codes = {"UNSUPPORTED_TYPE3_FONT"}},
+      {.glyph = "0 0 0 0 1 1 d1 BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
        .content = "(a) Tj",
        .codes = {"UNSUPPORTED_TYPE3_FONT"}},
       {.glyph = "0 0 d0 /Im Do", .content = "(a) Tj", .codes = {}},

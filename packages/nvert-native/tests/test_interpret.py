@@ -120,9 +120,11 @@ def test_isolated_interpretation_continues_after_inline_image(tmp_path: Path) ->
 
     (page,) = _interpret_isolated(source, [0])
 
-    assert [(blocker.code, page.spans[blocker.span].raw) for blocker in page.blockers] == [
-        ("UNSUPPORTED_INLINE_IMAGE", b"BI")
-    ]
+    assert page.blockers == ()
+    assert page.images_skipped == 1
+    assert [
+        (image.object_number, page.spans[image.operator_span].raw) for image in page.images
+    ] == [(0, b"BI")]
     assert [span.raw for span in page.spans if span.kind == "inline_image"] == [b"x"]
     assert [op.op for op in page.color_ops] == ["g"]
     assert page.spans[page.paints[0].operator_span].raw == b"f"

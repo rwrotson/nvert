@@ -519,8 +519,18 @@ def plan_images(
     failures: list[ImageFailure] = []
     for page in pages:
         for image in page.images:
-            ref = ObjectRef(image.object_number, image.generation)
             span = page.spans[image.operator_span]
+            if image.object_number == 0:
+                failures.append(
+                    ImageFailure(
+                        page.page_index,
+                        ObjectRef(span.object_number, span.generation),
+                        span.offset,
+                        "inline image recoloring is unsupported",
+                    )
+                )
+                continue
+            ref = ObjectRef(image.object_number, image.generation)
             try:
                 revision = _recolor_use(image, page, context)
             except (InspectionError, ValueError) as error:

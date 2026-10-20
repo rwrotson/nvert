@@ -483,8 +483,18 @@ class ContentInterpreter {
       const std::string& kind = result_->spans[index].kind;
       if (kind == "space" || kind == "comment") continue;
       if (kind == "word" && result_->spans[index].raw == "BI") {
-        if (!ReadToken(index)) return;
-        index = InlineEnd(index, end);
+        const std::size_t inline_end = InlineEnd(index, end);
+        if (inline_end == index) {
+          if (!ReadToken(index)) return;
+          continue;
+        }
+        if (depth_ != 0 || !operands_.empty()) {
+          Block("INVALID_CONTENT", index, "inline image follows an operand");
+          return;
+        }
+        instruction_ = context_->instruction++;
+        ExecuteInlineImage(index);
+        index = inline_end;
         continue;
       }
       if (!ReadToken(index)) return;
@@ -1463,6 +1473,29 @@ class ContentInterpreter {
                                .has_bbox = has_bbox,
                                .bbox = has_bbox ? bbox : Box{},
                                .opaque = opaque});
+    RecordCandidate(false, -1);
+  }
+
+  void ExecuteInlineImage(std::size_t operator_span) {
+    if (glyph_mode_ == GlyphMode::kUncolored) {
+      Block("UNSUPPORTED_TYPE3_FONT", operator_span,
+            "image in an uncolored glyph");
+      return;
+    }
+    if (protected_) return;
+    ++result_->images_skipped;
+    const Box bbox = UnitSquare(current_.ctm);
+    const bool has_bbox = current_.geometry_known && AllFinite(bbox);
+    result_->images.push_back(
+        {.instruction = instruction_,
+         .operator_span = operator_span,
+         .invocation = invocation_,
+         .object_number = 0,
+         .generation = 0,
+         .resource = "",
+         .has_bbox = has_bbox,
+         .bbox = has_bbox ? bbox : Box{},
+         .opaque = current_.fill_alpha >= 1.0 && !current_.soft_mask});
     RecordCandidate(false, -1);
   }
 

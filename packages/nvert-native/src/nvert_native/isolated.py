@@ -405,7 +405,7 @@ class IsolatedBackground:
 
 @dataclass(frozen=True, slots=True)
 class IsolatedImage:
-    """Carry one validated image placement that is not a stencil mask."""
+    """Carry one non-stencil image use; object 0 denotes inline data."""
 
     instruction: int
     operator_span: int
@@ -868,19 +868,31 @@ def _parse_image(record: dict[str, object], page: _PageRecords) -> IsolatedImage
         instruction=_integer(record, "instruction", 0, len(page.spans)),
         operator_span=_integer(record, "operator_span", 0, len(page.spans) - 1),
         invocation=_integer(record, "invocation", 0, len(page.invocations) - 1),
-        object_number=_integer(record, "object_number", 1, _MAX_OBJECT_NUMBER),
+        object_number=_integer(record, "object_number", 0, _MAX_OBJECT_NUMBER),
         generation=_integer(record, "generation", 0, _MAX_GENERATION),
         resource=_resource(record, "resource"),
         bbox=_optional_box(record),
         opaque=_boolean(record, "opaque"),
     )
     invocation = page.invocations[image.invocation]
-    if (
-        invocation.protected
-        or not invocation.owns(image.operator_span)
-        or not _is_operator(page.spans, image.operator_span, "Do")
-        or not image.resource.startswith(b"/")
-    ):
+    inline = image.object_number == 0
+    if invocation.protected or not invocation.owns(image.operator_span):
+        raise _protocol("invalid worker image placement")
+    if inline:
+        valid = (
+            image.generation == 0
+            and image.resource == b""
+            and _is_operator(page.spans, image.operator_span, "BI")
+            and any(
+                span.kind == "inline_image"
+                for span in page.spans[image.operator_span + 1 : invocation.end_span]
+            )
+        )
+    else:
+        valid = _is_operator(page.spans, image.operator_span, "Do") and image.resource.startswith(
+            b"/"
+        )
+    if not valid:
         raise _protocol("invalid worker image placement")
     return image
 

@@ -581,8 +581,24 @@ class _PageModel:
             scope.uncolored = True
         elif operator == b"Do":
             self._xobject(scope, state, operands)
+        elif operator == b"INLINE IMAGE":
+            self._inline_image(scope, state)
         else:
             self._show_or_shade(scope, state, operands, operator)
+
+    def _inline_image(self, scope: _Scope, state: _State) -> None:
+        if scope.uncolored:
+            raise _fail("image inside an uncolored glyph")
+        if not scope.protected:
+            square = unit_square(state.ctm) if state.known else None
+            self._mark(
+                scope,
+                state,
+                None,
+                "image",
+                square,
+                opaque=state.fill_alpha >= 1 and not state.soft_mask,
+            )
 
     def _show_or_shade(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
@@ -963,6 +979,73 @@ def _read_word(stream: BytesIO, first: bytes) -> bytes:
     return bytes(word)
 
 
+def _next_inline_character(stream: BytesIO) -> bytes:
+    while character := stream.read(1):
+        if character == b"%":
+            _skip_comment(stream)
+        elif character[0] not in _WHITESPACE:
+            return character
+    return b""
+
+
+def _inline_image_settings(stream: BytesIO) -> dict[str, PdfObject]:
+    settings: dict[str, PdfObject] = {}
+    while character := _next_inline_character(stream):
+        if character == b"I":
+            if stream.read(1) != b"D" or stream.read(1) not in _WHITESPACE:
+                raise _fail("inline image has no ID separator")
+            break
+        stream.seek(-1, 1)
+        key = read_object(stream, None)
+        if not _next_inline_character(stream):
+            raise _fail("inline image parameter has no value")
+        stream.seek(-1, 1)
+        value = read_object(stream, None)
+        if not isinstance(key, NameObject) or str(key) in settings:
+            raise _fail("inline image parameters are invalid")
+        settings[str(key)] = value
+    else:
+        raise _fail("inline image has no ID")
+    return settings
+
+
+def _inline_image_length(settings: dict[str, PdfObject]) -> int:
+    width = settings.get("/W", settings.get("/Width"))
+    height = settings.get("/H", settings.get("/Height"))
+    bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
+    space = settings.get("/CS", settings.get("/ColorSpace"))
+    if (
+        not isinstance(width, NumberObject)
+        or not isinstance(height, NumberObject)
+        or not isinstance(bits, NumberObject)
+        or width <= 0
+        or height <= 0
+        or bits != _IMAGE_BITS
+        or not isinstance(space, NameObject)
+        or set(settings)
+        - {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
+    ):
+        raise _fail("inline image parameters are unsupported")
+    channels = {"/G": 1, "/DeviceGray": 1, "/RGB": 3, "/DeviceRGB": 3}.get(str(space))
+    if channels is None:
+        raise _fail("inline image color space is unsupported")
+    return width * height * channels
+
+
+def _skip_inline_image(stream: BytesIO) -> None:
+    """Skip a fixed-length inline image independently of native lexical spans."""
+    length = _inline_image_length(_inline_image_settings(stream))
+    if len(stream.read(length)) != length or stream.read(1) not in _WHITESPACE:
+        raise _fail("inline image data length differs")
+    if _next_inline_character(stream) != b"E" or stream.read(1) != b"I":
+        raise _fail("inline image has no EI")
+    trailing = stream.read(1)
+    if trailing and trailing[0] not in _DELIMITERS:
+        raise _fail("inline image EI is not delimited")
+    if trailing:
+        stream.seek(-1, 1)
+
+
 def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
     """Read exact numeric operands while pypdf independently parses the instructions."""
     stream = BytesIO(decoded)
@@ -976,6 +1059,10 @@ def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
             continue
         if token.isalpha() or token in (b"'", b'"'):
             operator = _read_word(stream, token)
+            if operator == b"BI":
+                _skip_inline_image(stream)
+                operands.clear()
+                continue
             if operator in _COLOR_OPERATORS:
                 colors.append((operator, tuple(operands)))
             operands.clear()

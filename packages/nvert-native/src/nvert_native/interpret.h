@@ -71,7 +71,7 @@ struct BackgroundCandidate {
   bool grouped = false;
 };
 
-// One image XObject that is not a stencil mask.
+// One non-stencil image use. An inline image has object 0 0 and no resource.
 struct ImagePlacement {
   std::size_t instruction;
   std::size_t operator_span;
