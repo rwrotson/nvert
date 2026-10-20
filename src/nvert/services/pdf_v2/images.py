@@ -117,12 +117,20 @@ def _integer_parameter_is(value: DictionaryObject, name: str, default: int, expe
     return isinstance(item, int) and not isinstance(item, bool) and item == expected
 
 
-def _flate_parameters(value: DictionaryObject, width: int, channels: int, bits: int) -> None:
+def _flate_parameters(
+    value: DictionaryObject, width: int, channels: int, bits: int, *, lzw: bool = False
+) -> None:
+    allowed = {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
+    if lzw:
+        allowed.add("/EarlyChange")
     predictor = value.get("/Predictor", 1)
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise ValueError("image predictor is not qualified")
     if predictor == 1:
-        if any(str(key) != "/Predictor" for key in value):
+        if any(
+            str(key) not in ({"/Predictor", "/EarlyChange"} if lzw else {"/Predictor"})
+            for key in value
+        ):
             raise ValueError("image filter parameters are not qualified")
         return
     if predictor not in _PNG_PREDICTORS and not (
@@ -130,10 +138,7 @@ def _flate_parameters(value: DictionaryObject, width: int, channels: int, bits: 
     ):
         raise ValueError("image predictor is not qualified")
     if (
-        any(
-            str(key) not in {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
-            for key in value
-        )
+        any(str(key) not in allowed for key in value)
         or not _integer_parameter_is(value, "/Columns", 1, width)
         or not _integer_parameter_is(value, "/Colors", 1, channels)
         or not _integer_parameter_is(value, "/BitsPerComponent", _BITS_PER_SAMPLE, bits)
@@ -150,12 +155,9 @@ def _filter_parameters(name: str, raw: object, width: int, channels: int, bits: 
     if name in _PLAIN_FILTERS and value:
         raise ValueError("plain image filter has parameters")
     if name in ("/LZWDecode", "/LZW"):
-        if (
-            any(str(key) not in {"/Predictor", "/EarlyChange"} for key in value)
-            or not _integer_parameter_is(value, "/Predictor", 1, 1)
-            or not _integer_parameter_is(value, "/EarlyChange", 1, 1)
-        ):
+        if not _integer_parameter_is(value, "/EarlyChange", 1, 1):
             raise ValueError("LZW filter parameters are not qualified")
+        _flate_parameters(value, width, channels, bits, lzw=True)
         return
     if name in _BASE_FILTERS:
         _flate_parameters(value, width, channels, bits)

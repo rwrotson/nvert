@@ -297,14 +297,23 @@ def _decode_flate(data: bytes, parameters: DictionaryObject, budget: _Budget) ->
 
 
 def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
-    if any(str(key) not in {"/EarlyChange", "/Predictor"} for key in parameters):
-        raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "LZW parameters are not qualified")
-    if (
-        _parameter(parameters, "/EarlyChange", 1) != 1
-        or _parameter(parameters, "/Predictor", 1) != 1
+    if any(
+        str(key) not in {"/EarlyChange", "/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
+        for key in parameters
     ):
         raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "LZW parameters are not qualified")
-    return decode_lzw(data, budget.output, max_clear_codes=budget.clear_codes)
+    if _parameter(parameters, "/EarlyChange", 1) != 1:
+        raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "LZW parameters are not qualified")
+    predictor = _parameter(parameters, "/Predictor", 1)
+    limit = budget.work if predictor != 1 else budget.output
+    decoded = decode_lzw(data, limit, max_clear_codes=budget.clear_codes)
+    return _apply_predictor(
+        decoded,
+        DictionaryObject(
+            {key: value for key, value in parameters.items() if key != "/EarlyChange"}
+        ),
+        budget.output,
+    )
 
 
 def _decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:

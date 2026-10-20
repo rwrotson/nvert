@@ -632,6 +632,83 @@ def test_predicted_flate_image_recolors_without_stale_parameters(
 
 
 @pytest.mark.parametrize(
+    ("predictor", "encoded"),
+    [(2, b"\x10\x10"), (10, b"\x00\x10\x20"), (15, b"\x01\x10\x10")],
+)
+def test_predicted_lzw_image_recolors_without_stale_parameters(
+    content_pdf: Build, predictor: int, encoded: bytes
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x10\x20", gray=True)
+        image.Width = 2
+        image.write(_encode(encoded, ("LZWDecode",)), filter=pikepdf.Name.LZWDecode)
+        image.DecodeParms = pikepdf.Dictionary(
+            Predictor=predictor, Columns=2, Colors=1, BitsPerComponent=8, EarlyChange=1
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == b"\xef\xdf"
+        assert "/DecodeParms" not in image
+
+
+@pytest.mark.parametrize("predictor", [10, 15])
+def test_packed_lzw_png_predictor_recolors(content_pdf: Build, predictor: int) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _packed_image(pdf, b"", 2, 3, 2)
+        image.write(_encode(b"\x00\x1b\x02\xc9", ("LZWDecode",)), filter=pikepdf.Name.LZWDecode)
+        image.DecodeParms = pikepdf.Dictionary(
+            Predictor=predictor, Columns=3, Colors=1, BitsPerComponent=2
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == b"\xe7\x18"
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        pikepdf.Dictionary(Predictor=9),
+        pikepdf.Dictionary(Predictor=2, Columns=2, Colors=1, BitsPerComponent=4),
+        pikepdf.Dictionary(Predictor=15, Columns=3, Colors=1, BitsPerComponent=8),
+        pikepdf.Dictionary(Predictor=15, Columns=2, Colors=1, BitsPerComponent=8, EarlyChange=0),
+        pikepdf.Dictionary(Predictor=1, Columns=2),
+    ],
+)
+def test_lzw_image_rejects_unqualified_predictor_parameters(
+    content_pdf: Build, parameters: pikepdf.Dictionary
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x10\x20", gray=True)
+        image.Width = 2
+        image.write(b"invalid", filter=pikepdf.Name.LZWDecode)
+        image.DecodeParms = parameters
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
+    ]
+
+
+@pytest.mark.parametrize(
     ("predictor", "columns", "colors", "bits"),
     [(2, 3, 3, 8), (2, 2, 1, 8), (15, 2, 3, 4), (12, 2, 3, 8)],
 )
@@ -741,6 +818,9 @@ def test_lzw_image_rejects_boolean_early_change(content_pdf: Build) -> None:
         ("FlateDecode", pikepdf.Dictionary(Predictor=True)),
         ("LZWDecode", pikepdf.Dictionary(EarlyChange=0)),
         ("LZWDecode", pikepdf.Dictionary(EarlyChange=True)),
+        ("LZWDecode", pikepdf.Dictionary(Predictor=9)),
+        ("LZWDecode", pikepdf.Dictionary(Predictor=15, Columns=2)),
+        ("LZWDecode", pikepdf.Dictionary(Predictor=1, Columns=1)),
         ("RunLengthDecode", pikepdf.Dictionary(Predictor=1)),
     ],
 )

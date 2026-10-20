@@ -1623,13 +1623,19 @@ def _image_integer_parameter_is(
 
 
 def _check_flate_image_parameters(
-    entry: DictionaryObject, width: int, channels: int, bits: int
+    entry: DictionaryObject, width: int, channels: int, bits: int, *, lzw: bool = False
 ) -> None:
+    allowed = {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
+    if lzw:
+        allowed.add("/EarlyChange")
     predictor = entry.get("/Predictor", 1)
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise _fail("revised image predictor is unqualified")
     if predictor == 1:
-        if any(str(key) != "/Predictor" for key in entry):
+        if any(
+            str(key) not in ({"/Predictor", "/EarlyChange"} if lzw else {"/Predictor"})
+            for key in entry
+        ):
             raise _fail("revised image filter parameters are unqualified")
         return
     if predictor not in _PNG_PREDICTORS and not (
@@ -1637,10 +1643,7 @@ def _check_flate_image_parameters(
     ):
         raise _fail("revised image predictor is unqualified")
     if (
-        any(
-            str(key) not in {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
-            for key in entry
-        )
+        any(str(key) not in allowed for key in entry)
         or not _image_integer_parameter_is(entry, "/Columns", 1, width)
         or not _image_integer_parameter_is(entry, "/Colors", 1, channels)
         or not _image_integer_parameter_is(entry, "/BitsPerComponent", _IMAGE_BITS, bits)
@@ -1659,12 +1662,9 @@ def _check_image_filter_parameters(
     if name in _IMAGE_PLAIN_FILTERS and entry:
         raise _fail("revised plain image filter has parameters")
     if name in ("/LZWDecode", "/LZW"):
-        if (
-            any(str(key) not in {"/Predictor", "/EarlyChange"} for key in entry)
-            or not _image_integer_parameter_is(entry, "/Predictor", 1, 1)
-            or not _image_integer_parameter_is(entry, "/EarlyChange", 1, 1)
-        ):
+        if not _image_integer_parameter_is(entry, "/EarlyChange", 1, 1):
             raise _fail("revised LZW parameters are unqualified")
+        _check_flate_image_parameters(entry, width, channels, bits, lzw=True)
         return
     if name in _IMAGE_BASE_FILTERS:
         _check_flate_image_parameters(entry, width, channels, bits)
