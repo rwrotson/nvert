@@ -2714,9 +2714,9 @@ and supported annotation appearance/default-appearance color edits.
 Stage 6a adds the service-level `images=skip|recolor` policy. The qualified recolor subset is
 8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDecode,
 RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
-Flate or LZW. For 8-bit images, Flate streams may use TIFF predictor 2 or adaptive PNG predictor 15
+Flate or LZW. For 8-bit images, Flate streams may use TIFF predictor 2 or PNG predictors 10–15
 when Columns, Colors, and BitsPerComponent match the image exactly. Packed images may use PNG
-predictor 15 with matching parameters; rows that the two decoders reconstruct differently are
+predictors 10–15 with matching parameters; rows that the two decoders reconstruct differently are
 blocked. Output streams drop the source DecodeParms before Flate recompression. Other predictors,
 LZW EarlyChange other than 1, and device-space
 remapping are not qualified. Explicit identity or reversed per-channel `/Decode` pairs are supported for 8-bit

@@ -22,6 +22,8 @@ _BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
 _ASCII_FILTERS = frozenset({"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"})
 _PLAIN_FILTERS = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
 _BITS_PER_SAMPLE = 8
+_TIFF_PREDICTOR = 2
+_PNG_PREDICTORS = range(10, 16)
 _MAX_SAMPLE = 255
 _CHAIN_LENGTH = 2
 _INDEXED_SPACE_LENGTH = 4
@@ -123,7 +125,9 @@ def _flate_parameters(value: DictionaryObject, width: int, channels: int, bits: 
         if any(str(key) != "/Predictor" for key in value):
             raise ValueError("image filter parameters are not qualified")
         return
-    if predictor not in ((2, 15) if bits == _BITS_PER_SAMPLE else (15,)):
+    if predictor not in _PNG_PREDICTORS and not (
+        bits == _BITS_PER_SAMPLE and predictor == _TIFF_PREDICTOR
+    ):
         raise ValueError("image predictor is not qualified")
     if (
         any(

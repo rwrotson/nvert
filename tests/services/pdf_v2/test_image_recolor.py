@@ -446,8 +446,9 @@ def test_packed_image_verifier_detects_color_key_collision(content_pdf: Build) -
     ],
 )
 @pytest.mark.parametrize("indexed", [False, True])
+@pytest.mark.parametrize("predictor", [10, 14, 15])
 def test_packed_png_predictor_recolors_and_drops_source_parameters(
-    content_pdf: Build, case: tuple[int, bytes, bytes], indexed: bool
+    content_pdf: Build, case: tuple[int, bytes, bytes], indexed: bool, predictor: int
 ) -> None:
     bits, encoded, expected = case
 
@@ -461,7 +462,7 @@ def test_packed_png_predictor_recolors_and_drops_source_parameters(
             )
         image.write(zlib.compress(encoded), filter=pikepdf.Name.FlateDecode)
         image.DecodeParms = pikepdf.Dictionary(
-            Predictor=15, Columns=3, Colors=1, BitsPerComponent=bits
+            Predictor=predictor, Columns=3, Colors=1, BitsPerComponent=bits
         )
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
 
@@ -478,7 +479,10 @@ def test_packed_png_predictor_recolors_and_drops_source_parameters(
         assert "/DecodeParms" not in image
 
 
-def test_packed_png_predictor_rejects_decoder_disagreement(content_pdf: Build) -> None:
+@pytest.mark.parametrize("predictor", [10, 15])
+def test_packed_png_predictor_rejects_decoder_disagreement(
+    content_pdf: Build, predictor: int
+) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         image = _packed_image(pdf, b"", 4, 3, 2)
         image.write(
@@ -486,7 +490,7 @@ def test_packed_png_predictor_rejects_decoder_disagreement(content_pdf: Build) -
             filter=pikepdf.Name.FlateDecode,
         )
         image.DecodeParms = pikepdf.Dictionary(
-            Predictor=15, Columns=3, Colors=1, BitsPerComponent=4
+            Predictor=predictor, Columns=3, Colors=1, BitsPerComponent=4
         )
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
 
@@ -591,8 +595,14 @@ def test_lossless_image_filter_chains_recolor_and_verify(
     ("predictor", "gray", "encoded", "expected"),
     [
         (2, True, b"\x10\x10", b"\xef\xdf"),
+        (10, True, b"\x00\x10\x20", b"\xef\xdf"),
+        (11, True, b"\x01\x10\x10", b"\xef\xdf"),
+        (12, True, b"\x02\x10\x20", b"\xef\xdf"),
+        (13, True, b"\x03\x10\x18", b"\xef\xdf"),
+        (14, True, b"\x04\x10\x10", b"\xef\xdf"),
         (15, True, b"\x01\x10\x10", b"\xef\xdf"),
         (2, False, b"\x10\x20\x30\x30\x30\x30", b"\xef\xdf\xcf\xbf\xaf\x9f"),
+        (14, False, b"\x04\x10\x20\x30\x30\x30\x30", b"\xef\xdf\xcf\xbf\xaf\x9f"),
         (15, False, b"\x01\x10\x20\x30\x30\x30\x30", b"\xef\xdf\xcf\xbf\xaf\x9f"),
     ],
 )
@@ -722,7 +732,7 @@ def test_lzw_image_rejects_boolean_early_change(content_pdf: Build) -> None:
 @pytest.mark.parametrize(
     ("codec", "parameters"),
     [
-        ("FlateDecode", pikepdf.Dictionary(Predictor=12)),
+        ("FlateDecode", pikepdf.Dictionary(Predictor=9)),
         ("FlateDecode", pikepdf.Dictionary(Predictor=2, Columns=3)),
         ("FlateDecode", pikepdf.Dictionary(Predictor=2, Colors=2)),
         ("FlateDecode", pikepdf.Dictionary(Predictor=2, BitsPerComponent=4)),
@@ -1464,7 +1474,7 @@ def test_recolor_rejects_unqualified_codec_and_non_gray_target(content_pdf: Buil
     ("filters", "parameters"),
     [
         (("FlateDecode", "ASCII85Decode"), None),
-        (("FlateDecode",), pikepdf.Dictionary(Predictor=12)),
+        (("FlateDecode",), pikepdf.Dictionary(Predictor=9)),
         (("LZWDecode",), pikepdf.Dictionary(EarlyChange=0)),
         (("ASCIIHexDecode",), pikepdf.Dictionary(Predictor=1)),
     ],

@@ -88,6 +88,8 @@ _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
+_TIFF_PREDICTOR = 2
+_PNG_PREDICTORS = range(10, 16)
 _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
 _MAX_FIELD_DEPTH = 32
@@ -1630,7 +1632,9 @@ def _check_flate_image_parameters(
         if any(str(key) != "/Predictor" for key in entry):
             raise _fail("revised image filter parameters are unqualified")
         return
-    if predictor not in ((2, 15) if bits == _IMAGE_BITS else (15,)):
+    if predictor not in _PNG_PREDICTORS and not (
+        bits == _IMAGE_BITS and predictor == _TIFF_PREDICTOR
+    ):
         raise _fail("revised image predictor is unqualified")
     if (
         any(
