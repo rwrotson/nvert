@@ -221,7 +221,7 @@ def _shape(
 
 
 def _decode_map(
-    stream: StreamObject, indexed: bool, channels: int, max_index: int = _MAX_SAMPLE
+    stream: StreamObject, *, indexed: bool, channels: int, max_index: int = _MAX_SAMPLE
 ) -> tuple[bool, ...]:
     if "/Decode" not in stream:
         return ()
@@ -238,6 +238,13 @@ def _decode_map(
     if any(pair not in ((0, 1), (1, 0)) for pair in pairs):
         raise ValueError("image Decode mapping is not qualified")
     return tuple(pair == (1, 0) for pair in pairs)
+
+
+def _soft_mask_decode(mask: StreamObject) -> None:
+    try:
+        _decode_map(mask, indexed=False, channels=1)
+    except ValueError as error:
+        raise ValueError("image soft mask Decode mapping is not qualified") from error
 
 
 def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels: int) -> None:
@@ -262,9 +269,10 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
         or mask.get("/BitsPerComponent") != _BITS_PER_SAMPLE
         or mask.get("/Width") != stream.get("/Width")
         or height != stream.get("/Height")
-        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode"))
+        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
     ):
         raise ValueError("image soft mask format is not qualified")
+    _soft_mask_decode(mask)
     _qualified_filters(mask, width, 1)
     decoded = decoder.decode_stream(ObjectRef(raw.idnum, raw.generation))
     if len(decoded) != pixels:
@@ -283,7 +291,7 @@ def _samples(
         else isinstance(family, _IndexedPalette)
     )
     max_index = (1 << family.bits) - 1 if isinstance(family, _PackedImage) else _MAX_SAMPLE
-    reversals = _decode_map(stream, indexed, channels, max_index)
+    reversals = _decode_map(stream, indexed=indexed, channels=channels, max_index=max_index)
     pixels = (
         family.width * family.height if isinstance(family, _PackedImage) else expected // channels
     )

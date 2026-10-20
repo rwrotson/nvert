@@ -1268,9 +1268,12 @@ def test_recolor_rejects_image_mask_or_conflicting_masks(
     ]
 
 
-def test_recolor_preserves_soft_mask_pixels(content_pdf: Build) -> None:
+@pytest.mark.parametrize("decode", [None, [0, 1], [1, 0]])
+def test_recolor_preserves_soft_mask_pixels(content_pdf: Build, decode: list[int] | None) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         mask = _image(pdf, b"\x40", gray=True)
+        if decode is not None:
+            mask.Decode = pikepdf.Array(decode)
         image = _image(pdf, b"\x0a\x14\x1e")
         image.SMask = mask
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
@@ -1286,6 +1289,8 @@ def test_recolor_preserves_soft_mask_pixels(content_pdf: Build) -> None:
         image = pdf.pages[0].Resources.XObject.Im
         assert image.read_bytes() == b"\xf5\xeb\xe1"
         assert image.SMask.read_bytes() == b"\x40"
+        if decode is not None:
+            assert list(image.SMask.Decode) == decode
 
 
 def test_recolor_preserves_predicted_soft_mask_pixels(content_pdf: Build) -> None:
@@ -1347,7 +1352,9 @@ def test_recolor_verifier_rejects_changed_soft_mask_pixels(
         ("Height", 2),
         ("Subtype", pikepdf.Name.Form),
         ("ImageMask", True),
-        ("Decode", pikepdf.Array([0, 1])),
+        ("Decode", pikepdf.Array([0, 1, 0, 1])),
+        ("Decode", pikepdf.Array([0, 0.5])),
+        ("Decode", pikepdf.Array([True, False])),
         ("Matte", pikepdf.Array([0])),
         ("SMaskInData", 1),
     ],
@@ -1366,6 +1373,15 @@ def test_recolor_rejects_unqualified_soft_mask(content_pdf: Build, key: str, val
         RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
     ]
     assert "soft mask" in plan.blockers[0].message
+    reader = PdfReader(BytesIO(source))
+    page_resources = reader.pages[0]["/Resources"]
+    assert isinstance(page_resources, DictionaryObject)
+    xobjects = page_resources["/XObject"]
+    assert isinstance(xobjects, DictionaryObject)
+    image = xobjects["/Im"]
+    assert isinstance(image, StreamObject)
+    with pytest.raises(VerificationError):
+        _image_soft_mask(image)
 
 
 @pytest.mark.parametrize("codec", [False, True])

@@ -2735,7 +2735,8 @@ Their default or explicit identity `/Decode`
 passes indices unchanged; target indices must fit the original bit depth.
 An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image, including
 packed DeviceGray or Indexed images. Its decoded alpha samples and reference must remain identical
-in the output; unsupported mask formats still block recoloring.
+in the output. Explicit identity or reversed `/Decode` pairs are accepted on the unchanged mask;
+unsupported mask formats still block recoloring.
 A color-key `/Mask` array is qualified for 8-bit and packed images only when every pixel keeps
 its original masked or visible state after recoloring. Packed mask bounds use the original sample
 bit depth and are checked before `/Decode`; row padding is excluded. Image-stream masks,

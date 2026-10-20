@@ -1770,7 +1770,7 @@ def _image_format(
 
 
 def _image_decode(
-    source: StreamObject, indexed: bool, channels: int, max_index: int = _MAX_CODE
+    source: StreamObject, *, indexed: bool, channels: int, max_index: int = _MAX_CODE
 ) -> tuple[bool, ...]:
     if "/Decode" not in source:
         return ()
@@ -1811,9 +1811,10 @@ def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
         or mask.get("/BitsPerComponent") != _IMAGE_BITS
         or mask.get("/Width") != source.get("/Width")
         or height != source.get("/Height")
-        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Decode"))
+        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
     ):
         raise _fail("revised image soft mask format is unqualified")
+    _image_decode(mask, indexed=False, channels=1)
     _qualified_image_filter(mask, width, 1)
     return ObjectRef(raw.idnum, raw.generation)
 
@@ -2005,7 +2006,9 @@ def _check_image_pixels(
         raise _fail("revised image is not a stream")
     family, channels, expected_count, palette, packed = _image_format(source, decoders[0])
     max_index = (1 << packed[0]) - 1 if packed is not None else _MAX_CODE
-    reversals = _image_decode(source, palette is not None, channels, max_index)
+    reversals = _image_decode(
+        source, indexed=palette is not None, channels=channels, max_index=max_index
+    )
     mask_ref = _image_soft_mask(source)
     before, after = (decoder.decode_stream(ref) for decoder in decoders)
     if len(before) != expected_count or len(after) != len(before):
