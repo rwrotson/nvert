@@ -65,6 +65,31 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
     )
 
 
+def _parented_widget(content_pdf: Build, *, parent_appearance: str | None) -> bytes:
+    source = _widget(content_pdf, appearance=None)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        del widget["/MK"]
+        parent = pdf.make_indirect(
+            pikepdf.Dictionary(
+                FT=pikepdf.Name.Tx,
+                T="Name",
+                V="Ada",
+                Kids=pikepdf.Array([widget]),
+            )
+        )
+        if parent_appearance is not None:
+            parent.DA = pikepdf.String(parent_appearance)
+        widget.Parent = parent
+        del widget["/FT"]
+        del widget["/T"]
+        del widget["/V"]
+        pdf.Root.AcroForm.Fields = pikepdf.Array([parent])
+        output = BytesIO()
+        pdf.save(output)
+    return output.getvalue()
+
+
 def test_direct_widget_mk_colors_are_revised_without_field_changes(content_pdf: Build) -> None:
     source = _widget(content_pdf)
     plan = plan_bytes(source, Invert(canvas="preserve"))
@@ -281,6 +306,89 @@ def test_inherited_widget_appearance_obeys_text_selector(content_pdf: Build) -> 
     verify_transform(source, source, plan)
 
 
+@pytest.mark.parametrize("parent_appearance", ["/Helv 12 Tf 0.2 g", None])
+def test_parented_widget_appearance_adds_child_override(
+    content_pdf: Build, parent_appearance: str | None
+) -> None:
+    source = _parented_widget(content_pdf, parent_appearance=parent_appearance)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/DA"]
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        parent = widget.Parent
+        assert str(widget.DA) == (
+            "/Helv 12 Tf 0.8 g" if parent_appearance is not None else "/Helv 12 Tf 1 g"
+        )
+        if parent_appearance is not None:
+            assert str(parent.DA) == parent_appearance
+        assert str(parent.V) == "Ada"
+        assert pdf.Root.AcroForm.Fields[0].objgen == parent.objgen
+        assert parent.Kids[0].objgen == widget.objgen
+
+
+def test_parented_widget_appearance_obeys_text_selector(content_pdf: Build) -> None:
+    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
+    policy = TransformPolicy(selector=PaintSelector(paths=False, text=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
+@pytest.mark.parametrize(
+    "alteration",
+    ["unregistered", "missing_kid", "dynamic", "bad_da", "indirect_da", "wrong_ft", "deeper"],
+)
+def test_unqualified_parented_widget_appearance_is_blocked(
+    content_pdf: Build, alteration: str
+) -> None:
+    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        parent = pdf.pages[0].Annots[0].Parent
+        if alteration == "unregistered":
+            pdf.Root.AcroForm.Fields = pikepdf.Array([])
+        elif alteration == "missing_kid":
+            parent.Kids = pikepdf.Array([])
+        elif alteration == "dynamic":
+            parent.AA = pikepdf.Dictionary()
+        elif alteration == "bad_da":
+            parent.DA = pikepdf.String("/Helv 12 Tf 0.2 0.4 0.6 k")
+        elif alteration == "indirect_da":
+            parent.DA = pdf.make_indirect(pikepdf.String("/Helv 12 Tf 0.2 g"))
+        elif alteration == "wrong_ft":
+            parent.FT = pikepdf.Name.Btn
+        else:
+            parent.Parent = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Tx))
+        output = BytesIO()
+        if alteration == "unregistered":
+            with pytest.warns(pikepdf.PageCopyWarning):
+                pdf.save(output)
+        else:
+            pdf.save(output)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"), policy)
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+    with pytest.raises(VerificationError, match=r"widget|default appearance"):
+        verify_transform(output.getvalue(), output.getvalue(), replace(plan, blockers=()))
+
+
+def test_parented_widget_mk_remains_blocked(content_pdf: Build) -> None:
+    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].MK = pikepdf.Dictionary(BC=pikepdf.Array([0.2]))
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+
+
 def test_unregistered_widget_field_is_blocked(content_pdf: Build) -> None:
     source = _widget(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
@@ -356,6 +464,15 @@ def test_widget_default_appearance_contract_rejects_font_change(content_pdf: Bui
 
 def test_inherited_widget_appearance_contract_requires_override(content_pdf: Build) -> None:
     source = _widget(content_pdf, appearance=None)
+    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+    missing = replace(plan, object_revisions=())
+    with pytest.raises(VerificationError, match="annotation color differs"):
+        verify_transform(source, source, missing)
+
+
+def test_parented_widget_appearance_contract_requires_override(content_pdf: Build) -> None:
+    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
     policy = TransformPolicy(selector=PaintSelector(paths=False))
     plan = plan_bytes(source, Invert(canvas="preserve"), policy)
     missing = replace(plan, object_revisions=())

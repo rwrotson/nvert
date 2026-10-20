@@ -171,8 +171,36 @@ def _acroform(reader: PdfReader) -> DictionaryObject | None:
     return form if isinstance(form, DictionaryObject) else None
 
 
-def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
-    if "/Parent" in node or node.get("/FT") not in ("/Tx", "/Btn"):
+def _parent_field(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, DictionaryObject]:
+    parent_ref = node.raw_get("/Parent")
+    if not isinstance(parent_ref, IndirectObject):
+        raise ValueError("widget parent must be indirect")
+    parent = parent_ref.get_object()
+    if not isinstance(parent, DictionaryObject) or "/Parent" in parent:
+        raise ValueError("widget parent must be a root field dictionary")
+    if parent.get("/FT") != "/Tx" or node.get("/FT") not in (None, "/Tx"):
+        raise ValueError("widget parent must be a text field")
+    if _dynamic_actions(parent):
+        raise ValueError("widget parent has dynamic actions")
+    kids = parent.get("/Kids")
+    if not isinstance(kids, ArrayObject) or not any(
+        isinstance(item, IndirectObject)
+        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        for item in kids
+    ):
+        raise ValueError("widget is not registered in its parent field")
+    return ObjectRef(parent_ref.idnum, parent_ref.generation), parent
+
+
+def _widget_field(
+    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, selected: tuple[str, ...]
+) -> None:
+    parent_ref: ObjectRef | None = None
+    if "/Parent" in node:
+        if selected != ("/DA",):
+            raise ValueError("parented widget supports only default appearance color")
+        parent_ref, _ = _parent_field(node, ref)
+    elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise ValueError("widget must be a merged text or pushbutton field")
     if node.get("/FT") == "/Btn":
         _pushbutton_field(node)
@@ -180,9 +208,10 @@ def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> 
     if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise ValueError("widget AcroForm is not qualified")
     fields = form.get("/Fields")
+    registered = parent_ref or ref
     if not isinstance(fields, ArrayObject) or not any(
         isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        and (item.idnum, item.generation) == (registered.number, registered.generation)
         for item in fields
     ):
         raise ValueError("widget is not a root AcroForm field")
@@ -253,6 +282,17 @@ def _form_default_appearance(reader: PdfReader) -> object | None:
     return form.raw_get("/DA") if form is not None and "/DA" in form else None
 
 
+def _inherited_default_appearance(reader: PdfReader, node: DictionaryObject) -> object | None:
+    if "/Parent" in node:
+        parent_ref = node.raw_get("/Parent")
+        if isinstance(parent_ref, IndirectObject):
+            parent = parent_ref.get_object()
+            if isinstance(parent, DictionaryObject) and "/DA" in parent:
+                appearance: object = parent.raw_get("/DA")
+                return appearance
+    return _form_default_appearance(reader)
+
+
 def _annotation_entries(
     reader: PdfReader, annotation: AnnotationInventory, policy: TransformPolicy
 ) -> tuple[str, ...]:
@@ -265,10 +305,13 @@ def _annotation_entries(
         annotation.subtype == "/Widget"
         and "/DA" not in annotation.color_entries
         and policy.selector.text
-        and _form_default_appearance(reader) is not None
     ):
         node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
-        if isinstance(node, DictionaryObject) and node.get("/FT") == "/Tx":
+        if (
+            isinstance(node, DictionaryObject)
+            and node.get("/FT") in (None, "/Tx")
+            and _inherited_default_appearance(reader, node) is not None
+        ):
             selected.append("/DA")
     return tuple(selected)
 
@@ -316,7 +359,7 @@ def _revision(
         raise ValueError("annotation is not a dictionary")
     _qualified_annotation(node, annotation)
     if annotation.subtype == "/Widget":
-        _widget_field(reader, node, annotation.ref)
+        _widget_field(reader, node, annotation.ref, selected)
     entries: list[tuple[str, bytes]] = []
     if "/MK" in selected:
         if snapshot is None:
@@ -325,7 +368,7 @@ def _revision(
         if revised_mk is not None:
             entries.append(("/MK", revised_mk))
     inherited_da = (
-        _form_default_appearance(reader)
+        _inherited_default_appearance(reader, node)
         if annotation.subtype == "/Widget" and "/DA" in selected and "/DA" not in node
         else None
     )

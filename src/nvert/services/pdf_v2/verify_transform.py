@@ -1984,10 +1984,13 @@ def _selected_annotation_entries(
         annotation.subtype == "/Widget"
         and "/DA" not in annotation.color_entries
         and plan.selector.text
-        and _form_default_appearance(reader) is not None
     ):
         node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
-        if isinstance(node, DictionaryObject) and node.get("/FT") == "/Tx":
+        if (
+            isinstance(node, DictionaryObject)
+            and node.get("/FT") in (None, "/Tx")
+            and _inherited_default_appearance(reader, node) is not None
+        ):
             selected.append("/DA")
     return tuple(selected)
 
@@ -2005,8 +2008,19 @@ def _form_default_appearance(reader: PdfReader) -> PdfObject | None:
     return form.raw_get("/DA") if form is not None and "/DA" in form else None
 
 
+def _inherited_default_appearance(reader: PdfReader, node: DictionaryObject) -> object | None:
+    if "/Parent" in node:
+        parent_ref = node.raw_get("/Parent")
+        if isinstance(parent_ref, IndirectObject):
+            parent = parent_ref.get_object()
+            if isinstance(parent, DictionaryObject) and "/DA" in parent:
+                appearance: object = parent.raw_get("/DA")
+                return appearance
+    return _form_default_appearance(reader)
+
+
 def _effective_default_appearance(reader: PdfReader, node: DictionaryObject) -> object:
-    return node.raw_get("/DA") if "/DA" in node else _form_default_appearance(reader)
+    return node.raw_get("/DA") if "/DA" in node else _inherited_default_appearance(reader, node)
 
 
 def _transparent_annotation_color(
@@ -2083,8 +2097,36 @@ def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintO
     return changed
 
 
-def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
-    if "/Parent" in node or node.get("/FT") not in ("/Tx", "/Btn"):
+def _check_parent_field(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    parent_ref = node.raw_get("/Parent")
+    if not isinstance(parent_ref, IndirectObject):
+        raise _fail("widget parent must be indirect")
+    parent = parent_ref.get_object()
+    if not isinstance(parent, DictionaryObject) or "/Parent" in parent:
+        raise _fail("widget parent must be a root field dictionary")
+    if parent.get("/FT") != "/Tx" or node.get("/FT") not in (None, "/Tx"):
+        raise _fail("widget parent must be a text field")
+    if _annotation_has_dynamic_actions(parent):
+        raise _fail("widget parent has dynamic actions")
+    kids = parent.get("/Kids")
+    if not isinstance(kids, ArrayObject) or not any(
+        isinstance(item, IndirectObject)
+        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        for item in kids
+    ):
+        raise _fail("widget is not registered in its parent field")
+    return ObjectRef(parent_ref.idnum, parent_ref.generation)
+
+
+def _check_widget_field(
+    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, selected: tuple[str, ...]
+) -> None:
+    parent_ref: ObjectRef | None = None
+    if "/Parent" in node:
+        if selected != ("/DA",):
+            raise _fail("parented widget supports only default appearance color")
+        parent_ref = _check_parent_field(node, ref)
+    elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise _fail("widget is not a merged text or pushbutton field")
     if node.get("/FT") == "/Btn":
         _check_pushbutton_field(node)
@@ -2092,9 +2134,10 @@ def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRe
     if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise _fail("widget AcroForm is not qualified")
     fields = form.get("/Fields")
+    registered = parent_ref or ref
     if not isinstance(fields, ArrayObject) or not any(
         isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        and (item.idnum, item.generation) == (registered.number, registered.generation)
         for item in fields
     ):
         raise _fail("widget is not a root AcroForm field")
@@ -2133,7 +2176,10 @@ def _expected_annotation_names(
 
 
 def _check_annotation_qualification(
-    reader: PdfReader, annotation: AnnotationInventory, before: DictionaryObject
+    reader: PdfReader,
+    annotation: AnnotationInventory,
+    before: DictionaryObject,
+    selected: tuple[str, ...],
 ) -> None:
     if "/AP" in before:
         raise _fail("selected annotation color has an appearance")
@@ -2142,7 +2188,7 @@ def _check_annotation_qualification(
     if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
         raise _fail("selected annotation uses rich text")
     if annotation.subtype == "/Widget":
-        _check_widget_field(reader, before, annotation.ref)
+        _check_widget_field(reader, before, annotation.ref, selected)
 
 
 def _check_annotation(
@@ -2162,7 +2208,7 @@ def _check_annotation(
     ).get_object()
     if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
         raise _fail("annotation is not a dictionary")
-    _check_annotation_qualification(decoders[0].reader, annotation, before)
+    _check_annotation_qualification(decoders[0].reader, annotation, before, selected)
     expected_names = _expected_annotation_names(
         before, after, selected, plan.operation, (decoders[0].reader, decoders[1].reader)
     )
