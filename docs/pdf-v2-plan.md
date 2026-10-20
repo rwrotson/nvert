@@ -2763,14 +2763,15 @@ instruction order and field value. A merged text Widget without its own `/DA` ca
 the direct default `/DA` string in its AcroForm. The planner adds a direct `/DA` override to each
 selected Widget, leaving the shared AcroForm value and other fields unchanged. The verifier checks
 the inherited source color against each field's override. Malformed or indirect AcroForm `/DA`
-blocks the edit. A text Widget with a single root parent field can also inherit a direct `/DA`
-from that parent, falling back to AcroForm `/DA` when the parent has none. The planner adds the
-override to the Widget only after checking its `/Parent`, the parent's `/Kids`, and the root
-`/Fields` registration. Parented Widget `/MK` edits and deeper field trees remain unsupported.
+blocks the edit. A text Widget in a field tree can inherit the nearest direct ancestor `/DA`,
+falling back to AcroForm `/DA` when no ancestor defines one. The planner adds the override to
+the Widget only after checking each `/Parent` and `/Kids` link and the root `/Fields`
+registration. Cycles and trees exceeding 32 field nodes block the edit. Parented Widget `/MK`
+edits remain unsupported.
 A merged pushbutton Widget without
 `/AP`, `/V`, `/DV`, `/AS`, or `/DA` can also recolor direct `/MK` Gray or RGB `/BC` and `/BG`;
 its caption and static action remain unchanged. Checkbox and radio-button `/MK` colors remain
-unsupported. Inline images, annotation appearances, deeper field inheritance, and other
+unsupported. Inline images, annotation appearances, and other
 `/MK` cases remain for later Stage 6 work.
 
 Acceptance:

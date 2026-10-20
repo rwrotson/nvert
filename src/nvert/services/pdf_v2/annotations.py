@@ -44,6 +44,7 @@ _FONT_NAME = re.compile(rb"/[A-Za-z0-9_.+#-]+\Z")
 _FONT_OPCODE_INDEX = 2
 _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
+_MAX_FIELD_DEPTH = 32
 
 _COLOR_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
@@ -171,15 +172,13 @@ def _acroform(reader: PdfReader) -> DictionaryObject | None:
     return form if isinstance(form, DictionaryObject) else None
 
 
-def _parent_field(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, DictionaryObject]:
+def _field_parent(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, DictionaryObject]:
     parent_ref = node.raw_get("/Parent")
     if not isinstance(parent_ref, IndirectObject):
         raise ValueError("widget parent must be indirect")
     parent = parent_ref.get_object()
-    if not isinstance(parent, DictionaryObject) or "/Parent" in parent:
-        raise ValueError("widget parent must be a root field dictionary")
-    if parent.get("/FT") != "/Tx" or node.get("/FT") not in (None, "/Tx"):
-        raise ValueError("widget parent must be a text field")
+    if not isinstance(parent, DictionaryObject):
+        raise ValueError("widget parent must be a field dictionary")
     if _dynamic_actions(parent):
         raise ValueError("widget parent has dynamic actions")
     kids = parent.get("/Kids")
@@ -192,14 +191,35 @@ def _parent_field(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, Di
     return ObjectRef(parent_ref.idnum, parent_ref.generation), parent
 
 
+def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    current, current_ref = node, ref
+    seen = {ref}
+    text_field = False
+    for _ in range(_MAX_FIELD_DEPTH):
+        field_type = current.get("/FT")
+        if field_type not in (None, "/Tx"):
+            raise ValueError("widget field tree must be text")
+        text_field |= field_type == "/Tx"
+        if "/Parent" not in current:
+            if not text_field:
+                raise ValueError("widget field tree has no text field type")
+            return current_ref
+        current_ref, parent = _field_parent(current, current_ref)
+        if current_ref in seen:
+            raise ValueError("widget field tree has a cycle")
+        seen.add(current_ref)
+        current = parent
+    raise ValueError("widget field tree exceeds the supported depth")
+
+
 def _widget_field(
     reader: PdfReader, node: DictionaryObject, ref: ObjectRef, selected: tuple[str, ...]
 ) -> None:
-    parent_ref: ObjectRef | None = None
+    root_ref = ref
     if "/Parent" in node:
         if selected != ("/DA",):
             raise ValueError("parented widget supports only default appearance color")
-        parent_ref, _ = _parent_field(node, ref)
+        root_ref = _field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise ValueError("widget must be a merged text or pushbutton field")
     if node.get("/FT") == "/Btn":
@@ -208,10 +228,9 @@ def _widget_field(
     if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise ValueError("widget AcroForm is not qualified")
     fields = form.get("/Fields")
-    registered = parent_ref or ref
     if not isinstance(fields, ArrayObject) or not any(
         isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (registered.number, registered.generation)
+        and (item.idnum, item.generation) == (root_ref.number, root_ref.generation)
         for item in fields
     ):
         raise ValueError("widget is not a root AcroForm field")
@@ -283,13 +302,18 @@ def _form_default_appearance(reader: PdfReader) -> object | None:
 
 
 def _inherited_default_appearance(reader: PdfReader, node: DictionaryObject) -> object | None:
-    if "/Parent" in node:
-        parent_ref = node.raw_get("/Parent")
-        if isinstance(parent_ref, IndirectObject):
-            parent = parent_ref.get_object()
-            if isinstance(parent, DictionaryObject) and "/DA" in parent:
-                appearance: object = parent.raw_get("/DA")
-                return appearance
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            break
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            break
+        if "/DA" in parent:
+            appearance: object = parent.raw_get("/DA")
+            return appearance
+        current = parent
     return _form_default_appearance(reader)
 
 

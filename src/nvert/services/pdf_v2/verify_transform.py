@@ -90,6 +90,7 @@ _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
 _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
+_MAX_FIELD_DEPTH = 32
 _INDEXED_SPACE_LENGTH = 4
 _IMAGE_CHAIN_LENGTH = 2
 _IMAGE_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
@@ -2009,13 +2010,18 @@ def _form_default_appearance(reader: PdfReader) -> PdfObject | None:
 
 
 def _inherited_default_appearance(reader: PdfReader, node: DictionaryObject) -> object | None:
-    if "/Parent" in node:
-        parent_ref = node.raw_get("/Parent")
-        if isinstance(parent_ref, IndirectObject):
-            parent = parent_ref.get_object()
-            if isinstance(parent, DictionaryObject) and "/DA" in parent:
-                appearance: object = parent.raw_get("/DA")
-                return appearance
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            break
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            break
+        if "/DA" in parent:
+            appearance: object = parent.raw_get("/DA")
+            return appearance
+        current = parent
     return _form_default_appearance(reader)
 
 
@@ -2097,15 +2103,15 @@ def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintO
     return changed
 
 
-def _check_parent_field(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+def _check_field_parent(
+    node: DictionaryObject, ref: ObjectRef
+) -> tuple[ObjectRef, DictionaryObject]:
     parent_ref = node.raw_get("/Parent")
     if not isinstance(parent_ref, IndirectObject):
         raise _fail("widget parent must be indirect")
     parent = parent_ref.get_object()
-    if not isinstance(parent, DictionaryObject) or "/Parent" in parent:
-        raise _fail("widget parent must be a root field dictionary")
-    if parent.get("/FT") != "/Tx" or node.get("/FT") not in (None, "/Tx"):
-        raise _fail("widget parent must be a text field")
+    if not isinstance(parent, DictionaryObject):
+        raise _fail("widget parent must be a field dictionary")
     if _annotation_has_dynamic_actions(parent):
         raise _fail("widget parent has dynamic actions")
     kids = parent.get("/Kids")
@@ -2115,17 +2121,38 @@ def _check_parent_field(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
         for item in kids
     ):
         raise _fail("widget is not registered in its parent field")
-    return ObjectRef(parent_ref.idnum, parent_ref.generation)
+    return ObjectRef(parent_ref.idnum, parent_ref.generation), parent
+
+
+def _check_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    current, current_ref = node, ref
+    seen = {ref}
+    text_field = False
+    for _ in range(_MAX_FIELD_DEPTH):
+        field_type = current.get("/FT")
+        if field_type not in (None, "/Tx"):
+            raise _fail("widget field tree must be text")
+        text_field |= field_type == "/Tx"
+        if "/Parent" not in current:
+            if not text_field:
+                raise _fail("widget field tree has no text field type")
+            return current_ref
+        current_ref, parent = _check_field_parent(current, current_ref)
+        if current_ref in seen:
+            raise _fail("widget field tree has a cycle")
+        seen.add(current_ref)
+        current = parent
+    raise _fail("widget field tree exceeds the supported depth")
 
 
 def _check_widget_field(
     reader: PdfReader, node: DictionaryObject, ref: ObjectRef, selected: tuple[str, ...]
 ) -> None:
-    parent_ref: ObjectRef | None = None
+    root_ref = ref
     if "/Parent" in node:
         if selected != ("/DA",):
             raise _fail("parented widget supports only default appearance color")
-        parent_ref = _check_parent_field(node, ref)
+        root_ref = _check_field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise _fail("widget is not a merged text or pushbutton field")
     if node.get("/FT") == "/Btn":
@@ -2134,10 +2161,9 @@ def _check_widget_field(
     if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise _fail("widget AcroForm is not qualified")
     fields = form.get("/Fields")
-    registered = parent_ref or ref
     if not isinstance(fields, ArrayObject) or not any(
         isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (registered.number, registered.generation)
+        and (item.idnum, item.generation) == (root_ref.number, root_ref.generation)
         for item in fields
     ):
         raise _fail("widget is not a root AcroForm field")

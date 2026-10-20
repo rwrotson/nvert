@@ -65,26 +65,34 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
     )
 
 
-def _parented_widget(content_pdf: Build, *, parent_appearance: str | None) -> bytes:
+def _parented_widget(
+    content_pdf: Build,
+    *,
+    parent_appearance: str | None,
+    depth: int = 1,
+    nearest_appearance: str | None = None,
+) -> bytes:
     source = _widget(content_pdf, appearance=None)
     with pikepdf.open(BytesIO(source)) as pdf:
         widget = pdf.pages[0].Annots[0]
         del widget["/MK"]
-        parent = pdf.make_indirect(
-            pikepdf.Dictionary(
-                FT=pikepdf.Name.Tx,
-                T="Name",
-                V="Ada",
-                Kids=pikepdf.Array([widget]),
-            )
-        )
-        if parent_appearance is not None:
-            parent.DA = pikepdf.String(parent_appearance)
-        widget.Parent = parent
+        child = widget
+        for level in range(depth):
+            parent = pdf.make_indirect(pikepdf.Dictionary(Kids=pikepdf.Array([child])))
+            if level == depth - 1:
+                parent.FT = pikepdf.Name.Tx
+                parent.T = "Name"
+                parent.V = "Ada"
+                if parent_appearance is not None:
+                    parent.DA = pikepdf.String(parent_appearance)
+            elif level == 0 and nearest_appearance is not None:
+                parent.DA = pikepdf.String(nearest_appearance)
+            child.Parent = parent
+            child = parent
         del widget["/FT"]
         del widget["/T"]
         del widget["/V"]
-        pdf.Root.AcroForm.Fields = pikepdf.Array([parent])
+        pdf.Root.AcroForm.Fields = pikepdf.Array([child])
         output = BytesIO()
         pdf.save(output)
     return output.getvalue()
@@ -188,6 +196,36 @@ def test_widget_mk_and_default_appearance_share_a_revision(content_pdf: Build) -
         assert [float(value) for value in widget.MK.BG] == pytest.approx([0.9])
         assert str(widget.V) == "Ada"
         assert str(pdf.Root.AcroForm.DA) == "/Helv 12 Tf 0 g"
+
+
+def _alter_widget_parent_link(pdf: pikepdf.Pdf, alteration: str) -> None:
+    widget = pdf.pages[0].Annots[0]
+    if alteration == "broken_ancestor":
+        widget.Parent.Parent = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Tx))
+    elif alteration == "direct_parent":
+        widget.Parent = pikepdf.Array([1])
+    else:
+        widget.Parent = pdf.make_indirect(pikepdf.Array([1]))
+
+
+def _alter_widget_parent_field(pdf: pikepdf.Pdf, alteration: str) -> None:
+    parent = pdf.pages[0].Annots[0].Parent
+    if alteration == "unregistered":
+        pdf.Root.AcroForm.Fields = pikepdf.Array([])
+    elif alteration == "missing_kid":
+        parent.Kids = pikepdf.Array([])
+    elif alteration == "dynamic":
+        parent.AA = pikepdf.Dictionary()
+    elif alteration == "bad_da":
+        parent.DA = pikepdf.String("/Helv 12 Tf 0.2 0.4 0.6 k")
+    elif alteration == "indirect_da":
+        parent.DA = pdf.make_indirect(pikepdf.String("/Helv 12 Tf 0.2 g"))
+    elif alteration == "wrong_ft":
+        parent.FT = pikepdf.Name.Btn
+    elif alteration == "no_ft":
+        del parent["/FT"]
+    else:
+        _alter_widget_parent_link(pdf, alteration)
 
 
 @pytest.mark.parametrize(
@@ -330,6 +368,84 @@ def test_parented_widget_appearance_adds_child_override(
         assert parent.Kids[0].objgen == widget.objgen
 
 
+@pytest.mark.parametrize(
+    ("nearest_appearance", "root_appearance", "expected"),
+    [
+        ("/Helv 12 Tf 0.4 g", "/Helv 12 Tf 0.2 g", "/Helv 12 Tf 0.6 g"),
+        (None, "/Helv 12 Tf 0.2 g", "/Helv 12 Tf 0.8 g"),
+        (None, None, "/Helv 12 Tf 1 g"),
+    ],
+)
+def test_nested_widget_appearance_uses_nearest_default(
+    content_pdf: Build,
+    nearest_appearance: str | None,
+    root_appearance: str | None,
+    expected: str,
+) -> None:
+    source = _parented_widget(
+        content_pdf,
+        parent_appearance=root_appearance,
+        depth=3,
+        nearest_appearance=nearest_appearance,
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == ["/DA"]
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        nearest = widget.Parent
+        middle = nearest.Parent
+        root = middle.Parent
+        assert str(widget.DA) == expected
+        if nearest_appearance is not None:
+            assert str(nearest.DA) == nearest_appearance
+        if root_appearance is not None:
+            assert str(root.DA) == root_appearance
+        assert str(root.V) == "Ada"
+        assert pdf.Root.AcroForm.Fields[0].objgen == root.objgen
+
+
+def test_nested_widget_appearance_accepts_depth_limit(content_pdf: Build) -> None:
+    source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g", depth=31)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+@pytest.mark.parametrize("alteration", ["too_deep", "missing_middle_kid", "middle_action", "cycle"])
+def test_unqualified_nested_widget_appearance_is_blocked(
+    content_pdf: Build, alteration: str
+) -> None:
+    source = _parented_widget(
+        content_pdf,
+        parent_appearance="/Helv 12 Tf 0.2 g",
+        depth=32 if alteration == "too_deep" else 3,
+    )
+    if alteration != "too_deep":
+        with pikepdf.open(BytesIO(source)) as pdf:
+            nearest = pdf.pages[0].Annots[0].Parent
+            middle = nearest.Parent
+            if alteration == "missing_middle_kid":
+                middle.Kids = pikepdf.Array([])
+            elif alteration == "middle_action":
+                middle.AA = pikepdf.Dictionary()
+            else:
+                root = middle.Parent
+                root.Parent = nearest
+                nearest.Kids.append(root)
+            output = BytesIO()
+            pdf.save(output)
+        source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert [blocker.code for blocker in plan.blockers] == [
+        RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
+    ]
+    with pytest.raises(VerificationError, match="widget"):
+        verify_transform(source, source, replace(plan, blockers=()))
+
+
 def test_parented_widget_appearance_obeys_text_selector(content_pdf: Build) -> None:
     source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
     policy = TransformPolicy(selector=PaintSelector(paths=False, text=False))
@@ -340,28 +456,25 @@ def test_parented_widget_appearance_obeys_text_selector(content_pdf: Build) -> N
 
 @pytest.mark.parametrize(
     "alteration",
-    ["unregistered", "missing_kid", "dynamic", "bad_da", "indirect_da", "wrong_ft", "deeper"],
+    [
+        "unregistered",
+        "missing_kid",
+        "dynamic",
+        "bad_da",
+        "indirect_da",
+        "wrong_ft",
+        "broken_ancestor",
+        "no_ft",
+        "direct_parent",
+        "parent_array",
+    ],
 )
 def test_unqualified_parented_widget_appearance_is_blocked(
     content_pdf: Build, alteration: str
 ) -> None:
     source = _parented_widget(content_pdf, parent_appearance="/Helv 12 Tf 0.2 g")
     with pikepdf.open(BytesIO(source)) as pdf:
-        parent = pdf.pages[0].Annots[0].Parent
-        if alteration == "unregistered":
-            pdf.Root.AcroForm.Fields = pikepdf.Array([])
-        elif alteration == "missing_kid":
-            parent.Kids = pikepdf.Array([])
-        elif alteration == "dynamic":
-            parent.AA = pikepdf.Dictionary()
-        elif alteration == "bad_da":
-            parent.DA = pikepdf.String("/Helv 12 Tf 0.2 0.4 0.6 k")
-        elif alteration == "indirect_da":
-            parent.DA = pdf.make_indirect(pikepdf.String("/Helv 12 Tf 0.2 g"))
-        elif alteration == "wrong_ft":
-            parent.FT = pikepdf.Name.Btn
-        else:
-            parent.Parent = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Tx))
+        _alter_widget_parent_field(pdf, alteration)
         output = BytesIO()
         if alteration == "unregistered":
             with pytest.warns(pikepdf.PageCopyWarning):
