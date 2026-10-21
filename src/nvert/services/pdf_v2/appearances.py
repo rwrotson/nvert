@@ -17,10 +17,14 @@ class AppearanceEdits:
 
 
 def plan_appearances(
-    source: bytes, inventory: DocumentInventory, operation: ColorOperation, policy: TransformPolicy
+    decoder: IndependentContentDecoder,
+    inventory: DocumentInventory,
+    operation: ColorOperation,
+    policy: TransformPolicy,
 ) -> AppearanceEdits:
     """Recolor qualified painted annotation appearances."""
-    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+    if isinstance(operation, Background) or not policy.selector.paths:
+        return AppearanceEdits((), frozenset(), ())
     roles = appearance_ref_roles(inventory)
     revisions = []
     qualified = set()
@@ -28,8 +32,6 @@ def plan_appearances(
     for page_index, page in enumerate(inventory.page_annotations):
         for annotation in page.annotations:
             for use in annotation.appearances:
-                if isinstance(operation, Background) or not policy.selector.paths:
-                    continue
                 try:
                     program = qualified_appearance(decoder, annotation, use.stream, roles)
                 except ValueError:

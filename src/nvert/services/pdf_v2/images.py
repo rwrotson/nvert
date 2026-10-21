@@ -17,7 +17,12 @@ from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, quant
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.native import NativeImage, NativePage
-from nvert.services.pdf_v2.operations import Background, ColorOperation, TransformPolicy
+from nvert.services.pdf_v2.operations import (
+    Background,
+    ColorOperation,
+    PaintOperation,
+    TransformPolicy,
+)
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef, ObjectRevision
 
@@ -365,6 +370,25 @@ def _recolor_packed(
     return map_packed(data, shape.bits, shape.width, replace)
 
 
+def _recolor_sample(
+    sample: bytes, family: ColorFamily, operation: PaintOperation, flags: tuple[bool, ...]
+) -> bytes:
+    source = ColorValue(
+        family,
+        tuple(
+            channel(_MAX_SAMPLE - value if flags[index] else value)
+            for index, value in enumerate(sample)
+        ),
+    )
+    target = operation.apply(source)
+    if target.family != family:
+        raise ValueError("target color cannot be represented in the image color space")
+    return bytes(
+        _MAX_SAMPLE - quantize(value) if flags[index] else quantize(value)
+        for index, value in enumerate(target.components)
+    )
+
+
 def recolor_samples(
     data: bytes, family: ColorFamily, operation: ColorOperation, reversals: tuple[bool, ...] = ()
 ) -> bytes:
@@ -372,23 +396,21 @@ def recolor_samples(
     if isinstance(operation, Background):
         return data
     channels = 1 if family == "DeviceGray" else 3
-    updated = bytearray()
     flags = reversals or (False,) * channels
+    if channels == 1:
+        # Each distinct gray level maps once; translate applies the table to every sample.
+        table = bytearray(range(256))
+        for value in set(data):
+            table[value] = _recolor_sample(bytes((value,)), family, operation, flags)[0]
+        return data.translate(table)
+    targets: dict[bytes, bytes] = {}
+    updated = bytearray()
     for offset in range(0, len(data), channels):
-        source = ColorValue(
-            family,
-            tuple(
-                channel(_MAX_SAMPLE - value if flags[index] else value)
-                for index, value in enumerate(data[offset : offset + channels])
-            ),
-        )
-        target = operation.apply(source)
-        if target.family != family:
-            raise ValueError("target color cannot be represented in the image color space")
-        updated.extend(
-            _MAX_SAMPLE - quantize(value) if flags[index] else quantize(value)
-            for index, value in enumerate(target.components)
-        )
+        sample = data[offset : offset + channels]
+        target = targets.get(sample)
+        if target is None:
+            target = targets[sample] = _recolor_sample(sample, family, operation, flags)
+        updated += target
     return bytes(updated)
 
 
@@ -522,16 +544,19 @@ def _recolor_use(
 
 
 def plan_images(
-    source: bytes,
+    decoder: IndependentContentDecoder,
     inventory: DocumentInventory,
     pages: tuple[NativePage, ...],
     operation: ColorOperation,
     policy: TransformPolicy,
 ) -> ImageEdits:
     """Plan a conservative lossless subset of Image XObject color edits."""
-    if policy.images == "skip" or isinstance(operation, Background):
+    if (
+        policy.images == "skip"
+        or isinstance(operation, Background)
+        or not any(image.object_number for page in pages for image in page.images)
+    ):
         return ImageEdits((), (), 0, ())
-    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
     protected = _mask_roles(decoder, inventory)
     protected.update(
         binding.target

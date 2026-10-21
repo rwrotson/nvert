@@ -669,9 +669,8 @@ def _nonpainting_appearance(data: bytes) -> bool:
 
 
 def _appearance_blockers(
-    source: bytes,
+    decoder: IndependentContentDecoder,
     inventory: DocumentInventory,
-    policy: TransformPolicy,
     revised: frozenset[ObjectRef],
 ) -> list[PlanBlocker]:
     appearances = [
@@ -680,9 +679,6 @@ def _appearance_blockers(
         for annotation in page.annotations
         for use in annotation.appearances
     ]
-    if not appearances:
-        return []
-    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
     return [
         PlanBlocker(
             RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE,
@@ -875,14 +871,12 @@ def _paint_operation(operation: ColorOperation) -> PaintOperation:
 
 
 def _color_resolver(
-    source: bytes,
-    inventory: DocumentInventory,
+    decoder: IndependentContentDecoder,
     policy: TransformPolicy,
     pages: tuple[NativePage, ...],
     operation: ColorOperation,
 ) -> ColorResolver:
     """Resolve every color op of the pages through an independent reader."""
-    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
     canvas = (
         operation.color
         if isinstance(operation, Background)
@@ -963,15 +957,17 @@ def plan_bytes(
                     str(failure),
                 )
             )
-        pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
-        image_result = plan_images(source, inventory, native.pages, operation, policy)
-        inline_result = plan_inline_images(source, inventory, native.pages, operation, policy)
+        # One independent reader serves every planning stage; the verifier opens its own.
+        decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+        pages.colors = _color_resolver(decoder, policy, native.pages, operation)
+        image_result = plan_images(decoder, inventory, native.pages, operation, policy)
+        inline_result = plan_inline_images(decoder, inventory, native.pages, operation, policy)
         grouped_inline: dict[int, list[InlineEdit]] = defaultdict(list)
         for edit in inline_result.edits:
             grouped_inline[edit.page_index].append(edit)
         pages.inline_edits = {index: tuple(edits) for index, edits in grouped_inline.items()}
         annotation_result = plan_annotations(source, inventory, operation, policy)
-        appearance_result = plan_appearances(source, inventory, operation, policy)
+        appearance_result = plan_appearances(decoder, inventory, operation, policy)
         images_recolored = image_result.recolored
         inline_recolored = len(inline_result.edits)
         blockers.extend(
@@ -994,14 +990,7 @@ def plan_bytes(
             )
             for item in inline_result.failures
         )
-        blockers.extend(
-            _appearance_blockers(
-                source,
-                inventory,
-                policy,
-                appearance_result.qualified_refs,
-            )
-        )
+        blockers.extend(_appearance_blockers(decoder, inventory, appearance_result.qualified_refs))
         blockers.extend(
             PlanBlocker(
                 RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,

@@ -204,7 +204,7 @@ def _plan_page(page: NativePage, context: _PlanContext) -> InlineEdits:
 
 
 def plan_inline_images(
-    source: bytes,
+    decoder: IndependentContentDecoder,
     inventory: DocumentInventory,
     pages: tuple[NativePage, ...],
     operation: ColorOperation,
@@ -215,7 +215,7 @@ def plan_inline_images(
         return InlineEdits((), ())
     context = _PlanContext(
         inventory,
-        IndependentContentDecoder(source, inventory, policy=policy.inspection),
+        decoder,
         operation,
         inline_clear_codes(policy.inspection.max_lzw_clear_codes),
         {},

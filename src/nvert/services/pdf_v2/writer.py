@@ -302,6 +302,11 @@ class _SourceSnapshot:
     # Page Contents, Form XObject, and Type 3 glyph streams: the content a plan may edit.
     content_streams: frozenset[ObjectRef]
     policy: InspectionPolicy
+    reachable: frozenset[ObjectRef]
+    pages: frozenset[ObjectRef]
+    appearance_streams: frozenset[ObjectRef]
+    # Page Contents, glyph streams, and every resource binding target.
+    shared_streams: frozenset[ObjectRef]
 
 
 def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) -> _SourceSnapshot:
@@ -336,6 +341,30 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
             | set(inventory.glyph_streams)
         ),
         policy=policy,
+        reachable=frozenset(inventory.reachable_refs),
+        pages=frozenset(inventory.page_refs),
+        appearance_streams=frozenset(
+            use.stream
+            for page in inventory.page_annotations
+            for annotation in page.annotations
+            for use in annotation.appearances
+        ),
+        shared_streams=frozenset(
+            {ref for contents in inventory.page_contents for ref in contents.streams}
+            | set(inventory.glyph_streams)
+            | {
+                binding.target
+                for page_resources in inventory.page_resources
+                for binding in page_resources.bindings
+                if binding.target is not None
+            }
+            | {
+                binding.target
+                for resource in inventory.resource_streams
+                for binding in resource.bindings
+                if binding.target is not None
+            }
+        ),
     )
 
 
@@ -492,7 +521,7 @@ def _owner_resources(snapshot: _SourceSnapshot, owner: ObjectRef) -> _RawEntries
     forms = {item.stream for item in snapshot.inventory.resource_streams if item.kind == "form"}
     if owner in forms:
         resources = _entry(_object_entries(snapshot, owner), "/Resources")
-    elif owner in snapshot.inventory.page_refs:
+    elif owner in snapshot.pages:
         resources = _inherited_resources(snapshot, owner)
     else:
         raise WriterError(RejectionCode.INVALID_PLAN, "resource owner is not a page or Form")
@@ -593,31 +622,14 @@ def _new_objects(
 
 def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> generic.PdfObject:
     """Build a qualified shading or function object from its untouched raw entries."""
-    if revision.ref not in snapshot.inventory.reachable_refs:
+    if revision.ref not in snapshot.reachable:
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision is not reachable")
-    appearance_refs = {
-        use.stream
-        for page in snapshot.inventory.page_annotations
-        for annotation in page.annotations
-        for use in annotation.appearances
-    }
-    shared_appearance = (
-        any(revision.ref in item.streams for item in snapshot.inventory.page_contents)
-        or revision.ref in snapshot.inventory.glyph_streams
-        or any(
-            binding.target == revision.ref
-            for resources in snapshot.inventory.page_resources
-            for binding in resources.bindings
-        )
-        or any(
-            binding.target == revision.ref
-            for resources in snapshot.inventory.resource_streams
-            for binding in resources.bindings
-        )
-    )
-    if revision.ref in snapshot.inventory.page_refs or (
+    if revision.ref in snapshot.pages or (
         revision.ref in snapshot.content_streams
-        and (revision.ref not in appearance_refs or shared_appearance)
+        and (
+            revision.ref not in snapshot.appearance_streams
+            or revision.ref in snapshot.shared_streams
+        )
     ):
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision targets content or a page")
     if len(dict(revision.entries)) != len(revision.entries):
