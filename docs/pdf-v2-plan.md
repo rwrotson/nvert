@@ -2786,13 +2786,15 @@ each operation result and preserves geometry and appearance references. Named `/
 state maps with the same state
 names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
 Shared streams, resources, and other painted programs remain blockers.
-Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered,
-8-bit DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in
-direct page content or ordinary Form XObjects with `images=recolor`. Repeated Form uses share the
-same stream edit; protected and non-Form invocations remain blocked. The independent verifier
-checks the header and each pixel against the operation while preserving dimensions and surrounding
-content, including stream clones. Filtered inline images, other painted annotation appearances,
-and other `/MK` cases remain for later Stage 6 work.
+Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered, 8-bit
+DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in direct
+page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
+ASCIIHex, ASCII85, and RunLength data with explicit end markers, exact decoded sample counts, and
+no filter parameters. Repeated Form uses share the same stream edit; protected and non-Form
+invocations remain blocked. The independent verifier checks the header and each pixel against the
+operation while preserving dimensions and surrounding content, including stream clones. Flate and
+LZW inline images, other painted annotation appearances, and other `/MK` cases remain for later
+Stage 6 work.
 
 Acceptance:
 

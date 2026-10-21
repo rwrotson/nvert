@@ -107,10 +107,14 @@ std::size_t PositiveInteger(const std::string& value) {
 }
 
 struct InlineHeader {
+  enum class Filter : std::uint8_t { kNone, kAsciiHex, kAscii85, kRunLength };
+
   std::size_t width = 0;
   std::size_t height = 0;
   std::size_t channels = 0;
   bool bits_eight = false;
+  Filter filter = Filter::kNone;
+  bool filter_seen = false;
 
   void SetValue(const std::string& key, const QPDFTokenizer::Token& token) {
     const auto type = token.getType();
@@ -132,6 +136,8 @@ struct InlineHeader {
       bits_eight = true;
     } else if (key == "/CS" || key == "/ColorSpace") {
       SetColorSpace(type, value);
+    } else if (key == "/F" || key == "/Filter") {
+      SetFilter(type, value);
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image parameter");
     }
@@ -151,9 +157,52 @@ struct InlineHeader {
     }
   }
 
-  [[nodiscard]] std::size_t DataLength(std::size_t remaining) const {
+  void SetFilter(QPDFTokenizer::token_type_e type, const std::string& value) {
+    if (type != QPDFTokenizer::tt_name || filter_seen) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
+    }
+    filter_seen = true;
+    if (value == "/AHx" || value == "/ASCIIHexDecode") {
+      filter = Filter::kAsciiHex;
+    } else if (value == "/A85" || value == "/ASCII85Decode") {
+      filter = Filter::kAscii85;
+    } else if (value == "/RL" || value == "/RunLengthDecode") {
+      filter = Filter::kRunLength;
+    } else {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
+    }
+  }
+
+  [[nodiscard]] std::size_t DataLength(const std::string& content,
+                                       std::size_t start) const {
     if (width == 0 || height == 0 || channels == 0 || !bits_eight) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
+    }
+    const std::size_t remaining = content.size() - start;
+    if (filter == Filter::kAsciiHex) {
+      const std::size_t end = content.find('>', start);
+      if (end == std::string::npos) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image end marker");
+      }
+      return end + 1 - start;
+    }
+    if (filter == Filter::kAscii85) {
+      const std::size_t end = content.find("~>", start);
+      if (end == std::string::npos) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image end marker");
+      }
+      return end + 2 - start;
+    }
+    if (filter == Filter::kRunLength) {
+      std::size_t position = start;
+      while (position < content.size()) {
+        const auto control = static_cast<unsigned char>(content[position++]);
+        if (control == 128) return position - start;
+        const std::size_t count = control < 128 ? control + 1 : 1;
+        if (count > content.size() - position) break;
+        position += count;
+      }
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image end marker");
     }
     if (width > remaining / channels ||
         height > remaining / (width * channels)) {
@@ -225,7 +274,7 @@ class InlineScanner {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
     }
     const std::size_t data_start = end + 1;
-    const std::size_t length = header_.DataLength(content_.size() - data_start);
+    const std::size_t length = header_.DataLength(content_, data_start);
     const std::size_t data_end = data_start + length;
     if (data_end >= content_.size() || !IsWhite(content_[data_end])) {
       throw std::runtime_error(

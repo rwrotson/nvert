@@ -1,3 +1,4 @@
+import base64
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -5,7 +6,8 @@ from pypdf.errors import PdfReadError
 from pypdf.generic import NameObject, NumberObject, PdfObject, read_object
 
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, quantize
-from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.decode import IndependentContentDecoder, _decode_plain_filter
+from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.native import NativeInvocation, NativePage
 from nvert.services.pdf_v2.operations import (
     Background,
@@ -23,11 +25,15 @@ _CHANNELS: dict[str, tuple[ColorFamily, int]] = {
     "/RGB": ("DeviceRGB", 3),
     "/DeviceRGB": ("DeviceRGB", 3),
 }
+_FILTERS = frozenset(
+    {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
+)
+_MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
 class InlineImage:
-    """Record one fixed-length inline image and its exact lexical envelope."""
+    """Record one qualified inline image and its exact lexical envelope."""
 
     offset: int
     data: bytes
@@ -35,6 +41,8 @@ class InlineImage:
     trailer: bytes
     family: ColorFamily
     channels: int
+    filter: str | None
+    samples: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,7 +123,7 @@ def _settings(stream: BytesIO) -> dict[str, PdfObject]:
     raise ValueError("inline image has no ID")
 
 
-def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int]:
+def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, str | None]:
     width = settings.get("/W", settings.get("/Width"))
     height = settings.get("/H", settings.get("/Height"))
     bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
@@ -129,20 +137,63 @@ def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int]:
         or bits != 8  # noqa: PLR2004 - qualified image bit depth
         or not isinstance(space, NameObject)
         or set(settings)
-        - {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
+        - {
+            "/W",
+            "/Width",
+            "/H",
+            "/Height",
+            "/BPC",
+            "/BitsPerComponent",
+            "/CS",
+            "/ColorSpace",
+            "/F",
+            "/Filter",
+        }
+        or ("/F" in settings and "/Filter" in settings)
     ):
         raise ValueError("inline image parameters are unsupported")
     selected = _CHANNELS.get(str(space))
     if selected is None:
         raise ValueError("inline image color space is unsupported")
     family, channels = selected
-    return family, channels, width * height * channels
+    samples = width * height * channels
+    if samples > _MAX_INLINE_SAMPLES:
+        raise ValueError("inline image sample count exceeds the qualified limit")
+    raw_filter = settings.get("/F", settings.get("/Filter"))
+    if raw_filter is not None and (
+        not isinstance(raw_filter, NameObject) or str(raw_filter) not in _FILTERS
+    ):
+        raise ValueError("inline image filter is unsupported")
+    return family, channels, samples, str(raw_filter) if raw_filter is not None else None
+
+
+def _filtered_length(stream: BytesIO, decoded: bytes, filter_name: str) -> int:
+    start = stream.tell()
+    if filter_name in ("/AHx", "/ASCIIHexDecode"):
+        end = decoded.find(b">", start)
+        if end < 0:
+            raise ValueError("inline image has no filter end marker")
+        return end + 1 - start
+    if filter_name in ("/A85", "/ASCII85Decode"):
+        end = decoded.find(b"~>", start)
+        if end < 0:
+            raise ValueError("inline image has no filter end marker")
+        return end + 2 - start
+    while control := stream.read(1):
+        if control[0] == 128:  # noqa: PLR2004 - RunLength end marker
+            return stream.tell() - start
+        count = control[0] + 1 if control[0] < 128 else 1  # noqa: PLR2004
+        if len(stream.read(count)) != count:
+            break
+    raise ValueError("inline image has no filter end marker")
 
 
 def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
     settings = _settings(stream)
-    family, channels, length = _format(settings)
+    family, channels, samples, filter_name = _format(settings)
     offset = stream.tell()
+    length = _filtered_length(stream, decoded, filter_name) if filter_name is not None else samples
+    stream.seek(offset)
     data = stream.read(length)
     if len(data) != length or stream.read(1) not in _WHITESPACE:
         raise ValueError("inline image data length differs")
@@ -155,12 +206,19 @@ def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
         stream.seek(-1, 1)
     end = stream.tell()
     return InlineImage(
-        offset, data, decoded[start:offset], decoded[offset + length : end], family, channels
+        offset,
+        data,
+        decoded[start:offset],
+        decoded[offset + length : end],
+        family,
+        channels,
+        filter_name,
+        samples,
     )
 
 
 def scan_inline_images(decoded: bytes) -> tuple[InlineImage, ...]:
-    """Find qualified fixed-length inline images without native lexical records."""
+    """Find qualified inline images without native lexical records."""
     stream = BytesIO(decoded)
     images = []
     while token := stream.read(1):
@@ -179,11 +237,37 @@ def scan_inline_images(decoded: bytes) -> tuple[InlineImage, ...]:
     return tuple(images)
 
 
+def _encode_samples(samples: bytes, filter_name: str | None) -> bytes:
+    if filter_name is None:
+        return samples
+    if filter_name in ("/AHx", "/ASCIIHexDecode"):
+        return samples.hex().upper().encode("ascii") + b">"
+    if filter_name in ("/A85", "/ASCII85Decode"):
+        return base64.a85encode(samples) + b"~>"
+    output = bytearray()
+    for offset in range(0, len(samples), 128):
+        chunk = samples[offset : offset + 128]
+        output.append(len(chunk) - 1)
+        output.extend(chunk)
+    output.append(128)
+    return bytes(output)
+
+
 def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> bytes:
     """Apply a color operation to every complete Gray or RGB pixel."""
+    try:
+        samples = (
+            _decode_plain_filter(image.filter, image.data, image.samples)
+            if image.filter is not None
+            else image.data
+        )
+    except InspectionError as error:
+        raise ValueError("inline image filter data is invalid") from error
+    if len(samples) != image.samples:
+        raise ValueError("inline image decoded sample count differs")
     updated = bytearray()
-    for offset in range(0, len(image.data), image.channels):
-        sample = image.data[offset : offset + image.channels]
+    for offset in range(0, len(samples), image.channels):
+        sample = samples[offset : offset + image.channels]
         rgb: RGB8 = (
             (sample[0], sample[0], sample[0])
             if image.channels == 1
@@ -194,7 +278,7 @@ def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> byt
         if target.family != image.family:
             raise ValueError("inline image target changes its channel count")
         updated.extend(quantize(component) for component in target.components)
-    return bytes(updated)
+    return _encode_samples(bytes(updated), image.filter)
 
 
 def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext) -> bytes:

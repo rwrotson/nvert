@@ -134,10 +134,79 @@ TEST(ScanTest, RejectsInlineImagesWithUnknownLengthsOrMissingEnd) {
   for (const std::string& content :
        {"BI /W 1 /H 1 /CS /G ID x EI",
         "BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID x EI",
+        "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 78 EI",
         "BI /W 1 /H 1 /CS /G /BPC 8 ID x EX"}) {
     EXPECT_TRUE(ErrorMessage([&] {
                   ScanOne(content);
                 }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+  }
+}
+
+TEST(ScanTest, ScansSelfTerminatingFilteredInlineImages) {
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 784549> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /A85 ID Gb~> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /RL ID " +
+      std::string(
+          "\x03"
+          "EI x"
+          "\x80",
+          6) +
+      " EI 0.5 g";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>({"784549>", "Gb~>",
+                                            std::string("\x03"
+                                                        "EI x"
+                                                        "\x80",
+                                                        6)}));
+  EXPECT_EQ(spans.back().raw, "g");
+}
+
+TEST(ScanTest, AcceptsFullFilteredInlineNamesAndRunLengthRepeat) {
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /Filter /ASCIIHexDecode ID 78> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /ASCII85Decode ID Gb~> EI "
+      "BI /W 3 /H 1 /CS /G /BPC 8 /F /RunLengthDecode ID " +
+      std::string(
+          "\xfe"
+          "x"
+          "\x80",
+          3) +
+      " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>({"78>", "Gb~>",
+                                            std::string("\xfe"
+                                                        "x"
+                                                        "\x80",
+                                                        3)}));
+}
+
+TEST(ScanTest, RejectsMalformedFilteredInlineHeadersAndData) {
+  const std::vector<std::string> contents = {
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F 1 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /F /AHx ID 78> EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /Foo 1 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /A85 ID Gb EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /RL ID " + std::string("\x02"
+                                                            "x",
+                                                            2),
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /RL ID " + std::string("\x00"
+                                                            "x",
+                                                            2),
+  };
+  for (const std::string& content : contents) {
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(content);
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"))
+        << content;
   }
 }
 

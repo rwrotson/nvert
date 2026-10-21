@@ -1019,7 +1019,7 @@ def _inline_image_settings(stream: BytesIO) -> dict[str, PdfObject]:
     return settings
 
 
-def _inline_image_length(settings: dict[str, PdfObject]) -> int:
+def _inline_image_length(settings: dict[str, PdfObject]) -> tuple[int, str | None]:
     width = settings.get("/W", settings.get("/Width"))
     height = settings.get("/H", settings.get("/Height"))
     bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
@@ -1033,18 +1033,67 @@ def _inline_image_length(settings: dict[str, PdfObject]) -> int:
         or bits != _IMAGE_BITS
         or not isinstance(space, NameObject)
         or set(settings)
-        - {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
+        - {
+            "/W",
+            "/Width",
+            "/H",
+            "/Height",
+            "/BPC",
+            "/BitsPerComponent",
+            "/CS",
+            "/ColorSpace",
+            "/F",
+            "/Filter",
+        }
+        or ("/F" in settings and "/Filter" in settings)
     ):
         raise _fail("inline image parameters are unsupported")
     channels = {"/G": 1, "/DeviceGray": 1, "/RGB": 3, "/DeviceRGB": 3}.get(str(space))
     if channels is None:
         raise _fail("inline image color space is unsupported")
-    return width * height * channels
+    filter_value = settings.get("/F", settings.get("/Filter"))
+    if filter_value is not None and (
+        not isinstance(filter_value, NameObject)
+        or str(filter_value)
+        not in ("/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode")
+    ):
+        raise _fail("inline image filter is unsupported")
+    return width * height * channels, str(filter_value) if filter_value is not None else None
+
+
+def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
+    start = stream.tell()
+    if filter_name in ("/AHx", "/ASCIIHexDecode"):
+        marker = b">"
+    elif filter_name in ("/A85", "/ASCII85Decode"):
+        marker = b"~>"
+    else:
+        return _run_length_inline_length(stream)
+    end = stream.getvalue().find(marker, start)
+    if end < 0:
+        raise _fail("inline image has no filter end marker")
+    stream.seek(end + len(marker))
+    return stream.tell() - start
+
+
+def _run_length_inline_length(stream: BytesIO) -> int:
+    start = stream.tell()
+    while token := stream.read(1):
+        if token[0] == 128:  # noqa: PLR2004 - RunLength end marker
+            return stream.tell() - start
+        count = token[0] + 1 if token[0] < 128 else 1  # noqa: PLR2004
+        if len(stream.read(count)) != count:
+            break
+    raise _fail("inline image has no filter end marker")
 
 
 def _skip_inline_image(stream: BytesIO) -> None:
-    """Skip a fixed-length inline image independently of native lexical spans."""
-    length = _inline_image_length(_inline_image_settings(stream))
+    """Skip an inline image independently of native lexical spans."""
+    length, filter_name = _inline_image_length(_inline_image_settings(stream))
+    if filter_name is not None:
+        start = stream.tell()
+        length = _filtered_inline_length(stream, filter_name)
+        stream.seek(start)
     if len(stream.read(length)) != length or stream.read(1) not in _WHITESPACE:
         raise _fail("inline image data length differs")
     if _next_inline_character(stream) != b"E" or stream.read(1) != b"I":
@@ -2447,6 +2496,8 @@ def _check_inline_pair(
         or before.trailer != after.trailer
         or before.family != after.family
         or before.channels != after.channels
+        or before.filter != after.filter
+        or before.samples != after.samples
     ):
         raise _fail("inline image parameters changed")
     expected = before.data
