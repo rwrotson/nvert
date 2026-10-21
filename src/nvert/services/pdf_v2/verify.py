@@ -414,6 +414,7 @@ def _check_revised_object(
         if (
             original.get("/FunctionType") != _CALCULATOR_FUNCTION
             and original.get("/Subtype") != "/Image"
+            and original.get("/Subtype") != "/Form"
             and decoded != original.read_bytes()
         ):
             raise VerificationError("mesh or sampled data changed", check="existing_objects")

@@ -595,7 +595,30 @@ def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> gene
     """Build a qualified shading or function object from its untouched raw entries."""
     if revision.ref not in snapshot.inventory.reachable_refs:
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision is not reachable")
-    if revision.ref in snapshot.content_streams or revision.ref in snapshot.inventory.page_refs:
+    appearance_refs = {
+        use.stream
+        for page in snapshot.inventory.page_annotations
+        for annotation in page.annotations
+        for use in annotation.appearances
+    }
+    shared_appearance = (
+        any(revision.ref in item.streams for item in snapshot.inventory.page_contents)
+        or revision.ref in snapshot.inventory.glyph_streams
+        or any(
+            binding.target == revision.ref
+            for resources in snapshot.inventory.page_resources
+            for binding in resources.bindings
+        )
+        or any(
+            binding.target == revision.ref
+            for resources in snapshot.inventory.resource_streams
+            for binding in resources.bindings
+        )
+    )
+    if revision.ref in snapshot.inventory.page_refs or (
+        revision.ref in snapshot.content_streams
+        and (revision.ref not in appearance_refs or shared_appearance)
+    ):
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision targets content or a page")
     if len(dict(revision.entries)) != len(revision.entries):
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision repeats an entry")

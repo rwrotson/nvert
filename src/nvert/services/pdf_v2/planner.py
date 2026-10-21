@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 from nvert.services.pdf_v2.annotations import plan_annotations
+from nvert.services.pdf_v2.appearances import plan_appearances
 from nvert.services.pdf_v2.background import (
     PageBackground,
     canvas_failure,
@@ -663,7 +664,10 @@ def _nonpainting_appearance(data: bytes) -> bool:
 
 
 def _appearance_blockers(
-    source: bytes, inventory: DocumentInventory, policy: TransformPolicy
+    source: bytes,
+    inventory: DocumentInventory,
+    policy: TransformPolicy,
+    revised: frozenset[ObjectRef],
 ) -> list[PlanBlocker]:
     appearances = [
         (page_index, use.stream)
@@ -683,7 +687,7 @@ def _appearance_blockers(
             "annotation appearance has unsupported content",
         )
         for page_index, stream in appearances
-        if not _nonpainting_appearance(decoder.decode_stream(stream))
+        if stream not in revised and not _nonpainting_appearance(decoder.decode_stream(stream))
     ]
 
 
@@ -953,6 +957,7 @@ def plan_bytes(
         pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
         image_result = plan_images(source, inventory, native.pages, operation, policy)
         annotation_result = plan_annotations(source, inventory, operation, policy)
+        appearance_result = plan_appearances(source, inventory, operation, policy)
         images_recolored = image_result.recolored
         blockers.extend(
             PlanBlocker(
@@ -964,7 +969,14 @@ def plan_bytes(
             )
             for item in image_result.failures
         )
-        blockers.extend(_appearance_blockers(source, inventory, policy))
+        blockers.extend(
+            _appearance_blockers(
+                source,
+                inventory,
+                policy,
+                appearance_result.qualified_refs,
+            )
+        )
         blockers.extend(
             PlanBlocker(
                 RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
@@ -989,6 +1001,7 @@ def plan_bytes(
                 *shading_result.revisions,
                 *image_result.revisions,
                 *annotation_result.revisions,
+                *appearance_result.revisions,
             )
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             affected = tuple(
@@ -998,6 +1011,7 @@ def plan_bytes(
                         *shading_result.affected_pages,
                         *image_result.affected_pages,
                         *annotation_result.affected_pages,
+                        *appearance_result.affected_pages,
                         *(index for index, _ in pages.canvases),
                     }
                 )

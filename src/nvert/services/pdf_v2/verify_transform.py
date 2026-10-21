@@ -25,6 +25,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.annotations import parse_default_appearance
+from nvert.services.pdf_v2.appearances import qualified_appearance
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, format_number, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
@@ -2396,6 +2397,42 @@ def _check_annotation_revisions(
     return changed, affected
 
 
+def _check_appearance_revisions(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    inventory: DocumentInventory,
+    plan: TransformPlan,
+) -> tuple[set[ObjectRef], set[int]]:
+    revised = {item.ref: item for item in plan.object_revisions}
+    changed: set[ObjectRef] = set()
+    affected: set[int] = set()
+    if isinstance(plan.operation, Background) or not plan.selector.paths:
+        return changed, affected
+    for page_index, page in enumerate(inventory.page_annotations):
+        for annotation in page.annotations:
+            for use in annotation.appearances:
+                try:
+                    program = qualified_appearance(
+                        decoders[0], inventory, page_index, annotation.ref, use.stream
+                    )
+                except ValueError:
+                    continue
+                target = plan.operation.apply(program.color)
+                if target == program.color:
+                    continue
+                expected = program.render(target)
+                revision = revised.get(use.stream)
+                if (
+                    revision is None
+                    or revision.entries
+                    or revision.decoded != expected
+                    or decoders[1].decode_stream(use.stream) != expected
+                ):
+                    raise _fail("annotation appearance color differs from operation")
+                changed.add(use.stream)
+                affected.add(page_index)
+    return changed, affected
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
@@ -2416,6 +2453,9 @@ def _check_contract(
         if _is_image_revision(decoders[0], revision.ref)
     }
     annotation_revisions, annotation_pages = _check_annotation_revisions(
+        decoders, inventories[0], plan
+    )
+    appearance_revisions, appearance_pages = _check_appearance_revisions(
         decoders, inventories[0], plan
     )
     rebound = {update.page for update in plan.isolation.updates}
@@ -2462,6 +2502,7 @@ def _check_contract(
             or shading_changed
             or image_revisions & original.images
             or page_index in annotation_pages
+            or page_index in appearance_pages
         ):
             affected.append(page_index)
     screens = _Screens.load(
@@ -2479,7 +2520,9 @@ def _check_contract(
     for original, updated, background in zip(originals, updates, backgrounds, strict=True):
         _compare_page((original, updated), plan, background, screens)
     _check_image_revisions(decoders, originals, inventories[0], plan, image_revisions)
-    if not changed_objects <= selected_shading_refs | image_revisions | annotation_revisions:
+    if not changed_objects <= (
+        selected_shading_refs | image_revisions | annotation_revisions | appearance_revisions
+    ):
         raise _fail("object revision is outside selected color surfaces")
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):

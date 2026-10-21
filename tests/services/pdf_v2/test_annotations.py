@@ -113,6 +113,83 @@ def test_rollover_appearance_is_checked_even_if_normal_is_nonpainting(content_pd
     }
 
 
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (b"0.2 G 0 0 1 1 re S", b"0.8 G 0 0 1 1 re S"),
+        (b"0.2 0.4 0.6 rg 0 0 1 1 re f", b"0.8 0.6 0.4 rg 0 0 1 1 re f"),
+    ],
+)
+def test_static_link_appearance_is_recolored_and_verified(
+    content_pdf: Build, content: bytes, expected: bytes
+) -> None:
+    source = _appearance_only(content_pdf, content)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert len(plan.object_revisions) == 1
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.read_bytes() == expected
+
+
+@pytest.mark.parametrize("wrong_content", [b"0.7 G 0 0 1 1 re S", b"0.8 G 0 0 2 1 re S"])
+def test_appearance_verifier_rejects_wrong_color_or_geometry(
+    content_pdf: Build, wrong_content: bytes
+) -> None:
+    source = _appearance_only(content_pdf, b"0.2 G 0 0 1 1 re S")
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    revision = plan.object_revisions[0]
+    wrong = replace(
+        plan,
+        object_revisions=(replace(revision, decoded=wrong_content),),
+    )
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+
+    with pytest.raises(VerificationError, match="appearance color differs"):
+        verify_transform(source, candidate, wrong)
+
+
+def test_gray_appearance_can_expand_to_rgb(content_pdf: Build) -> None:
+    source = _appearance_only(content_pdf, b"0.2 G 0 0 1 1 re S")
+    plan = plan_bytes(source, SetColor((255, 0, 128)))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.read_bytes().startswith(b"1 0 0.501961 RG ")
+
+
+def test_unselected_appearance_color_stays_unchanged(content_pdf: Build) -> None:
+    source = _appearance_only(content_pdf, b"0.2 G 0 0 1 1 re S")
+    plan = plan_bytes(source, Replace((0, 0, 0), (255, 255, 255)))
+
+    assert plan.unchanged
+    verify_transform(source, source, plan)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"0.2 G 0 0 1 1 re S q Q", b"0.2 G 0 0 1 1 re f", b"1.2 G 0 0 1 1 re S"],
+)
+def test_unsupported_painted_appearance_remains_blocked(content_pdf: Build, content: bytes) -> None:
+    source = _appearance_only(content_pdf, content)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
+        blocker.code for blocker in plan.blockers
+    }
+
+
 @pytest.mark.parametrize("subtype", ["Link", "Square", "Circle"])
 def test_static_annotation_colors_are_revised_and_verified(
     content_pdf: Build, subtype: str
