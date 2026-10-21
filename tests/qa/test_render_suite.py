@@ -10,6 +10,7 @@ from nvert.services.pdf_v2 import (
     Background,
     ColorOperation,
     Invert,
+    TransformPolicy,
     apply_transform,
     plan_transform,
 )
@@ -95,7 +96,7 @@ def _with_annotation(path: Path, rect: tuple[int, int, int, int]) -> bytes:
             F=4,
             AP=pikepdf.Dictionary(N=pdf.make_indirect(appearance)),
         )
-        pdf.pages[0].obj.Annots = pdf.make_indirect(pikepdf.Array([annotation]))
+        pdf.pages[0].obj.Annots = pdf.make_indirect(pikepdf.Array([pdf.make_indirect(annotation)]))
         output = BytesIO()
         pdf.save(output)
         return output.getvalue()
@@ -241,11 +242,14 @@ def test_preserved_image_and_changed_sample(
 
 
 def _planned_inversion(
-    source: bytes, tmp_path: Path, operation: ColorOperation | None = None
+    source: bytes,
+    tmp_path: Path,
+    operation: ColorOperation | None = None,
+    policy: TransformPolicy | None = None,
 ) -> bytes:
     path = tmp_path / "planned-source.pdf"
     path.write_bytes(source)
-    plan = plan_transform(path, operation or Invert())
+    plan = plan_transform(path, operation or Invert(), policy)
     assert not plan.rejected, plan.blockers
     output = tmp_path / "planned-output.pdf"
     output.unlink(missing_ok=True)
@@ -290,6 +294,31 @@ def test_planned_inversion_matches_the_independent_expectation(
     original = make_pdf(
         RED_RECT + CIRCLE + gray_text, name="mixed.pdf", resources=_helvetica
     ).read_bytes()
+
+    _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_image_recolor_matches_rendered_inversion(
+    make_pdf: Callable[..., Path], make_image: ImageFactory, tmp_path: Path, dpi: int
+) -> None:
+    samples = bytes([0, 85, 170, 255])
+    original = make_pdf(
+        IMAGE_DRAW,
+        name="recolor-image.pdf",
+        resources=_image_resources(make_image, samples),
+    ).read_bytes()
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_annotation_recolor_matches_rendered_inversion(
+    make_pdf: Callable[..., Path], tmp_path: Path, dpi: int
+) -> None:
+    original = _with_annotation(make_pdf(b"", name="recolor-annotation.pdf"), (100, 100, 200, 150))
 
     _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)
 

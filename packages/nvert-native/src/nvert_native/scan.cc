@@ -30,6 +30,8 @@
 namespace nvert_native {
 namespace {
 
+constexpr std::size_t kMaxInlineFilterChain = 8;
+
 // Collects decoded stream bytes and rejects output beyond a byte limit.
 class LimitedBuffer final : public Pipeline {
  public:
@@ -456,7 +458,7 @@ class InlineScanner {
       if (token.getType() == QPDFTokenizer::tt_array_close) {
         state_ = State::kKey;
       } else {
-        if (filter_count_ >= 4) {
+        if (filter_count_ >= kMaxInlineFilterChain) {
           throw std::runtime_error(
               "UNSUPPORTED_INLINE_IMAGE: image filter chain");
         }

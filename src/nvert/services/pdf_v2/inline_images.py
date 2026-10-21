@@ -38,8 +38,9 @@ _FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
 _LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
 _COMPRESSED_FILTERS = _FLATE_FILTERS | _LZW_FILTERS
 _MIN_FILTER_CHAIN_LENGTH = 1
-_MAX_FILTER_CHAIN_LENGTH = 4
+_MAX_FILTER_CHAIN_LENGTH = 8
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
+_MAX_INLINE_ENCODED_BYTES = 4 * 1024 * 1024
 _DEFAULT_LZW_CLEAR_CODES = 1_024
 
 
@@ -320,6 +321,8 @@ def _encode_samples(samples: bytes, filters: tuple[str, ...], max_lzw_clear_code
     encoded = samples
     for filter_name in reversed(filters):
         encoded = _encode_filter(encoded, filter_name, max_lzw_clear_codes)
+        if len(encoded) > _MAX_INLINE_ENCODED_BYTES:
+            raise ValueError("inline image encoded data exceeds the qualified limit")
     return encoded
 
 

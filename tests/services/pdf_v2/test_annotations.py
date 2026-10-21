@@ -312,6 +312,25 @@ def test_multiple_appearance_paints_recolor_independently(content_pdf: Build) ->
         )
 
 
+def test_curved_appearance_and_even_odd_fill_are_recolored(content_pdf: Build) -> None:
+    source = _appearance_only(
+        content_pdf,
+        b"0.2 g 0 0 1 1 re 0.2 0.2 0.6 0.6 re f* 0.3 G 0 0 m 0 1 1 1 1 0 c 1 -1 0 -1 0 0 c h S",
+        subtype="Circle",
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.read_bytes() == (
+            b"0.8 g 0 0 1 1 re 0.2 0.2 0.6 0.6 re f* 0.7 G 0 0 m 0 1 1 1 1 0 c 1 -1 0 -1 0 0 c h S"
+        )
+
+
 def test_multiple_appearance_paints_verify_every_color(content_pdf: Build) -> None:
     source = _appearance_only(content_pdf, b"0.2 g 0 0 1 1 re f 0.3 G 0 0 1 1 re S")
     plan = plan_bytes(source, Invert(canvas="preserve"))

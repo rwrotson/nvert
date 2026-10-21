@@ -21,7 +21,7 @@ from nvert.services.pdf_v2 import (
     plan_bytes,
 )
 from nvert.services.pdf_v2.errors import VerificationError
-from nvert.services.pdf_v2.inline_images import scan_inline_images
+from nvert.services.pdf_v2.inline_images import _encode_samples, scan_inline_images
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import (
     _check_packed_image_color_key,
@@ -1145,7 +1145,7 @@ def test_recolor_inline_filter_chain(
         b"[/Fl /AHx]",
         b"[/AHx /DCT]",
         b"[/AHx /Fl /Fl]",
-        b"[/AHx /RL /A85 /AHx /Fl]",
+        b"[/AHx /RL /A85 /AHx /RL /A85 /AHx /RL /Fl]",
     ],
 )
 def test_inline_parser_rejects_other_filter_chains(filters: bytes) -> None:
@@ -1177,6 +1177,16 @@ def test_inline_chain_rejects_invalid_inner_flate(content_pdf: Build) -> None:
         ("ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "LZWDecode"),
         ("ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "ASCIIHexDecode"),
         ("RunLengthDecode", "RunLengthDecode", "ASCIIHexDecode", "FlateDecode"),
+        (
+            "ASCIIHexDecode",
+            "ASCII85Decode",
+            "RunLengthDecode",
+            "ASCIIHexDecode",
+            "ASCII85Decode",
+            "RunLengthDecode",
+            "ASCIIHexDecode",
+            "FlateDecode",
+        ),
     ],
 )
 def test_recolor_inline_filter_array(content_pdf: Build, names: tuple[str, ...]) -> None:
@@ -1216,6 +1226,11 @@ def test_inline_multi_filter_chain_rejects_invalid_inner_data(content_pdf: Build
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_long_inline_chain_rejects_encoded_expansion() -> None:
+    with pytest.raises(ValueError, match="encoded data exceeds"):
+        _encode_samples(b"x" * 17_000, ("/AHx",) * 8, 1_024)
 
 
 @pytest.mark.parametrize(

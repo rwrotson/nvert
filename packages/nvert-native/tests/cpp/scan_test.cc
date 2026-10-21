@@ -362,6 +362,18 @@ TEST(ScanTest, ScansSeveralPlainInlineFiltersBeforeCompression) {
                                                         5)}));
 }
 
+TEST(ScanTest, ScansEightInlineFilters) {
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 "
+      "/F [/AHx /A85 /RL /AHx /A85 /RL /AHx /Fl] ID 78> EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, "78>");
+}
+
 TEST(ScanTest, ScansSingleNameInlineFilterArrays) {
   const std::string flate = Compress("x");
   const std::string lzw("\x80\x1e\x20\x20", 4);
@@ -399,7 +411,8 @@ TEST(ScanTest, RejectsOtherInlineFilterChains) {
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/DCT] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl /A85] ID x EI",
-      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /A85 /RL /AHx /Fl] ID x EI",
+      std::string("BI /W 1 /H 1 /CS /G /BPC 8 ") +
+          "/F [/AHx /A85 /RL /AHx /A85 /RL /AHx /RL /Fl] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl /Fl] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [1 /Fl] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx 1] ID x EI",

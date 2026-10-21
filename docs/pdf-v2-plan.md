@@ -2785,9 +2785,10 @@ parent links while the path selector controls the `/MK` edit.
 Nonpainting annotation appearance streams containing balanced `q` and `Q` operators, whitespace,
 and comments can remain unchanged while page content is edited. A static Link, Square, or Circle
 annotation without separate color entries and with unshared direct `/N`, `/R`, and `/D` Form
-streams can recolor up to sixteen independent canonical DeviceGray or DeviceRGB rectangle fills or
-line strokes in each stream, optionally enclosed by `q` and `Q`. Each paint has its own explicit
-color instruction. Direct `/C` and `/IC` entries on these annotations
+streams can recolor up to sixteen independent canonical DeviceGray or DeviceRGB path paints,
+including rectangles, line segments, cubic curves, and closed paths, in each stream, optionally
+enclosed by `q` and `Q`. Even-odd fills and closing strokes are qualified. Each paint has its own
+explicit color instruction. Direct `/C` and `/IC` entries on these annotations
 can be recolored in the same incremental PDF revision as their appearances. The verifier checks
 each operation result and preserves geometry and appearance references. Named `/N`, `/R`, and `/D`
 state maps with the same state
@@ -2798,14 +2799,19 @@ DeviceGray and DeviceRGB inline images are preserved with `images=skip` and reco
 page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
 ASCIIHex, ASCII85, and RunLength data with explicit end markers, and Flate data whose zlib stream
 reaches its end. Default-early-change LZW data is also qualified when its end code and padding
-are valid. A one-name `/Filter` array is equivalent to that filter name. Chains of up to four
+are valid. A one-name `/Filter` array is equivalent to that filter name. Chains of up to eight
 filters may contain ASCIIHex, ASCII85, or RunLength stages,
 with Flate or LZW only as the final stage. Each qualified filter chain requires an exact decoded
 sample count and no filter parameters. Repeated
 Form uses share the same stream edit; protected and non-Form invocations remain blocked. The
 independent verifier checks the header and each pixel against the operation while preserving
-dimensions and surrounding content, including stream clones. Longer or lossy inline filter chains,
-other painted annotation appearances, and other `/MK` cases remain for later Stage 6 work.
+dimensions and surrounding content, including stream clones. Each encoded inline filter stage is
+bounded to 4 MiB. Chains longer than eight stages, lossy inline codecs, and inline bit depths other
+than eight remain explicit blockers. Image XObjects with DCT, JPX, CCITT, or JBIG2 pixel data,
+image-stream masks, `/Matte`, and embedded alpha remain outside the qualified recolor subset.
+Annotation appearance programs with text, graphics-state operators, resources, or shared streams
+remain blockers, as do Widgets with `/AP` and indirect or CMYK `/MK` colors. Stage 6 treats these
+unqualified cases as explicit rejections and never flattens them.
 
 Acceptance:
 
@@ -2814,6 +2820,13 @@ Acceptance:
 - Shared image/mask roles, color-key collisions, and unqualified premultiplication are tested.
 - Annotation behavior, links, fields, and appearance-state selection remain intact.
 - Dynamic cases and unsupported codecs are explicit blockers, with no flattening fallback.
+
+Completion (2026-10-21): the qualified Stage 6 service paths and acceptance checks are complete.
+`uv run poe check` passes with 2,009 Python tests at 95.10% branch coverage and 146 native C++
+tests at 98.94% line, 95.31% branch, and 100% function coverage. The 124 local QA tests pass;
+synthetic image and annotation recolors pass PDFium and MuPDF checks at 72 and 144 DPI.
+The external smoke corpus still reflects the Stage 5 default image-skipping path. The unqualified
+Stage 6 cases above remain explicit blockers.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 

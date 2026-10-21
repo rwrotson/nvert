@@ -25,6 +25,24 @@ def test_appearance_parser_accepts_sixteen_paints() -> None:
 @pytest.mark.parametrize(
     "content",
     [
+        b"0.2 g 0 0 1 1 re 0.2 0.2 0.6 0.6 re f*",
+        b"0.2 G 0 0 m 0 1 1 1 1 0 c 1 -1 0 -1 0 0 c h S",
+        b"0.2 G 0 0 m 1 0 l 1 1 l s",
+        b"0.2 g 0 0 m 1 0 l 1 1 l h f",
+    ],
+)
+def test_appearance_parser_accepts_closed_paths_and_curves(content: bytes) -> None:
+    program = parse_appearance(content)
+
+    rendered = program.render(tuple(paint.color.inverted() for paint in program.paints))
+    assert rendered.endswith(program.paints[0].geometry[-1] + b" " + program.paints[0].paint)
+    operator = b"G" if program.paints[0].paint in (b"S", b"s") else b"g"
+    assert b"0.8 " + operator in rendered
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
         b"",
         b"q Q",
         b"0.2 g 0 0 1 1 re f ",
@@ -37,6 +55,13 @@ def test_appearance_parser_accepts_sixteen_paints() -> None:
         b"0.2 G 0 0 m 1 1 l f",
         b"0.2 g 0 0 1 1 l S",
         b"0.2 G 0 0 m 1 1 re S",
+        b"0.2 g 0 0 m 1 1 l f",
+        b"0.2 G 0 0 m 1 1 c S",
+        b"0.2 G 0 0 m h S",
+        b"0.2 g 0 0 1 1 re 2 2 3 3 re h f*",
+        b"0.2 G 0 0 m 1 1 l h h S",
+        b"0.2 g 0 0 1 1 re B",
+        b"0.2 G 0 0 m" + b" 1 1 l" * 17 + b" S",
         b"0.2 G a 0 1 1 re S",
         b"nan G 0 0 1 1 re S",
         b"1.2 G 0 0 1 1 re S",
