@@ -37,6 +37,7 @@ from nvert.services.pdf_v2.inline_images import (
     scan_inline_images,
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf_v2.lzw import inline_lzw_length
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -1024,12 +1025,12 @@ def _inline_image_settings(stream: BytesIO) -> dict[str, PdfObject]:
 
 def _inline_filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
     plain = {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
-    flate = {"/Fl", "/FlateDecode"}
+    compressed = {"/Fl", "/FlateDecode", "/LZW", "/LZWDecode"}
     if raw_filter is None:
         return ()
     if isinstance(raw_filter, NameObject):
         name = str(raw_filter)
-        if name not in plain | flate:
+        if name not in plain | compressed:
             raise _fail("inline image filter is unsupported")
         return (name,)
     if isinstance(raw_filter, ArrayObject):
@@ -1038,7 +1039,7 @@ def _inline_filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
         ):
             raise _fail("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if names[0] not in plain or names[1] not in flate:
+        if names[0] not in plain or names[1] not in compressed:
             raise _fail("inline image filter chain is unsupported")
         return names
     raise _fail("inline image filter is unsupported")
@@ -1083,6 +1084,13 @@ def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
     start = stream.tell()
     if filter_name in ("/Fl", "/FlateDecode"):
         length = _flate_inline_length(stream.read())
+        stream.seek(start + length)
+        return length
+    if filter_name in ("/LZW", "/LZWDecode"):
+        try:
+            length = inline_lzw_length(stream.read(), max_clear_codes=1_024)
+        except InspectionError as error:
+            raise _fail("inline image LZW data is invalid") from error
         stream.seek(start + length)
         return length
     if filter_name in ("/AHx", "/ASCIIHexDecode"):

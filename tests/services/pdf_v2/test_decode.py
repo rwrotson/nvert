@@ -1,3 +1,4 @@
+import hashlib
 import zlib
 from base64 import a85encode
 from collections.abc import Callable
@@ -14,7 +15,7 @@ from pypdf.generic import StreamObject
 from nvert.services.pdf_v2 import IndependentContentDecoder, decode, inspect_bytes
 from nvert.services.pdf_v2.decode import decode_stream_bytes
 from nvert.services.pdf_v2.errors import InspectionError
-from nvert.services.pdf_v2.lzw import decode_lzw
+from nvert.services.pdf_v2.lzw import decode_lzw, encode_lzw, inline_lzw_length
 from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef, PageContents
 
 
@@ -599,6 +600,25 @@ def test_decoder_qualifies_lzw_content(length: int) -> None:
         )
         == content
     )
+
+
+@pytest.mark.parametrize("length", [0, 1, 255, 256, 500, 1_000, 5_000, 20_000])
+def test_inline_lzw_encoder_roundtrips_across_widths_and_resets(length: int) -> None:
+    samples = b"".join(
+        hashlib.sha256(index.to_bytes(4, "big")).digest() for index in range((length + 31) // 32)
+    )[:length]
+    encoded = encode_lzw(samples, max_clear_codes=1_024)
+
+    assert inline_lzw_length(encoded + b" EI", max_clear_codes=1_024) == len(encoded)
+    assert decode_lzw(encoded, length, max_clear_codes=1_024) == samples
+    assert LzwCodec().decode(encoded) == samples
+
+
+def test_inline_lzw_encoder_enforces_clear_code_limit() -> None:
+    samples = b"".join(hashlib.sha256(index.to_bytes(4, "big")).digest() for index in range(157))
+
+    with pytest.raises(InspectionError, match="LZW clear-code limit exceeded"):
+        encode_lzw(samples, max_clear_codes=1)
 
 
 @pytest.mark.parametrize(

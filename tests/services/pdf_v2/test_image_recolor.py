@@ -9,6 +9,7 @@ from typing import Any, cast
 import pikepdf
 import pytest
 from pypdf import PdfReader
+from pypdf._codecs._codecs import LzwCodec
 from pypdf.generic import DictionaryObject, StreamObject
 
 from nvert.services.pdf_v2 import (
@@ -1140,7 +1141,7 @@ def test_recolor_inline_filter_chain(
 
 @pytest.mark.parametrize(
     "filters",
-    [b"[/Fl /AHx]", b"[/AHx /LZW]", b"[/AHx]", b"[/AHx /Fl /Fl]"],
+    [b"[/Fl /AHx]", b"[/AHx /DCT]", b"[/AHx]", b"[/AHx /Fl /Fl]"],
 )
 def test_inline_parser_rejects_other_filter_chains(filters: bytes) -> None:
     content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F " + filters + b" ID x EI"
@@ -1155,6 +1156,88 @@ def test_inline_chain_rejects_invalid_inner_flate(content_pdf: Build) -> None:
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    ("outer", "name", "samples"),
+    [
+        (None, b"/LZW", b"x"),
+        (None, b"/LZWDecode", b"xyz"),
+        (b"/AHx", b"/LZW", b"xyz"),
+        (b"/A85", b"/LZWDecode", b"xyz"),
+        (b"/RL", b"/LZW", b"x"),
+    ],
+)
+def test_recolor_inline_lzw(
+    content_pdf: Build, outer: bytes | None, name: bytes, samples: bytes
+) -> None:
+    compressed = LzwCodec().encode(samples)
+    if outer == b"/AHx":
+        encoded = compressed.hex().encode("ascii") + b">"
+    elif outer == b"/A85":
+        encoded = base64.a85encode(compressed) + b"~>"
+    elif outer == b"/RL":
+        encoded = bytes((len(compressed) - 1,)) + compressed + b"\x80"
+    else:
+        encoded = compressed
+    filters = name if outer is None else b"[" + outer + b" " + name + b"]"
+    space = b"/G" if len(samples) == 1 else b"/RGB"
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS "
+        + space
+        + b" /BPC 8 /F "
+        + filters
+        + b" ID "
+        + encoded
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    if outer == b"/AHx":
+        compressed = bytes.fromhex(image.data[:-1].decode("ascii"))
+    elif outer == b"/A85":
+        compressed = base64.a85decode(image.data[:-2])
+    elif outer == b"/RL":
+        compressed = image.data[1:-1]
+        assert image.data[0] == len(compressed) - 1
+    else:
+        compressed = image.data
+    assert LzwCodec().decode(compressed) == bytes(255 - sample for sample in samples)
+    assert b"0.8 g" in content
+
+
+@pytest.mark.parametrize("encoded", [b"bad", b"\x80\x1e\x20", b"\x80\x1e\x20\x21", b"\x80\x80"])
+def test_inline_lzw_rejects_malformed_stream(content_pdf: Build, encoded: bytes) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F /LZW ID " + encoded + b" EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert plan.rejected
+
+
+def test_inline_lzw_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
+    original = LzwCodec().encode(b"x")
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F /LZW ID " + original + b" EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected, plan.blockers
+    wrong = replace(
+        plan,
+        revisions=(
+            replace(
+                plan.revisions[0],
+                patches=(replace(plan.revisions[0].patches[0], replacement=original),),
+            ),
+        ),
+    )
+    candidate = append_content_batch_revision(source, wrong.input_sha256, wrong.revisions)
+
+    with pytest.raises(VerificationError, match="inline image pixels differ"):
+        verify_transform(source, candidate, wrong)
 
 
 def test_run_length_flate_chain_keeps_ei_inside_payload(content_pdf: Build) -> None:

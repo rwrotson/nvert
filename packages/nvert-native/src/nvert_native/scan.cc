@@ -162,6 +162,60 @@ std::size_t FlateLength(const std::string& content, std::size_t start) {
   }
 }
 
+std::size_t LzwLength(const std::string& content, std::size_t start) {
+  constexpr std::size_t kMaxEncodedBytes = std::size_t{8} * 1024 * 1024;
+  constexpr std::size_t kMaxClearCodes = 1024;
+  const std::size_t available =
+      std::min(content.size() - start, kMaxEncodedBytes);
+  std::size_t bits = 0;
+  std::size_t clear_codes = 0;
+  std::size_t next_code = 258;
+  std::size_t width = 9;
+  bool previous = false;
+  bool saw_clear = false;
+  while (bits + width <= available * 8) {
+    const std::size_t byte = bits / 8;
+    std::uint32_t window = 0;
+    for (std::size_t index = 0; index < 3; ++index) {
+      window = (window << 8) |
+               (byte + index < available
+                    ? static_cast<unsigned char>(content[start + byte + index])
+                    : 0);
+    }
+    const std::uint32_t code =
+        (window >> (24 - (bits % 8) - width)) & ((1U << width) - 1);
+    bits += width;
+    if (code == 256) {
+      if (++clear_codes > kMaxClearCodes) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: LZW clear limit");
+      }
+      next_code = 258;
+      width = 9;
+      previous = false;
+      saw_clear = true;
+      continue;
+    }
+    if (!saw_clear) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: LZW clear code");
+    }
+    if (code == 257) {
+      const std::size_t length = (bits + 7) / 8;
+      const std::size_t padding = (length * 8) - bits;
+      if ((static_cast<unsigned char>(content[start + length - 1]) &
+           ((1U << padding) - 1)) != 0) {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: LZW padding");
+      }
+      return length;
+    }
+    if (previous && next_code <= 4095) {
+      ++next_code;
+      if (width < 12 && next_code == (1U << width) - 1) ++width;
+    }
+    previous = true;
+  }
+  throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: LZW end code");
+}
+
 struct InlineHeader {
   enum class Filter : std::uint8_t {
     kNone,
@@ -169,6 +223,7 @@ struct InlineHeader {
     kAscii85,
     kRunLength,
     kFlate,
+    kLzw,
   };
 
   std::size_t width = 0;
@@ -232,6 +287,8 @@ struct InlineHeader {
       filter = Filter::kRunLength;
     } else if (value == "/Fl" || value == "/FlateDecode") {
       filter = Filter::kFlate;
+    } else if (value == "/LZW" || value == "/LZWDecode") {
+      filter = Filter::kLzw;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
     }
@@ -263,7 +320,8 @@ struct InlineHeader {
   static void SetChainInner(QPDFTokenizer::token_type_e type,
                             const std::string& value) {
     if (type != QPDFTokenizer::tt_name ||
-        (value != "/Fl" && value != "/FlateDecode")) {
+        (value != "/Fl" && value != "/FlateDecode" && value != "/LZW" &&
+         value != "/LZWDecode")) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
     }
   }
@@ -300,6 +358,7 @@ struct InlineHeader {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image end marker");
     }
     if (filter == Filter::kFlate) return FlateLength(content, start);
+    if (filter == Filter::kLzw) return LzwLength(content, start);
     if (width > remaining / channels ||
         height > remaining / (width * channels)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image data length");

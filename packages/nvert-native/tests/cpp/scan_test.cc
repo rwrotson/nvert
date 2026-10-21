@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <functional>
 #include <stdexcept>
@@ -45,6 +46,37 @@ std::string Compress(const std::string& samples) {
   deflate.writeString(samples);
   deflate.finish();
   return compressed;
+}
+
+std::string PackLzwCodes(const std::vector<int>& codes) {
+  std::string output;
+  std::uint32_t buffer = 0;
+  int bits = 0;
+  int width = 9;
+  int next_code = 258;
+  bool previous = false;
+  for (const int code : codes) {
+    buffer = (buffer << width) | static_cast<std::uint32_t>(code);
+    bits += width;
+    while (bits >= 8) {
+      bits -= 8;
+      output.push_back(static_cast<char>((buffer >> bits) & 255));
+    }
+    buffer &= (1U << bits) - 1;
+    if (code == 256) {
+      width = 9;
+      next_code = 258;
+      previous = false;
+    } else if (code != 257) {
+      if (previous && next_code <= 4095) {
+        ++next_code;
+        if (width < 12 && next_code == (1 << width) - 1) ++width;
+      }
+      previous = true;
+    }
+  }
+  if (bits != 0) output.push_back(static_cast<char>(buffer << (8 - bits)));
+  return output;
 }
 
 TEST(ScanTest, PreservesEveryByteAndTokenKind) {
@@ -212,6 +244,62 @@ TEST(ScanTest, ScansFlateInlineImageThroughCompressedEnd) {
   EXPECT_EQ(data, std::vector<std::string>({compressed, compressed}));
 }
 
+TEST(ScanTest, ScansLzwInlineImageAndChainedLzw) {
+  const std::string compressed("\x80\x1e\x20\x20", 4);
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /LZW ID " + compressed +
+      " EI BI /W 1 /H 1 /CS /G /BPC 8 /Filter /LZWDecode ID " + compressed +
+      " EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /LZW] "
+      "ID 801E2020> EI BI /W 1 /H 1 /CS /G /BPC 8 "
+      "/F [/RL /LZWDecode] ID " +
+      std::string("\x03\x80\x1e\x20\x20\x80", 6) + " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>(
+                      {compressed, compressed, "801E2020>",
+                       std::string("\x03\x80\x1e\x20\x20\x80", 6)}));
+}
+
+TEST(ScanTest, RejectsMalformedLzwInlineFraming) {
+  const std::string header = "BI /W 1 /H 1 /CS /G /BPC 8 /F /LZW ID ";
+  const std::vector<std::string> malformed = {
+      std::string("\x80\x1e\x20", 3),
+      std::string("\x80\x1e\x20\x21", 4),
+      std::string("\x80\x80", 2),
+  };
+  for (const std::string& data : malformed) {
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(header + data + " EI");
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+  }
+  EXPECT_TRUE(ErrorMessage([&] {
+                ScanOne(header + std::string("\x80\x1e\x20", 3));
+              }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+}
+
+TEST(ScanTest, ScansLzwAcrossCodeWidthsAndRejectsClearLimit) {
+  std::vector<int> codes(5000, 65);
+  codes.insert(codes.begin(), 256);
+  codes.push_back(257);
+  const std::string encoded = PackLzwCodes(codes);
+  const std::string header = "BI /W 5000 /H 1 /CS /G /BPC 8 /F /LZW ID ";
+  const std::vector<LexicalSpan> spans = ScanOne(header + encoded + " EI");
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, encoded);
+
+  std::vector<int> excessive(1025, 256);
+  excessive.push_back(257);
+  EXPECT_TRUE(ErrorMessage([&] {
+                ScanOne(header + PackLzwCodes(excessive) + " EI");
+              }).starts_with("UNSUPPORTED_INLINE_IMAGE: LZW clear limit"));
+}
+
 TEST(ScanTest, ScansQualifiedInlineFilterChains) {
   const std::string content =
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] ID 4142> EI "
@@ -253,7 +341,7 @@ TEST(ScanTest, RejectsOtherInlineFilterChains) {
   const std::vector<std::string> contents = {
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/Fl /AHx] ID x EI",
-      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /LZW] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl /Fl] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [1 /Fl] ID x EI",

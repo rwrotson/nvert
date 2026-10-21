@@ -13,6 +13,7 @@ from nvert.services.pdf_v2.decode import (
     _strict_flate,
 )
 from nvert.services.pdf_v2.errors import InspectionError
+from nvert.services.pdf_v2.lzw import decode_lzw, encode_lzw, inline_lzw_length
 from nvert.services.pdf_v2.native import NativeInvocation, NativePage
 from nvert.services.pdf_v2.operations import (
     Background,
@@ -34,8 +35,11 @@ _PLAIN_FILTERS = frozenset(
     {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
 )
 _FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
+_LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
+_COMPRESSED_FILTERS = _FLATE_FILTERS | _LZW_FILTERS
 _FILTER_CHAIN_LENGTH = 2
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
+_DEFAULT_LZW_CLEAR_CODES = 1_024
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +88,7 @@ class _PlanContext:
     inventory: DocumentInventory
     decoder: IndependentContentDecoder
     operation: PaintOperation
+    max_lzw_clear_codes: int
     cache: dict[ObjectRef, dict[int, InlineImage]]
 
 
@@ -135,7 +140,7 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
         return ()
     if isinstance(raw_filter, NameObject):
         name = str(raw_filter)
-        if name not in _PLAIN_FILTERS | _FLATE_FILTERS:
+        if name not in _PLAIN_FILTERS | _COMPRESSED_FILTERS:
             raise ValueError("inline image filter is unsupported")
         return (name,)
     if isinstance(raw_filter, ArrayObject):
@@ -144,7 +149,7 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
         ):
             raise ValueError("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if names[0] not in _PLAIN_FILTERS or names[1] not in _FLATE_FILTERS:
+        if names[0] not in _PLAIN_FILTERS or names[1] not in _COMPRESSED_FILTERS:
             raise ValueError("inline image filter chain is unsupported")
         return names
     raise ValueError("inline image filter is unsupported")
@@ -189,10 +194,17 @@ def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, tupl
     return family, channels, samples, _filters(settings.get("/F", settings.get("/Filter")))
 
 
-def _filtered_length(stream: BytesIO, decoded: bytes, filter_name: str) -> int:
+def _filtered_length(
+    stream: BytesIO, decoded: bytes, filter_name: str, max_lzw_clear_codes: int
+) -> int:
     start = stream.tell()
     if filter_name in ("/Fl", "/FlateDecode"):
         return _flate_length(decoded[start:])
+    if filter_name in _LZW_FILTERS:
+        try:
+            return inline_lzw_length(decoded[start:], max_clear_codes=max_lzw_clear_codes)
+        except InspectionError as error:
+            raise ValueError("inline image LZW data is invalid") from error
     if filter_name in ("/AHx", "/ASCIIHexDecode"):
         end = decoded.find(b">", start)
         if end < 0:
@@ -230,11 +242,13 @@ def _flate_length(data: bytes) -> int:
     return len(data) - len(decoder.unused_data)
 
 
-def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
+def _image(stream: BytesIO, decoded: bytes, start: int, max_lzw_clear_codes: int) -> InlineImage:
     settings = _settings(stream)
     family, channels, samples, filters = _format(settings)
     offset = stream.tell()
-    length = _filtered_length(stream, decoded, filters[0]) if filters else samples
+    length = (
+        _filtered_length(stream, decoded, filters[0], max_lzw_clear_codes) if filters else samples
+    )
     stream.seek(offset)
     data = stream.read(length)
     if len(data) != length or stream.read(1) not in _WHITESPACE:
@@ -259,7 +273,9 @@ def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
     )
 
 
-def scan_inline_images(decoded: bytes) -> tuple[InlineImage, ...]:
+def scan_inline_images(
+    decoded: bytes, *, max_lzw_clear_codes: int = _DEFAULT_LZW_CLEAR_CODES
+) -> tuple[InlineImage, ...]:
     """Find qualified inline images without native lexical records."""
     stream = BytesIO(decoded)
     images = []
@@ -272,20 +288,22 @@ def scan_inline_images(decoded: bytes) -> tuple[InlineImage, ...]:
         if token.isalpha() or token in (b"'", b'"'):
             start = stream.tell() - 1
             if _word(stream, token) == b"BI":
-                images.append(_image(stream, decoded, start))
+                images.append(_image(stream, decoded, start, max_lzw_clear_codes))
             continue
         stream.seek(-1, 1)
         read_object(stream, None)
     return tuple(images)
 
 
-def _encode_filter(samples: bytes, filter_name: str) -> bytes:
+def _encode_filter(samples: bytes, filter_name: str, max_lzw_clear_codes: int) -> bytes:
     if filter_name in ("/AHx", "/ASCIIHexDecode"):
         return samples.hex().upper().encode("ascii") + b">"
     if filter_name in ("/A85", "/ASCII85Decode"):
         return base64.a85encode(samples) + b"~>"
     if filter_name in ("/Fl", "/FlateDecode"):
         return zlib.compress(samples)
+    if filter_name in _LZW_FILTERS:
+        return encode_lzw(samples, max_clear_codes=max_lzw_clear_codes)
     output = bytearray()
     for offset in range(0, len(samples), 128):
         chunk = samples[offset : offset + 128]
@@ -295,29 +313,39 @@ def _encode_filter(samples: bytes, filter_name: str) -> bytes:
     return bytes(output)
 
 
-def _encode_samples(samples: bytes, filters: tuple[str, ...]) -> bytes:
+def _encode_samples(samples: bytes, filters: tuple[str, ...], max_lzw_clear_codes: int) -> bytes:
     if not filters:
         return samples
     if len(filters) == _FILTER_CHAIN_LENGTH:
-        return _encode_filter(zlib.compress(samples), filters[0])
-    return _encode_filter(samples, filters[0])
+        compressed = _encode_filter(samples, filters[1], max_lzw_clear_codes)
+        return _encode_filter(compressed, filters[0], max_lzw_clear_codes)
+    return _encode_filter(samples, filters[0], max_lzw_clear_codes)
 
 
-def _decode_samples(image: InlineImage) -> bytes:
+def _decode_samples(image: InlineImage, max_lzw_clear_codes: int) -> bytes:
     if not image.filters:
         return image.data
     if len(image.filters) == _FILTER_CHAIN_LENGTH:
         intermediate = _decode_plain_filter(image.filters[0], image.data, 2 * _MAX_INLINE_SAMPLES)
+        if image.filters[1] in _LZW_FILTERS:
+            return decode_lzw(intermediate, image.samples, max_clear_codes=max_lzw_clear_codes)
         return _strict_flate(intermediate, image.samples)
+    if image.filters[0] in _LZW_FILTERS:
+        return decode_lzw(image.data, image.samples, max_clear_codes=max_lzw_clear_codes)
     if image.filters[0] in _FLATE_FILTERS:
         return _strict_flate(image.data, image.samples)
     return _decode_plain_filter(image.filters[0], image.data, image.samples)
 
 
-def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> bytes:
+def recolor_inline_samples(
+    image: InlineImage,
+    operation: PaintOperation,
+    *,
+    max_lzw_clear_codes: int = _DEFAULT_LZW_CLEAR_CODES,
+) -> bytes:
     """Apply a color operation to every complete Gray or RGB pixel."""
     try:
-        samples = _decode_samples(image)
+        samples = _decode_samples(image, max_lzw_clear_codes)
     except InspectionError as error:
         raise ValueError("inline image filter data is invalid") from error
     if len(samples) != image.samples:
@@ -335,18 +363,26 @@ def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> byt
         if target.family != image.family:
             raise ValueError("inline image target changes its channel count")
         updated.extend(quantize(component) for component in target.components)
-    return _encode_samples(bytes(updated), image.filters)
+    try:
+        return _encode_samples(bytes(updated), image.filters, max_lzw_clear_codes)
+    except InspectionError as error:
+        raise ValueError("inline image LZW encoding exceeds the clear-code limit") from error
 
 
 def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext) -> bytes:
     if ref not in context.cache:
         context.cache[ref] = {
-            image.offset: image for image in scan_inline_images(context.decoder.decode_stream(ref))
+            image.offset: image
+            for image in scan_inline_images(
+                context.decoder.decode_stream(ref), max_lzw_clear_codes=context.max_lzw_clear_codes
+            )
         }
     image = context.cache[ref][offset]
     if image.data != raw:
         raise ValueError("inline image parsers disagree on pixel bytes")
-    return recolor_inline_samples(image, context.operation)
+    return recolor_inline_samples(
+        image, context.operation, max_lzw_clear_codes=context.max_lzw_clear_codes
+    )
 
 
 def _remapped(page: NativePage, index: int, context: _PlanContext) -> bool:
@@ -433,6 +469,7 @@ def plan_inline_images(
         inventory,
         IndependentContentDecoder(source, inventory, policy=policy.inspection),
         operation,
+        policy.inspection.max_lzw_clear_codes,
         {},
     )
     planned = [_plan_page(page, context) for page in pages]

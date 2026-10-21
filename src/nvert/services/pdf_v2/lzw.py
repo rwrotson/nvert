@@ -1,3 +1,5 @@
+from collections.abc import Iterable, Iterator
+
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 
 _CLEAR = 256
@@ -6,6 +8,7 @@ _FIRST_DYNAMIC = 258
 _MAX_CODE = 4095
 _MAX_WIDTH = 12
 _BITS_PER_BYTE = 8
+_MAX_INLINE_ENCODED_BYTES = 8 * 1024 * 1024
 _LITERALS = tuple(bytes((value,)) for value in range(_CLEAR))
 
 
@@ -78,3 +81,105 @@ def decode_lzw(data: bytes, limit: int, *, max_clear_codes: int) -> bytes:
                 width += 1
         previous = phrase
     raise InspectionError(RejectionCode.MALFORMED_INPUT, "missing LZW end code")
+
+
+def _inline_end_length(data: bytes, bit_offset: int) -> int:
+    length = (bit_offset + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE
+    padding = length * _BITS_PER_BYTE - bit_offset
+    if data[length - 1] & ((1 << padding) - 1):
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "trailing LZW content data")
+    return length
+
+
+def inline_lzw_length(data: bytes, *, max_clear_codes: int) -> int:
+    """Find the byte length of one self-terminating inline LZW stream."""
+    bit_offset = 0
+    next_code = _FIRST_DYNAMIC
+    width = 9
+    previous = False
+    saw_clear = False
+    clear_count = 0
+    limit = min(len(data), _MAX_INLINE_ENCODED_BYTES)
+    while bit_offset + width <= limit * _BITS_PER_BYTE:
+        code, bit_offset = _read_code(data, bit_offset, width)
+        if code == _CLEAR:
+            clear_count += 1
+            if clear_count > max_clear_codes:
+                raise InspectionError(RejectionCode.RESOURCE_LIMIT, "LZW clear-code limit exceeded")
+            next_code = _FIRST_DYNAMIC
+            width = 9
+            previous = False
+            saw_clear = True
+            continue
+        if not saw_clear:
+            raise InspectionError(RejectionCode.MALFORMED_INPUT, "LZW stream has no clear code")
+        if code == _END:
+            return _inline_end_length(data, bit_offset)
+        if previous and next_code <= _MAX_CODE:
+            next_code += 1
+            if width < _MAX_WIDTH and next_code == (1 << width) - 1:
+                width += 1
+        previous = True
+    raise InspectionError(RejectionCode.MALFORMED_INPUT, "missing LZW end code")
+
+
+def _pack_codes(codes: Iterable[int]) -> bytes:
+    output = bytearray()
+    buffer = 0
+    bits = 0
+    width = 9
+    next_code = _FIRST_DYNAMIC
+    previous = False
+    for code in codes:
+        buffer = (buffer << width) | code
+        bits += width
+        while bits >= _BITS_PER_BYTE:
+            bits -= _BITS_PER_BYTE
+            output.append((buffer >> bits) & 255)
+        buffer &= (1 << bits) - 1
+        if code == _CLEAR:
+            width = 9
+            next_code = _FIRST_DYNAMIC
+            previous = False
+        elif code != _END:
+            if previous and next_code <= _MAX_CODE:
+                next_code += 1
+                if width < _MAX_WIDTH and next_code == (1 << width) - 1:
+                    width += 1
+            previous = True
+    if bits:
+        output.append(buffer << (_BITS_PER_BYTE - bits))
+    return bytes(output)
+
+
+def _encode_codes(data: bytes, max_clear_codes: int) -> Iterator[int]:
+    table = {bytes((value,)): value for value in range(_CLEAR)}
+    yield _CLEAR
+    next_code = _FIRST_DYNAMIC
+    clear_count = 1
+    current = b""
+    for byte in data:
+        candidate = current + bytes((byte,))
+        if candidate in table:
+            current = candidate
+            continue
+        yield table[current]
+        if next_code <= _MAX_CODE:
+            table[candidate] = next_code
+            next_code += 1
+        else:
+            clear_count += 1
+            if clear_count > max_clear_codes:
+                raise InspectionError(RejectionCode.RESOURCE_LIMIT, "LZW clear-code limit exceeded")
+            yield _CLEAR
+            table = {bytes((value,)): value for value in range(_CLEAR)}
+            next_code = _FIRST_DYNAMIC
+        current = bytes((byte,))
+    if current:
+        yield table[current]
+    yield _END
+
+
+def encode_lzw(data: bytes, *, max_clear_codes: int) -> bytes:
+    """Encode bytes as a default-early-change LZW stream."""
+    return _pack_codes(_encode_codes(data, max_clear_codes))
