@@ -33,11 +33,12 @@ from nvert.services.pdf_v2.errors import InspectionError, VerificationError, par
 from nvert.services.pdf_v2.functions import FunctionError, parse_function
 from nvert.services.pdf_v2.inline_images import (
     InlineImage,
+    inline_clear_codes,
     recolor_inline_samples,
     scan_inline_images,
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert.services.pdf_v2.lzw import inline_lzw_length
+from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, inline_lzw_length
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -103,6 +104,7 @@ _TIFF_PREDICTOR = 2
 _PNG_PREDICTORS = range(10, 16)
 _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
+_RICH_TEXT_FLAG = 1 << 25
 _MAX_FIELD_DEPTH = 32
 _INDEXED_SPACE_LENGTH = 4
 _IMAGE_CHAIN_LENGTH = 2
@@ -1096,7 +1098,7 @@ def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
         return length
     if filter_name in ("/LZW", "/LZWDecode"):
         try:
-            length = inline_lzw_length(stream.read(), max_clear_codes=1_024)
+            length = inline_lzw_length(stream.read(), max_clear_codes=INLINE_MAX_CLEAR_CODES)
         except InspectionError as error:
             raise _fail("inline image LZW data is invalid") from error
         stream.seek(start + length)
@@ -1859,6 +1861,8 @@ def _image_format(
         raise _fail("revised image has an unqualified sample format")
     if any(key in source for key in ("/Matte", "/SMaskInData")):
         raise _fail("revised image has an unqualified mask or Decode mapping")
+    if any(key in source for key in ("/Alternates", "/OPI")):
+        raise _fail("revised image has alternate or proxy versions")
     channels = 1 if palette is not None or family == "/DeviceGray" else 3
     width, height = source.get("/Width"), source.get("/Height")
     if (
@@ -1920,7 +1924,7 @@ def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
         raise _fail("revised image soft mask height is invalid")
     if (
         mask.get("/Subtype") != "/Image"
-        or mask.get("/ImageMask")
+        or _stencil(mask)
         or mask.get("/ColorSpace") != "/DeviceGray"
         or mask.get("/BitsPerComponent") != _IMAGE_BITS
         or mask.get("/Width") != source.get("/Width")
@@ -2107,39 +2111,53 @@ def _check_packed_image_color_key(
                 raise _fail("revised image color key transparency differs")
 
 
-def _check_image_pixels(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    ref: ObjectRef,
-    operation: ColorOperation,
-) -> None:
-    """Check an image's decoded samples against the requested color operation."""
-    if isinstance(operation, Background):
-        raise _fail("background operation revised image pixels")
-    source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+@dataclass(frozen=True, slots=True)
+class _ImageExpectation:
+    source: StreamObject
+    before: bytes
+    expected: bytes
+    channels: int
+    packed: tuple[int, int] | None
+
+
+def _image_expectation(
+    decoder: IndependentContentDecoder, ref: ObjectRef, operation: PaintOperation
+) -> _ImageExpectation:
+    """Decode a qualified source image and apply the operation to its samples."""
+    source = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
     if not isinstance(source, StreamObject):
-        raise _fail("revised image is not a stream")
-    family, channels, expected_count, palette, packed = _image_format(source, decoders[0])
+        raise _fail("image is not a stream")
+    family, channels, expected_count, palette, packed = _image_format(source, decoder)
     max_index = (1 << packed[0]) - 1 if packed is not None else _MAX_CODE
     reversals = _image_decode(
         source, indexed=palette is not None, channels=channels, max_index=max_index
     )
-    mask_ref = _image_soft_mask(source)
-    before, after = (decoder.decode_stream(ref) for decoder in decoders)
-    if len(before) != expected_count or len(after) != len(before):
-        raise _fail("revised image dimensions or sample count differ")
+    before = decoder.decode_stream(ref)
+    if len(before) != expected_count:
+        raise _fail("image sample count differs from its dimensions")
     expected = _expected_recolored_image(before, (family, palette, packed), operation, reversals)
-    if after != expected:
+    return _ImageExpectation(source, before, expected, channels, packed)
+
+
+def _check_image_pixels(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    operation: PaintOperation,
+) -> None:
+    """Check an image's decoded samples against the requested color operation."""
+    image = _image_expectation(decoders[0], ref, operation)
+    mask_ref = _image_soft_mask(image.source)
+    after = decoders[1].decode_stream(ref)
+    if after != image.expected:
         raise _fail("revised image pixels differ from the requested operation")
-    if packed is None:
-        _check_image_color_key(source, before, after, channels)
+    if image.packed is None:
+        _check_image_color_key(image.source, image.before, after, image.channels)
+        pixels = len(image.before) // image.channels
     else:
-        _check_packed_image_color_key(source, before, after, packed)
+        _check_packed_image_color_key(image.source, image.before, after, image.packed)
+        bits, width = image.packed
+        pixels = width * (len(image.before) // ((width * bits + 7) // 8))
     if mask_ref is not None:
-        if packed is None:
-            pixels = expected_count // channels
-        else:
-            bits, width = packed
-            pixels = width * (expected_count // ((width * bits + 7) // 8))
         _check_image_mask_pixels(decoders, ref, mask_ref, pixels)
 
 
@@ -2156,10 +2174,38 @@ def _check_image_revisions(
         raise _fail("revised image has no unprotected page use")
     if refs and inventory.catalog_features.output_intents:
         raise _fail("revised image may be remapped by an output intent")
-    if plan.images != "recolor" and refs:
-        raise _fail("image data changed under skip policy")
+    operation = _image_operation(plan, refs)
+    if operation is None:
+        return
     for ref in refs:
-        _check_image_pixels(decoders, ref, plan.operation)
+        _check_image_pixels(decoders, ref, operation)
+    for ref in image_uses - refs - protected_images:
+        _check_unrevised_image(decoders[0], ref, operation)
+
+
+def _image_operation(plan: TransformPlan, refs: set[ObjectRef]) -> PaintOperation | None:
+    """Return the operation that page images follow, or None when they must stay unchanged."""
+    if plan.images != "recolor":
+        if refs:
+            raise _fail("image data changed under skip policy")
+        return None
+    if isinstance(plan.operation, Background):
+        if refs:
+            raise _fail("background operation revised image pixels")
+        return None
+    return plan.operation
+
+
+def _check_unrevised_image(
+    decoder: IndependentContentDecoder, ref: ObjectRef, operation: PaintOperation
+) -> None:
+    """Require that the operation leaves an unrevised page image's samples unchanged."""
+    value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
+    if isinstance(value, StreamObject) and _stencil(value):
+        return
+    image = _image_expectation(decoder, ref, operation)
+    if image.expected != image.before:
+        raise _fail("page image was not recolored")
 
 
 def _annotation_color(value: object) -> ColorValue:
@@ -2487,6 +2533,25 @@ def _check_annotation_qualification(
         _check_widget_field(reader, before, annotation.ref)
 
 
+def _rich_text_field(node: DictionaryObject) -> bool:
+    """Report whether a field or its ancestors take text style from rich text."""
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        flags = current.raw_get("/Ff") if "/Ff" in current else None
+        if any(key in current for key in ("/RV", "/DS")) or (
+            isinstance(flags, NumberObject) and int(flags) & _RICH_TEXT_FLAG
+        ):
+            return True
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            return False
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            return False
+        current = parent
+    return True
+
+
 def _check_annotation(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     annotation: AnnotationInventory,
@@ -2505,6 +2570,8 @@ def _check_annotation(
     if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
         raise _fail("annotation is not a dictionary")
     _check_annotation_qualification(decoders[0].reader, annotation, before)
+    if annotation.subtype == "/Widget" and "/DA" in selected and _rich_text_field(before):
+        raise _fail("selected widget text uses rich text")
     expected_names = _expected_annotation_names(
         before, after, selected, plan.operation, (decoders[0].reader, decoders[1].reader)
     )
@@ -2571,7 +2638,12 @@ def _check_appearance_revisions(
 
 
 def _check_inline_pair(
-    before: InlineImage, after: InlineImage, plan: TransformPlan, *, selected: bool
+    before: InlineImage,
+    after: InlineImage,
+    plan: TransformPlan,
+    clear_codes: int,
+    *,
+    selected: bool,
 ) -> None:
     if (
         before.header != after.header
@@ -2588,7 +2660,9 @@ def _check_inline_pair(
     expected = before.data
     if plan.images == "recolor" and selected and not isinstance(plan.operation, Background):
         try:
-            expected = recolor_inline_samples(before, plan.operation)
+            expected = recolor_inline_samples(
+                before, plan.operation, max_lzw_clear_codes=clear_codes
+            )
         except ValueError as error:
             raise _fail("inline image target is unsupported") from error
     if after.data != expected:
@@ -2599,37 +2673,45 @@ def _check_inline_images(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     inventory: DocumentInventory,
     plan: TransformPlan,
+    executed: set[ObjectRef],
+    clear_codes: int,
 ) -> None:
+    """Check every inline image; each one in an unprotected executed stream must be recolored."""
     direct_refs = {ref for page in inventory.page_contents for ref in page.streams}
-    revised_refs = {revision.stream for revision in plan.revisions}
+    selected = executed | {revision.stream for revision in plan.revisions}
     refs = (
         direct_refs
         | {item.stream for item in inventory.resource_streams}
         | set(inventory.glyph_streams)
     )
     for ref in refs:
-        _check_inline_stream(decoders, ref, ref, plan, selected=ref in revised_refs)
+        _check_inline_stream(decoders, (ref, ref), plan, clear_codes, selected=ref in selected)
     for clone in plan.isolation.clones:
-        _check_inline_stream(decoders, clone.source, clone.new, plan, selected=True)
+        _check_inline_stream(decoders, (clone.source, clone.new), plan, clear_codes, selected=True)
 
 
 def _check_inline_stream(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    source: ObjectRef,
-    candidate: ObjectRef,
+    refs: tuple[ObjectRef, ObjectRef],
     plan: TransformPlan,
+    clear_codes: int,
     *,
     selected: bool,
 ) -> None:
+    source, candidate = refs
     try:
-        original = scan_inline_images(decoders[0].decode_stream(source))
-        updated = scan_inline_images(decoders[1].decode_stream(candidate))
+        original = scan_inline_images(
+            decoders[0].decode_stream(source), max_lzw_clear_codes=clear_codes
+        )
+        updated = scan_inline_images(
+            decoders[1].decode_stream(candidate), max_lzw_clear_codes=clear_codes
+        )
     except ValueError as error:
         raise _fail("inline image syntax is unsupported") from error
     if len(original) != len(updated):
         raise _fail("inline image count changed")
     for before, after in zip(original, updated, strict=True):
-        _check_inline_pair(before, after, plan, selected=selected)
+        _check_inline_pair(before, after, plan, clear_codes, selected=selected)
 
 
 def _check_contract(
@@ -2640,7 +2722,6 @@ def _check_contract(
         IndependentContentDecoder(source, inventories[0], policy=policy),
         IndependentContentDecoder(candidate, inventories[1], policy=policy),
     )
-    _check_inline_images(decoders, inventories[0], plan)
     builders = (
         SpaceBuilder(decoders[0], plan.cmyk_profile),
         SpaceBuilder(decoders[1], plan.cmyk_profile),
@@ -2719,6 +2800,13 @@ def _check_contract(
             raise _fail("a default color space remaps the canvas color")
     for original, updated, background in zip(originals, updates, backgrounds, strict=True):
         _compare_page((original, updated), plan, background, screens)
+    _check_inline_images(
+        decoders,
+        inventories[0],
+        plan,
+        set().union(*(model.streams for model in originals)),
+        inline_clear_codes(policy.max_lzw_clear_codes),
+    )
     _check_image_revisions(decoders, originals, inventories[0], plan, image_revisions)
     if not changed_objects <= (
         selected_shading_refs | image_revisions | annotation_revisions | appearance_revisions

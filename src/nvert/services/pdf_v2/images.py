@@ -3,6 +3,7 @@ from dataclasses import dataclass
 
 from pypdf.generic import (
     ArrayObject,
+    BooleanObject,
     ByteStringObject,
     DictionaryObject,
     IndirectObject,
@@ -74,6 +75,18 @@ class _PackedImage:
     width: int
     height: int
     palette: _IndexedPalette | None = None
+
+
+def _stencil(stream: StreamObject) -> bool:
+    mask = stream.get("/ImageMask")
+    # pypdf's BooleanObject is truthy even when false; compare its value.
+    return isinstance(mask, BooleanObject) and mask.value is True
+
+
+def _sampled(stream: StreamObject) -> bool:
+    """Report whether an image has no ImageMask entry or an explicit false one."""
+    mask = stream.get("/ImageMask")
+    return mask is None or (isinstance(mask, BooleanObject) and mask.value is False)
 
 
 def _indexed_palette(raw: object, decoder: IndependentContentDecoder) -> _IndexedPalette | None:
@@ -191,7 +204,7 @@ def _qualified_filters(
 def _shape(
     stream: StreamObject, decoder: IndependentContentDecoder
 ) -> tuple[ColorFamily | _IndexedPalette | _PackedImage, int]:
-    if stream.get("/Subtype") != "/Image" or stream.get("/ImageMask"):
+    if stream.get("/Subtype") != "/Image" or not _sampled(stream):
         raise ValueError("object is not a color image")
     space = stream.get("/ColorSpace")
     family = (
@@ -209,6 +222,8 @@ def _shape(
         raise ValueError("image color space or bit depth is not qualified")
     if any(key in stream for key in ("/Matte", "/SMaskInData")):
         raise ValueError("image alpha or mask needs dedicated qualification")
+    if any(key in stream for key in ("/Alternates", "/OPI")):
+        raise ValueError("image has alternate or proxy versions")
     width, height = stream.get("/Width"), stream.get("/Height")
     if (
         not isinstance(width, int)
@@ -274,7 +289,7 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
         raise ValueError("image soft mask height is invalid")
     if (
         mask.get("/Subtype") != "/Image"
-        or mask.get("/ImageMask")
+        or not _sampled(mask)
         or mask.get("/ColorSpace") != "/DeviceGray"
         or mask.get("/BitsPerComponent") != _BITS_PER_SAMPLE
         or mask.get("/Width") != stream.get("/Width")
@@ -506,6 +521,9 @@ def _recolor_use(
     value = IndirectObject(ref.number, ref.generation, context.decoder.reader).get_object()
     if not isinstance(value, StreamObject):
         raise ValueError("image reference does not name a stream")
+    if _stencil(value):
+        # A stencil mask paints the current fill color, which content edits already handle.
+        return None
     decoded, family, reversals = _samples(value, context.decoder, ref)
     updated = _updated_image_samples(value, decoded, family, context.operation, reversals)
     if updated == decoded:

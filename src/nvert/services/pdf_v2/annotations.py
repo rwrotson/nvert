@@ -45,6 +45,7 @@ _FONT_NAME = re.compile(rb"/[A-Za-z0-9_.+#-]+\Z")
 _FONT_OPCODE_INDEX = 2
 _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
+_RICH_TEXT_FLAG = 1 << 25
 _MAX_FIELD_DEPTH = 32
 
 _COLOR_ENTRIES = {
@@ -313,6 +314,25 @@ def _inherited_field_type(node: DictionaryObject) -> object | None:
     return None
 
 
+def _rich_text_field(node: DictionaryObject) -> bool:
+    """Report whether a field or its ancestors take text style from rich text."""
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        flags = current.raw_get("/Ff") if "/Ff" in current else None
+        if any(key in current for key in ("/RV", "/DS")) or (
+            isinstance(flags, NumberObject) and int(flags) & _RICH_TEXT_FLAG
+        ):
+            return True
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            return False
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            return False
+        current = parent
+    return True
+
+
 def _widget_replacements(mk: DictionaryObject, operation: PaintOperation) -> dict[str, bytes]:
     replacements: dict[str, bytes] = {}
     for name in ("/BC", "/BG"):
@@ -450,6 +470,8 @@ def _revision(
     _qualified_annotation(node, annotation)
     if annotation.subtype == "/Widget":
         _widget_field(reader, node, annotation.ref)
+        if "/DA" in selected and _rich_text_field(node):
+            raise ValueError("widget text uses rich text")
     entries: list[tuple[str, bytes]] = []
     if "/MK" in selected:
         if snapshot is None:

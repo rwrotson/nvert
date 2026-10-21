@@ -9,6 +9,8 @@ _MAX_CODE = 4095
 _MAX_WIDTH = 12
 _BITS_PER_BYTE = 8
 _MAX_INLINE_ENCODED_BYTES = 8 * 1024 * 1024
+# Matches kMaxClearCodes in the native inline image scanner (scan.cc).
+INLINE_MAX_CLEAR_CODES = 1_024
 _LITERALS = tuple(bytes((value,)) for value in range(_CLEAR))
 
 

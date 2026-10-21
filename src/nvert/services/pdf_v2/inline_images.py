@@ -1,4 +1,5 @@
 import base64
+import re
 import zlib
 from dataclasses import dataclass
 from io import BytesIO
@@ -13,7 +14,12 @@ from nvert.services.pdf_v2.decode import (
     _strict_flate,
 )
 from nvert.services.pdf_v2.errors import InspectionError
-from nvert.services.pdf_v2.lzw import decode_lzw, encode_lzw, inline_lzw_length
+from nvert.services.pdf_v2.lzw import (
+    INLINE_MAX_CLEAR_CODES,
+    decode_lzw,
+    encode_lzw,
+    inline_lzw_length,
+)
 from nvert.services.pdf_v2.native import NativeInvocation, NativePage
 from nvert.services.pdf_v2.operations import (
     Background,
@@ -41,8 +47,9 @@ _MIN_FILTER_CHAIN_LENGTH = 1
 _MAX_FILTER_CHAIN_LENGTH = 8
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _MAX_INLINE_ENCODED_BYTES = 4 * 1024 * 1024
-_DEFAULT_LZW_CLEAR_CODES = 1_024
 _EIGHT_BITS = 8
+# Viewers that locate EI by searching the data stop at a delimited EI word.
+_END_WORD = re.compile(rb"[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ()<>\[\]{}/%]|\Z)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -297,7 +304,7 @@ def _image(stream: BytesIO, decoded: bytes, start: int, max_lzw_clear_codes: int
 
 
 def scan_inline_images(
-    decoded: bytes, *, max_lzw_clear_codes: int = _DEFAULT_LZW_CLEAR_CODES
+    decoded: bytes, *, max_lzw_clear_codes: int = INLINE_MAX_CLEAR_CODES
 ) -> tuple[InlineImage, ...]:
     """Find qualified inline images without native lexical records."""
     stream = BytesIO(decoded)
@@ -385,11 +392,27 @@ def _recolor_packed_gray(image: InlineImage, samples: bytes, operation: PaintOpe
     return bytes(updated)
 
 
+def _recolor_bytes(image: InlineImage, samples: bytes, operation: PaintOperation) -> bytes:
+    pixels = bytearray()
+    for offset in range(0, len(samples), image.channels):
+        sample = samples[offset : offset + image.channels]
+        rgb: RGB8 = (
+            (sample[0], sample[0], sample[0])
+            if image.channels == 1
+            else (sample[0], sample[1], sample[2])
+        )
+        target = operation.apply(ColorValue.from_rgb8(rgb, image.family))
+        if target.family != image.family:
+            raise ValueError("inline image target changes its channel count")
+        pixels.extend(quantize(component) for component in target.components)
+    return bytes(pixels)
+
+
 def recolor_inline_samples(
     image: InlineImage,
     operation: PaintOperation,
     *,
-    max_lzw_clear_codes: int = _DEFAULT_LZW_CLEAR_CODES,
+    max_lzw_clear_codes: int = INLINE_MAX_CLEAR_CODES,
 ) -> bytes:
     """Apply a color operation to every complete Gray or RGB pixel."""
     try:
@@ -398,27 +421,31 @@ def recolor_inline_samples(
         raise ValueError("inline image filter data is invalid") from error
     if len(samples) != image.samples:
         raise ValueError("inline image decoded sample count differs")
-    if image.bits != _EIGHT_BITS:
-        updated = _recolor_packed_gray(image, samples, operation)
-    else:
-        pixels = bytearray()
-        for offset in range(0, len(samples), image.channels):
-            sample = samples[offset : offset + image.channels]
-            rgb: RGB8 = (
-                (sample[0], sample[0], sample[0])
-                if image.channels == 1
-                else (sample[0], sample[1], sample[2])
-            )
-            color = ColorValue.from_rgb8(rgb, image.family)
-            target = operation.apply(color)
-            if target.family != image.family:
-                raise ValueError("inline image target changes its channel count")
-            pixels.extend(quantize(component) for component in target.components)
-        updated = bytes(pixels)
+    updated = (
+        _recolor_packed_gray(image, samples, operation)
+        if image.bits != _EIGHT_BITS
+        else _recolor_bytes(image, samples, operation)
+    )
+    if updated == samples:
+        return image.data
     try:
-        return _encode_samples(updated, image.filters, max_lzw_clear_codes)
+        encoded = _encode_samples(updated, image.filters, max_lzw_clear_codes)
     except InspectionError as error:
         raise ValueError("inline image LZW encoding exceeds the clear-code limit") from error
+    if has_end_word(encoded) and not has_end_word(image.data):
+        raise ValueError("recolored inline image data contains an EI word")
+    return encoded
+
+
+def inline_clear_codes(policy_limit: int) -> int:
+    """Return the LZW clear-code limit that both inline scanners accept."""
+    return min(policy_limit, INLINE_MAX_CLEAR_CODES)
+
+
+def has_end_word(data: bytes) -> bool:
+    """Report whether inline data contains an EI word that a searching viewer would end at."""
+    # The ID separator precedes the data, so a leading EI is also delimited.
+    return _END_WORD.search(b" " + data) is not None
 
 
 def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext) -> bytes:
@@ -521,7 +548,7 @@ def plan_inline_images(
         inventory,
         IndependentContentDecoder(source, inventory, policy=policy.inspection),
         operation,
-        policy.inspection.max_lzw_clear_codes,
+        inline_clear_codes(policy.inspection.max_lzw_clear_codes),
         {},
     )
     planned = [_plan_page(page, context) for page in pages]
