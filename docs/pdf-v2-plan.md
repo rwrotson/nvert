@@ -2785,8 +2785,9 @@ parent links while the path selector controls the `/MK` edit.
 Nonpainting annotation appearance streams containing balanced `q` and `Q` operators, whitespace,
 and comments can remain unchanged while page content is edited. A static Link, Square, or Circle
 annotation without separate color entries and with unshared direct `/N`, `/R`, and `/D` Form
-streams can recolor one canonical DeviceGray or DeviceRGB rectangle fill or line stroke in each
-stream, optionally enclosed by `q` and `Q`. Direct `/C` and `/IC` entries on these annotations
+streams can recolor up to sixteen independent canonical DeviceGray or DeviceRGB rectangle fills or
+line strokes in each stream, optionally enclosed by `q` and `Q`. Each paint has its own explicit
+color instruction. Direct `/C` and `/IC` entries on these annotations
 can be recolored in the same incremental PDF revision as their appearances. The verifier checks
 each operation result and preserves geometry and appearance references. Named `/N`, `/R`, and `/D`
 state maps with the same state

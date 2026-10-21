@@ -2541,10 +2541,13 @@ def _check_appearance_revisions(
                     program = qualified_appearance(decoders[0], annotation, use.stream, roles)
                 except ValueError:
                     continue
-                target = plan.operation.apply(program.color)
-                if target == program.color:
+                targets = tuple(plan.operation.apply(paint.color) for paint in program.paints)
+                if all(
+                    target == paint.color
+                    for target, paint in zip(targets, program.paints, strict=True)
+                ):
                     continue
-                expected = program.render(target)
+                expected = program.render(targets)
                 revision = revised.get(use.stream)
                 if (
                     revision is None

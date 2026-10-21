@@ -293,6 +293,60 @@ def test_saved_graphics_state_appearance_recolors_line(content_pdf: Build) -> No
         assert pdf.pages[0].Annots[0].AP.N.read_bytes() == b"q 0.8 0.6 0.4 RG 0 0 m 1 1 l S Q"
 
 
+def test_multiple_appearance_paints_recolor_independently(content_pdf: Build) -> None:
+    source = _appearance_only(
+        content_pdf,
+        b"q 0.2 g 0 0 1 1 re f 0.3 0.4 0.5 RG 0 0 m 1 1 l S 0.6 g 0 0 1 1 re f Q",
+    )
+    plan = plan_bytes(source, Replace((51, 51, 51), (255, 255, 255)))
+
+    assert not plan.rejected, plan.blockers
+    assert len(plan.object_revisions) == 1
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.read_bytes() == (
+            b"q 1 g 0 0 1 1 re f 0.3 0.4 0.5 RG 0 0 m 1 1 l S 0.6 g 0 0 1 1 re f Q"
+        )
+
+
+def test_multiple_appearance_paints_verify_every_color(content_pdf: Build) -> None:
+    source = _appearance_only(content_pdf, b"0.2 g 0 0 1 1 re f 0.3 G 0 0 1 1 re S")
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    revision = plan.object_revisions[0]
+    wrong = replace(
+        plan,
+        object_revisions=(replace(revision, decoded=b"0.8 g 0 0 1 1 re f 0.3 G 0 0 1 1 re S"),),
+    )
+    candidate = append_content_batch_revision(
+        source, wrong.input_sha256, wrong.revisions, object_revisions=wrong.object_revisions
+    )
+
+    with pytest.raises(VerificationError, match="appearance color differs"):
+        verify_transform(source, candidate, wrong)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"0.2 g 0 0 1 1 re f 0.3 G 0 0 1 1 re",
+        b"0.2 g 0 0 1 1 re f q 0.3 G 0 0 1 1 re S Q",
+        b" ".join([b"0.2 g 0 0 1 1 re f"] * 17),
+    ],
+)
+def test_unqualified_multiple_appearance_paints_remain_blocked(
+    content_pdf: Build, content: bytes
+) -> None:
+    source = _appearance_only(content_pdf, content)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
+        blocker.code for blocker in plan.blockers
+    }
+
+
 @pytest.mark.parametrize("wrong_content", [b"0.7 G 0 0 1 1 re S", b"0.8 G 0 0 2 1 re S"])
 def test_appearance_verifier_rejects_wrong_color_or_geometry(
     content_pdf: Build, wrong_content: bytes

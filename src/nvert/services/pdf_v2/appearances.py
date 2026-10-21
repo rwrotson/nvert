@@ -15,6 +15,9 @@ from nvert.services.pdf_v2.types import (
     ObjectRevision,
 )
 
+_MIN_PAINT_TOKENS = 8
+_MAX_APPEARANCE_PAINTS = 16
+
 
 @dataclass(frozen=True, slots=True)
 class AppearanceEdits:
@@ -35,20 +38,36 @@ class AppearanceRoles:
 
 
 @dataclass(frozen=True, slots=True)
-class AppearanceProgram:
+class AppearancePaint:
     """Represent one device color followed by one simple path paint."""
 
     color: ColorValue
     geometry: tuple[bytes, ...]
     paint: bytes
-    wrapped: bool
 
     def render(self, color: ColorValue) -> bytes:
-        """Write the same rectangle and paint with the requested color."""
+        """Write the same path and paint with the requested color."""
         operator = b"g" if color.family == "DeviceGray" else b"rg"
         if self.paint == b"S":
             operator = operator.upper()
         tokens = (color.operands(), operator, *self.geometry, self.paint)
+        return b" ".join(tokens)
+
+
+@dataclass(frozen=True, slots=True)
+class AppearanceProgram:
+    """Represent a bounded sequence of independent simple path paints."""
+
+    paints: tuple[AppearancePaint, ...]
+    wrapped: bool
+
+    def render(self, colors: tuple[ColorValue, ...]) -> bytes:
+        """Write each path with its requested color."""
+        if len(colors) != len(self.paints):
+            raise ValueError("appearance color count differs from paint count")
+        tokens = tuple(
+            paint.render(color) for paint, color in zip(self.paints, colors, strict=True)
+        )
         return b" ".join((b"q", *tokens, b"Q") if self.wrapped else tokens)
 
 
@@ -62,14 +81,9 @@ def _path_geometry(tokens: list[bytes], channels: int, *, rectangle: bool) -> tu
     return geometry
 
 
-def parse_appearance(data: bytes) -> AppearanceProgram:
-    """Parse a canonical single-rectangle or single-line device paint."""
-    tokens = data.split(b" ")
-    if data != b" ".join(tokens):
-        raise ValueError("appearance is not a canonical path paint")
-    wrapped = tokens[0] == b"q" and tokens[-1] == b"Q"
-    if wrapped:
-        tokens = tokens[1:-1]
+def _parse_paint(tokens: list[bytes]) -> AppearancePaint:
+    if len(tokens) < _MIN_PAINT_TOKENS:
+        raise ValueError("appearance is not a rectangle or line paint")
     rectangle = len(tokens) in (8, 10) and tokens[-2] == b"re"
     line = len(tokens) in (9, 11) and tokens[-2] == b"l"
     if not rectangle and not line:
@@ -92,7 +106,29 @@ def parse_appearance(data: bytes) -> AppearanceProgram:
     if any(not 0 <= item <= 1 for item in components):
         raise ValueError("appearance color is outside [0, 1]")
     family: ColorFamily = "DeviceGray" if channels == 1 else "DeviceRGB"
-    return AppearanceProgram(ColorValue(family, components), geometry, paint, wrapped)
+    return AppearancePaint(ColorValue(family, components), geometry, paint)
+
+
+def parse_appearance(data: bytes) -> AppearanceProgram:
+    """Parse up to sixteen canonical independent rectangle or line paints."""
+    tokens = data.split(b" ")
+    if data != b" ".join(tokens) or b"" in tokens:
+        raise ValueError("appearance is not a canonical path paint")
+    wrapped = tokens[0] == b"q" and tokens[-1] == b"Q"
+    if wrapped:
+        tokens = tokens[1:-1]
+    paints = []
+    start = 0
+    for index, token in enumerate(tokens):
+        if token not in (b"f", b"S"):
+            continue
+        paints.append(_parse_paint(tokens[start : index + 1]))
+        if len(paints) > _MAX_APPEARANCE_PAINTS:
+            raise ValueError("appearance has too many path paints")
+        start = index + 1
+    if not paints or start != len(tokens):
+        raise ValueError("appearance has unsupported paint instructions")
+    return AppearanceProgram(tuple(paints), wrapped)
 
 
 def appearance_ref_roles(inventory: DocumentInventory) -> AppearanceRoles:
@@ -204,12 +240,18 @@ def plan_appearances(
                 except ValueError:
                     continue
                 qualified.add(use.stream)
-                target = operation.apply(program.color)
-                if target != program.color:
+                targets = tuple(operation.apply(paint.color) for paint in program.paints)
+                if any(
+                    target != paint.color
+                    for target, paint in zip(targets, program.paints, strict=True)
+                ):
                     data = decoder.decode_stream(use.stream)
                     revisions.append(
                         ObjectRevision(
-                            use.stream, (), hashlib.sha256(data).hexdigest(), program.render(target)
+                            use.stream,
+                            (),
+                            hashlib.sha256(data).hexdigest(),
+                            program.render(targets),
                         )
                     )
                     affected.append(page_index)
