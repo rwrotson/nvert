@@ -2825,11 +2825,22 @@ Acceptance:
 - Annotation behavior, links, fields, and appearance-state selection remain intact.
 - Dynamic cases and unsupported codecs are explicit blockers, with no flattening fallback.
 
-Completion (2026-10-21): the qualified Stage 6 service paths and acceptance checks are complete.
+Completion (2026-10-21): the qualified Stage 6 service paths and local acceptance checks are complete.
 The Python and native C++ suites, strict documentation build, and local QA suite pass. Synthetic
 image, packed inline image, and annotation recolors pass PDFium and MuPDF checks at 72 and 144 DPI.
 The external smoke corpus reflects the default image-skipping path. The unqualified Stage 6 cases
 above remain explicit blockers.
+
+Potential Stage 6 expansion:
+
+- Qualify DCT, JPX, CCITT, and JBIG2 image data where pixel recoloring can preserve the required
+  color and coverage semantics.
+- Qualify image-stream masks, `/Matte`, and embedded alpha with explicit checks that coverage and
+  premultiplied colors remain correct.
+- Extend annotation appearance handling to programs with text, graphics-state operators,
+  resources, or shared streams, and to Widgets with `/AP` or indirect or CMYK `/MK` colors.
+- Run the external corpus with `images=recolor` and report its structure and render results
+  separately from the existing image-skipping smoke run.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 
