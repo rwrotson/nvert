@@ -1,7 +1,6 @@
 import hashlib
 import itertools
 import re
-import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -25,20 +24,30 @@ from pypdf.generic import (
     read_object,
 )
 
-from nvert.services.pdf_v2.annotations import parse_default_appearance
-from nvert.services.pdf_v2.appearances import appearance_ref_roles, qualified_appearance
-from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, format_number, quantize
+from nvert.services.pdf_v2.appearance_syntax import (
+    AppearanceProgram,
+    appearance_ref_roles,
+    parse_appearance,
+    parse_default_appearance,
+    qualified_appearance,
+)
+from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, format_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.functions import FunctionError, parse_function
-from nvert.services.pdf_v2.inline_images import (
+from nvert.services.pdf_v2.inline_syntax import (
+    WHITESPACE,
     InlineImage,
+    decode_inline_samples,
+    has_end_word,
     inline_clear_codes,
-    recolor_inline_samples,
+    read_inline_image,
+    read_word,
     scan_inline_images,
+    skip_comment,
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
-from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, inline_lzw_length
+from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -46,6 +55,7 @@ from nvert.services.pdf_v2.operations import (
     PaintOperation,
     SetColor,
 )
+from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.profiles import SCREEN_TOLERANCE, ScreenTable
 from nvert.services.pdf_v2.resolve import SpaceBuilder, has_no_own_color, load_colors, screen_color
@@ -91,15 +101,14 @@ from nvert.services.pdf_v2.verify_background import (
 
 # pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
 _TOLERANCE = 1e-6
+# Planned targets carry six decimal places; the verifier's exact targets differ by less.
+_COMPONENT_TOLERANCE = Decimal("0.000001")
 _SHADING_PATTERN = 2
 _STITCHING_FUNCTION = 3
 _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
-_MIN_INLINE_FILTER_CHAIN_LENGTH = 1
-_MAX_INLINE_FILTER_CHAIN_LENGTH = 8
-_MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _TIFF_PREDICTOR = 2
 _PNG_PREDICTORS = range(10, 16)
 _PUSHBUTTON_FLAG = 1 << 16
@@ -115,8 +124,6 @@ _IMAGE_PLAIN_FILTERS = frozenset(
 _MESH_TYPES = frozenset({4, 5, 6, 7})
 _MESH_COORDINATE_VALUES = 4
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
-_WHITESPACE = b"\x00\t\n\f\r "
-_DELIMITERS = _WHITESPACE + b"()<>[]{}/%"
 _COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
 _DEVICE_OPERATORS: dict[bytes, DeviceFamily] = {
     b"g": "DeviceGray",
@@ -981,196 +988,25 @@ def _page_operations(
     return content.operations, decoded
 
 
-def _skip_comment(stream: BytesIO) -> None:
-    while stream.read(1) not in (b"", b"\r", b"\n"):
-        pass
-
-
-def _read_word(stream: BytesIO, first: bytes) -> bytes:
-    word = bytearray(first)
-    while character := stream.read(1):
-        if character[0] in _DELIMITERS:
-            stream.seek(-1, 1)
-            break
-        word.extend(character)
-    return bytes(word)
-
-
-def _next_inline_character(stream: BytesIO) -> bytes:
-    while character := stream.read(1):
-        if character == b"%":
-            _skip_comment(stream)
-        elif character[0] not in _WHITESPACE:
-            return character
-    return b""
-
-
-def _inline_image_settings(stream: BytesIO) -> dict[str, PdfObject]:
-    settings: dict[str, PdfObject] = {}
-    while character := _next_inline_character(stream):
-        if character == b"I":
-            if stream.read(1) != b"D" or stream.read(1) not in _WHITESPACE:
-                raise _fail("inline image has no ID separator")
-            break
-        stream.seek(-1, 1)
-        key = read_object(stream, None)
-        if not _next_inline_character(stream):
-            raise _fail("inline image parameter has no value")
-        stream.seek(-1, 1)
-        value = read_object(stream, None)
-        if not isinstance(key, NameObject) or str(key) in settings:
-            raise _fail("inline image parameters are invalid")
-        settings[str(key)] = value
-    else:
-        raise _fail("inline image has no ID")
-    return settings
-
-
-def _inline_filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
-    plain = {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
-    compressed = {"/Fl", "/FlateDecode", "/LZW", "/LZWDecode"}
-    if raw_filter is None:
-        return ()
-    if isinstance(raw_filter, NameObject):
-        name = str(raw_filter)
-        if name not in plain | compressed:
-            raise _fail("inline image filter is unsupported")
-        return (name,)
-    if isinstance(raw_filter, ArrayObject):
-        if not _MIN_INLINE_FILTER_CHAIN_LENGTH <= len(
-            raw_filter
-        ) <= _MAX_INLINE_FILTER_CHAIN_LENGTH or not all(
-            isinstance(item, NameObject) for item in raw_filter
-        ):
-            raise _fail("inline image filter chain is unsupported")
-        names = tuple(str(item) for item in raw_filter)
-        if any(name not in plain for name in names[:-1]) or names[-1] not in (plain | compressed):
-            raise _fail("inline image filter chain is unsupported")
-        return names
-    raise _fail("inline image filter is unsupported")
-
-
-def _inline_image_length(settings: dict[str, PdfObject]) -> tuple[int, tuple[str, ...]]:
-    width = settings.get("/W", settings.get("/Width"))
-    height = settings.get("/H", settings.get("/Height"))
-    bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
-    space = settings.get("/CS", settings.get("/ColorSpace"))
-    if (
-        not isinstance(width, NumberObject)
-        or not isinstance(height, NumberObject)
-        or not isinstance(bits, NumberObject)
-        or width <= 0
-        or height <= 0
-        or bits not in (1, 2, 4, _IMAGE_BITS)
-        or not isinstance(space, NameObject)
-        or set(settings)
-        - {
-            "/W",
-            "/Width",
-            "/H",
-            "/Height",
-            "/BPC",
-            "/BitsPerComponent",
-            "/CS",
-            "/ColorSpace",
-            "/F",
-            "/Filter",
-        }
-        or ("/F" in settings and "/Filter" in settings)
-    ):
-        raise _fail("inline image parameters are unsupported")
-    channels = {"/G": 1, "/DeviceGray": 1, "/RGB": 3, "/DeviceRGB": 3}.get(str(space))
-    if channels is None:
-        raise _fail("inline image color space is unsupported")
-    if bits != _IMAGE_BITS and channels != 1:
-        raise _fail("inline image packed color space is unsupported")
-    length = ((width * channels * bits + 7) // 8) * height
-    if length > _MAX_INLINE_SAMPLES:
-        raise _fail("inline image sample count exceeds the qualified limit")
-    return length, _inline_filters(settings.get("/F", settings.get("/Filter")))
-
-
-def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
-    start = stream.tell()
-    if filter_name in ("/Fl", "/FlateDecode"):
-        length = _flate_inline_length(stream.read())
-        stream.seek(start + length)
-        return length
-    if filter_name in ("/LZW", "/LZWDecode"):
-        try:
-            length = inline_lzw_length(stream.read(), max_clear_codes=INLINE_MAX_CLEAR_CODES)
-        except InspectionError as error:
-            raise _fail("inline image LZW data is invalid") from error
-        stream.seek(start + length)
-        return length
-    if filter_name in ("/AHx", "/ASCIIHexDecode"):
-        marker = b">"
-    elif filter_name in ("/A85", "/ASCII85Decode"):
-        marker = b"~>"
-    else:
-        return _run_length_inline_length(stream)
-    end = stream.getvalue().find(marker, start)
-    if end < 0:
-        raise _fail("inline image has no filter end marker")
-    stream.seek(end + len(marker))
-    return stream.tell() - start
-
-
-def _flate_inline_length(data: bytes) -> int:
-    try:
-        decoder = zlib.decompressobj()
-        samples = decoder.decompress(data, _MAX_INLINE_SAMPLES + 1)
-    except zlib.error as error:
-        raise _fail("inline image Flate data is invalid") from error
-    if len(samples) > _MAX_INLINE_SAMPLES or not decoder.eof:
-        raise _fail("inline image Flate stream is incomplete or too large")
-    return len(data) - len(decoder.unused_data)
-
-
-def _run_length_inline_length(stream: BytesIO) -> int:
-    start = stream.tell()
-    while token := stream.read(1):
-        if token[0] == 128:  # noqa: PLR2004 - RunLength end marker
-            return stream.tell() - start
-        count = token[0] + 1 if token[0] < 128 else 1  # noqa: PLR2004
-        if len(stream.read(count)) != count:
-            break
-    raise _fail("inline image has no filter end marker")
-
-
-def _skip_inline_image(stream: BytesIO) -> None:
-    """Skip an inline image independently of native lexical spans."""
-    length, filters = _inline_image_length(_inline_image_settings(stream))
-    if filters:
-        start = stream.tell()
-        length = _filtered_inline_length(stream, filters[0])
-        stream.seek(start)
-    if len(stream.read(length)) != length or stream.read(1) not in _WHITESPACE:
-        raise _fail("inline image data length differs")
-    if _next_inline_character(stream) != b"E" or stream.read(1) != b"I":
-        raise _fail("inline image has no EI")
-    trailing = stream.read(1)
-    if trailing and trailing[0] not in _DELIMITERS:
-        raise _fail("inline image EI is not delimited")
-    if trailing:
-        stream.seek(-1, 1)
-
-
 def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
     """Read exact numeric operands while pypdf independently parses the instructions."""
     stream = BytesIO(decoded)
     operands: list[Decimal | None] = []
     colors: list[_RawColorOp] = []
     while token := stream.read(1):
-        if token[0] in _WHITESPACE:
+        if token[0] in WHITESPACE:
             continue
         if token == b"%":
-            _skip_comment(stream)
+            skip_comment(stream)
             continue
         if token.isalpha() or token in (b"'", b'"'):
-            operator = _read_word(stream, token)
+            start = stream.tell() - 1
+            operator = read_word(stream, token)
             if operator == b"BI":
-                _skip_inline_image(stream)
+                try:
+                    read_inline_image(stream, start, max_lzw_clear_codes=INLINE_MAX_CLEAR_CODES)
+                except ValueError as error:
+                    raise _fail(str(error)) from error
                 operands.clear()
                 continue
             if operator in _COLOR_OPERATORS:
@@ -1956,6 +1792,18 @@ def _expected_indexed_bytes(
     return bytes(replacements[index] for index in before)
 
 
+def _expected_sample(
+    values: tuple[int, ...], family: ColorFamily, operation: PaintOperation
+) -> tuple[int, ...]:
+    """Apply the verifier's own color model to one 8-bit device sample."""
+    target = _expected(
+        _Color(family, tuple(Decimal(item) / _MAX_CODE for item in values)), operation
+    )
+    if target.family != family:
+        raise _fail("image color changed to another family")
+    return tuple(_quantize(item) for item in target.components)
+
+
 def _expected_image_bytes(
     before: bytes,
     family: ColorFamily,
@@ -1964,22 +1812,19 @@ def _expected_image_bytes(
 ) -> bytes:
     channels = 1 if family == "DeviceGray" else 3
     flags = reversals or (False,) * channels
+    targets: dict[bytes, bytes] = {}
     expected = bytearray()
     for offset in range(0, len(before), channels):
-        value = ColorValue(
-            family,
-            tuple(
-                channel(_MAX_CODE - item if flags[index] else item)
-                for index, item in enumerate(before[offset : offset + channels])
-            ),
-        )
-        target = operation.apply(value)
-        if target.family != family:
-            raise _fail("image color changed to another family")
-        expected.extend(
-            _MAX_CODE - quantize(item) if flags[index] else quantize(item)
-            for index, item in enumerate(target.components)
-        )
+        sample = before[offset : offset + channels]
+        if sample not in targets:
+            shown = tuple(
+                _MAX_CODE - item if flags[index] else item for index, item in enumerate(sample)
+            )
+            target = _expected_sample(shown, family, operation)
+            targets[sample] = bytes(
+                _MAX_CODE - item if flags[index] else item for index, item in enumerate(target)
+            )
+        expected.extend(targets[sample])
     return bytes(expected)
 
 
@@ -1993,32 +1838,19 @@ def _expected_packed_bytes(
     bits, width = packed
     max_code = (1 << bits) - 1
     step = _MAX_CODE // max_code
-    row_bytes = (width * bits + 7) // 8
-    replacements: dict[int, int] = {}
-    expected = bytearray(before)
-    for row in range(len(before) // row_bytes):
-        for column in range(width):
-            bit = column * bits
-            offset = row * row_bytes + bit // 8
-            shift = 8 - bits - bit % 8
-            code = (before[offset] >> shift) & max_code
-            if code not in replacements:
-                if palette is None:
-                    target = _expected_image_bytes(
-                        bytes((code * step,)), "DeviceGray", operation, reversals
-                    )[0]
-                    if target % step:
-                        raise _fail("revised packed image target is not representable")
-                    replacements[code] = target // step
-                else:
-                    target = _expected_indexed_bytes(bytes((code,)), *palette, operation)[0]
-                    if target > max_code:
-                        raise _fail("revised packed image palette index exceeds bit depth")
-                    replacements[code] = target
-            expected[offset] = (expected[offset] & ~(max_code << shift)) | (
-                replacements[code] << shift
-            )
-    return bytes(expected)
+
+    def replace(code: int) -> int:
+        if palette is not None:
+            target = _expected_indexed_bytes(bytes((code,)), *palette, operation)[0]
+            if target > max_code:
+                raise _fail("revised packed image palette index exceeds bit depth")
+            return target
+        target = _expected_image_bytes(bytes((code * step,)), "DeviceGray", operation, reversals)[0]
+        if target % step:
+            raise _fail("revised packed image target is not representable")
+        return target // step
+
+    return map_packed(before, bits, width, replace)
 
 
 def _expected_recolored_image(
@@ -2077,17 +1909,8 @@ def _check_image_color_key(
     source: StreamObject, before: bytes, after: bytes, channels: int
 ) -> None:
     ranges = _image_color_key(source, channels)
-    if ranges is None:
-        return
-    for offset in range(0, len(before), channels):
-        masked_before = all(
-            low <= before[offset + index] <= high for index, (low, high) in enumerate(ranges)
-        )
-        masked_after = all(
-            low <= after[offset + index] <= high for index, (low, high) in enumerate(ranges)
-        )
-        if masked_before != masked_after:
-            raise _fail("revised image color key transparency differs")
+    if ranges is not None and not color_key_preserved(before, after, channels, ranges):
+        raise _fail("revised image color key transparency differs")
 
 
 def _check_packed_image_color_key(
@@ -2095,20 +1918,10 @@ def _check_packed_image_color_key(
 ) -> None:
     bits, width = packed
     ranges = _image_color_key(source, 1, (1 << bits) - 1)
-    if ranges is None:
-        return
-    low, high = ranges[0]
-    row_bytes = (width * bits + 7) // 8
-    mask = (1 << bits) - 1
-    for row in range(len(before) // row_bytes):
-        for column in range(width):
-            bit = column * bits
-            offset = row * row_bytes + bit // 8
-            shift = 8 - bits - bit % 8
-            original = (before[offset] >> shift) & mask
-            revised = (after[offset] >> shift) & mask
-            if (low <= original <= high) != (low <= revised <= high):
-                raise _fail("revised image color key transparency differs")
+    if ranges is not None and not color_key_preserved(
+        unpack_codes(before, bits, width), unpack_codes(after, bits, width), 1, ranges
+    ):
+        raise _fail("revised image color key transparency differs")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2223,6 +2036,20 @@ def _annotation_color(value: object) -> ColorValue:
     return ColorValue(family, tuple(components))
 
 
+def _expected_value(value: ColorValue, operation: PaintOperation) -> ColorValue:
+    """Apply the verifier's own color model to a device annotation color."""
+    target = _expected(_Color(value.family, value.components), operation)
+    family: ColorFamily = "DeviceGray" if target.family == "DeviceGray" else "DeviceRGB"
+    return ColorValue(family, target.components)
+
+
+def _same_value(actual: ColorValue, expected: ColorValue) -> bool:
+    return actual.family == expected.family and all(
+        abs(x - y) <= _COMPONENT_TOLERANCE
+        for x, y in zip(actual.components, expected.components, strict=True)
+    )
+
+
 def _selected_annotation_entries(
     annotation: AnnotationInventory, plan: TransformPlan, reader: PdfReader
 ) -> tuple[str, ...]:
@@ -2334,13 +2161,9 @@ def _check_annotation_color(
     else:
         source = _annotation_color(before.raw_get(name))
         actual = _annotation_color(after.raw_get(name))
-    target = operation.apply(source)
-    if target.family != actual.family or any(
-        abs(x - y) > Decimal("0.000001")
-        for x, y in zip(target.components, actual.components, strict=True)
-    ):
+    if not _same_value(actual, _expected_value(source, operation)):
         raise _fail("annotation color differs from the requested operation")
-    return target != source
+    return actual != source
 
 
 def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintOperation) -> bool:
@@ -2359,13 +2182,9 @@ def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintO
             continue
         before = _annotation_color(original)
         after = _annotation_color(updated)
-        expected = operation.apply(before)
-        if expected.family != after.family or any(
-            abs(x - y) > Decimal("0.000001")
-            for x, y in zip(expected.components, after.components, strict=True)
-        ):
+        if not _same_value(after, _expected_value(before, operation)):
             raise _fail("widget color differs from the requested operation")
-        changed |= expected != before
+        changed |= after != before
     return changed
 
 
@@ -2599,6 +2418,27 @@ def _check_annotation_revisions(
     return changed, affected
 
 
+def _check_appearance_program(
+    program: AppearanceProgram, revised: bytes, targets: tuple[ColorValue, ...]
+) -> None:
+    """Require the same paths and paints with each paint's expected color."""
+    try:
+        updated = parse_appearance(revised)
+    except ValueError as error:
+        raise _fail("annotation appearance color differs from operation") from error
+    if (
+        updated.wrapped != program.wrapped
+        or len(updated.paints) != len(program.paints)
+        or any(
+            after.geometry != before.geometry
+            or after.paint != before.paint
+            or not _same_value(after.color, target)
+            for before, after, target in zip(program.paints, updated.paints, targets, strict=True)
+        )
+    ):
+        raise _fail("annotation appearance color differs from operation")
+
+
 def _check_appearance_revisions(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     inventory: DocumentInventory,
@@ -2617,21 +2457,22 @@ def _check_appearance_revisions(
                     program = qualified_appearance(decoders[0], annotation, use.stream, roles)
                 except ValueError:
                     continue
-                targets = tuple(plan.operation.apply(paint.color) for paint in program.paints)
-                if all(
-                    target == paint.color
-                    for target, paint in zip(targets, program.paints, strict=True)
+                targets = tuple(
+                    _expected_value(paint.color, plan.operation) for paint in program.paints
+                )
+                revision = revised.get(use.stream)
+                if revision is None and all(
+                    _same_value(paint.color, target)
+                    for paint, target in zip(program.paints, targets, strict=True)
                 ):
                     continue
-                expected = program.render(targets)
-                revision = revised.get(use.stream)
                 if (
                     revision is None
                     or revision.entries
-                    or revision.decoded != expected
-                    or decoders[1].decode_stream(use.stream) != expected
+                    or decoders[1].decode_stream(use.stream) != revision.decoded
                 ):
                     raise _fail("annotation appearance color differs from operation")
+                _check_appearance_program(program, revision.decoded, targets)
                 changed.add(use.stream)
                 affected.add(page_index)
     return changed, affected
@@ -2657,16 +2498,24 @@ def _check_inline_pair(
         or before.samples != after.samples
     ):
         raise _fail("inline image parameters changed")
-    expected = before.data
-    if plan.images == "recolor" and selected and not isinstance(plan.operation, Background):
-        try:
-            expected = recolor_inline_samples(
-                before, plan.operation, max_lzw_clear_codes=clear_codes
-            )
-        except ValueError as error:
-            raise _fail("inline image target is unsupported") from error
-    if after.data != expected:
+    if plan.images != "recolor" or not selected or isinstance(plan.operation, Background):
+        if after.data != before.data:
+            raise _fail("inline image pixels differ from operation")
+        return
+    try:
+        original = decode_inline_samples(before, max_lzw_clear_codes=clear_codes)
+        updated = decode_inline_samples(after, max_lzw_clear_codes=clear_codes)
+    except ValueError as error:
+        raise _fail("inline image data is unsupported") from error
+    expected = (
+        _expected_packed_bytes(original, (before.bits, before.width), plan.operation, ())
+        if before.bits != _IMAGE_BITS
+        else _expected_image_bytes(original, before.family, plan.operation)
+    )
+    if updated != expected or (expected == original and after.data != before.data):
         raise _fail("inline image pixels differ from operation")
+    if has_end_word(after.data) and not has_end_word(before.data):
+        raise _fail("revised inline image data contains an EI word")
 
 
 def _check_inline_images(

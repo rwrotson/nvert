@@ -24,7 +24,8 @@ _ASCII85_MAX_VALUE = 0xFFFFFFFF
 _FLATE_TRAILING_EOL = frozenset({b"", b"\n", b"\r", b"\r\n"})
 
 
-def _strict_flate(data: bytes, remaining: int) -> bytes:
+def strict_flate(data: bytes, remaining: int) -> bytes:
+    """Decode complete Flate data within a byte limit."""
     if not data:
         return b""
     try:
@@ -293,7 +294,7 @@ class _Budget:
 def _decode_flate(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
     predictor = _parameter(parameters, "/Predictor", 1)
     limit = budget.work if predictor != 1 else budget.output
-    return _apply_predictor(_strict_flate(data, limit), parameters, budget.output)
+    return _apply_predictor(strict_flate(data, limit), parameters, budget.output)
 
 
 def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
@@ -316,7 +317,8 @@ def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> b
     )
 
 
-def _decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
+def decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
+    """Decode one ASCII or RunLength filter strictly within a byte limit."""
     match name:
         case "/ASCII85Decode" | "/A85":
             return _strict_ascii85(data, limit)
@@ -341,7 +343,7 @@ def _decode_filter_chain(
             raise InspectionError(
                 RejectionCode.UNSUPPORTED_FILTER, "content filter chain is not qualified"
             )
-        intermediate = _decode_plain_filter(names[0], raw, budget.work)
+        intermediate = decode_plain_filter(names[0], raw, budget.work)
         if names[1] in ("/LZWDecode", "/LZW"):
             return _decode_lzw(intermediate, parameters[1], budget)
         return _decode_flate(intermediate, parameters[1], budget)
@@ -357,7 +359,7 @@ def _decode_filter_chain(
         raise InspectionError(
             RejectionCode.UNSUPPORTED_FILTER, "content filter parameters are not qualified"
         )
-    return _decode_plain_filter(names[0], raw, budget.output)
+    return decode_plain_filter(names[0], raw, budget.output)
 
 
 def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None:

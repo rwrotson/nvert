@@ -21,7 +21,8 @@ from nvert.services.pdf_v2 import (
     plan_bytes,
 )
 from nvert.services.pdf_v2.errors import VerificationError
-from nvert.services.pdf_v2.inline_images import _encode_samples, scan_inline_images
+from nvert.services.pdf_v2.inline_images import _encode_samples
+from nvert.services.pdf_v2.inline_syntax import scan_inline_images
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import (
     _check_packed_image_color_key,

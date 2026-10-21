@@ -1,6 +1,6 @@
 import pytest
 
-from nvert.services.pdf_v2.appearances import parse_appearance
+from nvert.services.pdf_v2.appearance_syntax import parse_appearance
 
 
 def test_appearance_parser_keeps_independent_paint_geometry() -> None:

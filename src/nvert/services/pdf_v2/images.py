@@ -1,4 +1,5 @@
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from pypdf.generic import (
@@ -17,6 +18,7 @@ from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.native import NativeImage, NativePage
 from nvert.services.pdf_v2.operations import Background, ColorOperation, TransformPolicy
+from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef, ObjectRevision
 
 _BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
@@ -327,37 +329,40 @@ def _samples(
     return decoded, family, reversals
 
 
+def recolor_packed_gray(
+    data: bytes,
+    bits: int,
+    width: int,
+    operation: ColorOperation,
+    reversals: tuple[bool, ...] = (),
+) -> bytes:
+    """Apply one color operation to packed DeviceGray samples at their bit depth."""
+    step = _MAX_SAMPLE // ((1 << bits) - 1)
+
+    def replace(code: int) -> int:
+        target = recolor_samples(bytes((code * step,)), "DeviceGray", operation, reversals)[0]
+        if target % step:
+            raise ValueError("target color cannot be represented at image bit depth")
+        return target // step
+
+    return map_packed(data, bits, width, replace)
+
+
 def _recolor_packed(
     data: bytes, shape: _PackedImage, operation: ColorOperation, reversals: tuple[bool, ...]
 ) -> bytes:
+    palette = shape.palette
+    if palette is None:
+        return recolor_packed_gray(data, shape.bits, shape.width, operation, reversals)
     max_code = (1 << shape.bits) - 1
-    step = _MAX_SAMPLE // max_code
-    row_bytes = (shape.width * shape.bits + 7) // 8
-    replacements: dict[int, int] = {}
-    updated = bytearray(data)
-    for row in range(len(data) // row_bytes):
-        for column in range(shape.width):
-            bit = column * shape.bits
-            offset = row * row_bytes + bit // 8
-            shift = 8 - shape.bits - bit % 8
-            code = (data[offset] >> shift) & max_code
-            if code not in replacements:
-                if shape.palette is None:
-                    target = recolor_samples(
-                        bytes((code * step,)), "DeviceGray", operation, reversals
-                    )[0]
-                    if target % step:
-                        raise ValueError("target color cannot be represented at image bit depth")
-                    replacements[code] = target // step
-                else:
-                    target = _recolor_indices(bytes((code,)), shape.palette, operation)[0]
-                    if target > max_code:
-                        raise ValueError("target palette index exceeds image bit depth")
-                    replacements[code] = target
-            updated[offset] = (updated[offset] & ~(max_code << shift)) | (
-                replacements[code] << shift
-            )
-    return bytes(updated)
+
+    def replace(code: int) -> int:
+        target = _recolor_indices(bytes((code,)), palette, operation)[0]
+        if target > max_code:
+            raise ValueError("target palette index exceeds image bit depth")
+        return target
+
+    return map_packed(data, shape.bits, shape.width, replace)
 
 
 def recolor_samples(
@@ -426,39 +431,24 @@ def _color_key_ranges(
     return ranges
 
 
-def _preserve_color_key(stream: StreamObject, before: bytes, after: bytes, channels: int) -> None:
-    ranges = _color_key_ranges(stream, channels)
-    if ranges is None:
-        return
-    for offset in range(0, len(before), channels):
-        masked_before = all(
-            low <= before[offset + index] <= high for index, (low, high) in enumerate(ranges)
-        )
-        masked_after = all(
-            low <= after[offset + index] <= high for index, (low, high) in enumerate(ranges)
-        )
-        if masked_before != masked_after:
-            raise ValueError("image color key transparency would change")
-
-
-def _preserve_packed_color_key(
-    stream: StreamObject, before: bytes, after: bytes, shape: _PackedImage
+def _preserve_color_key(
+    stream: StreamObject,
+    before: bytes,
+    after: bytes,
+    channels: int,
+    shape: _PackedImage | None = None,
 ) -> None:
-    ranges = _color_key_ranges(stream, 1, (1 << shape.bits) - 1)
-    if ranges is None:
-        return
-    low, high = ranges[0]
-    row_bytes = (shape.width * shape.bits + 7) // 8
-    mask = (1 << shape.bits) - 1
-    for row in range(shape.height):
-        for column in range(shape.width):
-            bit = column * shape.bits
-            offset = row * row_bytes + bit // 8
-            shift = 8 - shape.bits - bit % 8
-            source = (before[offset] >> shift) & mask
-            target = (after[offset] >> shift) & mask
-            if (low <= source <= high) != (low <= target <= high):
-                raise ValueError("image color key transparency would change")
+    if shape is None:
+        ranges = _color_key_ranges(stream, channels)
+        samples: tuple[Sequence[int], Sequence[int]] = (before, after)
+    else:
+        ranges = _color_key_ranges(stream, 1, (1 << shape.bits) - 1)
+        samples = (
+            unpack_codes(before, shape.bits, shape.width),
+            unpack_codes(after, shape.bits, shape.width),
+        )
+    if ranges is not None and not color_key_preserved(*samples, channels, ranges):
+        raise ValueError("image color key transparency would change")
 
 
 def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory) -> set[ObjectRef]:
@@ -483,7 +473,7 @@ def _updated_image_samples(
 ) -> bytes:
     if isinstance(family, _PackedImage):
         updated = _recolor_packed(decoded, family, operation, reversals)
-        _preserve_packed_color_key(stream, decoded, updated, family)
+        _preserve_color_key(stream, decoded, updated, 1, family)
         return updated
     if isinstance(family, _IndexedPalette):
         updated = _recolor_indices(decoded, family, operation)

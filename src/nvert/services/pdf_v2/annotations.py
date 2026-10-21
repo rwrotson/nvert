@@ -1,20 +1,18 @@
-import re
 from dataclasses import dataclass
 from decimal import Decimal
 
 from pypdf import PdfReader
 from pypdf.generic import (
     ArrayObject,
-    ByteStringObject,
     DictionaryObject,
     FloatObject,
     IndirectObject,
     NameObject,
     NumberObject,
-    TextStringObject,
 )
 
-from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, parse_number
+from nvert.services.pdf_v2.appearance_syntax import parse_default_appearance
+from nvert.services.pdf_v2.colors import ColorFamily, ColorValue
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -39,10 +37,6 @@ from nvert.services.pdf_v2.writer import (
 
 _RGB_CHANNELS = 3
 _GRAY_CHANNELS = 1
-_DA_LIMIT = 4096
-_DA_WHITESPACE = b"\x00\t\n\f\r "
-_FONT_NAME = re.compile(rb"/[A-Za-z0-9_.+#-]+\Z")
-_FONT_OPCODE_INDEX = 2
 _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
 _RICH_TEXT_FLAG = 1 << 25
@@ -55,23 +49,6 @@ _COLOR_ENTRIES = {
     "/FreeText": (("/DA", "text"),),
     "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
-
-
-@dataclass(frozen=True, slots=True)
-class DefaultAppearance:
-    """Describe a qualified font and fill color program."""
-
-    font_name: bytes
-    font_size: bytes
-    color: ColorValue
-    color_first: bool
-
-    def render(self, color: ColorValue) -> bytes:
-        """Write the same font and instruction order with a new fill color."""
-        font = b" ".join((self.font_name, self.font_size, b"Tf"))
-        op = b"g" if color.family == "DeviceGray" else b"rg"
-        fill = color.operands() + b" " + op
-        return fill + b" " + font if self.color_first else font + b" " + fill
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,58 +82,6 @@ def _color(value: object) -> ColorValue:
         result.append(component)
     family: ColorFamily = "DeviceGray" if len(result) == _GRAY_CHANNELS else "DeviceRGB"
     return ColorValue(family, tuple(result))
-
-
-def _appearance_bytes(value: object) -> bytes:
-    if isinstance(value, ByteStringObject):
-        return bytes(value)
-    if isinstance(value, TextStringObject):
-        return value.original_bytes
-    raise ValueError("default appearance must be a direct PDF string")
-
-
-def _default_fill(tokens: list[bytes]) -> ColorValue:
-    op = tokens[-1]
-    if op not in (b"g", b"rg") or len(tokens) != (2 if op == b"g" else 4):
-        raise ValueError("unsupported default appearance color operator")
-    try:
-        components = tuple(parse_number(token) for token in tokens[:-1])
-    except ValueError as error:
-        raise ValueError("default appearance has invalid operands") from error
-    if any(not 0 <= component <= 1 for component in components):
-        raise ValueError("default appearance color is outside [0, 1]")
-    family: ColorFamily = "DeviceGray" if op == b"g" else "DeviceRGB"
-    return ColorValue(family, components)
-
-
-def parse_default_appearance(value: object) -> DefaultAppearance:
-    """Parse a default appearance with one font and one device fill color."""
-    raw = _appearance_bytes(value)
-    if len(raw) > _DA_LIMIT:
-        raise ValueError("default appearance exceeds the supported length")
-    tokens = re.split(rb"[\x00\t\n\f\r ]+", raw.strip(_DA_WHITESPACE))
-    if len(tokens) not in (5, 7) or b"Tf" not in tokens:
-        raise ValueError("default appearance needs one font and one device fill color")
-    font_index = tokens.index(b"Tf")
-    if font_index not in (_FONT_OPCODE_INDEX, len(tokens) - 1):
-        raise ValueError("default appearance has unsupported instructions")
-    font = tokens[font_index - _FONT_OPCODE_INDEX : font_index + 1]
-    fill = (
-        tokens[font_index + 1 :]
-        if font_index == _FONT_OPCODE_INDEX
-        else tokens[: font_index - _FONT_OPCODE_INDEX]
-    )
-    if _FONT_NAME.fullmatch(font[0]) is None:
-        raise ValueError("default appearance font name is unsupported")
-    try:
-        font_size = parse_number(font[1])
-        if font_size < 0:
-            raise ValueError("negative font size")
-    except ValueError as error:
-        raise ValueError("default appearance has invalid operands") from error
-    return DefaultAppearance(
-        font[0], font[1], _default_fill(fill), font_index != _FONT_OPCODE_INDEX
-    )
 
 
 def _dynamic_actions(node: DictionaryObject) -> bool:

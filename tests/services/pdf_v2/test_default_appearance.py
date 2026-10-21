@@ -16,7 +16,7 @@ from nvert.services.pdf_v2 import (
     plan_bytes,
     verify_transform,
 )
-from nvert.services.pdf_v2.annotations import parse_default_appearance
+from nvert.services.pdf_v2.appearance_syntax import parse_default_appearance
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 

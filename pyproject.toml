@@ -306,6 +306,20 @@ forbidden_modules = ["nvert_native"]
 ignore_imports = ["nvert.services.pdf_v2.native -> nvert_native"]
 
 [[tool.importlinter.contracts]]
+name = "Transform verification does not reuse planner color edits"
+type = "forbidden"
+source_modules = [
+    "nvert.services.pdf_v2.verify", "nvert.services.pdf_v2.verify_background",
+    "nvert.services.pdf_v2.verify_transform",
+]
+forbidden_modules = [
+    "nvert.services.pdf_v2.annotations", "nvert.services.pdf_v2.appearances",
+    "nvert.services.pdf_v2.images", "nvert.services.pdf_v2.inline_images",
+]
+# The verifier reads TransformPlan from the planner, which imports these modules.
+allow_indirect_imports = true
+
+[[tool.importlinter.contracts]]
 name = "Application does not depend on local render qualification"
 type = "forbidden"
 source_modules = ["nvert"]

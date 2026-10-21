@@ -1,0 +1,293 @@
+import re
+import zlib
+from dataclasses import dataclass
+from io import BytesIO
+
+from pypdf.generic import ArrayObject, NameObject, NumberObject, PdfObject, read_object
+
+from nvert.services.pdf_v2.colors import ColorFamily
+from nvert.services.pdf_v2.decode import decode_plain_filter, strict_flate
+from nvert.services.pdf_v2.errors import InspectionError
+from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, decode_lzw, inline_lzw_length
+
+WHITESPACE = b"\x00\t\n\f\r "
+DELIMITERS = WHITESPACE + b"()<>[]{}/%"
+_CHANNELS: dict[str, tuple[ColorFamily, int]] = {
+    "/G": ("DeviceGray", 1),
+    "/DeviceGray": ("DeviceGray", 1),
+    "/RGB": ("DeviceRGB", 3),
+    "/DeviceRGB": ("DeviceRGB", 3),
+}
+_PARAMETERS = frozenset(
+    {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
+    | {"/F", "/Filter"}
+)
+PLAIN_FILTERS = frozenset(
+    {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
+)
+FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
+LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
+_COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS
+_MIN_FILTER_CHAIN_LENGTH = 1
+_MAX_FILTER_CHAIN_LENGTH = 8
+MAX_INLINE_SAMPLES = 4 * 1024 * 1024
+_EIGHT_BITS = 8
+_RUN_LENGTH_END = 128
+# Viewers that locate EI by searching the data stop at a delimited EI word.
+_END_WORD = re.compile(rb"[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ()<>\[\]{}/%]|\Z)")
+
+
+@dataclass(frozen=True, slots=True)
+class InlineImage:
+    """Record one qualified inline image and its exact lexical envelope."""
+
+    offset: int
+    data: bytes
+    header: bytes
+    trailer: bytes
+    family: ColorFamily
+    channels: int
+    bits: int
+    width: int
+    height: int
+    filters: tuple[str, ...]
+    samples: int
+
+
+def skip_comment(stream: BytesIO) -> None:
+    """Advance past the rest of a content-stream comment."""
+    while stream.read(1) not in (b"", b"\r", b"\n"):
+        pass
+
+
+def read_word(stream: BytesIO, first: bytes) -> bytes:
+    """Read a regular-character token that starts with an already consumed byte."""
+    word = bytearray(first)
+    while character := stream.read(1):
+        if character[0] in DELIMITERS:
+            stream.seek(-1, 1)
+            break
+        word.extend(character)
+    return bytes(word)
+
+
+def _next_character(stream: BytesIO) -> bytes:
+    while character := stream.read(1):
+        if character == b"%":
+            skip_comment(stream)
+        elif character[0] not in WHITESPACE:
+            return character
+    return b""
+
+
+def _settings(stream: BytesIO) -> dict[str, PdfObject]:
+    settings: dict[str, PdfObject] = {}
+    while character := _next_character(stream):
+        if character == b"I":
+            if stream.read(1) != b"D" or stream.read(1) not in WHITESPACE:
+                raise ValueError("inline image has no ID separator")
+            return settings
+        stream.seek(-1, 1)
+        key = read_object(stream, None)
+        if not _next_character(stream):
+            raise ValueError("inline image parameter has no value")
+        stream.seek(-1, 1)
+        value = read_object(stream, None)
+        if not isinstance(key, NameObject) or str(key) in settings:
+            raise ValueError("inline image parameters are invalid")
+        settings[str(key)] = value
+    raise ValueError("inline image has no ID")
+
+
+def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
+    if raw_filter is None:
+        return ()
+    if isinstance(raw_filter, NameObject):
+        name = str(raw_filter)
+        if name not in PLAIN_FILTERS | _COMPRESSED_FILTERS:
+            raise ValueError("inline image filter is unsupported")
+        return (name,)
+    if isinstance(raw_filter, ArrayObject):
+        if not _MIN_FILTER_CHAIN_LENGTH <= len(raw_filter) <= _MAX_FILTER_CHAIN_LENGTH or not all(
+            isinstance(item, NameObject) for item in raw_filter
+        ):
+            raise ValueError("inline image filter chain is unsupported")
+        names = tuple(str(item) for item in raw_filter)
+        if any(name not in PLAIN_FILTERS for name in names[:-1]) or names[-1] not in (
+            PLAIN_FILTERS | _COMPRESSED_FILTERS
+        ):
+            raise ValueError("inline image filter chain is unsupported")
+        return names
+    raise ValueError("inline image filter is unsupported")
+
+
+def _single(settings: dict[str, PdfObject], short: str, long: str) -> PdfObject | None:
+    # The native scanner rejects both spellings of one key; this parser must not pick one.
+    if short in settings and long in settings:
+        raise ValueError("inline image parameters are unsupported")
+    return settings.get(short, settings.get(long))
+
+
+def _format(
+    settings: dict[str, PdfObject],
+) -> tuple[ColorFamily, int, int, int, int, int, tuple[str, ...]]:
+    width = _single(settings, "/W", "/Width")
+    height = _single(settings, "/H", "/Height")
+    bits = _single(settings, "/BPC", "/BitsPerComponent")
+    space = _single(settings, "/CS", "/ColorSpace")
+    raw_filter = _single(settings, "/F", "/Filter")
+    if (
+        not isinstance(width, NumberObject)
+        or not isinstance(height, NumberObject)
+        or not isinstance(bits, NumberObject)
+        or width <= 0
+        or height <= 0
+        or bits not in (1, 2, 4, 8)
+        or not isinstance(space, NameObject)
+        or set(settings) - _PARAMETERS
+    ):
+        raise ValueError("inline image parameters are unsupported")
+    selected = _CHANNELS.get(str(space))
+    if selected is None:
+        raise ValueError("inline image color space is unsupported")
+    family, channels = selected
+    if bits != _EIGHT_BITS and channels != 1:
+        raise ValueError("inline image packed color space is unsupported")
+    samples = ((width * channels * bits + 7) // 8) * height
+    if samples > MAX_INLINE_SAMPLES:
+        raise ValueError("inline image sample count exceeds the qualified limit")
+    return family, channels, bits, width, height, samples, _filters(raw_filter)
+
+
+def _filtered_length(stream: BytesIO, filter_name: str, max_lzw_clear_codes: int) -> int:
+    start = stream.tell()
+    decoded = stream.getvalue()
+    if filter_name in FLATE_FILTERS:
+        return _flate_length(decoded[start:])
+    if filter_name in LZW_FILTERS:
+        try:
+            return inline_lzw_length(decoded[start:], max_clear_codes=max_lzw_clear_codes)
+        except InspectionError as error:
+            raise ValueError("inline image LZW data is invalid") from error
+    if filter_name in ("/AHx", "/ASCIIHexDecode"):
+        end = decoded.find(b">", start)
+        if end < 0:
+            raise ValueError("inline image has no filter end marker")
+        return end + 1 - start
+    if filter_name in ("/A85", "/ASCII85Decode"):
+        end = decoded.find(b"~>", start)
+        if end < 0:
+            raise ValueError("inline image has no filter end marker")
+        return end + 2 - start
+    return _run_length(stream)
+
+
+def _run_length(stream: BytesIO) -> int:
+    start = stream.tell()
+    while control := stream.read(1):
+        if control[0] == _RUN_LENGTH_END:
+            return stream.tell() - start
+        count = control[0] + 1 if control[0] < _RUN_LENGTH_END else 1
+        if len(stream.read(count)) != count:
+            break
+    raise ValueError("inline image has no filter end marker")
+
+
+def _flate_length(data: bytes) -> int:
+    try:
+        decoder = zlib.decompressobj()
+        samples = decoder.decompress(data, MAX_INLINE_SAMPLES + 1)
+    except zlib.error as error:
+        raise ValueError("inline image Flate data is invalid") from error
+    if len(samples) > MAX_INLINE_SAMPLES:
+        raise ValueError("inline image Flate sample limit exceeded")
+    if not decoder.eof:
+        raise ValueError("inline image Flate stream is incomplete")
+    return len(data) - len(decoder.unused_data)
+
+
+def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) -> InlineImage:
+    """Read one inline image after its BI operator, which begins at the start offset."""
+    family, channels, bits, width, height, samples, filters = _format(_settings(stream))
+    offset = stream.tell()
+    length = _filtered_length(stream, filters[0], max_lzw_clear_codes) if filters else samples
+    stream.seek(offset)
+    data = stream.read(length)
+    if len(data) != length or stream.read(1) not in WHITESPACE:
+        raise ValueError("inline image data length differs")
+    if _next_character(stream) != b"E" or stream.read(1) != b"I":
+        raise ValueError("inline image has no EI")
+    trailing = stream.read(1)
+    if trailing and trailing[0] not in DELIMITERS:
+        raise ValueError("inline image EI is not delimited")
+    if trailing:
+        stream.seek(-1, 1)
+    decoded = stream.getvalue()
+    return InlineImage(
+        offset,
+        data,
+        decoded[start:offset],
+        decoded[offset + length : stream.tell()],
+        family,
+        channels,
+        bits,
+        width,
+        height,
+        filters,
+        samples,
+    )
+
+
+def scan_inline_images(
+    decoded: bytes, *, max_lzw_clear_codes: int = INLINE_MAX_CLEAR_CODES
+) -> tuple[InlineImage, ...]:
+    """Find qualified inline images without native lexical records."""
+    stream = BytesIO(decoded)
+    images = []
+    while token := stream.read(1):
+        if token[0] in WHITESPACE:
+            continue
+        if token == b"%":
+            skip_comment(stream)
+            continue
+        if token.isalpha() or token in (b"'", b'"'):
+            start = stream.tell() - 1
+            if read_word(stream, token) == b"BI":
+                images.append(
+                    read_inline_image(stream, start, max_lzw_clear_codes=max_lzw_clear_codes)
+                )
+            continue
+        stream.seek(-1, 1)
+        read_object(stream, None)
+    return tuple(images)
+
+
+def decode_inline_samples(image: InlineImage, *, max_lzw_clear_codes: int) -> bytes:
+    """Decode an inline image's filter chain to exactly its declared sample bytes."""
+    decoded = image.data
+    try:
+        for index, filter_name in enumerate(image.filters):
+            if filter_name in LZW_FILTERS:
+                decoded = decode_lzw(decoded, image.samples, max_clear_codes=max_lzw_clear_codes)
+            elif filter_name in FLATE_FILTERS:
+                decoded = strict_flate(decoded, image.samples)
+            else:
+                last = index == len(image.filters) - 1
+                limit = image.samples if last else 2 * MAX_INLINE_SAMPLES
+                decoded = decode_plain_filter(filter_name, decoded, limit)
+    except InspectionError as error:
+        raise ValueError("inline image filter data is invalid") from error
+    if len(decoded) != image.samples:
+        raise ValueError("inline image decoded sample count differs")
+    return decoded
+
+
+def inline_clear_codes(policy_limit: int) -> int:
+    """Return the LZW clear-code limit that both inline scanners accept."""
+    return min(policy_limit, INLINE_MAX_CLEAR_CODES)
+
+
+def has_end_word(data: bytes) -> bool:
+    """Report whether inline data contains an EI word that a searching viewer would end at."""
+    # The ID separator precedes the data, so a leading EI is also delimited.
+    return _END_WORD.search(b" " + data) is not None
