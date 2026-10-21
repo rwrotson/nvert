@@ -17,6 +17,7 @@ from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, format_n
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.images import plan_images
+from nvert.services.pdf_v2.inline_images import InlineEdit, plan_inline_images
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.native import (
     NativeColorOp,
@@ -328,6 +329,10 @@ class _PagePlanner:
                 len(self.edits),
             )
         )
+
+    def add_inline_image(self, span: int, replacement: bytes) -> None:
+        """Patch the exact lexical span of one qualified inline image."""
+        self._add(span, after=False, length=1, replacement=replacement)
 
     def _raw_range(self, first: int, count: int) -> bytes:
         return b"".join(span.raw for span in self._page.spans[first : first + count])
@@ -781,6 +786,7 @@ class _Pages:
     # Page indexes and canvas programs, in page order.
     canvases: list[tuple[int, bytes]] = field(default_factory=list)
     backgrounds_recolored: int = 0
+    inline_edits: dict[int, tuple[InlineEdit, ...]] = field(default_factory=dict)
 
     def add(self, page: NativePage) -> None:
         """Plan one page's paint edits and background."""
@@ -798,6 +804,8 @@ class _Pages:
         changed = tally.paints_changed
         if not page_blockers:
             planner.plan()
+            for edit in self.inline_edits.get(page.page_index, ()):
+                planner.add_inline_image(edit.span_index, edit.replacement)
         recolors = isinstance(self.operation, Background) and tally.paints_changed > changed
         self.backgrounds_recolored += recolors
         self.blockers.extend(page_blockers)
@@ -933,6 +941,7 @@ def plan_bytes(
     revisions: tuple[ContentRevision, ...] = ()
     object_revisions: tuple[ObjectRevision, ...] = ()
     images_recolored = 0
+    inline_recolored = 0
     isolation = ResourceIsolation()
     canvases: tuple[PageCanvas, ...] = ()
     affected: tuple[int, ...] = ()
@@ -956,9 +965,15 @@ def plan_bytes(
             )
         pages.colors = _color_resolver(source, inventory, policy, native.pages, operation)
         image_result = plan_images(source, inventory, native.pages, operation, policy)
+        inline_result = plan_inline_images(source, inventory, native.pages, operation, policy)
+        grouped_inline: dict[int, list[InlineEdit]] = defaultdict(list)
+        for edit in inline_result.edits:
+            grouped_inline[edit.page_index].append(edit)
+        pages.inline_edits = {index: tuple(edits) for index, edits in grouped_inline.items()}
         annotation_result = plan_annotations(source, inventory, operation, policy)
         appearance_result = plan_appearances(source, inventory, operation, policy)
         images_recolored = image_result.recolored
+        inline_recolored = len(inline_result.edits)
         blockers.extend(
             PlanBlocker(
                 RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM,
@@ -968,6 +983,16 @@ def plan_bytes(
                 item.message,
             )
             for item in image_result.failures
+        )
+        blockers.extend(
+            PlanBlocker(
+                RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM,
+                item.page_index,
+                item.ref,
+                item.offset,
+                item.message,
+            )
+            for item in inline_result.failures
         )
         blockers.extend(
             _appearance_blockers(
@@ -1056,7 +1081,7 @@ def plan_bytes(
             instructions_replaced=tally.instructions_replaced,
             insertions=tally.insertions,
             images_skipped=tally.images_skipped,
-            images_recolored=images_recolored if not blockers else 0,
+            images_recolored=(images_recolored + inline_recolored) if not blockers else 0,
             text_paints_in_forms=tally.text_paints_in_forms,
             clones=len(isolation.clones),
             resource_copies=len(isolation.copies),

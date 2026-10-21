@@ -30,6 +30,11 @@ from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, forma
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.functions import FunctionError, parse_function
+from nvert.services.pdf_v2.inline_images import (
+    InlineImage,
+    recolor_inline_samples,
+    scan_inline_images,
+)
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.operations import (
     Background,
@@ -545,7 +550,9 @@ class _PageModel:
                 color_index += 1
                 continue
             if not scope.protected:
-                self.instructions.append((operands, operator))
+                self.instructions.append(
+                    ([] if operator == b"INLINE IMAGE" else operands, operator)
+                )
             if operator == b"q":
                 stack.append(state.copy())
             elif operator == b"Q" and stack:
@@ -2432,6 +2439,49 @@ def _check_appearance_revisions(
     return changed, affected
 
 
+def _check_inline_pair(
+    before: InlineImage, after: InlineImage, plan: TransformPlan, *, direct: bool
+) -> None:
+    if (
+        before.header != after.header
+        or before.trailer != after.trailer
+        or before.family != after.family
+        or before.channels != after.channels
+    ):
+        raise _fail("inline image parameters changed")
+    expected = before.data
+    if plan.images == "recolor" and direct and not isinstance(plan.operation, Background):
+        try:
+            expected = recolor_inline_samples(before, plan.operation)
+        except ValueError as error:
+            raise _fail("inline image target is unsupported") from error
+    if after.data != expected:
+        raise _fail("inline image pixels differ from operation")
+
+
+def _check_inline_images(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    inventory: DocumentInventory,
+    plan: TransformPlan,
+) -> None:
+    direct_refs = {ref for page in inventory.page_contents for ref in page.streams}
+    refs = (
+        direct_refs
+        | {item.stream for item in inventory.resource_streams}
+        | set(inventory.glyph_streams)
+    )
+    for ref in refs:
+        try:
+            original = scan_inline_images(decoders[0].decode_stream(ref))
+            updated = scan_inline_images(decoders[1].decode_stream(ref))
+        except ValueError as error:
+            raise _fail("inline image syntax is unsupported") from error
+        if len(original) != len(updated):
+            raise _fail("inline image count changed")
+        for before, after in zip(original, updated, strict=True):
+            _check_inline_pair(before, after, plan, direct=ref in direct_refs)
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
@@ -2440,6 +2490,7 @@ def _check_contract(
         IndependentContentDecoder(source, inventories[0], policy=policy),
         IndependentContentDecoder(candidate, inventories[1], policy=policy),
     )
+    _check_inline_images(decoders, inventories[0], plan)
     builders = (
         SpaceBuilder(decoders[0], plan.cmyk_profile),
         SpaceBuilder(decoders[1], plan.cmyk_profile),

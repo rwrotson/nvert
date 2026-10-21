@@ -1,0 +1,287 @@
+from dataclasses import dataclass
+from io import BytesIO
+
+from pypdf.errors import PdfReadError
+from pypdf.generic import NameObject, NumberObject, PdfObject, read_object
+
+from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, quantize
+from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.native import NativePage
+from nvert.services.pdf_v2.operations import (
+    Background,
+    ColorOperation,
+    PaintOperation,
+    TransformPolicy,
+)
+from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+
+_WHITESPACE = b"\x00\t\n\f\r "
+_DELIMITERS = _WHITESPACE + b"()<>[]{}/%"
+_CHANNELS: dict[str, tuple[ColorFamily, int]] = {
+    "/G": ("DeviceGray", 1),
+    "/DeviceGray": ("DeviceGray", 1),
+    "/RGB": ("DeviceRGB", 3),
+    "/DeviceRGB": ("DeviceRGB", 3),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class InlineImage:
+    """Record one fixed-length inline image and its exact lexical envelope."""
+
+    offset: int
+    data: bytes
+    header: bytes
+    trailer: bytes
+    family: ColorFamily
+    channels: int
+
+
+@dataclass(frozen=True, slots=True)
+class InlineEdit:
+    """Replace one native inline image data span."""
+
+    page_index: int
+    span_index: int
+    replacement: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class InlineFailure:
+    """Identify an inline image that cannot be recolored safely."""
+
+    page_index: int
+    ref: ObjectRef
+    offset: int
+    message: str
+
+
+@dataclass(frozen=True, slots=True)
+class InlineEdits:
+    """Collect inline pixel edits and unsupported uses."""
+
+    edits: tuple[InlineEdit, ...]
+    failures: tuple[InlineFailure, ...]
+
+
+@dataclass(slots=True)
+class _PlanContext:
+    inventory: DocumentInventory
+    decoder: IndependentContentDecoder
+    operation: PaintOperation
+    cache: dict[ObjectRef, dict[int, InlineImage]]
+
+
+def _skip_comment(stream: BytesIO) -> None:
+    while stream.read(1) not in (b"", b"\r", b"\n"):
+        pass
+
+
+def _next_character(stream: BytesIO) -> bytes:
+    while character := stream.read(1):
+        if character == b"%":
+            _skip_comment(stream)
+        elif character[0] not in _WHITESPACE:
+            return character
+    return b""
+
+
+def _word(stream: BytesIO, first: bytes) -> bytes:
+    word = bytearray(first)
+    while character := stream.read(1):
+        if character[0] in _DELIMITERS:
+            stream.seek(-1, 1)
+            break
+        word.extend(character)
+    return bytes(word)
+
+
+def _settings(stream: BytesIO) -> dict[str, PdfObject]:
+    settings: dict[str, PdfObject] = {}
+    while character := _next_character(stream):
+        if character == b"I":
+            if stream.read(1) != b"D" or stream.read(1) not in _WHITESPACE:
+                raise ValueError("inline image has no ID separator")
+            return settings
+        stream.seek(-1, 1)
+        key = read_object(stream, None)
+        if not _next_character(stream):
+            raise ValueError("inline image parameter has no value")
+        stream.seek(-1, 1)
+        value = read_object(stream, None)
+        if not isinstance(key, NameObject) or str(key) in settings:
+            raise ValueError("inline image parameters are invalid")
+        settings[str(key)] = value
+    raise ValueError("inline image has no ID")
+
+
+def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int]:
+    width = settings.get("/W", settings.get("/Width"))
+    height = settings.get("/H", settings.get("/Height"))
+    bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
+    space = settings.get("/CS", settings.get("/ColorSpace"))
+    if (
+        not isinstance(width, NumberObject)
+        or not isinstance(height, NumberObject)
+        or not isinstance(bits, NumberObject)
+        or width <= 0
+        or height <= 0
+        or bits != 8  # noqa: PLR2004 - qualified image bit depth
+        or not isinstance(space, NameObject)
+        or set(settings)
+        - {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
+    ):
+        raise ValueError("inline image parameters are unsupported")
+    selected = _CHANNELS.get(str(space))
+    if selected is None:
+        raise ValueError("inline image color space is unsupported")
+    family, channels = selected
+    return family, channels, width * height * channels
+
+
+def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
+    settings = _settings(stream)
+    family, channels, length = _format(settings)
+    offset = stream.tell()
+    data = stream.read(length)
+    if len(data) != length or stream.read(1) not in _WHITESPACE:
+        raise ValueError("inline image data length differs")
+    if _next_character(stream) != b"E" or stream.read(1) != b"I":
+        raise ValueError("inline image has no EI")
+    trailing = stream.read(1)
+    if trailing and trailing[0] not in _DELIMITERS:
+        raise ValueError("inline image EI is not delimited")
+    if trailing:
+        stream.seek(-1, 1)
+    end = stream.tell()
+    return InlineImage(
+        offset, data, decoded[start:offset], decoded[offset + length : end], family, channels
+    )
+
+
+def scan_inline_images(decoded: bytes) -> tuple[InlineImage, ...]:
+    """Find qualified fixed-length inline images without native lexical records."""
+    stream = BytesIO(decoded)
+    images = []
+    while token := stream.read(1):
+        if token[0] in _WHITESPACE:
+            continue
+        if token == b"%":
+            _skip_comment(stream)
+            continue
+        if token.isalpha() or token in (b"'", b'"'):
+            start = stream.tell() - 1
+            if _word(stream, token) == b"BI":
+                images.append(_image(stream, decoded, start))
+            continue
+        stream.seek(-1, 1)
+        read_object(stream, None)
+    return tuple(images)
+
+
+def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> bytes:
+    """Apply a color operation to every complete Gray or RGB pixel."""
+    updated = bytearray()
+    for offset in range(0, len(image.data), image.channels):
+        sample = image.data[offset : offset + image.channels]
+        rgb: RGB8 = (
+            (sample[0], sample[0], sample[0])
+            if image.channels == 1
+            else (sample[0], sample[1], sample[2])
+        )
+        color = ColorValue.from_rgb8(rgb, image.family)
+        target = operation.apply(color)
+        if target.family != image.family:
+            raise ValueError("inline image target changes its channel count")
+        updated.extend(quantize(component) for component in target.components)
+    return bytes(updated)
+
+
+def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext) -> bytes:
+    if ref not in context.cache:
+        context.cache[ref] = {
+            image.offset: image for image in scan_inline_images(context.decoder.decode_stream(ref))
+        }
+    image = context.cache[ref][offset]
+    if image.data != raw:
+        raise ValueError("inline image parsers disagree on pixel bytes")
+    return recolor_inline_samples(image, context.operation)
+
+
+def _nested_failures(page: NativePage) -> list[InlineFailure]:
+    failures = []
+    for item in page.images:
+        if item.object_number == 0 and item.invocation != 0:
+            span = page.spans[item.operator_span]
+            failures.append(
+                InlineFailure(
+                    page.page_index,
+                    ObjectRef(span.object_number, span.generation),
+                    span.offset,
+                    "inline image in an invoked stream is unsupported",
+                )
+            )
+    return failures
+
+
+def _plan_page(page: NativePage, context: _PlanContext) -> InlineEdits:
+    edits = []
+    failures = _nested_failures(page)
+    direct = [item for item in page.images if item.object_number == 0 and item.invocation == 0]
+    root = page.invocations[0]
+    data_spans = [
+        (index, span)
+        for index in range(root.first_span, root.end_span)
+        if (span := page.spans[index]).kind == "inline_image"
+    ]
+    if len(direct) != len(data_spans):
+        failures.append(
+            InlineFailure(
+                page.page_index,
+                context.inventory.page_refs[page.page_index],
+                0,
+                "native inline image uses differ from data spans",
+            )
+        )
+        return InlineEdits((), tuple(failures))
+    remapped = context.inventory.catalog_features.output_intents or any(
+        binding.category == "/ColorSpace" and binding.name in ("/DefaultGray", "/DefaultRGB")
+        for binding in context.inventory.page_resources[page.page_index].bindings
+    )
+    for item, (index, span) in zip(direct, data_spans, strict=True):
+        ref = ObjectRef(span.object_number, span.generation)
+        try:
+            if remapped:
+                raise ValueError("inline image device color may be remapped by a profile")
+            if index <= item.operator_span:
+                raise ValueError("inline image data precedes its operator")
+            replacement = _replacement(ref, span.offset, span.raw, context)
+        except (KeyError, ValueError, PdfReadError) as error:
+            failures.append(InlineFailure(page.page_index, ref, span.offset, str(error)))
+            continue
+        if replacement != span.raw:
+            edits.append(InlineEdit(page.page_index, index, replacement))
+    return InlineEdits(tuple(edits), tuple(failures))
+
+
+def plan_inline_images(
+    source: bytes,
+    inventory: DocumentInventory,
+    pages: tuple[NativePage, ...],
+    operation: ColorOperation,
+    policy: TransformPolicy,
+) -> InlineEdits:
+    """Plan direct page inline pixel patches through native data spans."""
+    if policy.images == "skip" or isinstance(operation, Background):
+        return InlineEdits((), ())
+    context = _PlanContext(
+        inventory,
+        IndependentContentDecoder(source, inventory, policy=policy.inspection),
+        operation,
+        {},
+    )
+    planned = [_plan_page(page, context) for page in pages]
+    return InlineEdits(
+        tuple(edit for result in planned for edit in result.edits),
+        tuple(failure for result in planned for failure in result.failures),
+    )

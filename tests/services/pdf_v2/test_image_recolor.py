@@ -20,6 +20,7 @@ from nvert.services.pdf_v2 import (
     plan_bytes,
 )
 from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.inline_images import scan_inline_images
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_transform import (
     _check_packed_image_color_key,
@@ -897,15 +898,140 @@ def test_skip_preserves_inline_image_while_recoloring_later_paint(
     assert b"0.2 g" not in actual
 
 
-def test_recolor_rejects_inline_image_without_changing_other_paints(content_pdf: Build) -> None:
+def test_recolor_inline_rgb_preserves_later_paint(content_pdf: Build) -> None:
     source = content_pdf(b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID xyz EI 0.5 g 0 0 1 1 re f")
 
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
-    assert [blocker.code for blocker in plan.blockers] == [
-        RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM
-    ]
-    assert plan.revisions == ()
+    assert not plan.rejected, plan.blockers
+    assert plan.counts.images_recolored == 1
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID \x87\x86\x85 EI" in content
+    assert b"0.5 g 0 0 1 1 re f" in content
+
+
+def test_recolor_multiple_inline_images_and_later_color(content_pdf: Build) -> None:
+    source = content_pdf(
+        b"BI /W 4 /H 1 /CS /G /BPC 8 ID EI x EI "
+        b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID \x10\x20\x30 EI "
+        b"0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.counts.images_recolored == 2
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert b"ID \xba\xb6\xdf\x87 EI" in content
+    assert b"ID \xef\xdf\xcf EI" in content
+    assert b"0.8 g" in content
+
+
+def test_inline_gray_rejects_non_gray_target(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI")
+    plan = plan_bytes(source, SetColor((255, 0, 0)), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        (SetColor((0, 0, 0)), b"\x00\x00\x00"),
+        (Replace((120, 121, 122), (255, 0, 0)), b"\xff\x00\x00"),
+    ],
+)
+def test_inline_rgb_supports_assignment_and_replace(
+    content_pdf: Build, operation: SetColor | Replace, expected: bytes
+) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID xyz EI")
+    plan = plan_bytes(source, operation, TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert b"ID " + expected + b" EI" in content
+
+
+def test_inline_image_in_form_stays_blocked_in_recolor_mode(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(
+            b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_inline_image_with_output_intent_stays_blocked(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.Root.OutputIntents = pikepdf.Array([pikepdf.Dictionary(S=pikepdf.Name.GTS_PDFX)])
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(
+        output.getvalue(), Invert(canvas="preserve"), TransformPolicy(images="recolor")
+    )
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_inline_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    revision = plan.revisions[0]
+    wrong = replace(
+        plan,
+        revisions=(
+            replace(revision, patches=(replace(revision.patches[0], replacement=b"\x00"),)),
+        ),
+    )
+    candidate = append_content_batch_revision(source, wrong.input_sha256, wrong.revisions)
+
+    with pytest.raises(VerificationError, match="inline image pixels differ"):
+        verify_transform(source, candidate, wrong)
+
+
+@pytest.mark.parametrize(
+    ("content", "message"),
+    [
+        (b"BI /W 1 /H 1 /CS /G /BPC 8", "no ID"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 IDx", "ID separator"),
+        (b"BI /W 1 /W 1 /H 1 /CS /G /BPC 8 ID x EI", "parameters are invalid"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 4 ID x EI", "parameters are unsupported"),
+        (b"BI /W 1 /H 1 /CS /CMYK /BPC 8 ID x EI", "color space is unsupported"),
+        (b"BI /W 2 /H 1 /CS /G /BPC 8 ID x", "data length differs"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EZ", "no EI"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EIfoo", "not delimited"),
+    ],
+)
+def test_inline_pixel_parser_rejects_ambiguous_data(content: bytes, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        scan_inline_images(content)
+
+
+def test_inline_pixel_parser_ignores_comments_and_literal_bi() -> None:
+    content = b"(BI fake) % comment\nBI /W 1 % width\n/H 1 /CS /G /BPC 8 ID x EI"
+    images = scan_inline_images(content)
+
+    assert len(images) == 1
+    assert images[0].data == b"x"
+    assert images[0].header.startswith(b"BI /W 1")
+    assert images[0].trailer == b" EI"
 
 
 def test_skip_rejects_filtered_inline_image(content_pdf: Build) -> None:

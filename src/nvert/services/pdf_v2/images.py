@@ -535,14 +535,6 @@ def plan_images(
         for image in page.images:
             span = page.spans[image.operator_span]
             if image.object_number == 0:
-                failures.append(
-                    ImageFailure(
-                        page.page_index,
-                        ObjectRef(span.object_number, span.generation),
-                        span.offset,
-                        "inline image recoloring is unsupported",
-                    )
-                )
                 continue
             ref = ObjectRef(image.object_number, image.generation)
             try:

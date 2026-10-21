@@ -2787,9 +2787,11 @@ state maps with the same state
 names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
 Shared streams, resources, and other painted programs remain blockers.
 Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered,
-8-bit DeviceGray and DeviceRGB inline images are preserved with `images=skip`; their
-data is checked by the independent verifier. Inline-image recoloring, filtered inline
-images, other painted annotation appearances, and other `/MK` cases remain for later Stage 6 work.
+8-bit DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in
+direct page content with `images=recolor`. The independent verifier checks the header and each
+pixel against the operation while preserving dimensions and surrounding content. Inline images in
+invoked streams, filtered inline images, other painted annotation appearances, and other `/MK`
+cases remain for later Stage 6 work.
 
 Acceptance:
 
