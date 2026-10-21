@@ -2440,7 +2440,7 @@ def _check_appearance_revisions(
 
 
 def _check_inline_pair(
-    before: InlineImage, after: InlineImage, plan: TransformPlan, *, direct: bool
+    before: InlineImage, after: InlineImage, plan: TransformPlan, *, selected: bool
 ) -> None:
     if (
         before.header != after.header
@@ -2450,7 +2450,7 @@ def _check_inline_pair(
     ):
         raise _fail("inline image parameters changed")
     expected = before.data
-    if plan.images == "recolor" and direct and not isinstance(plan.operation, Background):
+    if plan.images == "recolor" and selected and not isinstance(plan.operation, Background):
         try:
             expected = recolor_inline_samples(before, plan.operation)
         except ValueError as error:
@@ -2465,21 +2465,35 @@ def _check_inline_images(
     plan: TransformPlan,
 ) -> None:
     direct_refs = {ref for page in inventory.page_contents for ref in page.streams}
+    revised_refs = {revision.stream for revision in plan.revisions}
     refs = (
         direct_refs
         | {item.stream for item in inventory.resource_streams}
         | set(inventory.glyph_streams)
     )
     for ref in refs:
-        try:
-            original = scan_inline_images(decoders[0].decode_stream(ref))
-            updated = scan_inline_images(decoders[1].decode_stream(ref))
-        except ValueError as error:
-            raise _fail("inline image syntax is unsupported") from error
-        if len(original) != len(updated):
-            raise _fail("inline image count changed")
-        for before, after in zip(original, updated, strict=True):
-            _check_inline_pair(before, after, plan, direct=ref in direct_refs)
+        _check_inline_stream(decoders, ref, ref, plan, selected=ref in revised_refs)
+    for clone in plan.isolation.clones:
+        _check_inline_stream(decoders, clone.source, clone.new, plan, selected=True)
+
+
+def _check_inline_stream(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    source: ObjectRef,
+    candidate: ObjectRef,
+    plan: TransformPlan,
+    *,
+    selected: bool,
+) -> None:
+    try:
+        original = scan_inline_images(decoders[0].decode_stream(source))
+        updated = scan_inline_images(decoders[1].decode_stream(candidate))
+    except ValueError as error:
+        raise _fail("inline image syntax is unsupported") from error
+    if len(original) != len(updated):
+        raise _fail("inline image count changed")
+    for before, after in zip(original, updated, strict=True):
+        _check_inline_pair(before, after, plan, selected=selected)
 
 
 def _check_contract(

@@ -961,13 +961,65 @@ def test_inline_rgb_supports_assignment_and_replace(
     assert b"ID " + expected + b" EI" in content
 
 
-def test_inline_image_in_form_stays_blocked_in_recolor_mode(content_pdf: Build) -> None:
+def test_inline_image_in_form_recolors_each_use_once(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(
+            b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI 0.2 g 0 0 1 1 re f",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do /Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.counts.images_recolored == 2
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = pdf.pages[0].Resources.XObject.Fm.read_bytes()
+    assert b"ID \x87 EI" in content
+    assert b"0.8 g" in content
+
+
+def test_inline_form_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         form = pdf.make_stream(
             b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
             Type=pikepdf.Name.XObject,
             Subtype=pikepdf.Name.Form,
             BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected, plan.blockers
+    revision = plan.revisions[0]
+    wrong = replace(
+        plan,
+        revisions=(
+            replace(revision, patches=(replace(revision.patches[0], replacement=b"\x00"),)),
+        ),
+    )
+    candidate = append_content_batch_revision(source, wrong.input_sha256, wrong.revisions)
+
+    with pytest.raises(VerificationError, match="inline image pixels differ"):
+        verify_transform(source, candidate, wrong)
+
+
+def test_inline_form_default_gray_blocks_recolor(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(
+            b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+            Resources=pikepdf.Dictionary(
+                ColorSpace=pikepdf.Dictionary(DefaultGray=pikepdf.Name.DeviceGray)
+            ),
         )
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
 

@@ -6,7 +6,7 @@ from pypdf.generic import NameObject, NumberObject, PdfObject, read_object
 
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
-from nvert.services.pdf_v2.native import NativePage
+from nvert.services.pdf_v2.native import NativeInvocation, NativePage
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -208,60 +208,74 @@ def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext)
     return recolor_inline_samples(image, context.operation)
 
 
-def _nested_failures(page: NativePage) -> list[InlineFailure]:
+def _remapped(page: NativePage, index: int, context: _PlanContext) -> bool:
+    bindings = context.inventory.page_resources[page.page_index].bindings
+    resources = {item.stream: item for item in context.inventory.resource_streams}
+    ancestor = index
+    while ancestor:
+        owner = page.invocations[ancestor]
+        resource = resources.get(ObjectRef(owner.object_number, owner.generation))
+        if resource is not None and resource.resources_present:
+            bindings = resource.bindings
+            break
+        ancestor = owner.parent
+    return context.inventory.catalog_features.output_intents or any(
+        binding.category == "/ColorSpace" and binding.name in ("/DefaultGray", "/DefaultRGB")
+        for binding in bindings
+    )
+
+
+def _plan_invocation(
+    page: NativePage, index: int, invocation: NativeInvocation, context: _PlanContext
+) -> InlineEdits:
+    edits = []
     failures = []
-    for item in page.images:
-        if item.object_number == 0 and item.invocation != 0:
-            span = page.spans[item.operator_span]
-            failures.append(
+    images = [item for item in page.images if item.object_number == 0 and item.invocation == index]
+    data_spans = [
+        (span_index, span)
+        for span_index in range(invocation.first_span, invocation.end_span)
+        if (span := page.spans[span_index]).kind == "inline_image"
+    ]
+    if len(images) != len(data_spans):
+        return InlineEdits(
+            (),
+            (
                 InlineFailure(
                     page.page_index,
-                    ObjectRef(span.object_number, span.generation),
-                    span.offset,
-                    "inline image in an invoked stream is unsupported",
-                )
-            )
-    return failures
-
-
-def _plan_page(page: NativePage, context: _PlanContext) -> InlineEdits:
-    edits = []
-    failures = _nested_failures(page)
-    direct = [item for item in page.images if item.object_number == 0 and item.invocation == 0]
-    root = page.invocations[0]
-    data_spans = [
-        (index, span)
-        for index in range(root.first_span, root.end_span)
-        if (span := page.spans[index]).kind == "inline_image"
-    ]
-    if len(direct) != len(data_spans):
-        failures.append(
-            InlineFailure(
-                page.page_index,
-                context.inventory.page_refs[page.page_index],
-                0,
-                "native inline image uses differ from data spans",
-            )
+                    ObjectRef(invocation.object_number, invocation.generation),
+                    0,
+                    "native inline image uses differ from data spans",
+                ),
+            ),
         )
-        return InlineEdits((), tuple(failures))
-    remapped = context.inventory.catalog_features.output_intents or any(
-        binding.category == "/ColorSpace" and binding.name in ("/DefaultGray", "/DefaultRGB")
-        for binding in context.inventory.page_resources[page.page_index].bindings
-    )
-    for item, (index, span) in zip(direct, data_spans, strict=True):
+    remapped = _remapped(page, index, context)
+    for item, (span_index, span) in zip(images, data_spans, strict=True):
         ref = ObjectRef(span.object_number, span.generation)
         try:
+            if index and (invocation.kind != "form" or invocation.protected):
+                raise ValueError("inline image in a protected or non-Form stream is unsupported")
             if remapped:
                 raise ValueError("inline image device color may be remapped by a profile")
-            if index <= item.operator_span:
+            if span_index <= item.operator_span:
                 raise ValueError("inline image data precedes its operator")
             replacement = _replacement(ref, span.offset, span.raw, context)
         except (KeyError, ValueError, PdfReadError) as error:
             failures.append(InlineFailure(page.page_index, ref, span.offset, str(error)))
             continue
         if replacement != span.raw:
-            edits.append(InlineEdit(page.page_index, index, replacement))
+            edits.append(InlineEdit(page.page_index, span_index, replacement))
     return InlineEdits(tuple(edits), tuple(failures))
+
+
+def _plan_page(page: NativePage, context: _PlanContext) -> InlineEdits:
+    planned = [
+        _plan_invocation(page, index, invocation, context)
+        for index, invocation in enumerate(page.invocations)
+    ]
+    return InlineEdits(
+        tuple(edit for result in planned for edit in result.edits),
+        tuple(failure for result in planned for failure in result.failures),
+    )
 
 
 def plan_inline_images(
