@@ -34,7 +34,8 @@ from nvert.services.pdf_v2.profiles import (
 )
 from nvert.services.pdf_v2.resolve import SpaceBuilder
 from nvert.services.pdf_v2.spaces import SpaceError
-from nvert.services.pdf_v2.verify_transform import _Color, _PageModel, _Screens
+from nvert.services.pdf_v2.verify_common import PaintColor
+from nvert.services.pdf_v2.verify_transform import _PageModel, _Screens
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -318,7 +319,9 @@ def test_verifier_rejects_selected_paints_in_rejected_profiles() -> None:
     with pytest.raises(VerificationError, match="no screen color"):
         screens.screen(color, 0)
     with pytest.raises(VerificationError, match="no resolved color space"):
-        screens.screen(_Color("Unresolved", (), SpaceError(RejectionCode.MISSING_RESOURCE, "x")), 0)
+        screens.screen(
+            PaintColor("Unresolved", (), SpaceError(RejectionCode.MISSING_RESOURCE, "x")), 0
+        )
 
 
 def test_rejected_profiles_block_each_color_op_once() -> None:

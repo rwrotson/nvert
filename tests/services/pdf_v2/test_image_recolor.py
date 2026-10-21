@@ -24,15 +24,14 @@ from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.inline_images import _encode_samples
 from nvert.services.pdf_v2.inline_syntax import scan_inline_images
 from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
-from nvert.services.pdf_v2.verify_transform import (
+from nvert.services.pdf_v2.verify_images import (
     _check_packed_image_color_key,
-    _expected_packed_bytes,
     _image_color_key,
     _image_format,
     _image_soft_mask,
-    _raw_color_ops,
-    verify_transform,
+    expected_packed_bytes,
 )
+from nvert.services.pdf_v2.verify_transform import _raw_color_ops, verify_transform
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -292,7 +291,7 @@ def test_packed_gray_verifier_rejects_unqualified_format(content_pdf: Build, fie
 
 def test_packed_gray_verifier_rejects_unrepresentable_target() -> None:
     with pytest.raises(VerificationError, match="not representable"):
-        _expected_packed_bytes(b"\x5f", (1, 3), SetColor((128, 128, 128)), ())
+        expected_packed_bytes(b"\x5f", (1, 3), SetColor((128, 128, 128)), ())
 
 
 @pytest.mark.parametrize(

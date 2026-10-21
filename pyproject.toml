@@ -309,7 +309,9 @@ ignore_imports = ["nvert.services.pdf_v2.native -> nvert_native"]
 name = "Transform verification does not reuse planner color edits"
 type = "forbidden"
 source_modules = [
-    "nvert.services.pdf_v2.verify", "nvert.services.pdf_v2.verify_background",
+    "nvert.services.pdf_v2.verify", "nvert.services.pdf_v2.verify_annotations",
+    "nvert.services.pdf_v2.verify_background", "nvert.services.pdf_v2.verify_common",
+    "nvert.services.pdf_v2.verify_images", "nvert.services.pdf_v2.verify_inline",
     "nvert.services.pdf_v2.verify_transform",
 ]
 forbidden_modules = [

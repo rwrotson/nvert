@@ -19,7 +19,8 @@ from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.inline_syntax import InlineImage, scan_inline_images
 from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
-from nvert.services.pdf_v2.verify_transform import _check_inline_pair, _expected_sample
+from nvert.services.pdf_v2.verify_images import _expected_sample
+from nvert.services.pdf_v2.verify_inline import _check_inline_pair
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]

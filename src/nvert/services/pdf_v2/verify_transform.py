@@ -9,7 +9,6 @@ from io import BytesIO
 from pypdf import PdfReader
 from pypdf.generic import (
     ArrayObject,
-    BooleanObject,
     ByteStringObject,
     ContentStream,
     DictionaryObject,
@@ -24,26 +23,15 @@ from pypdf.generic import (
     read_object,
 )
 
-from nvert.services.pdf_v2.appearance_syntax import (
-    AppearanceProgram,
-    appearance_ref_roles,
-    parse_appearance,
-    parse_default_appearance,
-    qualified_appearance,
-)
-from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, format_number
+from nvert.services.pdf_v2.colors import ColorValue, format_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.functions import FunctionError, parse_function
 from nvert.services.pdf_v2.inline_syntax import (
     WHITESPACE,
-    InlineImage,
-    decode_inline_samples,
-    has_end_word,
     inline_clear_codes,
     read_inline_image,
     read_word,
-    scan_inline_images,
     skip_comment,
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
@@ -52,10 +40,8 @@ from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
     Invert,
-    PaintOperation,
     SetColor,
 )
-from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.profiles import SCREEN_TOLERANCE, ScreenTable
 from nvert.services.pdf_v2.resolve import SpaceBuilder, has_no_own_color, load_colors, screen_color
@@ -73,16 +59,18 @@ from nvert.services.pdf_v2.spaces import (
     initial_components,
 )
 from nvert.services.pdf_v2.types import (
-    AnnotationInventory,
     DocumentInventory,
     InspectionPolicy,
     ObjectRef,
-    ObjectRevision,
     PageCanvas,
     PageGeometry,
     VerificationReport,
 )
 from nvert.services.pdf_v2.verify import verify_content_batch_candidate
+from nvert.services.pdf_v2.verify_annotations import (
+    check_annotation_revisions,
+    check_appearance_revisions,
+)
 from nvert.services.pdf_v2.verify_background import (
     IDENTITY,
     Classification,
@@ -98,29 +86,23 @@ from nvert.services.pdf_v2.verify_background import (
     numbers,
     unit_square,
 )
+from nvert.services.pdf_v2.verify_common import (
+    PaintColor,
+    expected_color,
+    fail,
+    stencil_mask,
+    target_color,
+)
+from nvert.services.pdf_v2.verify_images import check_image_revisions, is_image_revision
+from nvert.services.pdf_v2.verify_inline import check_inline_images
 
 # pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
 _TOLERANCE = 1e-6
-# Planned targets carry six decimal places; the verifier's exact targets differ by less.
-_COMPONENT_TOLERANCE = Decimal("0.000001")
 _SHADING_PATTERN = 2
 _STITCHING_FUNCTION = 3
 _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
-_IMAGE_BITS = 8
-_TIFF_PREDICTOR = 2
-_PNG_PREDICTORS = range(10, 16)
-_PUSHBUTTON_FLAG = 1 << 16
-_RADIO_FLAG = 1 << 15
-_RICH_TEXT_FLAG = 1 << 25
-_MAX_FIELD_DEPTH = 32
-_INDEXED_SPACE_LENGTH = 4
-_IMAGE_CHAIN_LENGTH = 2
-_IMAGE_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
-_IMAGE_PLAIN_FILTERS = frozenset(
-    {"/RunLengthDecode", "/RL", "/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"}
-)
 _MESH_TYPES = frozenset({4, 5, 6, 7})
 _MESH_COORDINATE_VALUES = 4
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
@@ -147,40 +129,21 @@ _STROKE_MODES = frozenset({1, 2, 5, 6})
 # Nested Form, soft-mask, and glyph executions; deeper content is not verified.
 _MAX_DEPTH = 12
 _MAX_CODE = 255
-_RGB_CHANNELS = 3
-_GRAY_CHANNELS = 1
-_ANNOTATION_ENTRIES = {
-    "/Link": (("/C", "path_stroke"),),
-    "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
-    "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
-    "/FreeText": (("/DA", "text"),),
-    "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
-}
 
 type _Operation = tuple[list[PdfObject], bytes]
 type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
 
 
-@dataclass(frozen=True, slots=True)
-class _Color:
-    family: str
-    components: tuple[Decimal, ...]
-    # The resolved color space; None only for the showing text's color inside a glyph.
-    space: Space | SpaceError | None = None
-    # The tiling pattern that scn or SCN selected in a Pattern space.
-    pattern: ObjectRef | None = None
-
-
-_BLACK = _Color("DeviceGray", (Decimal(0),), DeviceSpace("DeviceGray"))
+_BLACK = PaintColor("DeviceGray", (Decimal(0),), DeviceSpace("DeviceGray"))
 # The color of the text that shows a Type 3 glyph, inside the glyph description.
-_INHERITED = _Color("Inherited", ())
+_INHERITED = PaintColor("Inherited", ())
 
 
 @dataclass(frozen=True, slots=True)
 class _Paint:
     kind: str
-    fill: _Color | None
-    stroke: _Color | None
+    fill: PaintColor | None
+    stroke: PaintColor | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,8 +155,8 @@ class _Shading:
 
 @dataclass(slots=True)
 class _State:
-    fill: _Color = _BLACK
-    stroke: _Color = _BLACK
+    fill: PaintColor = _BLACK
+    stroke: PaintColor = _BLACK
     render_mode: int = 0
     # The selected font when it is a Type 3 font.
     font: DictionaryObject | None = None
@@ -241,20 +204,16 @@ class _Scope:
         return state.optional or any(self.marked)
 
 
-def _fail(message: str) -> VerificationError:
-    return VerificationError(message, check="paint_contract")
-
-
 def _numbers(
     operands: Sequence[PdfObject], count: int, raw: tuple[Decimal | None, ...] | None
 ) -> tuple[Decimal, ...]:
     if len(operands) != count or not all(
         isinstance(item, (int, float)) and not isinstance(item, bool) for item in operands
     ):
-        raise _fail("color operator has invalid operands")
+        raise fail("color operator has invalid operands")
     if raw is not None:
         if len(raw) != count or any(item is None for item in raw):
-            raise _fail("raw color operands differ from parsed operations")
+            raise fail("raw color operands differ from parsed operations")
         return tuple(item for item in raw if item is not None)
     return tuple(Decimal(str(item)) for item in operands)
 
@@ -282,10 +241,10 @@ def _resolved(resolve: Callable[[], Space]) -> Space | SpaceError:
         return error
 
 
-def _initial(space: Space | SpaceError) -> _Color:
+def _initial(space: Space | SpaceError) -> PaintColor:
     if isinstance(space, SpaceError):
-        return _Color("Unresolved", (), space)
-    return _Color(family_name(space), initial_components(space), space)
+        return PaintColor("Unresolved", (), space)
+    return PaintColor(family_name(space), initial_components(space), space)
 
 
 def _set_color(  # noqa: PLR0913 - one color operation and its context
@@ -303,19 +262,19 @@ def _set_color(  # noqa: PLR0913 - one color operation and its context
     if lower in _DEVICE_OPERATORS:
         family = _DEVICE_OPERATORS[lower]
         space = _resolved(lambda: spaces.device(resources, family))
-        color = _Color(family, _numbers(operands, _COMPONENTS[family], raw), space)
+        color = PaintColor(family, _numbers(operands, _COMPONENTS[family], raw), space)
     elif lower == b"cs":
         if len(operands) != 1 or not isinstance(operands[0], NameObject):
-            raise _fail("color space operator has invalid operands")
+            raise fail("color space operator has invalid operands")
         name = operands[0].encode("utf-8", "surrogateescape")
         color = _initial(_resolved(lambda: spaces.named(resources, name)))
     elif isinstance(current.space, PatternSpace):
         color = _pattern_color(current, resources, operands, raw)
     else:
         if current.space is None:
-            raise _fail("glyph color uses the text color space")
+            raise fail("glyph color uses the text color space")
         count = len(operands) if isinstance(current.space, SpaceError) else channels(current.space)
-        color = _Color(current.family, _numbers(operands, count, raw), current.space)
+        color = PaintColor(current.family, _numbers(operands, count, raw), current.space)
     if stroke:
         state.stroke = color
     else:
@@ -323,19 +282,19 @@ def _set_color(  # noqa: PLR0913 - one color operation and its context
 
 
 def _pattern_color(
-    current: _Color,
+    current: PaintColor,
     resources: DictionaryObject,
     operands: list[PdfObject],
     raw: tuple[Decimal | None, ...] | None,
-) -> _Color:
+) -> PaintColor:
     """Return the color that scn selects: base components, then a tiling pattern name."""
     if not operands or not isinstance(operands[-1], NameObject):
-        raise _fail("pattern color has no pattern name")
+        raise fail("pattern color has no pattern name")
     entry = _indirect_entry(_dictionary(resources.get("/Pattern")), operands[-1])
     space = current.space
     count = channels(space) if isinstance(space, PatternSpace) else 0
     components = _numbers(operands[:-1], count, None if raw is None else raw[:-1])
-    return _Color("Pattern", components, space, _ref(entry))
+    return PaintColor("Pattern", components, space, _ref(entry))
 
 
 def _exact_operands(
@@ -344,7 +303,7 @@ def _exact_operands(
     if raw_colors is None:
         return None
     if index >= len(raw_colors) or raw_colors[index][0] != operator:
-        raise _fail("raw color operators differ from parsed operations")
+        raise fail("raw color operators differ from parsed operations")
     return raw_colors[index][1]
 
 
@@ -358,20 +317,20 @@ def _string_bytes(value: PdfObject) -> bytes:
         return value.original_bytes
     if isinstance(value, ByteStringObject):
         return bytes(value)
-    raise _fail("text operand is not a string")
+    raise fail("text operand is not a string")
 
 
 def _shown_codes(operands: list[PdfObject], operator: bytes) -> bytes:
     if operator == b"TJ":
         if len(operands) != 1 or not isinstance(operands[0], ArrayObject):
-            raise _fail("text array operand is invalid")
+            raise fail("text array operand is invalid")
         return b"".join(
             _string_bytes(item)
             for item in operands[0]
             if isinstance(item, (TextStringObject, ByteStringObject))
         )
     if not operands:
-        raise _fail("text operand is missing")
+        raise fail("text operand is missing")
     return _string_bytes(operands[-1])
 
 
@@ -392,7 +351,7 @@ def _difference_names(font: DictionaryObject) -> dict[int, str]:
 def _indirect_entry(dictionary: DictionaryObject | None, key: str) -> IndirectObject:
     entry = dictionary.raw_get(key) if dictionary is not None and key in dictionary else None
     if not isinstance(entry, IndirectObject):
-        raise _fail("invoked content is not an indirect stream")
+        raise fail("invoked content is not an indirect stream")
     return entry
 
 
@@ -446,12 +405,6 @@ def _four(value: PdfObject | None) -> tuple[float, float, float, float] | None:
     resolved = value.get_object() if value is not None else None
     items = numbers(list(resolved), 4) if isinstance(resolved, ArrayObject) else None
     return None if items is None else (items[0], items[1], items[2], items[3])
-
-
-def _stencil(xobject: StreamObject) -> bool:
-    mask = xobject.get("/ImageMask")
-    # pypdf's BooleanObject is truthy even when false; compare its value.
-    return isinstance(mask, BooleanObject) and mask.value is True
 
 
 def _geometry(scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes) -> bool:
@@ -538,7 +491,7 @@ class _PageModel:
 
     def _enter(self, ref: ObjectRef, scope: _Scope, state: _State) -> None:
         if ref in self._active or len(self._active) >= _MAX_DEPTH:
-            raise _fail("content invocation is recursive or too deep")
+            raise fail("content invocation is recursive or too deep")
         (self.protected if scope.protected else self.streams).add(ref)
         decoded = self._decoder.decode_stream(ref)
         content = ContentStream(None, self._decoder.reader)
@@ -574,7 +527,7 @@ class _PageModel:
             else:
                 self._execute(scope, state, operands, operator)
         if raw_colors is not None and color_index != len(raw_colors):
-            raise _fail("raw color operators differ from parsed operations")
+            raise fail("raw color operators differ from parsed operations")
 
     def _color(
         self,
@@ -586,7 +539,7 @@ class _PageModel:
         if scope.protected:
             return
         if scope.uncolored:
-            raise _fail("uncolored glyph sets a color")
+            raise fail("uncolored glyph sets a color")
         operands, operator = operation
         _set_color(state, scope.resources, operands, operator, raw=raw, spaces=self._spaces)
 
@@ -612,7 +565,7 @@ class _PageModel:
 
     def _inline_image(self, scope: _Scope, state: _State) -> None:
         if scope.uncolored:
-            raise _fail("image inside an uncolored glyph")
+            raise fail("image inside an uncolored glyph")
         if not scope.protected:
             square = unit_square(state.ctm) if state.known else None
             self._mark(
@@ -636,7 +589,7 @@ class _PageModel:
         entry = _indirect_entry(_dictionary(scope.resources.get("/Shading")), name)
         shading = _dictionary(entry)
         if shading is None:
-            raise _fail("shading resource is invalid")
+            raise fail("shading resource is invalid")
         self.shadings.append(_Shading(_ref(entry), "shading", shading))
         self._mark(scope, state, None, "shading", None)
 
@@ -694,8 +647,8 @@ class _PageModel:
         scope: _Scope,
         state: _State,
         kind: str,
-        fill: _Color | None,
-        stroke: _Color | None,
+        fill: PaintColor | None,
+        stroke: PaintColor | None,
         *,
         bounds: tuple[float, float, float, float] | None = None,
         single: bool = False,
@@ -706,22 +659,22 @@ class _PageModel:
             if color is not None and color.family == "Pattern":
                 self._pattern(scope, state, color, kind)
 
-    def _pattern(self, scope: _Scope, state: _State, color: _Color, kind: str) -> None:
+    def _pattern(self, scope: _Scope, state: _State, color: PaintColor, kind: str) -> None:
         """Run a pattern cell once per invocation, like the native interpreter."""
         if color.pattern is None:
-            raise _fail("a paint uses no pattern")
+            raise fail("a paint uses no pattern")
         if scope.glyph:
-            raise _fail("pattern inside a Type 3 glyph")
+            raise fail("pattern inside a Type 3 glyph")
         reader = self._decoder.reader
         reference = IndirectObject(color.pattern.number, color.pattern.generation, reader)
         cell = _dictionary(reference) or DictionaryObject()
         if cell.get("/PatternType") == _SHADING_PATTERN:
             shading_ref = cell.raw_get("/Shading")
             if not isinstance(shading_ref, IndirectObject):
-                raise _fail("pattern shading is not indirect")
+                raise fail("pattern shading is not indirect")
             shading = _dictionary(shading_ref)
             if shading is None:
-                raise _fail("pattern shading is invalid")
+                raise fail("pattern shading is invalid")
             self.shadings.append(_Shading(_ref(shading_ref), kind, shading))
             self.shading_patterns.add(color.pattern)
             return
@@ -741,7 +694,7 @@ class _PageModel:
         scope: _Scope,
         state: _State,
         kind: str,
-        colors: tuple[_Color | None, _Color | None],
+        colors: tuple[PaintColor | None, PaintColor | None],
         *,
         bounds: tuple[float, float, float, float] | None,
         single: bool,
@@ -764,7 +717,7 @@ class _PageModel:
     def _graphics_state(self, scope: _Scope, state: _State, name: PdfObject) -> None:
         graphics = _dictionary(_resource(scope.resources, "/ExtGState", name))
         if graphics is None:
-            raise _fail("missing graphics state")
+            raise fail("missing graphics state")
         if "/ca" in graphics:
             alpha = graphics["/ca"]
             # An unreadable alpha counts as transparent.
@@ -781,7 +734,7 @@ class _PageModel:
         if mask is None:
             return
         if scope.glyph:
-            raise _fail("soft mask inside a Type 3 glyph")
+            raise fail("soft mask inside a Type 3 glyph")
         entry = _indirect_entry(mask, "/G")
         ref = _ref(entry)
         key = (ref, scope.invocation)
@@ -794,24 +747,24 @@ class _PageModel:
 
     def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
         if len(operands) != 1 or not isinstance(operands[0], NameObject):
-            raise _fail("XObject operand is invalid")
+            raise fail("XObject operand is invalid")
         entry = _indirect_entry(_dictionary(scope.resources.get("/XObject")), operands[0])
         xobject = entry.get_object()
         if not isinstance(xobject, StreamObject):
-            raise _fail("XObject is not a stream")
+            raise fail("XObject is not a stream")
         if xobject.get("/Subtype") == "/Image":
             (self.protected_images if scope.protected else self.images).add(_ref(entry))
             square = unit_square(state.ctm) if state.known else None
-            if _stencil(xobject):
+            if stencil_mask(xobject):
                 self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
             elif scope.uncolored:
-                raise _fail("image in an uncolored glyph")
+                raise fail("image in an uncolored glyph")
             elif not scope.protected:
                 opaque = _opaque_image(xobject, state)
                 self._mark(scope, state, None, "image", square, opaque=opaque)
             return
         if xobject.get("/Subtype") != "/Form" or scope.glyph:
-            raise _fail("unsupported XObject invocation")
+            raise fail("unsupported XObject invocation")
         resources = _own_resources(xobject, scope.resources)
         form_scope = _Scope(resources, protected=scope.protected)
         self._enter(_ref(entry), form_scope, _form_state(xobject, scope, state))
@@ -820,7 +773,7 @@ class _PageModel:
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
     ) -> None:
         if scope.glyph:
-            raise _fail("text inside a Type 3 glyph")
+            raise fail("text inside a Type 3 glyph")
         if state.render_mode >= _CLIPPING_TEXT_MODE:
             scope.text_clip = True
         if state.font is None:
@@ -830,7 +783,7 @@ class _PageModel:
             self._add(scope, state, "text", fill, stroke)
             return
         if state.render_mode != 0:
-            raise _fail("Type 3 text uses an unqualified rendering mode")
+            raise fail("Type 3 text uses an unqualified rendering mode")
         uses = _GlyphUse()
         for code in dict.fromkeys(_shown_codes(operands, operator)):
             glyph = self._glyph(scope, state.font, code)
@@ -847,7 +800,7 @@ class _PageModel:
     def _glyph(self, scope: _Scope, font: DictionaryObject, code: int) -> _GlyphUse:
         name = _difference_names(font).get(code)
         if name is None:
-            raise _fail("Type 3 code has no glyph name")
+            raise fail("Type 3 code has no glyph name")
         entry = _indirect_entry(_dictionary(font.get("/CharProcs")), name)
         key = (_ref(entry), scope.invocation, self._font_identity(font), scope.protected)
         if key not in self._glyphs:
@@ -859,39 +812,7 @@ class _PageModel:
         return self._glyphs[key]
 
 
-def _quantize(value: Decimal) -> int:
-    numerator, denominator = min(max(value, Decimal(0)), Decimal(1)).as_integer_ratio()
-    return (510 * numerator + denominator) // (2 * denominator)
-
-
-def _srgb8(color: _Color) -> tuple[int, ...]:
-    channels = tuple(_quantize(item) for item in color.components)
-    return channels * 3 if color.family == "DeviceGray" else channels
-
-
-def _target(color: _Color, target: tuple[int, int, int]) -> _Color:
-    red, green, blue = target
-    if color.family == "DeviceGray" and red == green == blue:
-        return _Color("DeviceGray", (Decimal(red) / 255,))
-    return _Color("DeviceRGB", tuple(Decimal(item) / 255 for item in (red, green, blue)))
-
-
-def _expected(color: _Color, operation: PaintOperation) -> _Color:
-    """Return the color the operation requires for a selected paint."""
-    if isinstance(operation, Invert):
-        return _Color(
-            color.family,
-            tuple(Decimal(1) - min(max(item, Decimal(0)), Decimal(1)) for item in color.components),
-        )
-    if isinstance(operation, SetColor):
-        return _target(color, operation.target)
-    actual = _srgb8(color)
-    if any(abs(a - b) > operation.tolerance for a, b in zip(actual, operation.source, strict=True)):
-        return color
-    return _target(color, operation.target)
-
-
-def _same_color(actual: _Color | None, expected: _Color | None, tolerance: float) -> bool:
+def _same_color(actual: PaintColor | None, expected: PaintColor | None, tolerance: float) -> bool:
     if actual is None or expected is None:
         return actual is expected
     same_space = (_space_key(actual.space), actual.pattern) == (
@@ -920,7 +841,7 @@ def _space_key(space: Space | SpaceError | None) -> object:
     return (space.family, space.channels, space.alternate, space.function is None)
 
 
-def _converted(color: _Color | None) -> bool:
+def _converted(color: PaintColor | None) -> bool:
     return (
         color is not None
         and color.space is not None
@@ -961,17 +882,17 @@ class _Screens:
             tables.append(table)
         return cls((tables[0], tables[1]))
 
-    def screen(self, color: _Color, side: int) -> _Color:
+    def screen(self, color: PaintColor, side: int) -> PaintColor:
         """Return the equivalent screen color of a resolved color."""
         if color.space is None or isinstance(color.space, SpaceError):
-            raise _fail("a selected color has no resolved color space")
+            raise fail("a selected color has no resolved color space")
         try:
             value = screen_color(self._tables[side], color.space, color.components)
         except SpaceError as error:
-            raise _fail(str(error)) from error
+            raise fail(str(error)) from error
         if value is None:
-            raise _fail("a selected color has no screen color")
-        return _Color(value.family, value.components)
+            raise fail("a selected color has no screen color")
+        return PaintColor(value.family, value.components)
 
 
 def _matrix(values: tuple[float, ...]) -> Matrix:
@@ -1006,7 +927,7 @@ def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
                 try:
                     read_inline_image(stream, start, max_lzw_clear_codes=INLINE_MAX_CLEAR_CODES)
                 except ValueError as error:
-                    raise _fail(str(error)) from error
+                    raise fail(str(error)) from error
                 operands.clear()
                 continue
             if operator in _COLOR_OPERATORS:
@@ -1030,7 +951,7 @@ def _compare_page(
     """Compare paints; the background operation changes only the proven background paint."""
     original, candidate = models
     if candidate.instructions != original.instructions:
-        raise _fail("non-color instructions differ")
+        raise fail("non-color instructions differ")
     operation = plan.operation
     # Equal non-color instructions over unchanged resources yield the same paint uses.
     for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):
@@ -1043,7 +964,7 @@ def _compare_page(
         for raw_source, raw_actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
             if raw_source is not None and raw_source.pattern in original.shading_patterns:
                 if raw_source != raw_actual:
-                    raise _fail("shading pattern selection changed")
+                    raise fail("shading pattern selection changed")
                 continue
             # A Separation or DeviceN color that names only None paints nothing to change.
             nothing = (
@@ -1057,15 +978,15 @@ def _compare_page(
             else:
                 source = screens.screen(raw_source, 0)
                 expected = (
-                    _target(source, operation.color)
+                    target_color(source, operation.color)
                     if isinstance(operation, Background)
-                    else _expected(source, operation)
+                    else expected_color(source, operation)
                 )
                 actual = screens.screen(raw_actual, 1) if raw_actual is not None else None
                 converted = _converted(raw_source) or _converted(raw_actual)
                 tolerance = float(SCREEN_TOLERANCE) if converted else _TOLERANCE
             if not _same_color(actual, expected, tolerance):
-                raise _fail("paint color differs from the requested operation")
+                raise fail("paint color differs from the requested operation")
 
 
 def _shading_refs(shading: _Shading) -> set[ObjectRef]:
@@ -1098,19 +1019,19 @@ def _function_values(
     """Evaluate a shading's functions with this reader's decoded stream bytes."""
     entry = shading.value.get("/Function")
     if entry is None:
-        raise _fail("shading has no function")
+        raise fail("shading has no function")
 
     def read(stream: StreamObject) -> bytes:
         ref = stream.indirect_reference
         if ref is None:
-            raise _fail("function stream is not indirect")
+            raise fail("function stream is not indirect")
         return decoder.decode_stream(ObjectRef(ref.idnum, ref.generation))
 
     try:
         functions = entry if isinstance(entry, ArrayObject) else [entry]
         return tuple(value for item in functions for value in parse_function(item, read)(inputs))
     except FunctionError as error:
-        raise _fail(str(error)) from error
+        raise fail(str(error)) from error
 
 
 def _check_shading_background(
@@ -1123,11 +1044,11 @@ def _check_shading_background(
         return
     updated = second.get("/Background")
     if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
-        raise _fail("shading background differs")
+        raise fail("shading background differs")
     for index, (old, new) in enumerate(zip(original, updated, strict=True)):
         expected = 1 - float(old) if target is None else float(target[index])
         if abs(float(new) - expected) > _TOLERANCE:
-            raise _fail("shading background differs")
+            raise fail("shading background differs")
 
 
 def _check_mesh_decode(
@@ -1137,18 +1058,18 @@ def _check_mesh_decode(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
 ) -> None:
     if decoders[0].decode_stream(before.ref) != decoders[1].decode_stream(after.ref):
-        raise _fail("mesh packed data changed")
+        raise fail("mesh packed data changed")
     original = before.value.get("/Decode")
     updated = after.value.get("/Decode")
     if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
-        raise _fail("mesh Decode differs")
+        raise fail("mesh Decode differs")
     for index, (old, new) in enumerate(zip(original, updated, strict=True)):
         expected = float(old)
         if before.value.get("/Function") is None and index >= _MESH_COORDINATE_VALUES:
             channel = (index - _MESH_COORDINATE_VALUES) // 2
             expected = 1 - expected if target is None else float(target[channel])
         if abs(float(new) - expected) > _TOLERANCE:
-            raise _fail("mesh color Decode differs")
+            raise fail("mesh color Decode differs")
 
 
 def _check_shading_function(
@@ -1166,7 +1087,7 @@ def _check_shading_function(
     def read(stream: StreamObject) -> bytes:
         ref = stream.indirect_reference
         if ref is None:
-            raise _fail("function stream is not indirect")
+            raise fail("function stream is not indirect")
         return decoders[0].decode_stream(ObjectRef(ref.idnum, ref.generation))
 
     parsed = parse_function(function, read)
@@ -1175,11 +1096,11 @@ def _check_shading_function(
         old = _function_values(before, decoders[0], inputs)
         new = _function_values(after, decoders[1], inputs)
         if len(old) != channels or len(new) != channels:
-            raise _fail("shading function output count differs")
+            raise fail("shading function output count differs")
         for index, (source, actual) in enumerate(zip(old, new, strict=True)):
             expected = 1 - min(max(source, 0), 1) if target is None else float(target[index])
             if abs(actual - expected) > _TOLERANCE:
-                raise _fail("shading function color differs")
+                raise fail("shading function color differs")
 
 
 def _same_function_entry(first: PdfObject, second: PdfObject) -> bool:
@@ -1208,11 +1129,11 @@ def _same_function_entry(first: PdfObject, second: PdfObject) -> bool:
 
 def _function_array(value: PdfObject | None, count: int) -> tuple[float, ...]:
     if not isinstance(value, ArrayObject) or len(value) != count:
-        raise _fail("shading function numeric array differs")
+        raise fail("shading function numeric array differs")
     try:
         return tuple(float(item) for item in value)
     except (TypeError, ValueError, OverflowError) as error:
-        raise _fail("shading function numeric array is invalid") from error
+        raise fail("shading function numeric array is invalid") from error
 
 
 def _check_mapped_values(
@@ -1233,7 +1154,7 @@ def _check_mapped_values(
         else:
             expected = 1 - source
         if abs(actual - expected) > _TOLERANCE:
-            raise _fail("shading function entries are not an affine rewrite")
+            raise fail("shading function entries are not an affine rewrite")
 
 
 def _check_function_range(
@@ -1245,7 +1166,7 @@ def _check_function_range(
     original = first.get("/Range")
     if original is None:
         if second.get("/Range") is not None:
-            raise _fail("shading function gained a range")
+            raise fail("shading function gained a range")
         return
     old = _function_array(original, 2 * channels)
     new = _function_array(second.get("/Range"), 2 * channels)
@@ -1260,7 +1181,7 @@ def _check_function_shape(first: DictionaryObject, second: DictionaryObject, kin
         _CALCULATOR_FUNCTION: {"/Range"},
     }.get(kind)
     if allowed is None:
-        raise _fail("unsupported shading function type")
+        raise fail("unsupported shading function type")
     if isinstance(first, StreamObject):
         allowed.update({"/Length", "/Filter", "/DecodeParms"})
     if set(first) - allowed != set(second) - allowed or any(
@@ -1268,7 +1189,7 @@ def _check_function_shape(first: DictionaryObject, second: DictionaryObject, kin
         for key in first
         if key not in allowed
     ):
-        raise _fail("shading function structure differs")
+        raise fail("shading function structure differs")
 
 
 def _check_sampled_function(
@@ -1306,7 +1227,7 @@ def _check_stitching_children(
     children = first.get("/Functions")
     updated = second.get("/Functions")
     if not isinstance(children, ArrayObject) or not isinstance(updated, ArrayObject):
-        raise _fail("stitching function children differ")
+        raise fail("stitching function children differ")
     for old, new in zip(children, updated, strict=True):
         _check_function_structure(old, new, channels, target, depth + 1)
 
@@ -1317,14 +1238,14 @@ def _function_pair(
     if (
         isinstance(first, IndirectObject) or isinstance(second, IndirectObject)
     ) and not _same_function_entry(first, second):
-        raise _fail("shading function reference differs")
+        raise fail("shading function reference differs")
     original = first.get_object()
     updated = second.get_object()
     if not isinstance(original, DictionaryObject) or not isinstance(updated, DictionaryObject):
-        raise _fail("shading function dictionary differs")
+        raise fail("shading function dictionary differs")
     kind = original.get("/FunctionType")
     if not isinstance(kind, int) or kind != updated.get("/FunctionType"):
-        raise _fail("shading function type differs")
+        raise fail("shading function type differs")
     return original, updated, kind
 
 
@@ -1335,7 +1256,7 @@ def _check_function_array(
     depth: int,
 ) -> None:
     if not isinstance(second, ArrayObject) or len(first) != len(second):
-        raise _fail("shading function array differs")
+        raise fail("shading function array differs")
     for index, (old, new) in enumerate(zip(first, second, strict=True)):
         child_target = None if target is None else (target[index],)
         _check_function_structure(old, new, 1, child_target, depth + 1)
@@ -1349,7 +1270,7 @@ def _check_function_structure(
     depth: int = 0,
 ) -> None:
     if depth > _MAX_FUNCTION_DEPTH:
-        raise _fail("shading function nesting is too deep")
+        raise fail("shading function nesting is too deep")
     if isinstance(first, ArrayObject):
         _check_function_array(first, second, target, depth)
         return
@@ -1372,7 +1293,7 @@ def _compare_shading(
 ) -> None:
     """Check unchanged geometry and the requested affine color map independently."""
     if before.ref != after.ref or before.kind != after.kind:
-        raise _fail("shading resource selection changed")
+        raise fail("shading resource selection changed")
     first, second = before.value, after.value
     allowed = {"/Function", "/Decode", "/Background"}
     if isinstance(first, StreamObject):
@@ -1380,7 +1301,7 @@ def _compare_shading(
     if set(first) - allowed != set(second) - allowed or any(
         first.raw_get(key) != second.raw_get(key) for key in first if key not in allowed
     ):
-        raise _fail("shading geometry or color space changed")
+        raise fail("shading geometry or color space changed")
     if not plan.selector.shadings or not plan.selector.selects(before.kind):
         return
     if isinstance(plan.operation, Background):
@@ -1408,7 +1329,7 @@ def _canvas_color(plan: TransformPlan, kind: Classification) -> tuple[int, int, 
     operation = plan.operation
     if isinstance(operation, Background):
         if kind == "ambiguous":
-            raise _fail("an accepted background plan has an ambiguous page")
+            raise fail("an accepted background plan has an ambiguous page")
         return operation.color if kind == "implicit" else None
     if isinstance(operation, Invert) and operation.canvas == "invert" and kind != "explicit":
         return (0, 0, 0)
@@ -1424,7 +1345,7 @@ def _check_canvas(
     tagged: bool,
 ) -> None:
     if geometry is None:
-        raise _fail("a page without valid boxes has a canvas")
+        raise fail("a page without valid boxes has a canvas")
     content = ContentStream(None, decoder.reader)
     content.set_data(decoder.decode_stream(canvas.stream))
     check_canvas_program(content, geometry, color, tagged=tagged)
@@ -1441,7 +1362,7 @@ def _page_canvas(  # noqa: PLR0913 - one page's canvas and its expectations
 ) -> list[tuple[DeviceSpace, tuple[int, int, int]]]:
     """Check a page's canvas and return its color when a DefaultRGB space remaps it."""
     if (canvas is None) != (color is None):
-        raise _fail("canvas pages differ from the background classification")
+        raise fail("canvas pages differ from the background classification")
     if canvas is None or color is None:
         return []
     decoder, builder = candidate
@@ -1458,7 +1379,7 @@ def _canvas_space(
     try:
         return builder.device(resources, "DeviceRGB")
     except SpaceError as error:
-        raise _fail(str(error)) from error
+        raise fail(str(error)) from error
 
 
 def _canvas_components(color: tuple[int, int, int]) -> tuple[Decimal, ...]:
@@ -1474,12 +1395,12 @@ def _compare_protected(
         original.images != candidate.images
         or original.protected_images != candidate.protected_images
     ):
-        raise _fail("image uses or protected roles changed")
+        raise fail("image uses or protected roles changed")
     if original.protected != candidate.protected:
-        raise _fail("soft-mask content references differ")
+        raise fail("soft-mask content references differ")
     for ref in sorted(original.protected, key=lambda item: (item.number, item.generation)):
         if decoders[0].decode_stream(ref) != decoders[1].decode_stream(ref):
-            raise _fail("soft-mask content changed")
+            raise fail("soft-mask content changed")
 
 
 def _check_page_shadings(
@@ -1491,7 +1412,7 @@ def _check_page_shadings(
     original, updated = models
     selected_refs, changed_refs = refs
     if len(original.shadings) != len(updated.shadings):
-        raise _fail("shading uses differ")
+        raise fail("shading uses differ")
     for before, after in zip(original.shadings, updated.shadings, strict=True):
         _compare_shading(before, after, plan, decoders)
         selected = (
@@ -1502,7 +1423,7 @@ def _check_page_shadings(
         if selected:
             selected_refs.update(_shading_refs(before))
         elif changed_refs & _shading_refs(before):
-            raise _fail("unselected shading was revised")
+            raise fail("unselected shading was revised")
     return any(changed_refs & _shading_refs(shading) for shading in original.shadings)
 
 
@@ -1510,7 +1431,7 @@ def _calculator_suffixes(operation: ColorOperation, outputs: int) -> set[bytes]:
     if isinstance(operation, Invert):
         return {(b" 1 exch sub " + str(outputs).encode() + b" -1 roll") * outputs}
     if not isinstance(operation, SetColor):
-        raise _fail("calculator rewrite has no affine operation")
+        raise fail("calculator rewrite has no affine operation")
     rgb = ColorValue.from_rgb8(operation.target, "DeviceRGB").components
     gray = ColorValue.from_rgb8(operation.target, "DeviceGray").components
     targets = (rgb, gray) if outputs == 1 else (rgb,)
@@ -1533,7 +1454,7 @@ def _check_calculator_revisions(
     def read(stream: StreamObject) -> bytes:
         indirect = stream.indirect_reference
         if indirect is None:
-            raise _fail("calculator function is not indirect")
+            raise fail("calculator function is not indirect")
         return decoders[0].decode_stream(ObjectRef(indirect.idnum, indirect.generation))
 
     for revision in plan.object_revisions:
@@ -1548,1019 +1469,10 @@ def _check_calculator_revisions(
         original = decoders[0].decode_stream(ref).rstrip()
         updated = decoders[1].decode_stream(ref)
         if not original.endswith(b"}"):
-            raise _fail("calculator program has no closing brace")
+            raise fail("calculator program has no closing brace")
         suffixes = _calculator_suffixes(plan.operation, function.outputs)
         if updated not in {original[:-1] + suffix + b" }" for suffix in suffixes}:
-            raise _fail("calculator program differs from affine rewrite")
-
-
-def _is_image_revision(decoder: IndependentContentDecoder, ref: ObjectRef) -> bool:
-    value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
-    return isinstance(value, StreamObject) and value.get("/Subtype") == "/Image"
-
-
-def _image_integer_parameter_is(
-    entry: DictionaryObject, name: str, default: int, expected: int
-) -> bool:
-    item = entry.get(name, default)
-    return isinstance(item, int) and not isinstance(item, bool) and item == expected
-
-
-def _check_flate_image_parameters(
-    entry: DictionaryObject, width: int, channels: int, bits: int, *, lzw: bool = False
-) -> None:
-    allowed = {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
-    if lzw:
-        allowed.add("/EarlyChange")
-    predictor = entry.get("/Predictor", 1)
-    if not isinstance(predictor, int) or isinstance(predictor, bool):
-        raise _fail("revised image predictor is unqualified")
-    if predictor == 1:
-        if any(
-            str(key) not in ({"/Predictor", "/EarlyChange"} if lzw else {"/Predictor"})
-            for key in entry
-        ):
-            raise _fail("revised image filter parameters are unqualified")
-        return
-    if predictor not in _PNG_PREDICTORS and not (
-        bits == _IMAGE_BITS and predictor == _TIFF_PREDICTOR
-    ):
-        raise _fail("revised image predictor is unqualified")
-    if (
-        any(str(key) not in allowed for key in entry)
-        or not _image_integer_parameter_is(entry, "/Columns", 1, width)
-        or not _image_integer_parameter_is(entry, "/Colors", 1, channels)
-        or not _image_integer_parameter_is(entry, "/BitsPerComponent", _IMAGE_BITS, bits)
-    ):
-        raise _fail("revised image predictor dimensions are unqualified")
-
-
-def _check_image_filter_parameters(
-    name: str, raw: object, width: int, channels: int, bits: int
-) -> None:
-    entry = raw.get_object() if isinstance(raw, IndirectObject) else raw
-    if entry is None or isinstance(entry, NullObject):
-        return
-    if not isinstance(entry, DictionaryObject):
-        raise _fail("revised image filter parameters are invalid")
-    if name in _IMAGE_PLAIN_FILTERS and entry:
-        raise _fail("revised plain image filter has parameters")
-    if name in ("/LZWDecode", "/LZW"):
-        if not _image_integer_parameter_is(entry, "/EarlyChange", 1, 1):
-            raise _fail("revised LZW parameters are unqualified")
-        _check_flate_image_parameters(entry, width, channels, bits, lzw=True)
-        return
-    if name in _IMAGE_BASE_FILTERS:
-        _check_flate_image_parameters(entry, width, channels, bits)
-
-
-def _qualified_image_filter(
-    source: StreamObject, width: int, channels: int, bits: int = _IMAGE_BITS
-) -> None:
-    value = source.get("/Filter")
-    if value is None:
-        if "/DecodeParms" in source:
-            raise _fail("unfiltered image has decoder parameters")
-        return
-    names = tuple(str(item) for item in value) if isinstance(value, ArrayObject) else (str(value),)
-    single = len(names) == 1 and names[0] in _IMAGE_BASE_FILTERS | _IMAGE_PLAIN_FILTERS
-    chained = (
-        len(names) == _IMAGE_CHAIN_LENGTH
-        and names[0] in _IMAGE_PLAIN_FILTERS
-        and names[1] in _IMAGE_BASE_FILTERS
-    )
-    if not (single or chained):
-        raise _fail("revised image has an unqualified filter chain")
-    parameters = source.get("/DecodeParms")
-    if parameters is None:
-        return
-    values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
-    if len(values) != len(names):
-        raise _fail("revised image filter parameters differ from the chain")
-    for name, entry in zip(names, values, strict=True):
-        _check_image_filter_parameters(name, entry, width, channels, bits)
-
-
-def _image_palette(
-    source: StreamObject, decoder: IndependentContentDecoder | None
-) -> tuple[ColorFamily, int, bytes] | None:
-    space = source.get("/ColorSpace")
-    if (
-        not isinstance(space, ArrayObject)
-        or len(space) != _INDEXED_SPACE_LENGTH
-        or str(space[0]) != "/Indexed"
-    ):
-        return None
-    base = str(space[1])
-    hival = space[2]
-    lookup = space[3]
-    data: bytes | None
-    if isinstance(lookup, IndirectObject):
-        value = lookup.get_object()
-        if decoder is None or not isinstance(value, StreamObject):
-            raise _fail("revised indexed image has an unqualified indirect lookup")
-        data = decoder.decode_stream(ObjectRef(lookup.idnum, lookup.generation))
-    else:
-        data = (
-            bytes(lookup)
-            if isinstance(lookup, ByteStringObject)
-            else lookup.original_bytes
-            if isinstance(lookup, TextStringObject)
-            else None
-        )
-    if (
-        base not in ("/DeviceGray", "/DeviceRGB")
-        or not isinstance(hival, int)
-        or isinstance(hival, bool)
-        or not 0 <= hival <= 255  # noqa: PLR2004 - the largest 8-bit index
-        or data is None
-        or len(data) != (hival + 1) * (1 if base == "/DeviceGray" else 3)
-    ):
-        raise _fail("revised indexed image has an invalid palette")
-    family: ColorFamily = "DeviceGray" if base == "/DeviceGray" else "DeviceRGB"
-    return family, hival, data
-
-
-def _image_format(
-    source: StreamObject, decoder: IndependentContentDecoder | None = None
-) -> tuple[ColorFamily, int, int, tuple[int, bytes] | None, tuple[int, int] | None]:
-    space = source.get("/ColorSpace")
-    palette = _image_palette(source, decoder) if isinstance(space, ArrayObject) else None
-    family = str(space)
-    bits = source.get("/BitsPerComponent")
-    if (
-        (palette is None and family not in ("/DeviceGray", "/DeviceRGB"))
-        or not isinstance(bits, int)
-        or isinstance(bits, bool)
-        or bits not in (1, 2, 4, 8)
-    ):
-        raise _fail("revised image has an unqualified sample format")
-    if any(key in source for key in ("/Matte", "/SMaskInData")):
-        raise _fail("revised image has an unqualified mask or Decode mapping")
-    if any(key in source for key in ("/Alternates", "/OPI")):
-        raise _fail("revised image has alternate or proxy versions")
-    channels = 1 if palette is not None or family == "/DeviceGray" else 3
-    width, height = source.get("/Width"), source.get("/Height")
-    if (
-        not isinstance(width, int)
-        or isinstance(width, bool)
-        or not isinstance(height, int)
-        or isinstance(height, bool)
-        or width <= 0
-        or height <= 0
-    ):
-        raise _fail("revised image has invalid dimensions")
-    color_family: ColorFamily = (
-        palette[0] if palette is not None else "DeviceGray" if channels == 1 else "DeviceRGB"
-    )
-    palette_data = (palette[1], palette[2]) if palette is not None else None
-    if bits != _IMAGE_BITS:
-        if family != "/DeviceGray" and palette is None:
-            raise _fail("revised packed image color space is unqualified")
-        _qualified_image_filter(source, width, 1, bits)
-        return color_family, 1, ((width * bits + 7) // 8) * height, palette_data, (bits, width)
-    _qualified_image_filter(source, width, channels)
-    return color_family, channels, width * height * channels, palette_data, None
-
-
-def _image_decode(
-    source: StreamObject, *, indexed: bool, channels: int, max_index: int = _MAX_CODE
-) -> tuple[bool, ...]:
-    if "/Decode" not in source:
-        return ()
-    raw = source.raw_get("/Decode")
-    if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
-        raise _fail("revised image Decode mapping is unqualified")
-    if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in raw):
-        raise _fail("revised image Decode mapping has invalid bounds")
-    if indexed:
-        if tuple(raw) != (0, max_index):
-            raise _fail("revised indexed image Decode mapping is unqualified")
-        return ()
-    pairs = tuple((raw[index], raw[index + 1]) for index in range(0, len(raw), 2))
-    if any(pair not in ((0, 1), (1, 0)) for pair in pairs):
-        raise _fail("revised image Decode mapping is unqualified")
-    return tuple(pair == (1, 0) for pair in pairs)
-
-
-def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
-    if "/SMask" not in source:
-        return None
-    raw = source.raw_get("/SMask")
-    if not isinstance(raw, IndirectObject):
-        raise _fail("revised image soft mask is not indirect")
-    mask = raw.get_object()
-    if not isinstance(mask, StreamObject):
-        raise _fail("revised image soft mask is not a stream")
-    width = mask.get("/Width")
-    if not isinstance(width, int) or isinstance(width, bool):
-        raise _fail("revised image soft mask width is invalid")
-    height = mask.get("/Height")
-    if not isinstance(height, int) or isinstance(height, bool):
-        raise _fail("revised image soft mask height is invalid")
-    if (
-        mask.get("/Subtype") != "/Image"
-        or _stencil(mask)
-        or mask.get("/ColorSpace") != "/DeviceGray"
-        or mask.get("/BitsPerComponent") != _IMAGE_BITS
-        or mask.get("/Width") != source.get("/Width")
-        or height != source.get("/Height")
-        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
-    ):
-        raise _fail("revised image soft mask format is unqualified")
-    _image_decode(mask, indexed=False, channels=1)
-    _qualified_image_filter(mask, width, 1)
-    return ObjectRef(raw.idnum, raw.generation)
-
-
-def _expected_indexed_bytes(
-    before: bytes, family: ColorFamily, hival: int, lookup: bytes, operation: PaintOperation
-) -> bytes:
-    channels = 1 if family == "DeviceGray" else 3
-    entries = tuple(
-        lookup[offset : offset + channels] for offset in range(0, len(lookup), channels)
-    )
-    replacements: dict[int, int] = {}
-    for index in set(before):
-        if index > hival:
-            raise _fail("indexed image sample exceeds the palette")
-        target = _expected_image_bytes(entries[index], family, operation)
-        try:
-            replacements[index] = entries.index(target)
-        except ValueError as error:
-            raise _fail("indexed image palette lacks a target color") from error
-    return bytes(replacements[index] for index in before)
-
-
-def _expected_sample(
-    values: tuple[int, ...], family: ColorFamily, operation: PaintOperation
-) -> tuple[int, ...]:
-    """Apply the verifier's own color model to one 8-bit device sample."""
-    target = _expected(
-        _Color(family, tuple(Decimal(item) / _MAX_CODE for item in values)), operation
-    )
-    if target.family != family:
-        raise _fail("image color changed to another family")
-    return tuple(_quantize(item) for item in target.components)
-
-
-def _expected_image_bytes(
-    before: bytes,
-    family: ColorFamily,
-    operation: PaintOperation,
-    reversals: tuple[bool, ...] = (),
-) -> bytes:
-    channels = 1 if family == "DeviceGray" else 3
-    flags = reversals or (False,) * channels
-    targets: dict[bytes, bytes] = {}
-    expected = bytearray()
-    for offset in range(0, len(before), channels):
-        sample = before[offset : offset + channels]
-        if sample not in targets:
-            shown = tuple(
-                _MAX_CODE - item if flags[index] else item for index, item in enumerate(sample)
-            )
-            target = _expected_sample(shown, family, operation)
-            targets[sample] = bytes(
-                _MAX_CODE - item if flags[index] else item for index, item in enumerate(target)
-            )
-        expected.extend(targets[sample])
-    return bytes(expected)
-
-
-def _expected_packed_bytes(
-    before: bytes,
-    packed: tuple[int, int],
-    operation: PaintOperation,
-    reversals: tuple[bool, ...],
-    palette: tuple[ColorFamily, int, bytes] | None = None,
-) -> bytes:
-    bits, width = packed
-    max_code = (1 << bits) - 1
-    step = _MAX_CODE // max_code
-
-    def replace(code: int) -> int:
-        if palette is not None:
-            target = _expected_indexed_bytes(bytes((code,)), *palette, operation)[0]
-            if target > max_code:
-                raise _fail("revised packed image palette index exceeds bit depth")
-            return target
-        target = _expected_image_bytes(bytes((code * step,)), "DeviceGray", operation, reversals)[0]
-        if target % step:
-            raise _fail("revised packed image target is not representable")
-        return target // step
-
-    return map_packed(before, bits, width, replace)
-
-
-def _expected_recolored_image(
-    before: bytes,
-    image_format: tuple[ColorFamily, tuple[int, bytes] | None, tuple[int, int] | None],
-    operation: PaintOperation,
-    reversals: tuple[bool, ...],
-) -> bytes:
-    family, palette, packed = image_format
-    if packed is not None:
-        indexed = (family, *palette) if palette is not None else None
-        return _expected_packed_bytes(before, packed, operation, reversals, indexed)
-    if palette is not None:
-        return _expected_indexed_bytes(before, family, *palette, operation)
-    return _expected_image_bytes(before, family, operation, reversals)
-
-
-def _check_image_mask_pixels(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    ref: ObjectRef,
-    mask_ref: ObjectRef,
-    pixels: int,
-) -> None:
-    candidate = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
-    if not isinstance(candidate, StreamObject) or _image_soft_mask(candidate) != mask_ref:
-        raise _fail("revised image soft mask reference differs")
-    mask_before, mask_after = (decoder.decode_stream(mask_ref) for decoder in decoders)
-    if len(mask_before) != pixels:
-        raise _fail("revised image soft mask sample count differs")
-    if mask_after != mask_before:
-        raise _fail("revised image soft mask pixels differ")
-
-
-def _image_color_key(
-    source: StreamObject, channels: int, max_code: int = _MAX_CODE
-) -> tuple[tuple[int, int], ...] | None:
-    if "/Mask" not in source:
-        return None
-    if "/SMask" in source:
-        raise _fail("revised image has conflicting masks")
-    raw = source.raw_get("/Mask")
-    if not isinstance(raw, ArrayObject) or len(raw) != channels * 2:
-        raise _fail("revised image color key mask is unqualified")
-    if any(
-        not isinstance(value, int) or isinstance(value, bool) or not 0 <= value <= max_code
-        for value in raw
-    ):
-        raise _fail("revised image color key mask has invalid bounds")
-    ranges = tuple((int(raw[index]), int(raw[index + 1])) for index in range(0, len(raw), 2))
-    if any(low > high for low, high in ranges):
-        raise _fail("revised image color key mask has reversed bounds")
-    return ranges
-
-
-def _check_image_color_key(
-    source: StreamObject, before: bytes, after: bytes, channels: int
-) -> None:
-    ranges = _image_color_key(source, channels)
-    if ranges is not None and not color_key_preserved(before, after, channels, ranges):
-        raise _fail("revised image color key transparency differs")
-
-
-def _check_packed_image_color_key(
-    source: StreamObject, before: bytes, after: bytes, packed: tuple[int, int]
-) -> None:
-    bits, width = packed
-    ranges = _image_color_key(source, 1, (1 << bits) - 1)
-    if ranges is not None and not color_key_preserved(
-        unpack_codes(before, bits, width), unpack_codes(after, bits, width), 1, ranges
-    ):
-        raise _fail("revised image color key transparency differs")
-
-
-@dataclass(frozen=True, slots=True)
-class _ImageExpectation:
-    source: StreamObject
-    before: bytes
-    expected: bytes
-    channels: int
-    packed: tuple[int, int] | None
-
-
-def _image_expectation(
-    decoder: IndependentContentDecoder, ref: ObjectRef, operation: PaintOperation
-) -> _ImageExpectation:
-    """Decode a qualified source image and apply the operation to its samples."""
-    source = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
-    if not isinstance(source, StreamObject):
-        raise _fail("image is not a stream")
-    family, channels, expected_count, palette, packed = _image_format(source, decoder)
-    max_index = (1 << packed[0]) - 1 if packed is not None else _MAX_CODE
-    reversals = _image_decode(
-        source, indexed=palette is not None, channels=channels, max_index=max_index
-    )
-    before = decoder.decode_stream(ref)
-    if len(before) != expected_count:
-        raise _fail("image sample count differs from its dimensions")
-    expected = _expected_recolored_image(before, (family, palette, packed), operation, reversals)
-    return _ImageExpectation(source, before, expected, channels, packed)
-
-
-def _check_image_pixels(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    ref: ObjectRef,
-    operation: PaintOperation,
-) -> None:
-    """Check an image's decoded samples against the requested color operation."""
-    image = _image_expectation(decoders[0], ref, operation)
-    mask_ref = _image_soft_mask(image.source)
-    after = decoders[1].decode_stream(ref)
-    if after != image.expected:
-        raise _fail("revised image pixels differ from the requested operation")
-    if image.packed is None:
-        _check_image_color_key(image.source, image.before, after, image.channels)
-        pixels = len(image.before) // image.channels
-    else:
-        _check_packed_image_color_key(image.source, image.before, after, image.packed)
-        bits, width = image.packed
-        pixels = width * (len(image.before) // ((width * bits + 7) // 8))
-    if mask_ref is not None:
-        _check_image_mask_pixels(decoders, ref, mask_ref, pixels)
-
-
-def _check_image_revisions(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    originals: list[_PageModel],
-    inventory: DocumentInventory,
-    plan: TransformPlan,
-    refs: set[ObjectRef],
-) -> None:
-    image_uses = set().union(*(model.images for model in originals))
-    protected_images = set().union(*(model.protected_images for model in originals))
-    if refs & protected_images or not refs <= image_uses:
-        raise _fail("revised image has no unprotected page use")
-    if refs and inventory.catalog_features.output_intents:
-        raise _fail("revised image may be remapped by an output intent")
-    operation = _image_operation(plan, refs)
-    if operation is None:
-        return
-    for ref in refs:
-        _check_image_pixels(decoders, ref, operation)
-    for ref in image_uses - refs - protected_images:
-        _check_unrevised_image(decoders[0], ref, operation)
-
-
-def _image_operation(plan: TransformPlan, refs: set[ObjectRef]) -> PaintOperation | None:
-    """Return the operation that page images follow, or None when they must stay unchanged."""
-    if plan.images != "recolor":
-        if refs:
-            raise _fail("image data changed under skip policy")
-        return None
-    if isinstance(plan.operation, Background):
-        if refs:
-            raise _fail("background operation revised image pixels")
-        return None
-    return plan.operation
-
-
-def _check_unrevised_image(
-    decoder: IndependentContentDecoder, ref: ObjectRef, operation: PaintOperation
-) -> None:
-    """Require that the operation leaves an unrevised page image's samples unchanged."""
-    value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
-    if isinstance(value, StreamObject) and _stencil(value):
-        return
-    image = _image_expectation(decoder, ref, operation)
-    if image.expected != image.before:
-        raise _fail("page image was not recolored")
-
-
-def _annotation_color(value: object) -> ColorValue:
-    if not isinstance(value, ArrayObject) or len(value) not in (_GRAY_CHANNELS, _RGB_CHANNELS):
-        raise _fail("annotation color is not a Gray or RGB array")
-    components = []
-    for item in value:
-        if isinstance(item, IndirectObject) or not isinstance(item, (NumberObject, FloatObject)):
-            raise _fail("annotation color contains a nonnumeric component")
-        component = Decimal(str(item))
-        if not component.is_finite() or not 0 <= component <= 1:
-            raise _fail("annotation color component is outside [0, 1]")
-        components.append(component)
-    family: ColorFamily = "DeviceGray" if len(components) == _GRAY_CHANNELS else "DeviceRGB"
-    return ColorValue(family, tuple(components))
-
-
-def _expected_value(value: ColorValue, operation: PaintOperation) -> ColorValue:
-    """Apply the verifier's own color model to a device annotation color."""
-    target = _expected(_Color(value.family, value.components), operation)
-    family: ColorFamily = "DeviceGray" if target.family == "DeviceGray" else "DeviceRGB"
-    return ColorValue(family, target.components)
-
-
-def _same_value(actual: ColorValue, expected: ColorValue) -> bool:
-    return actual.family == expected.family and all(
-        abs(x - y) <= _COMPONENT_TOLERANCE
-        for x, y in zip(actual.components, expected.components, strict=True)
-    )
-
-
-def _selected_annotation_entries(
-    annotation: AnnotationInventory, plan: TransformPlan, reader: PdfReader
-) -> tuple[str, ...]:
-    selected = [
-        name
-        for name, kind in _ANNOTATION_ENTRIES.get(annotation.subtype or "", ())
-        if name in annotation.color_entries and plan.selector.selects(kind)
-    ]
-    if (
-        annotation.subtype == "/Widget"
-        and "/DA" not in annotation.color_entries
-        and plan.selector.text
-    ):
-        node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
-        if (
-            isinstance(node, DictionaryObject)
-            and _inherited_field_type(node) != "/Btn"
-            and _inherited_default_appearance(reader, node) is not None
-        ):
-            selected.append("/DA")
-    return tuple(selected)
-
-
-def _acroform(reader: PdfReader) -> DictionaryObject | None:
-    root = reader.trailer["/Root"]
-    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
-    if isinstance(form, IndirectObject):
-        form = form.get_object()
-    return form if isinstance(form, DictionaryObject) else None
-
-
-def _form_default_appearance(reader: PdfReader) -> PdfObject | None:
-    form = _acroform(reader)
-    return form.raw_get("/DA") if form is not None and "/DA" in form else None
-
-
-def _inherited_default_appearance(reader: PdfReader, node: DictionaryObject) -> object | None:
-    current = node
-    for _ in range(_MAX_FIELD_DEPTH):
-        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
-        if not isinstance(parent_ref, IndirectObject):
-            break
-        parent = parent_ref.get_object()
-        if not isinstance(parent, DictionaryObject):
-            break
-        if "/DA" in parent:
-            appearance: object = parent.raw_get("/DA")
-            return appearance
-        current = parent
-    return _form_default_appearance(reader)
-
-
-def _effective_default_appearance(reader: PdfReader, node: DictionaryObject) -> object:
-    return node.raw_get("/DA") if "/DA" in node else _inherited_default_appearance(reader, node)
-
-
-def _inherited_field_type(node: DictionaryObject) -> object | None:
-    current = node
-    for _ in range(_MAX_FIELD_DEPTH):
-        if "/FT" in current:
-            field_type: object = current.get("/FT")
-            return field_type
-        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
-        if not isinstance(parent_ref, IndirectObject):
-            break
-        parent = parent_ref.get_object()
-        if not isinstance(parent, DictionaryObject):
-            break
-        current = parent
-    return None
-
-
-def _transparent_annotation_color(
-    before: DictionaryObject, after: DictionaryObject, name: str
-) -> bool:
-    original_color = before.raw_get(name)
-    if not isinstance(original_color, ArrayObject) or original_color:
-        return False
-    updated_color = after.raw_get(name)
-    if not isinstance(updated_color, ArrayObject) or updated_color:
-        raise _fail("transparent annotation color changed")
-    return True
-
-
-def _check_annotation_color(
-    before: DictionaryObject,
-    after: DictionaryObject,
-    name: str,
-    operation: PaintOperation,
-    readers: tuple[PdfReader, PdfReader],
-) -> bool:
-    if name == "/MK":
-        return _check_widget_colors(before.raw_get(name), after.raw_get(name), operation)
-    if name in ("/C", "/IC") and _transparent_annotation_color(before, after, name):
-        return False
-    if name == "/DA":
-        try:
-            original = parse_default_appearance(_effective_default_appearance(readers[0], before))
-            updated = parse_default_appearance(_effective_default_appearance(readers[1], after))
-        except ValueError as error:
-            raise _fail("default appearance is unsupported") from error
-        if (
-            original.font_name != updated.font_name
-            or original.font_size != updated.font_size
-            or original.color_first != updated.color_first
-        ):
-            raise _fail("default appearance changed its font or instruction order")
-        source, actual = original.color, updated.color
-    else:
-        source = _annotation_color(before.raw_get(name))
-        actual = _annotation_color(after.raw_get(name))
-    if not _same_value(actual, _expected_value(source, operation)):
-        raise _fail("annotation color differs from the requested operation")
-    return actual != source
-
-
-def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintOperation) -> bool:
-    if not isinstance(source, DictionaryObject) or not isinstance(target, DictionaryObject):
-        raise _fail("widget appearance characteristics are not direct dictionaries")
-    if set(source.keys()) != set(target.keys()):
-        raise _fail("widget appearance characteristics keys changed")
-    changed = False
-    for name in ("/BC", "/BG"):
-        if name not in source:
-            continue
-        original, updated = source.raw_get(name), target.raw_get(name)
-        if isinstance(original, ArrayObject) and not original:
-            if not isinstance(updated, ArrayObject) or updated:
-                raise _fail("transparent widget color changed")
-            continue
-        before = _annotation_color(original)
-        after = _annotation_color(updated)
-        if not _same_value(after, _expected_value(before, operation)):
-            raise _fail("widget color differs from the requested operation")
-        changed |= after != before
-    return changed
-
-
-def _check_field_parent(
-    node: DictionaryObject, ref: ObjectRef
-) -> tuple[ObjectRef, DictionaryObject]:
-    parent_ref = node.raw_get("/Parent")
-    if not isinstance(parent_ref, IndirectObject):
-        raise _fail("widget parent must be indirect")
-    parent = parent_ref.get_object()
-    if not isinstance(parent, DictionaryObject):
-        raise _fail("widget parent must be a field dictionary")
-    if _annotation_has_dynamic_actions(parent):
-        raise _fail("widget parent has dynamic actions")
-    kids = parent.get("/Kids")
-    if not isinstance(kids, ArrayObject) or not any(
-        isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (ref.number, ref.generation)
-        for item in kids
-    ):
-        raise _fail("widget is not registered in its parent field")
-    return ObjectRef(parent_ref.idnum, parent_ref.generation), parent
-
-
-def _check_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
-    current, current_ref = node, ref
-    seen = {ref}
-    text_field = False
-    for _ in range(_MAX_FIELD_DEPTH):
-        field_type = current.get("/FT")
-        if field_type not in (None, "/Tx"):
-            raise _fail("widget field tree must be text")
-        text_field |= field_type == "/Tx"
-        if "/Parent" not in current:
-            if not text_field:
-                raise _fail("widget field tree has no text field type")
-            return current_ref
-        current_ref, parent = _check_field_parent(current, current_ref)
-        if current_ref in seen:
-            raise _fail("widget field tree has a cycle")
-        seen.add(current_ref)
-        current = parent
-    raise _fail("widget field tree exceeds the supported depth")
-
-
-def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
-    root_ref = ref
-    if "/Parent" in node:
-        if _inherited_field_type(node) == "/Btn":
-            root_ref, root = _check_button_root(node, ref)
-            _check_qualified_button(root, node)
-        else:
-            root_ref = _check_field_root(node, ref)
-    elif node.get("/FT") not in ("/Tx", "/Btn"):
-        raise _fail("widget is not a merged text or button field")
-    if "/Parent" not in node and node.get("/FT") == "/Btn":
-        _check_qualified_button(node, node)
-    form = _acroform(reader)
-    if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
-        raise _fail("widget AcroForm is not qualified")
-    fields = form.get("/Fields")
-    if not isinstance(fields, ArrayObject) or not any(
-        isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (root_ref.number, root_ref.generation)
-        for item in fields
-    ):
-        raise _fail("widget is not a root AcroForm field")
-
-
-def _check_pushbutton_field(node: DictionaryObject) -> None:
-    flags = node.raw_get("/Ff") if "/Ff" in node else None
-    if (
-        not isinstance(flags, NumberObject)
-        or not int(flags) & _PUSHBUTTON_FLAG
-        or int(flags) & _RADIO_FLAG
-        or any(key in node for key in ("/V", "/DV", "/AS", "/DA"))
-    ):
-        raise _fail("widget button is not a qualified pushbutton")
-
-
-def _check_qualified_button(root: DictionaryObject, widget: DictionaryObject) -> None:
-    flags = root.raw_get("/Ff") if "/Ff" in root else None
-    if not isinstance(flags, NumberObject) or int(flags) < 0:
-        raise _fail("widget button flags are invalid")
-    if int(flags) & _PUSHBUTTON_FLAG:
-        _check_pushbutton_field(root)
-        if widget is not root and any(key in widget for key in ("/V", "/DV", "/AS", "/DA")):
-            raise _fail("widget pushbutton has a field state")
-        return
-    value = root.raw_get("/V") if "/V" in root else None
-    state = widget.raw_get("/AS") if "/AS" in widget else None
-    if (
-        not isinstance(value, NameObject)
-        or not isinstance(state, NameObject)
-        or ("/DV" in root and not isinstance(root.raw_get("/DV"), NameObject))
-        or (widget is not root and any(key in widget for key in ("/V", "/DV", "/Ff", "/DA")))
-    ):
-        raise _fail("widget button state is not qualified")
-    if int(flags) & _RADIO_FLAG:
-        if state not in ("/Off", value):
-            raise _fail("widget radio state differs from its field value")
-    elif state != value:
-        raise _fail("widget checkbox state differs from its field value")
-
-
-def _check_button_root(
-    node: DictionaryObject, ref: ObjectRef
-) -> tuple[ObjectRef, DictionaryObject]:
-    current, current_ref = node, ref
-    seen = {ref}
-    for _ in range(_MAX_FIELD_DEPTH):
-        if current.get("/FT") not in (None, "/Btn") or "/DA" in current:
-            raise _fail("widget field tree is not a static button")
-        if current is not node and any(key in current for key in ("/Subtype", "/AP")):
-            raise _fail("widget button parent is not a plain field")
-        if "/Parent" not in current:
-            if current.get("/FT") != "/Btn":
-                raise _fail("widget field tree has no button field type")
-            return current_ref, current
-        if "/Ff" in current or (
-            current is not node and any(key in current for key in ("/V", "/DV", "/AS"))
-        ):
-            raise _fail("widget button intermediate field has state or flags")
-        current_ref, parent = _check_field_parent(current, current_ref)
-        if current_ref in seen:
-            raise _fail("widget button field tree has a cycle")
-        seen.add(current_ref)
-        current = parent
-    raise _fail("widget button field tree exceeds the supported depth")
-
-
-def _annotation_has_dynamic_actions(annotation: DictionaryObject) -> bool:
-    action = annotation.get("/A")
-    return "/AA" in annotation or (
-        isinstance(action, DictionaryObject) and action.get("/S") == "/JavaScript"
-    )
-
-
-def _expected_annotation_names(
-    before: DictionaryObject,
-    after: DictionaryObject,
-    selected: tuple[str, ...],
-    operation: PaintOperation,
-    readers: tuple[PdfReader, PdfReader],
-) -> set[str]:
-    return {
-        name
-        for name in selected
-        if _check_annotation_color(before, after, name, operation, readers)
-    }
-
-
-def _check_annotation_qualification(
-    reader: PdfReader,
-    annotation: AnnotationInventory,
-    before: DictionaryObject,
-) -> None:
-    if "/AP" in before and annotation.subtype not in ("/Link", "/Square", "/Circle"):
-        raise _fail("selected annotation color has an appearance")
-    if _annotation_has_dynamic_actions(before):
-        raise _fail("selected annotation color has dynamic actions")
-    if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
-        raise _fail("selected annotation uses rich text")
-    if annotation.subtype == "/Widget":
-        _check_widget_field(reader, before, annotation.ref)
-
-
-def _rich_text_field(node: DictionaryObject) -> bool:
-    """Report whether a field or its ancestors take text style from rich text."""
-    current = node
-    for _ in range(_MAX_FIELD_DEPTH):
-        flags = current.raw_get("/Ff") if "/Ff" in current else None
-        if any(key in current for key in ("/RV", "/DS")) or (
-            isinstance(flags, NumberObject) and int(flags) & _RICH_TEXT_FLAG
-        ):
-            return True
-        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
-        if not isinstance(parent_ref, IndirectObject):
-            return False
-        parent = parent_ref.get_object()
-        if not isinstance(parent, DictionaryObject):
-            return False
-        current = parent
-    return True
-
-
-def _check_annotation(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    annotation: AnnotationInventory,
-    plan: TransformPlan,
-    revised: dict[ObjectRef, ObjectRevision],
-) -> bool:
-    selected = _selected_annotation_entries(annotation, plan, decoders[0].reader)
-    if not selected or isinstance(plan.operation, Background):
-        return False
-    before = IndirectObject(
-        annotation.ref.number, annotation.ref.generation, decoders[0].reader
-    ).get_object()
-    after = IndirectObject(
-        annotation.ref.number, annotation.ref.generation, decoders[1].reader
-    ).get_object()
-    if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
-        raise _fail("annotation is not a dictionary")
-    _check_annotation_qualification(decoders[0].reader, annotation, before)
-    if annotation.subtype == "/Widget" and "/DA" in selected and _rich_text_field(before):
-        raise _fail("selected widget text uses rich text")
-    expected_names = _expected_annotation_names(
-        before, after, selected, plan.operation, (decoders[0].reader, decoders[1].reader)
-    )
-    if not expected_names:
-        return False
-    revision = revised.get(annotation.ref)
-    if revision is None or {name for name, _ in revision.entries} != expected_names:
-        raise _fail("annotation color revision is missing or has extra entries")
-    return True
-
-
-def _check_annotation_revisions(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    inventory: DocumentInventory,
-    plan: TransformPlan,
-) -> tuple[set[ObjectRef], set[int]]:
-    revised = {item.ref: item for item in plan.object_revisions}
-    changed: set[ObjectRef] = set()
-    affected: set[int] = set()
-    for page_index, page in enumerate(inventory.page_annotations):
-        for annotation in page.annotations:
-            if _check_annotation(decoders, annotation, plan, revised):
-                changed.add(annotation.ref)
-                affected.add(page_index)
-    return changed, affected
-
-
-def _check_appearance_program(
-    program: AppearanceProgram, revised: bytes, targets: tuple[ColorValue, ...]
-) -> None:
-    """Require the same paths and paints with each paint's expected color."""
-    try:
-        updated = parse_appearance(revised)
-    except ValueError as error:
-        raise _fail("annotation appearance color differs from operation") from error
-    if (
-        updated.wrapped != program.wrapped
-        or len(updated.paints) != len(program.paints)
-        or any(
-            after.geometry != before.geometry
-            or after.paint != before.paint
-            or not _same_value(after.color, target)
-            for before, after, target in zip(program.paints, updated.paints, targets, strict=True)
-        )
-    ):
-        raise _fail("annotation appearance color differs from operation")
-
-
-def _check_appearance_revisions(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    inventory: DocumentInventory,
-    plan: TransformPlan,
-) -> tuple[set[ObjectRef], set[int]]:
-    revised = {item.ref: item for item in plan.object_revisions}
-    changed: set[ObjectRef] = set()
-    affected: set[int] = set()
-    if isinstance(plan.operation, Background) or not plan.selector.paths:
-        return changed, affected
-    roles = appearance_ref_roles(inventory)
-    for page_index, page in enumerate(inventory.page_annotations):
-        for annotation in page.annotations:
-            for use in annotation.appearances:
-                try:
-                    program = qualified_appearance(decoders[0], annotation, use.stream, roles)
-                except ValueError:
-                    continue
-                targets = tuple(
-                    _expected_value(paint.color, plan.operation) for paint in program.paints
-                )
-                revision = revised.get(use.stream)
-                if revision is None and all(
-                    _same_value(paint.color, target)
-                    for paint, target in zip(program.paints, targets, strict=True)
-                ):
-                    continue
-                if (
-                    revision is None
-                    or revision.entries
-                    or decoders[1].decode_stream(use.stream) != revision.decoded
-                ):
-                    raise _fail("annotation appearance color differs from operation")
-                _check_appearance_program(program, revision.decoded, targets)
-                changed.add(use.stream)
-                affected.add(page_index)
-    return changed, affected
-
-
-def _check_inline_pair(
-    before: InlineImage,
-    after: InlineImage,
-    plan: TransformPlan,
-    clear_codes: int,
-    *,
-    selected: bool,
-) -> None:
-    if (
-        before.header != after.header
-        or before.trailer != after.trailer
-        or before.family != after.family
-        or before.channels != after.channels
-        or before.bits != after.bits
-        or before.width != after.width
-        or before.height != after.height
-        or before.filters != after.filters
-        or before.samples != after.samples
-    ):
-        raise _fail("inline image parameters changed")
-    if plan.images != "recolor" or not selected or isinstance(plan.operation, Background):
-        if after.data != before.data:
-            raise _fail("inline image pixels differ from operation")
-        return
-    try:
-        original = decode_inline_samples(before, max_lzw_clear_codes=clear_codes)
-        updated = decode_inline_samples(after, max_lzw_clear_codes=clear_codes)
-    except ValueError as error:
-        raise _fail("inline image data is unsupported") from error
-    expected = (
-        _expected_packed_bytes(original, (before.bits, before.width), plan.operation, ())
-        if before.bits != _IMAGE_BITS
-        else _expected_image_bytes(original, before.family, plan.operation)
-    )
-    if updated != expected or (expected == original and after.data != before.data):
-        raise _fail("inline image pixels differ from operation")
-    if has_end_word(after.data) and not has_end_word(before.data):
-        raise _fail("revised inline image data contains an EI word")
-
-
-def _check_inline_images(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    inventory: DocumentInventory,
-    plan: TransformPlan,
-    executed: set[ObjectRef],
-    clear_codes: int,
-) -> None:
-    """Check every inline image; each one in an unprotected executed stream must be recolored."""
-    direct_refs = {ref for page in inventory.page_contents for ref in page.streams}
-    selected = executed | {revision.stream for revision in plan.revisions}
-    refs = (
-        direct_refs
-        | {item.stream for item in inventory.resource_streams}
-        | set(inventory.glyph_streams)
-    )
-    for ref in refs:
-        _check_inline_stream(decoders, (ref, ref), plan, clear_codes, selected=ref in selected)
-    for clone in plan.isolation.clones:
-        _check_inline_stream(decoders, (clone.source, clone.new), plan, clear_codes, selected=True)
-
-
-def _check_inline_stream(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    refs: tuple[ObjectRef, ObjectRef],
-    plan: TransformPlan,
-    clear_codes: int,
-    *,
-    selected: bool,
-) -> None:
-    source, candidate = refs
-    try:
-        original = scan_inline_images(
-            decoders[0].decode_stream(source), max_lzw_clear_codes=clear_codes
-        )
-        updated = scan_inline_images(
-            decoders[1].decode_stream(candidate), max_lzw_clear_codes=clear_codes
-        )
-    except ValueError as error:
-        raise _fail("inline image syntax is unsupported") from error
-    if len(original) != len(updated):
-        raise _fail("inline image count changed")
-    for before, after in zip(original, updated, strict=True):
-        _check_inline_pair(before, after, plan, clear_codes, selected=selected)
+            raise fail("calculator program differs from affine rewrite")
 
 
 def _check_contract(
@@ -2580,12 +1492,12 @@ def _check_contract(
     image_revisions = {
         revision.ref
         for revision in plan.object_revisions
-        if _is_image_revision(decoders[0], revision.ref)
+        if is_image_revision(decoders[0], revision.ref)
     }
-    annotation_revisions, annotation_pages = _check_annotation_revisions(
+    annotation_revisions, annotation_pages = check_annotation_revisions(
         decoders, inventories[0], plan
     )
-    appearance_revisions, appearance_pages = _check_appearance_revisions(
+    appearance_revisions, appearance_pages = check_appearance_revisions(
         decoders, inventories[0], plan
     )
     rebound = {update.page for update in plan.isolation.updates}
@@ -2642,28 +1554,37 @@ def _check_contract(
         [(device, _canvas_components(color)) for device, color in remapped],
     )
     for device, color in remapped:
-        shown = screens.screen(_Color("DeviceRGB", _canvas_components(color), device), 1)
+        shown = screens.screen(PaintColor("DeviceRGB", _canvas_components(color), device), 1)
         if not _same_color(
-            shown, _Color("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
+            shown, PaintColor("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
         ):
-            raise _fail("a default color space remaps the canvas color")
+            raise fail("a default color space remaps the canvas color")
     for original, updated, background in zip(originals, updates, backgrounds, strict=True):
         _compare_page((original, updated), plan, background, screens)
-    _check_inline_images(
+    check_inline_images(
         decoders,
         inventories[0],
         plan,
         set().union(*(model.streams for model in originals)),
         inline_clear_codes(policy.max_lzw_clear_codes),
     )
-    _check_image_revisions(decoders, originals, inventories[0], plan, image_revisions)
+    check_image_revisions(
+        decoders,
+        inventories[0],
+        plan,
+        image_revisions,
+        (
+            set().union(*(model.images for model in originals)),
+            set().union(*(model.protected_images for model in originals)),
+        ),
+    )
     if not changed_objects <= (
         selected_shading_refs | image_revisions | annotation_revisions | appearance_revisions
     ):
-        raise _fail("object revision is outside selected color surfaces")
+        raise fail("object revision is outside selected color surfaces")
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):
-        raise _fail("affected page metadata differs from revised streams")
+        raise fail("affected page metadata differs from revised streams")
 
 
 def verify_transform(
@@ -2695,7 +1616,7 @@ def verify_transform(
             object_revisions=plan.object_revisions,
         )
     try:
-        with parser_errors_as(_fail):
+        with parser_errors_as(fail):
             _check_contract(source, candidate, plan, policy)
     except InspectionError as error:
         raise VerificationError(str(error), check="paint_contract", code=error.code) from error

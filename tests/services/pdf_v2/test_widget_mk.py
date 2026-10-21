@@ -18,7 +18,7 @@ from nvert.services.pdf_v2 import (
     verify_transform,
 )
 from nvert.services.pdf_v2.errors import VerificationError
-from nvert.services.pdf_v2.verify_transform import _check_widget_colors
+from nvert.services.pdf_v2.verify_annotations import _check_widget_colors
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]

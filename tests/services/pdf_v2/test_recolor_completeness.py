@@ -22,7 +22,7 @@ from nvert.services.pdf_v2.annotations import _rich_text_field
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.inline_syntax import has_end_word, inline_clear_codes
 from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES
-from nvert.services.pdf_v2.verify_transform import _rich_text_field as _verifier_rich_text_field
+from nvert.services.pdf_v2.verify_annotations import _rich_text_field as _verifier_rich_text_field
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
