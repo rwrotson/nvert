@@ -2791,11 +2791,13 @@ DeviceGray and DeviceRGB inline images are preserved with `images=skip` and reco
 page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
 ASCIIHex, ASCII85, and RunLength data with explicit end markers, and Flate data whose zlib stream
 reaches its end. Default-early-change LZW data is also qualified when its end code and padding
-are valid. One ASCIIHex, ASCII85, or RunLength filter may precede Flate or LZW. Each qualified
-filter chain requires an exact decoded sample count and no filter parameters. Repeated
+are valid. A one-name `/Filter` array is equivalent to that filter name. Chains of up to four
+filters may contain ASCIIHex, ASCII85, or RunLength stages,
+with Flate or LZW only as the final stage. Each qualified filter chain requires an exact decoded
+sample count and no filter parameters. Repeated
 Form uses share the same stream edit; protected and non-Form invocations remain blocked. The
 independent verifier checks the header and each pixel against the operation while preserving
-dimensions and surrounding content, including stream clones. Other inline filter chains,
+dimensions and surrounding content, including stream clones. Longer or lossy inline filter chains,
 other painted annotation appearances, and other `/MK` cases remain for later Stage 6 work.
 
 Acceptance:

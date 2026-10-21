@@ -96,7 +96,8 @@ _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
-_INLINE_FILTER_CHAIN_LENGTH = 2
+_MIN_INLINE_FILTER_CHAIN_LENGTH = 1
+_MAX_INLINE_FILTER_CHAIN_LENGTH = 4
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _TIFF_PREDICTOR = 2
 _PNG_PREDICTORS = range(10, 16)
@@ -1034,12 +1035,14 @@ def _inline_filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
             raise _fail("inline image filter is unsupported")
         return (name,)
     if isinstance(raw_filter, ArrayObject):
-        if len(raw_filter) != _INLINE_FILTER_CHAIN_LENGTH or not all(
+        if not _MIN_INLINE_FILTER_CHAIN_LENGTH <= len(
+            raw_filter
+        ) <= _MAX_INLINE_FILTER_CHAIN_LENGTH or not all(
             isinstance(item, NameObject) for item in raw_filter
         ):
             raise _fail("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if names[0] not in plain or names[1] not in compressed:
+        if any(name not in plain for name in names[:-1]) or names[-1] not in (plain | compressed):
             raise _fail("inline image filter chain is unsupported")
         return names
     raise _fail("inline image filter is unsupported")

@@ -1141,7 +1141,12 @@ def test_recolor_inline_filter_chain(
 
 @pytest.mark.parametrize(
     "filters",
-    [b"[/Fl /AHx]", b"[/AHx /DCT]", b"[/AHx]", b"[/AHx /Fl /Fl]"],
+    [
+        b"[/Fl /AHx]",
+        b"[/AHx /DCT]",
+        b"[/AHx /Fl /Fl]",
+        b"[/AHx /RL /A85 /AHx /Fl]",
+    ],
 )
 def test_inline_parser_rejects_other_filter_chains(filters: bytes) -> None:
     content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F " + filters + b" ID x EI"
@@ -1153,6 +1158,61 @@ def test_inline_parser_rejects_other_filter_chains(filters: bytes) -> None:
 
 def test_inline_chain_rejects_invalid_inner_flate(content_pdf: Build) -> None:
     source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] ID 626164> EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        ("ASCIIHexDecode",),
+        ("ASCII85Decode",),
+        ("RunLengthDecode",),
+        ("FlateDecode",),
+        ("LZWDecode",),
+        ("ASCIIHexDecode", "ASCII85Decode"),
+        ("ASCII85Decode", "RunLengthDecode"),
+        ("RunLengthDecode", "ASCIIHexDecode", "FlateDecode"),
+        ("ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "LZWDecode"),
+        ("ASCIIHexDecode", "ASCII85Decode", "RunLengthDecode", "ASCIIHexDecode"),
+        ("RunLengthDecode", "RunLengthDecode", "ASCIIHexDecode", "FlateDecode"),
+    ],
+)
+def test_recolor_inline_filter_array(content_pdf: Build, names: tuple[str, ...]) -> None:
+    source_samples = b"x"
+    encoded = _encode(source_samples, names)
+    filters = b"[" + b" ".join(b"/" + name.encode("ascii") for name in names) + b"]"
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F " + filters + b" ID " + encoded + b" EI 0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    decoded = image.data
+    for name in names:
+        if name == "ASCIIHexDecode":
+            decoded = bytes.fromhex(decoded[:-1].decode("ascii"))
+        elif name == "ASCII85Decode":
+            decoded = base64.a85decode(decoded[:-2])
+        elif name == "RunLengthDecode":
+            assert decoded[0] == len(decoded) - 3
+            decoded = decoded[1:-1]
+        elif name == "LZWDecode":
+            decoded = LzwCodec().decode(decoded)
+        else:
+            decoded = zlib.decompress(decoded)
+    assert decoded == bytes((255 - source_samples[0],))
+    assert b"0.8 g" in content
+
+
+def test_inline_multi_filter_chain_rejects_invalid_inner_data(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /A85 /Fl] ID 78797A> EI")
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}

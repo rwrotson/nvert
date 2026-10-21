@@ -337,13 +337,70 @@ TEST(ScanTest, ScansQualifiedInlineFilterChains) {
                                                         3)}));
 }
 
+TEST(ScanTest, ScansSeveralPlainInlineFiltersBeforeCompression) {
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /A85] ID 78> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 "
+      "/F [/ASCII85Decode /RunLengthDecode /FlateDecode] ID Gb~> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 "
+      "/F [/RL /AHx /A85 /LZW] ID " +
+      std::string(
+          "\x02"
+          "EI "
+          "\x80",
+          5) +
+      " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>({"78>", "Gb~>",
+                                            std::string("\x02"
+                                                        "EI "
+                                                        "\x80",
+                                                        5)}));
+}
+
+TEST(ScanTest, ScansSingleNameInlineFilterArrays) {
+  const std::string flate = Compress("x");
+  const std::string lzw("\x80\x1e\x20\x20", 4);
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx] ID 78> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/Fl] ID " +
+      flate + " EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/LZW] ID " + lzw +
+      " EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/ASCIIHexDecode] ID 78> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/ASCII85Decode] ID Gb~> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/RunLengthDecode] ID " +
+      std::string(
+          "\x00"
+          "x"
+          "\x80",
+          3) +
+      " EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/FlateDecode] ID " + flate +
+      " EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/LZWDecode] ID " + lzw + " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>({"78>", flate, lzw, "78>", "Gb~>",
+                                            std::string("\x00"
+                                                        "x"
+                                                        "\x80",
+                                                        3),
+                                            flate, lzw}));
+}
+
 TEST(ScanTest, RejectsOtherInlineFilterChains) {
   const std::vector<std::string> contents = {
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/Fl /AHx] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/DCT] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl /A85] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /A85 /RL /AHx /Fl] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl /Fl] ID x EI",
-      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [1 /Fl] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx 1] ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] /F [/AHx /Fl] ID x EI",

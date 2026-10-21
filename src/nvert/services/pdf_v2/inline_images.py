@@ -37,7 +37,8 @@ _PLAIN_FILTERS = frozenset(
 _FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
 _LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
 _COMPRESSED_FILTERS = _FLATE_FILTERS | _LZW_FILTERS
-_FILTER_CHAIN_LENGTH = 2
+_MIN_FILTER_CHAIN_LENGTH = 1
+_MAX_FILTER_CHAIN_LENGTH = 4
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _DEFAULT_LZW_CLEAR_CODES = 1_024
 
@@ -144,12 +145,14 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
             raise ValueError("inline image filter is unsupported")
         return (name,)
     if isinstance(raw_filter, ArrayObject):
-        if len(raw_filter) != _FILTER_CHAIN_LENGTH or not all(
+        if not _MIN_FILTER_CHAIN_LENGTH <= len(raw_filter) <= _MAX_FILTER_CHAIN_LENGTH or not all(
             isinstance(item, NameObject) for item in raw_filter
         ):
             raise ValueError("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if names[0] not in _PLAIN_FILTERS or names[1] not in _COMPRESSED_FILTERS:
+        if any(name not in _PLAIN_FILTERS for name in names[:-1]) or names[-1] not in (
+            _PLAIN_FILTERS | _COMPRESSED_FILTERS
+        ):
             raise ValueError("inline image filter chain is unsupported")
         return names
     raise ValueError("inline image filter is unsupported")
@@ -314,27 +317,23 @@ def _encode_filter(samples: bytes, filter_name: str, max_lzw_clear_codes: int) -
 
 
 def _encode_samples(samples: bytes, filters: tuple[str, ...], max_lzw_clear_codes: int) -> bytes:
-    if not filters:
-        return samples
-    if len(filters) == _FILTER_CHAIN_LENGTH:
-        compressed = _encode_filter(samples, filters[1], max_lzw_clear_codes)
-        return _encode_filter(compressed, filters[0], max_lzw_clear_codes)
-    return _encode_filter(samples, filters[0], max_lzw_clear_codes)
+    encoded = samples
+    for filter_name in reversed(filters):
+        encoded = _encode_filter(encoded, filter_name, max_lzw_clear_codes)
+    return encoded
 
 
 def _decode_samples(image: InlineImage, max_lzw_clear_codes: int) -> bytes:
-    if not image.filters:
-        return image.data
-    if len(image.filters) == _FILTER_CHAIN_LENGTH:
-        intermediate = _decode_plain_filter(image.filters[0], image.data, 2 * _MAX_INLINE_SAMPLES)
-        if image.filters[1] in _LZW_FILTERS:
-            return decode_lzw(intermediate, image.samples, max_clear_codes=max_lzw_clear_codes)
-        return _strict_flate(intermediate, image.samples)
-    if image.filters[0] in _LZW_FILTERS:
-        return decode_lzw(image.data, image.samples, max_clear_codes=max_lzw_clear_codes)
-    if image.filters[0] in _FLATE_FILTERS:
-        return _strict_flate(image.data, image.samples)
-    return _decode_plain_filter(image.filters[0], image.data, image.samples)
+    decoded = image.data
+    for index, filter_name in enumerate(image.filters):
+        if filter_name in _LZW_FILTERS:
+            decoded = decode_lzw(decoded, image.samples, max_clear_codes=max_lzw_clear_codes)
+        elif filter_name in _FLATE_FILTERS:
+            decoded = _strict_flate(decoded, image.samples)
+        else:
+            limit = image.samples if index == len(image.filters) - 1 else 2 * _MAX_INLINE_SAMPLES
+            decoded = _decode_plain_filter(filter_name, decoded, limit)
+    return decoded
 
 
 def recolor_inline_samples(

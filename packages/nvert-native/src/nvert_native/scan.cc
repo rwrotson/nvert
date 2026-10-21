@@ -301,7 +301,7 @@ struct InlineHeader {
     filter_seen = true;
   }
 
-  void SetChainOuter(QPDFTokenizer::token_type_e type,
+  bool SetChainOuter(QPDFTokenizer::token_type_e type,
                      const std::string& value) {
     if (type != QPDFTokenizer::tt_name) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
@@ -312,18 +312,33 @@ struct InlineHeader {
       filter = Filter::kAscii85;
     } else if (value == "/RL" || value == "/RunLengthDecode") {
       filter = Filter::kRunLength;
+    } else if (value == "/Fl" || value == "/FlateDecode") {
+      filter = Filter::kFlate;
+      return true;
+    } else if (value == "/LZW" || value == "/LZWDecode") {
+      filter = Filter::kLzw;
+      return true;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
     }
+    return false;
   }
 
-  static void SetChainInner(QPDFTokenizer::token_type_e type,
-                            const std::string& value) {
-    if (type != QPDFTokenizer::tt_name ||
-        (value != "/Fl" && value != "/FlateDecode" && value != "/LZW" &&
-         value != "/LZWDecode")) {
+  static bool ChainFilterIsCompressed(QPDFTokenizer::token_type_e type,
+                                      const std::string& value) {
+    if (type != QPDFTokenizer::tt_name) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
     }
+    if (value == "/AHx" || value == "/ASCIIHexDecode" || value == "/A85" ||
+        value == "/ASCII85Decode" || value == "/RL" ||
+        value == "/RunLengthDecode") {
+      return false;
+    }
+    if (value == "/Fl" || value == "/FlateDecode" || value == "/LZW" ||
+        value == "/LZWDecode") {
+      return true;
+    }
+    throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
   }
 
   [[nodiscard]] std::size_t DataLength(const std::string& content,
@@ -384,7 +399,7 @@ class InlineScanner {
     if (type == QPDFTokenizer::tt_space || type == QPDFTokenizer::tt_comment) {
       return;
     }
-    if (state_ == State::kFilterOuter || state_ == State::kFilterInner ||
+    if (state_ == State::kFilterOuter || state_ == State::kFilterNext ||
         state_ == State::kFilterClose) {
       ConsumeFilter(token);
       return;
@@ -426,18 +441,30 @@ class InlineScanner {
     kKey,
     kValue,
     kFilterOuter,
-    kFilterInner,
+    kFilterNext,
     kFilterClose,
     kEnd,
   };
 
   void ConsumeFilter(const QPDFTokenizer::Token& token) {
     if (state_ == State::kFilterOuter) {
-      header_.SetChainOuter(token.getType(), token.getValue());
-      state_ = State::kFilterInner;
-    } else if (state_ == State::kFilterInner) {
-      InlineHeader::SetChainInner(token.getType(), token.getValue());
-      state_ = State::kFilterClose;
+      const bool compressed =
+          header_.SetChainOuter(token.getType(), token.getValue());
+      filter_count_ = 1;
+      state_ = compressed ? State::kFilterClose : State::kFilterNext;
+    } else if (state_ == State::kFilterNext) {
+      if (token.getType() == QPDFTokenizer::tt_array_close) {
+        state_ = State::kKey;
+      } else {
+        if (filter_count_ >= 4) {
+          throw std::runtime_error(
+              "UNSUPPORTED_INLINE_IMAGE: image filter chain");
+        }
+        const bool compressed = InlineHeader::ChainFilterIsCompressed(
+            token.getType(), token.getValue());
+        ++filter_count_;
+        state_ = compressed ? State::kFilterClose : State::kFilterNext;
+      }
     } else if (token.getType() == QPDFTokenizer::tt_array_close) {
       state_ = State::kKey;
     } else {
@@ -481,6 +508,7 @@ class InlineScanner {
   BufferInputSource* input_;
   std::vector<LexicalSpan>* spans_;
   State state_ = State::kOutside;
+  std::size_t filter_count_ = 0;
   InlineHeader header_;
   std::string key_;
 };
