@@ -10,6 +10,7 @@ set(NVERT_NATIVE_SANITIZERS "" CACHE STRING "Comma-separated -fsanitize list")
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(PkgConfig REQUIRED)
+find_package(ZLIB REQUIRED)
 pkg_check_modules(QPDF REQUIRED IMPORTED_TARGET libqpdf=12.4.2)
 pkg_check_modules(LCMS2 REQUIRED IMPORTED_TARGET lcms2=2.19)
 
@@ -41,7 +42,7 @@ add_library(nvert_native_engine STATIC
 )
 set_target_properties(nvert_native_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nvert_native_engine PUBLIC src)
-target_link_libraries(nvert_native_engine PUBLIC PkgConfig::QPDF PkgConfig::LCMS2 nvert_native_options)
+target_link_libraries(nvert_native_engine PUBLIC PkgConfig::QPDF PkgConfig::LCMS2 ZLIB::ZLIB nvert_native_options)
 
 if(NVERT_NATIVE_PYTHON)
   find_package(Python 3.14 REQUIRED COMPONENTS Interpreter Development.Module)

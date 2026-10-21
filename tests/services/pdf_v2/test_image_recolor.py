@@ -1002,6 +1002,93 @@ def test_run_length_inline_data_may_contain_ei(content_pdf: Build) -> None:
     assert b"ID \x03\xba\xb6\xdf\x87\x80 EI" in content
 
 
+@pytest.mark.parametrize(("space", "samples"), [(b"/G", b"x"), (b"/RGB", b"xyz")])
+def test_recolor_flate_inline_image(content_pdf: Build, space: bytes, samples: bytes) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS "
+        + space
+        + b" /BPC 8 /F /Fl ID "
+        + zlib.compress(samples)
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert zlib.decompress(image.data) == bytes(255 - sample for sample in samples)
+    assert b"0.8 g" in content
+
+
+def test_flate_inline_data_may_contain_ei(content_pdf: Build) -> None:
+    samples = b" EI x "
+    encoded = zlib.compress(samples, level=0)
+    assert b" EI " in encoded
+    source = content_pdf(b"BI /W 6 /H 1 /CS /G /BPC 8 /F /Fl ID " + encoded + b" EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert zlib.decompress(scan_inline_images(content)[0].data) == bytes(
+        255 - sample for sample in samples
+    )
+
+
+def test_flate_inline_image_in_form(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(
+            b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID " + zlib.compress(b"x") + b" EI",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = pdf.pages[0].Resources.XObject.Fm.read_bytes()
+    assert zlib.decompress(scan_inline_images(content)[0].data) == b"\x87"
+
+
+@pytest.mark.parametrize("encoded", [b"bad", zlib.compress(b"x")[:-1]])
+def test_inline_parser_rejects_malformed_flate(encoded: bytes) -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID " + encoded + b" EI"
+    with pytest.raises(ValueError, match="Flate"):
+        scan_inline_images(content)
+    with pytest.raises(VerificationError, match="Flate"):
+        _raw_color_ops(content)
+
+
+def test_flate_inline_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID " + zlib.compress(b"x") + b" EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected, plan.blockers
+    revision = plan.revisions[0]
+    wrong = replace(
+        plan,
+        revisions=(
+            replace(
+                revision, patches=(replace(revision.patches[0], replacement=zlib.compress(b"x")),)
+            ),
+        ),
+    )
+    candidate = append_content_batch_revision(source, wrong.input_sha256, wrong.revisions)
+
+    with pytest.raises(VerificationError, match="inline image pixels differ"):
+        verify_transform(source, candidate, wrong)
+
+
 def test_skip_preserves_filtered_inline_image(content_pdf: Build) -> None:
     inline = b"BI /W 1 /H 1 /CS /G /BPC 8 /Filter /ASCIIHexDecode ID 78> EI"
     source = content_pdf(inline + b" 0.2 g 0 0 1 1 re f")
@@ -1161,7 +1248,7 @@ def test_inline_pixel_parser_ignores_comments_and_literal_bi() -> None:
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 78 EI", "filter end marker"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /A85 ID F) EI", "filter end marker"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /RL ID \x02x", "filter end marker"),
-        (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID x EI", "filter is unsupported"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID x EI", "filter is unsupported"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /Filter /AHx ID 78> EI", "unsupported"),
         (b"BI /W 4194305 /H 1 /CS /G /BPC 8 ID x EI", "sample count exceeds"),
     ],

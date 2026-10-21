@@ -1,6 +1,7 @@
 import hashlib
 import itertools
 import re
+import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -94,6 +95,7 @@ _CALCULATOR_FUNCTION = 4
 _EXPONENTIAL_FUNCTION = 2
 _MAX_FUNCTION_DEPTH = 8
 _IMAGE_BITS = 8
+_MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _TIFF_PREDICTOR = 2
 _PNG_PREDICTORS = range(10, 16)
 _PUSHBUTTON_FLAG = 1 << 16
@@ -1055,7 +1057,16 @@ def _inline_image_length(settings: dict[str, PdfObject]) -> tuple[int, str | Non
     if filter_value is not None and (
         not isinstance(filter_value, NameObject)
         or str(filter_value)
-        not in ("/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode")
+        not in (
+            "/AHx",
+            "/ASCIIHexDecode",
+            "/A85",
+            "/ASCII85Decode",
+            "/RL",
+            "/RunLengthDecode",
+            "/Fl",
+            "/FlateDecode",
+        )
     ):
         raise _fail("inline image filter is unsupported")
     return width * height * channels, str(filter_value) if filter_value is not None else None
@@ -1063,6 +1074,10 @@ def _inline_image_length(settings: dict[str, PdfObject]) -> tuple[int, str | Non
 
 def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
     start = stream.tell()
+    if filter_name in ("/Fl", "/FlateDecode"):
+        length = _flate_inline_length(stream.read())
+        stream.seek(start + length)
+        return length
     if filter_name in ("/AHx", "/ASCIIHexDecode"):
         marker = b">"
     elif filter_name in ("/A85", "/ASCII85Decode"):
@@ -1074,6 +1089,17 @@ def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
         raise _fail("inline image has no filter end marker")
     stream.seek(end + len(marker))
     return stream.tell() - start
+
+
+def _flate_inline_length(data: bytes) -> int:
+    try:
+        decoder = zlib.decompressobj()
+        samples = decoder.decompress(data, _MAX_INLINE_SAMPLES + 1)
+    except zlib.error as error:
+        raise _fail("inline image Flate data is invalid") from error
+    if len(samples) > _MAX_INLINE_SAMPLES or not decoder.eof:
+        raise _fail("inline image Flate stream is incomplete or too large")
+    return len(data) - len(decoder.unused_data)
 
 
 def _run_length_inline_length(stream: BytesIO) -> int:

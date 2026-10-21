@@ -2789,12 +2789,12 @@ Shared streams, resources, and other painted programs remain blockers.
 Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered, 8-bit
 DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in direct
 page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
-ASCIIHex, ASCII85, and RunLength data with explicit end markers, exact decoded sample counts, and
-no filter parameters. Repeated Form uses share the same stream edit; protected and non-Form
-invocations remain blocked. The independent verifier checks the header and each pixel against the
-operation while preserving dimensions and surrounding content, including stream clones. Flate and
-LZW inline images, other painted annotation appearances, and other `/MK` cases remain for later
-Stage 6 work.
+ASCIIHex, ASCII85, and RunLength data with explicit end markers, and Flate data whose zlib stream
+reaches its end. Each requires an exact decoded sample count and no filter parameters. Repeated
+Form uses share the same stream edit; protected and non-Form invocations remain blocked. The
+independent verifier checks the header and each pixel against the operation while preserving
+dimensions and surrounding content, including stream clones. LZW and chained-filter inline images,
+other painted annotation appearances, and other `/MK` cases remain for later Stage 6 work.
 
 Acceptance:
 

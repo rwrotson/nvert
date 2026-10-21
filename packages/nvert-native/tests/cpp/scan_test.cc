@@ -38,6 +38,15 @@ std::vector<LexicalSpan> ScanOne(const std::string& content,
   return ScanDecoded(content, {{4, 0, 0, content.size()}}, max_tokens, stopped);
 }
 
+std::string Compress(const std::string& samples) {
+  std::string compressed;
+  Pl_String sink("compressed", nullptr, compressed);
+  Pl_Flate deflate("deflate", &sink, Pl_Flate::a_deflate);
+  deflate.writeString(samples);
+  deflate.finish();
+  return compressed;
+}
+
 TEST(ScanTest, PreservesEveryByteAndTokenKind) {
   const std::string content =
       "% note\n/Name 1 -2.5 (str) <414> [ ] << >> true null { } op\r\n";
@@ -187,6 +196,33 @@ TEST(ScanTest, AcceptsFullFilteredInlineNamesAndRunLengthRepeat) {
                                                         "x"
                                                         "\x80",
                                                         3)}));
+}
+
+TEST(ScanTest, ScansFlateInlineImageThroughCompressedEnd) {
+  const std::string compressed = Compress("x");
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID " + compressed +
+      " EI 0.5 g BI /W 1 /H 1 /CS /G /BPC 8 /Filter /FlateDecode ID " +
+      compressed + " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>({compressed, compressed}));
+}
+
+TEST(ScanTest, RejectsInvalidFlateInlineData) {
+  const std::string header = "BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID ";
+  const std::string compressed = Compress("x");
+  const std::vector<std::string> malformed = {
+      "bad", compressed.substr(0, compressed.size() - 1),
+      Compress(std::string((4 * 1024 * 1024) + 1, 'x'))};
+  for (const std::string& data : malformed) {
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(header + data + " EI");
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+  }
 }
 
 TEST(ScanTest, RejectsMalformedFilteredInlineHeadersAndData) {

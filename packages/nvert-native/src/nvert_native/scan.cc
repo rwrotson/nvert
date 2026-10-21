@@ -3,11 +3,17 @@
 
 #include "nvert_native/scan.h"
 
+#include <zconf.h>
+#include <zlib.h>
+
+#include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -106,8 +112,64 @@ std::size_t PositiveInteger(const std::string& value) {
   return result;
 }
 
+class Inflater {
+ public:
+  Inflater() {
+    if (inflateInit(&state_) != Z_OK) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Flate decoder");
+    }
+  }
+  ~Inflater() { inflateEnd(&state_); }
+  Inflater(const Inflater&) = delete;
+  Inflater& operator=(const Inflater&) = delete;
+
+  [[nodiscard]] z_stream& State() { return state_; }
+
+ private:
+  z_stream state_{};
+};
+
+std::size_t FlateLength(const std::string& content, std::size_t start) {
+  Inflater inflater;
+  z_stream& decoder = inflater.State();
+  constexpr std::size_t kMaxSamples = std::size_t{4} * 1024 * 1024;
+  constexpr std::size_t kBufferSize = 4096;
+  std::array<unsigned char, kBufferSize> output{};
+  std::size_t input_end = start;
+  while (true) {
+    if (decoder.avail_in == 0 && input_end < content.size()) {
+      const std::size_t count =
+          std::min(content.size() - input_end,
+                   static_cast<std::size_t>(std::numeric_limits<uInt>::max()));
+      decoder.next_in = reinterpret_cast<Bytef*>(
+          const_cast<char*>(content.data() + input_end));
+      decoder.avail_in = static_cast<uInt>(count);
+      input_end += count;
+    }
+    decoder.next_out = output.data();
+    decoder.avail_out = static_cast<uInt>(output.size());
+    const int status = inflate(&decoder, Z_NO_FLUSH);
+    const std::size_t consumed = input_end - decoder.avail_in - start;
+    const bool oversized = decoder.total_out > kMaxSamples;
+    const bool complete = status == Z_STREAM_END;
+    if (oversized) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Flate sample limit");
+    }
+    if (complete) return consumed;
+    if (status != Z_OK) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: invalid Flate data");
+    }
+  }
+}
+
 struct InlineHeader {
-  enum class Filter : std::uint8_t { kNone, kAsciiHex, kAscii85, kRunLength };
+  enum class Filter : std::uint8_t {
+    kNone,
+    kAsciiHex,
+    kAscii85,
+    kRunLength,
+    kFlate,
+  };
 
   std::size_t width = 0;
   std::size_t height = 0;
@@ -168,6 +230,8 @@ struct InlineHeader {
       filter = Filter::kAscii85;
     } else if (value == "/RL" || value == "/RunLengthDecode") {
       filter = Filter::kRunLength;
+    } else if (value == "/Fl" || value == "/FlateDecode") {
+      filter = Filter::kFlate;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
     }
@@ -204,6 +268,7 @@ struct InlineHeader {
       }
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image end marker");
     }
+    if (filter == Filter::kFlate) return FlateLength(content, start);
     if (width > remaining / channels ||
         height > remaining / (width * channels)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image data length");

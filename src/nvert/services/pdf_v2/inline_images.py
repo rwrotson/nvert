@@ -1,4 +1,5 @@
 import base64
+import zlib
 from dataclasses import dataclass
 from io import BytesIO
 
@@ -6,7 +7,11 @@ from pypdf.errors import PdfReadError
 from pypdf.generic import NameObject, NumberObject, PdfObject, read_object
 
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, quantize
-from nvert.services.pdf_v2.decode import IndependentContentDecoder, _decode_plain_filter
+from nvert.services.pdf_v2.decode import (
+    IndependentContentDecoder,
+    _decode_plain_filter,
+    _strict_flate,
+)
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.native import NativeInvocation, NativePage
 from nvert.services.pdf_v2.operations import (
@@ -26,7 +31,16 @@ _CHANNELS: dict[str, tuple[ColorFamily, int]] = {
     "/DeviceRGB": ("DeviceRGB", 3),
 }
 _FILTERS = frozenset(
-    {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
+    {
+        "/AHx",
+        "/ASCIIHexDecode",
+        "/A85",
+        "/ASCII85Decode",
+        "/RL",
+        "/RunLengthDecode",
+        "/Fl",
+        "/FlateDecode",
+    }
 )
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 
@@ -169,6 +183,8 @@ def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, str 
 
 def _filtered_length(stream: BytesIO, decoded: bytes, filter_name: str) -> int:
     start = stream.tell()
+    if filter_name in ("/Fl", "/FlateDecode"):
+        return _flate_length(decoded[start:])
     if filter_name in ("/AHx", "/ASCIIHexDecode"):
         end = decoded.find(b">", start)
         if end < 0:
@@ -179,6 +195,11 @@ def _filtered_length(stream: BytesIO, decoded: bytes, filter_name: str) -> int:
         if end < 0:
             raise ValueError("inline image has no filter end marker")
         return end + 2 - start
+    return _run_length(stream)
+
+
+def _run_length(stream: BytesIO) -> int:
+    start = stream.tell()
     while control := stream.read(1):
         if control[0] == 128:  # noqa: PLR2004 - RunLength end marker
             return stream.tell() - start
@@ -186,6 +207,19 @@ def _filtered_length(stream: BytesIO, decoded: bytes, filter_name: str) -> int:
         if len(stream.read(count)) != count:
             break
     raise ValueError("inline image has no filter end marker")
+
+
+def _flate_length(data: bytes) -> int:
+    try:
+        decoder = zlib.decompressobj()
+        samples = decoder.decompress(data, _MAX_INLINE_SAMPLES + 1)
+    except zlib.error as error:
+        raise ValueError("inline image Flate data is invalid") from error
+    if len(samples) > _MAX_INLINE_SAMPLES:
+        raise ValueError("inline image Flate sample limit exceeded")
+    if not decoder.eof:
+        raise ValueError("inline image Flate stream is incomplete")
+    return len(data) - len(decoder.unused_data)
 
 
 def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
@@ -244,6 +278,8 @@ def _encode_samples(samples: bytes, filter_name: str | None) -> bytes:
         return samples.hex().upper().encode("ascii") + b">"
     if filter_name in ("/A85", "/ASCII85Decode"):
         return base64.a85encode(samples) + b"~>"
+    if filter_name in ("/Fl", "/FlateDecode"):
+        return zlib.compress(samples)
     output = bytearray()
     for offset in range(0, len(samples), 128):
         chunk = samples[offset : offset + 128]
@@ -257,9 +293,11 @@ def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> byt
     """Apply a color operation to every complete Gray or RGB pixel."""
     try:
         samples = (
-            _decode_plain_filter(image.filter, image.data, image.samples)
-            if image.filter is not None
-            else image.data
+            image.data
+            if image.filter is None
+            else _strict_flate(image.data, image.samples)
+            if image.filter in ("/Fl", "/FlateDecode")
+            else _decode_plain_filter(image.filter, image.data, image.samples)
         )
     except InspectionError as error:
         raise ValueError("inline image filter data is invalid") from error
