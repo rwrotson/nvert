@@ -167,6 +167,10 @@ def _qualified_filters(
     stream: StreamObject, width: int, channels: int, bits: int = _BITS_PER_SAMPLE
 ) -> None:
     raw = stream.get("/Filter")
+    if raw is None:
+        if "/DecodeParms" in stream:
+            raise ValueError("unfiltered image has decoder parameters")
+        return
     names = tuple(str(item) for item in raw) if isinstance(raw, ArrayObject) else (str(raw),)
     single = len(names) == 1 and names[0] in _BASE_FILTERS | _PLAIN_FILTERS
     chained = (

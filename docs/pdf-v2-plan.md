@@ -2712,7 +2712,8 @@ Implement lossless pixel recoloring for qualified formats, palette handling, pro
 and supported annotation appearance/default-appearance color edits.
 
 Stage 6a adds the service-level `images=skip|recolor` policy. The qualified recolor subset is
-8-bit DeviceGray and DeviceRGB Image XObjects with FlateDecode, LZWDecode,
+unfiltered or losslessly filtered 8-bit DeviceGray and DeviceRGB Image XObjects. Qualified filters
+are FlateDecode, LZWDecode,
 RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
 Flate or LZW. For 8-bit images, Flate and LZW streams may use TIFF predictor 2 or PNG predictors 10–15
 when Columns, Colors, and BitsPerComponent match the image exactly. Packed images may use PNG
@@ -2726,7 +2727,7 @@ For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string or 
 stream, recoloring can remap pixel indices when every used target color already exists in the
 palette. Lookup streams use qualified lossless decoding and must have the exact table length.
 The lookup stays unchanged; missing target colors and out-of-range indices block recoloring.
-DeviceGray images with 1, 2, or 4 bits per sample are qualified when each recolored value is
+Unfiltered images cannot carry `/DecodeParms`. DeviceGray images with 1, 2, or 4 bits per sample are qualified when each recolored value is
 exactly representable at the original bit depth.
 Packed rows retain their original padding bits; identity and reversed `/Decode` pairs are supported.
 Indexed images with 1, 2, or 4 bits per sample may also remap used indices to existing colors

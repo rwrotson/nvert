@@ -1780,6 +1780,10 @@ def _qualified_image_filter(
     source: StreamObject, width: int, channels: int, bits: int = _IMAGE_BITS
 ) -> None:
     value = source.get("/Filter")
+    if value is None:
+        if "/DecodeParms" in source:
+            raise _fail("unfiltered image has decoder parameters")
+        return
     names = tuple(str(item) for item in value) if isinstance(value, ArrayObject) else (str(value),)
     single = len(names) == 1 and names[0] in _IMAGE_BASE_FILTERS | _IMAGE_PLAIN_FILTERS
     chained = (
