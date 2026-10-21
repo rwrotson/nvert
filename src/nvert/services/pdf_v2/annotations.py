@@ -329,7 +329,7 @@ def _widget_mk(
 
 
 def _qualified_annotation(node: DictionaryObject, annotation: AnnotationInventory) -> None:
-    if "/AP" in node:
+    if "/AP" in node and annotation.subtype not in ("/Link", "/Square", "/Circle"):
         raise ValueError("annotation color has an appearance")
     if _dynamic_actions(node):
         raise ValueError("annotation has dynamic actions")

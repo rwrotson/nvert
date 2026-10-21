@@ -2779,9 +2779,11 @@ An AcroForm `/DA` does not select text color on this button.
 Nonpainting annotation appearance streams containing balanced `q` and `Q` operators, whitespace,
 and comments can remain unchanged while page content is edited. A static Link, Square, or Circle
 annotation without separate color entries and with unshared direct `/N`, `/R`, and `/D` Form
-streams can recolor one canonical DeviceGray or DeviceRGB
-rectangle fill or stroke in each stream; the verifier checks each operation result and preserves
-its geometry and appearance references. Named `/N`, `/R`, and `/D` state maps with the same state
+streams can recolor one canonical DeviceGray or DeviceRGB rectangle fill or line stroke in each
+stream, optionally enclosed by `q` and `Q`. Direct `/C` and `/IC` entries on these annotations
+can be recolored in the same incremental PDF revision as their appearances. The verifier checks
+each operation result and preserves geometry and appearance references. Named `/N`, `/R`, and `/D`
+state maps with the same state
 names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
 Shared streams, resources, and other painted programs remain blockers.
 Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered,

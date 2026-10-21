@@ -290,7 +290,11 @@ def _check_existing_objects(
 def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
     annotation_subtype = original.get("/Subtype")
     action = original.get("/A")
-    if isinstance(original, pikepdf.Stream) or "/AP" in original or "/AA" in original:
+    if (
+        isinstance(original, pikepdf.Stream)
+        or "/AA" in original
+        or ("/AP" in original and annotation_subtype not in {"/Link", "/Square", "/Circle"})
+    ):
         return set()
     if isinstance(action, pikepdf.Dictionary) and action.get("/S") == "/JavaScript":
         return set()

@@ -2342,7 +2342,7 @@ def _check_annotation_qualification(
     annotation: AnnotationInventory,
     before: DictionaryObject,
 ) -> None:
-    if "/AP" in before:
+    if "/AP" in before and annotation.subtype not in ("/Link", "/Square", "/Circle"):
         raise _fail("selected annotation color has an appearance")
     if _annotation_has_dynamic_actions(before):
         raise _fail("selected annotation color has dynamic actions")
@@ -2407,14 +2407,12 @@ def _check_appearance_revisions(
     affected: set[int] = set()
     if isinstance(plan.operation, Background) or not plan.selector.paths:
         return changed, affected
-    use_counts, protected = appearance_ref_roles(inventory)
+    roles = appearance_ref_roles(inventory)
     for page_index, page in enumerate(inventory.page_annotations):
         for annotation in page.annotations:
             for use in annotation.appearances:
                 try:
-                    program = qualified_appearance(
-                        decoders[0], annotation, use.stream, use_counts, protected
-                    )
+                    program = qualified_appearance(decoders[0], annotation, use.stream, roles)
                 except ValueError:
                     continue
                 target = plan.operation.apply(program.color)

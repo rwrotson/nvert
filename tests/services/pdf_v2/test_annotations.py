@@ -280,6 +280,19 @@ def test_static_shape_appearance_is_recolored(content_pdf: Build, subtype: str) 
         assert pdf.pages[0].Annots[0].AP.N.read_bytes() == b"0.8 0.6 0.4 rg 0 0 1 1 re f"
 
 
+def test_saved_graphics_state_appearance_recolors_line(content_pdf: Build) -> None:
+    source = _appearance_only(content_pdf, b"q 0.2 0.4 0.6 RG 0 0 m 1 1 l S Q")
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.read_bytes() == b"q 0.8 0.6 0.4 RG 0 0 m 1 1 l S Q"
+
+
 @pytest.mark.parametrize("wrong_content", [b"0.7 G 0 0 1 1 re S", b"0.8 G 0 0 2 1 re S"])
 def test_appearance_verifier_rejects_wrong_color_or_geometry(
     content_pdf: Build, wrong_content: bytes
@@ -327,6 +340,19 @@ def test_unselected_appearance_color_stays_unchanged(content_pdf: Build) -> None
 def test_unsupported_painted_appearance_remains_blocked(content_pdf: Build, content: bytes) -> None:
     source = _appearance_only(content_pdf, content)
     plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
+        blocker.code for blocker in plan.blockers
+    }
+
+
+def test_profile_remapped_appearance_is_blocked(content_pdf: Build) -> None:
+    source = _appearance_only(content_pdf, b"0.2 G 0 0 1 1 re S")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.Root.OutputIntents = pikepdf.Array([pikepdf.Dictionary(S=pikepdf.Name.GTS_PDFX)])
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
 
     assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
         blocker.code for blocker in plan.blockers
@@ -503,13 +529,37 @@ def test_annotation_color_contract_requires_revision(content_pdf: Build) -> None
         verify_transform(source, source, missing)
 
 
-def test_annotation_with_appearance_is_blocked(content_pdf: Build) -> None:
-    source = _annotated(content_pdf, appearance=True)
+@pytest.mark.parametrize("subtype", ["Link", "Square", "Circle"])
+def test_annotation_color_and_appearance_recolor_together(content_pdf: Build, subtype: str) -> None:
+    source = _annotated(content_pdf, subtype, appearance=True)
     plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert len(plan.object_revisions) == 2
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        annotation = pdf.pages[0].Annots[0]
+        assert [float(value) for value in annotation.C] == pytest.approx([0.8, 0.6, 0.4])
+        assert annotation.AP.N.read_bytes() == b"0.8 0.6 0.4 RG 0 0 m 1 1 l S"
+        if subtype == "Link":
+            assert str(annotation.A.URI) == "https://example.org"
+        else:
+            assert [float(value) for value in annotation.IC] == pytest.approx([0.9, 0.7, 0.5])
+
+
+def test_annotation_with_unsupported_appearance_is_blocked(content_pdf: Build) -> None:
+    source = _annotated(content_pdf, appearance=True)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].AP.N.write(b"0.2 g 0 0 1 1 re f 0 0 m 1 1 l S")
+        output = BytesIO()
+        pdf.save(output)
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
     assert RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE in {
         blocker.code for blocker in plan.blockers
     }
-    assert RejectionCode.UNSUPPORTED_ANNOTATION_COLOR in {blocker.code for blocker in plan.blockers}
 
 
 def test_malformed_annotation_color_is_blocked(content_pdf: Build) -> None:
