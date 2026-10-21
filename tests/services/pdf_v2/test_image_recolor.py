@@ -1089,6 +1089,90 @@ def test_flate_inline_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
         verify_transform(source, candidate, wrong)
 
 
+@pytest.mark.parametrize(
+    ("outer", "inner", "samples"),
+    [
+        (b"/AHx", b"/Fl", b"xyz"),
+        (b"/A85", b"/FlateDecode", b"xyz"),
+        (b"/RL", b"/Fl", b"x"),
+    ],
+)
+def test_recolor_inline_filter_chain(
+    content_pdf: Build, outer: bytes, inner: bytes, samples: bytes
+) -> None:
+    compressed = zlib.compress(samples)
+    if outer == b"/AHx":
+        encoded = compressed.hex().encode("ascii") + b">"
+    elif outer == b"/A85":
+        encoded = base64.a85encode(compressed) + b"~>"
+    else:
+        encoded = bytes((len(compressed) - 1,)) + compressed + b"\x80"
+    space = b"/G" if len(samples) == 1 else b"/RGB"
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS "
+        + space
+        + b" /BPC 8 /F ["
+        + outer
+        + b" "
+        + inner
+        + b"] ID "
+        + encoded
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    if outer == b"/AHx":
+        inner_bytes = bytes.fromhex(image.data[:-1].decode("ascii"))
+    elif outer == b"/A85":
+        inner_bytes = base64.a85decode(image.data[:-2])
+    else:
+        inner_bytes = image.data[1:-1]
+        assert image.data[0] == len(inner_bytes) - 1
+    assert zlib.decompress(inner_bytes) == bytes(255 - sample for sample in samples)
+    assert b"0.8 g" in content
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [b"[/Fl /AHx]", b"[/AHx /LZW]", b"[/AHx]", b"[/AHx /Fl /Fl]"],
+)
+def test_inline_parser_rejects_other_filter_chains(filters: bytes) -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F " + filters + b" ID x EI"
+    with pytest.raises(ValueError, match="filter chain is unsupported"):
+        scan_inline_images(content)
+    with pytest.raises(VerificationError, match="filter chain is unsupported"):
+        _raw_color_ops(content)
+
+
+def test_inline_chain_rejects_invalid_inner_flate(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] ID 626164> EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_run_length_flate_chain_keeps_ei_inside_payload(content_pdf: Build) -> None:
+    samples = b" EI x "
+    compressed = zlib.compress(samples, level=0)
+    assert b" EI " in compressed
+    encoded = bytes((len(compressed) - 1,)) + compressed + b"\x80"
+    source = content_pdf(b"BI /W 6 /H 1 /CS /G /BPC 8 /F [/RL /Fl] ID " + encoded + b" EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = scan_inline_images(pdf.pages[0].Contents[0].read_bytes())[0]
+    assert zlib.decompress(image.data[1:-1]) == bytes(255 - sample for sample in samples)
+
+
 def test_skip_preserves_filtered_inline_image(content_pdf: Build) -> None:
     inline = b"BI /W 1 /H 1 /CS /G /BPC 8 /Filter /ASCIIHexDecode ID 78> EI"
     source = content_pdf(inline + b" 0.2 g 0 0 1 1 re f")

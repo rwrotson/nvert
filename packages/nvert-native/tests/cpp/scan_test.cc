@@ -212,6 +212,62 @@ TEST(ScanTest, ScansFlateInlineImageThroughCompressedEnd) {
   EXPECT_EQ(data, std::vector<std::string>({compressed, compressed}));
 }
 
+TEST(ScanTest, ScansQualifiedInlineFilterChains) {
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] ID 4142> EI "
+      "BI /W 1 /H 1 /CS /G /BPC 8 /Filter [/ASCII85Decode /FlateDecode] "
+      "ID Gb~> EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/RL /Fl] ID " +
+      std::string(
+          "\x02"
+          "EI "
+          "\x80",
+          5) +
+      " EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/ASCIIHexDecode /Fl] "
+      "ID 78> EI BI /W 1 /H 1 /CS /G /BPC 8 /F [/A85 /Fl] "
+      "ID Gb~> EI BI /W 1 /H 1 /CS /G /BPC 8 "
+      "/F [/RunLengthDecode /Fl] ID " +
+      std::string(
+          "\x00"
+          "x"
+          "\x80",
+          3) +
+      " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  std::vector<std::string> data;
+  for (const LexicalSpan& span : spans) {
+    if (span.kind == "inline_image") data.push_back(span.raw);
+  }
+  EXPECT_EQ(data, std::vector<std::string>({"4142>", "Gb~>",
+                                            std::string("\x02"
+                                                        "EI "
+                                                        "\x80",
+                                                        5),
+                                            "78>", "Gb~>",
+                                            std::string("\x00"
+                                                        "x"
+                                                        "\x80",
+                                                        3)}));
+}
+
+TEST(ScanTest, RejectsOtherInlineFilterChains) {
+  const std::vector<std::string> contents = {
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/Fl /AHx] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /LZW] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl /Fl] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [1 /Fl] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx 1] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] /F [/AHx /Fl] ID x EI",
+  };
+  for (const std::string& content : contents) {
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(content);
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"))
+        << content;
+  }
+}
+
 TEST(ScanTest, RejectsInvalidFlateInlineData) {
   const std::string header = "BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID ";
   const std::string compressed = Compress("x");

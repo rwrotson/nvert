@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from io import BytesIO
 
 from pypdf.errors import PdfReadError
-from pypdf.generic import NameObject, NumberObject, PdfObject, read_object
+from pypdf.generic import ArrayObject, NameObject, NumberObject, PdfObject, read_object
 
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, quantize
 from nvert.services.pdf_v2.decode import (
@@ -30,18 +30,11 @@ _CHANNELS: dict[str, tuple[ColorFamily, int]] = {
     "/RGB": ("DeviceRGB", 3),
     "/DeviceRGB": ("DeviceRGB", 3),
 }
-_FILTERS = frozenset(
-    {
-        "/AHx",
-        "/ASCIIHexDecode",
-        "/A85",
-        "/ASCII85Decode",
-        "/RL",
-        "/RunLengthDecode",
-        "/Fl",
-        "/FlateDecode",
-    }
+_PLAIN_FILTERS = frozenset(
+    {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
 )
+_FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
+_FILTER_CHAIN_LENGTH = 2
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 
 
@@ -55,7 +48,7 @@ class InlineImage:
     trailer: bytes
     family: ColorFamily
     channels: int
-    filter: str | None
+    filters: tuple[str, ...]
     samples: int
 
 
@@ -137,7 +130,27 @@ def _settings(stream: BytesIO) -> dict[str, PdfObject]:
     raise ValueError("inline image has no ID")
 
 
-def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, str | None]:
+def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
+    if raw_filter is None:
+        return ()
+    if isinstance(raw_filter, NameObject):
+        name = str(raw_filter)
+        if name not in _PLAIN_FILTERS | _FLATE_FILTERS:
+            raise ValueError("inline image filter is unsupported")
+        return (name,)
+    if isinstance(raw_filter, ArrayObject):
+        if len(raw_filter) != _FILTER_CHAIN_LENGTH or not all(
+            isinstance(item, NameObject) for item in raw_filter
+        ):
+            raise ValueError("inline image filter chain is unsupported")
+        names = tuple(str(item) for item in raw_filter)
+        if names[0] not in _PLAIN_FILTERS or names[1] not in _FLATE_FILTERS:
+            raise ValueError("inline image filter chain is unsupported")
+        return names
+    raise ValueError("inline image filter is unsupported")
+
+
+def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, tuple[str, ...]]:
     width = settings.get("/W", settings.get("/Width"))
     height = settings.get("/H", settings.get("/Height"))
     bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
@@ -173,12 +186,7 @@ def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, str 
     samples = width * height * channels
     if samples > _MAX_INLINE_SAMPLES:
         raise ValueError("inline image sample count exceeds the qualified limit")
-    raw_filter = settings.get("/F", settings.get("/Filter"))
-    if raw_filter is not None and (
-        not isinstance(raw_filter, NameObject) or str(raw_filter) not in _FILTERS
-    ):
-        raise ValueError("inline image filter is unsupported")
-    return family, channels, samples, str(raw_filter) if raw_filter is not None else None
+    return family, channels, samples, _filters(settings.get("/F", settings.get("/Filter")))
 
 
 def _filtered_length(stream: BytesIO, decoded: bytes, filter_name: str) -> int:
@@ -224,9 +232,9 @@ def _flate_length(data: bytes) -> int:
 
 def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
     settings = _settings(stream)
-    family, channels, samples, filter_name = _format(settings)
+    family, channels, samples, filters = _format(settings)
     offset = stream.tell()
-    length = _filtered_length(stream, decoded, filter_name) if filter_name is not None else samples
+    length = _filtered_length(stream, decoded, filters[0]) if filters else samples
     stream.seek(offset)
     data = stream.read(length)
     if len(data) != length or stream.read(1) not in _WHITESPACE:
@@ -246,7 +254,7 @@ def _image(stream: BytesIO, decoded: bytes, start: int) -> InlineImage:
         decoded[offset + length : end],
         family,
         channels,
-        filter_name,
+        filters,
         samples,
     )
 
@@ -271,9 +279,7 @@ def scan_inline_images(decoded: bytes) -> tuple[InlineImage, ...]:
     return tuple(images)
 
 
-def _encode_samples(samples: bytes, filter_name: str | None) -> bytes:
-    if filter_name is None:
-        return samples
+def _encode_filter(samples: bytes, filter_name: str) -> bytes:
     if filter_name in ("/AHx", "/ASCIIHexDecode"):
         return samples.hex().upper().encode("ascii") + b">"
     if filter_name in ("/A85", "/ASCII85Decode"):
@@ -289,16 +295,29 @@ def _encode_samples(samples: bytes, filter_name: str | None) -> bytes:
     return bytes(output)
 
 
+def _encode_samples(samples: bytes, filters: tuple[str, ...]) -> bytes:
+    if not filters:
+        return samples
+    if len(filters) == _FILTER_CHAIN_LENGTH:
+        return _encode_filter(zlib.compress(samples), filters[0])
+    return _encode_filter(samples, filters[0])
+
+
+def _decode_samples(image: InlineImage) -> bytes:
+    if not image.filters:
+        return image.data
+    if len(image.filters) == _FILTER_CHAIN_LENGTH:
+        intermediate = _decode_plain_filter(image.filters[0], image.data, 2 * _MAX_INLINE_SAMPLES)
+        return _strict_flate(intermediate, image.samples)
+    if image.filters[0] in _FLATE_FILTERS:
+        return _strict_flate(image.data, image.samples)
+    return _decode_plain_filter(image.filters[0], image.data, image.samples)
+
+
 def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> bytes:
     """Apply a color operation to every complete Gray or RGB pixel."""
     try:
-        samples = (
-            image.data
-            if image.filter is None
-            else _strict_flate(image.data, image.samples)
-            if image.filter in ("/Fl", "/FlateDecode")
-            else _decode_plain_filter(image.filter, image.data, image.samples)
-        )
+        samples = _decode_samples(image)
     except InspectionError as error:
         raise ValueError("inline image filter data is invalid") from error
     if len(samples) != image.samples:
@@ -316,7 +335,7 @@ def recolor_inline_samples(image: InlineImage, operation: PaintOperation) -> byt
         if target.family != image.family:
             raise ValueError("inline image target changes its channel count")
         updated.extend(quantize(component) for component in target.components)
-    return _encode_samples(bytes(updated), image.filter)
+    return _encode_samples(bytes(updated), image.filters)
 
 
 def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext) -> bytes:
