@@ -1,4 +1,6 @@
 import hashlib
+from collections import Counter
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from pypdf.generic import DictionaryObject, IndirectObject, StreamObject
@@ -6,7 +8,12 @@ from pypdf.generic import DictionaryObject, IndirectObject, StreamObject
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, parse_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.operations import Background, ColorOperation, TransformPolicy
-from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef, ObjectRevision
+from nvert.services.pdf_v2.types import (
+    AnnotationInventory,
+    DocumentInventory,
+    ObjectRef,
+    ObjectRevision,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,59 +75,81 @@ def parse_appearance(data: bytes) -> AppearanceProgram:
     )
 
 
+def appearance_ref_roles(
+    inventory: DocumentInventory,
+) -> tuple[Mapping[ObjectRef, int], frozenset[ObjectRef]]:
+    """Count appearance uses and identify streams used by other surfaces."""
+    use_counts = Counter(
+        use.stream
+        for page in inventory.page_annotations
+        for annotation in page.annotations
+        for use in annotation.appearances
+    )
+    protected = {ref for contents in inventory.page_contents for ref in contents.streams}
+    protected.update(inventory.glyph_streams)
+    protected.update(
+        binding.target
+        for resources in inventory.page_resources
+        for binding in resources.bindings
+        if binding.target is not None
+    )
+    protected.update(
+        binding.target
+        for resources in inventory.resource_streams
+        for binding in resources.bindings
+        if binding.target is not None
+    )
+    return use_counts, frozenset(protected)
+
+
 def qualified_appearance(
     decoder: IndependentContentDecoder,
-    inventory: DocumentInventory,
-    page_index: int,
-    annotation_ref: ObjectRef,
+    annotation: AnnotationInventory,
     stream_ref: ObjectRef,
+    use_counts: Mapping[ObjectRef, int],
+    protected: frozenset[ObjectRef],
 ) -> AppearanceProgram:
-    """Validate one static Link normal appearance and parse its paint."""
-    annotation = next(
-        item
-        for item in inventory.page_annotations[page_index].annotations
-        if item.ref == annotation_ref
-    )
+    """Validate one static annotation appearance and parse its paint."""
+    kinds = tuple(sorted({use.kind for use in annotation.appearances}))
+    normal_states = tuple(use.state for use in annotation.appearances if use.kind == "/N")
+    state_maps = any(use.state is not None for use in annotation.appearances)
     if (
-        annotation.subtype != "/Link"
-        or annotation.appearance_entries != ("/N",)
-        or annotation.appearance_state is not None
-        or len(annotation.appearances) != 1
-        or annotation.appearances[0].state is not None
+        annotation.subtype not in ("/Link", "/Square", "/Circle")
+        or "/N" not in kinds
+        or annotation.appearance_entries != kinds
+        or not any(use.stream == stream_ref for use in annotation.appearances)
         or annotation.color_entries
-    ):
-        raise ValueError("appearance is not a static Link normal stream")
-    uses = sum(
-        use.stream == stream_ref
-        for page in inventory.page_annotations
-        for item in page.annotations
-        for use in item.appearances
-    )
-    if (
-        uses != 1
-        or any(stream_ref in contents.streams for contents in inventory.page_contents)
-        or stream_ref in inventory.glyph_streams
-        or any(
-            binding.target == stream_ref
-            for resources in inventory.page_resources
-            for binding in resources.bindings
+        or (
+            state_maps
+            and (
+                annotation.appearance_state not in normal_states
+                or any(use.state is None for use in annotation.appearances)
+                or any(
+                    tuple(use.state for use in annotation.appearances if use.kind == kind)
+                    != normal_states
+                    for kind in kinds
+                )
+            )
         )
-        or any(
-            binding.target == stream_ref
-            for resources in inventory.resource_streams
-            for binding in resources.bindings
+        or (
+            not state_maps
+            and (
+                annotation.appearance_state is not None or len(annotation.appearances) != len(kinds)
+            )
         )
     ):
+        raise ValueError("appearance is not a static annotation state stream")
+    if use_counts[stream_ref] != 1 or stream_ref in protected:
         raise ValueError("appearance stream is shared with another use")
     node = IndirectObject(
-        annotation_ref.number, annotation_ref.generation, decoder.reader
+        annotation.ref.number, annotation.ref.generation, decoder.reader
     ).get_object()
     stream = IndirectObject(stream_ref.number, stream_ref.generation, decoder.reader).get_object()
     action = node.get("/A") if isinstance(node, DictionaryObject) else None
     if (
         not isinstance(node, DictionaryObject)
         or "/AA" in node
-        or "/AS" in node
+        or ("/AS" in node) != state_maps
         or "/OC" in node
         or (isinstance(action, DictionaryObject) and action.get("/S") == "/JavaScript")
         or not isinstance(stream, StreamObject)
@@ -136,24 +165,25 @@ def plan_appearances(
 ) -> AppearanceEdits:
     """Recolor qualified painted annotation appearances."""
     decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+    use_counts, protected = appearance_ref_roles(inventory)
     revisions = []
     qualified = set()
     affected = []
     for page_index, page in enumerate(inventory.page_annotations):
         for annotation in page.annotations:
             for use in annotation.appearances:
-                data = decoder.decode_stream(use.stream)
                 if isinstance(operation, Background) or not policy.selector.paths:
                     continue
                 try:
                     program = qualified_appearance(
-                        decoder, inventory, page_index, annotation.ref, use.stream
+                        decoder, annotation, use.stream, use_counts, protected
                     )
                 except ValueError:
                     continue
                 qualified.add(use.stream)
                 target = operation.apply(program.color)
                 if target != program.color:
+                    data = decoder.decode_stream(use.stream)
                     revisions.append(
                         ObjectRevision(
                             use.stream, (), hashlib.sha256(data).hexdigest(), program.render(target)

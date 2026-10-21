@@ -2777,10 +2777,13 @@ the same `/MK` edit when the root holds the pushbutton flag and no node has stat
 entries. Each parent link is checked, and cycles or trees exceeding 32 field nodes block the edit.
 An AcroForm `/DA` does not select text color on this button.
 Nonpainting annotation appearance streams containing balanced `q` and `Q` operators, whitespace,
-and comments can remain unchanged while page content is edited. A static Link annotation with a
-single unshared `/N` Form stream can recolor one canonical DeviceGray or DeviceRGB rectangle fill or
-stroke; the verifier checks the operation result and preserves its geometry. Rollover and down
-states, named states, shared streams, resources, and other painted programs remain blockers.
+and comments can remain unchanged while page content is edited. A static Link, Square, or Circle
+annotation without separate color entries and with unshared direct `/N`, `/R`, and `/D` Form
+streams can recolor one canonical DeviceGray or DeviceRGB
+rectangle fill or stroke in each stream; the verifier checks each operation result and preserves
+its geometry and appearance references. Named `/N`, `/R`, and `/D` state maps with the same state
+names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
+Shared streams, resources, and other painted programs remain blockers.
 Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered,
 8-bit DeviceGray and DeviceRGB inline images are preserved with `images=skip`; their
 data is checked by the independent verifier. Inline-image recoloring, filtered inline

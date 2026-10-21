@@ -25,7 +25,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.annotations import parse_default_appearance
-from nvert.services.pdf_v2.appearances import qualified_appearance
+from nvert.services.pdf_v2.appearances import appearance_ref_roles, qualified_appearance
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, channel, format_number, quantize
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
@@ -2407,12 +2407,13 @@ def _check_appearance_revisions(
     affected: set[int] = set()
     if isinstance(plan.operation, Background) or not plan.selector.paths:
         return changed, affected
+    use_counts, protected = appearance_ref_roles(inventory)
     for page_index, page in enumerate(inventory.page_annotations):
         for annotation in page.annotations:
             for use in annotation.appearances:
                 try:
                     program = qualified_appearance(
-                        decoders[0], inventory, page_index, annotation.ref, use.stream
+                        decoders[0], annotation, use.stream, use_counts, protected
                     )
                 except ValueError:
                     continue
