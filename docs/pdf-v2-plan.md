@@ -2776,6 +2776,12 @@ its caption and static action remain unchanged. A Widget in a pushbutton field t
 the same `/MK` edit when the root holds the pushbutton flag and no node has state or value
 entries. Each parent link is checked, and cycles or trees exceeding 32 field nodes block the edit.
 An AcroForm `/DA` does not select text color on this button.
+Static checkbox and radio-button Widgets without `/AP` can recolor direct `/MK` Gray or RGB
+`/BC` and `/BG` colors, whether merged with their field or linked to a root button field.
+The root `/V` and Widget `/AS` must be direct names with a consistent selected or `/Off`
+state; optional `/DV` must also be a direct name. Radio groups may keep other Widgets in
+`/Off`. The planner and verifier preserve field values, appearance states, captions, and
+parent links while the path selector controls the `/MK` edit.
 Nonpainting annotation appearance streams containing balanced `q` and `Q` operators, whitespace,
 and comments can remain unchanged while page content is edited. A static Link, Square, or Circle
 annotation without separate color entries and with unshared direct `/N`, `/R`, and `/D` Form
@@ -2786,7 +2792,7 @@ each operation result and preserves geometry and appearance references. Named `/
 state maps with the same state
 names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
 Shared streams, resources, and other painted programs remain blockers.
-Checkbox and radio-button `/MK` colors remain unsupported. Fixed-length, unfiltered, 8-bit
+Checkbox and radio-button Widgets with `/AP` remain unsupported for `/MK` recoloring. Fixed-length, unfiltered, 8-bit
 DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in direct
 page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
 ASCIIHex, ASCII85, and RunLength data with explicit end markers, and Flate data whose zlib stream

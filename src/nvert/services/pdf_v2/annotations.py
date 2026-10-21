@@ -9,6 +9,7 @@ from pypdf.generic import (
     DictionaryObject,
     FloatObject,
     IndirectObject,
+    NameObject,
     NumberObject,
     TextStringObject,
 )
@@ -215,15 +216,15 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
 def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
     root_ref = ref
     if "/Parent" in node:
-        root_ref = (
-            _button_root(node, ref)
-            if _inherited_field_type(node) == "/Btn"
-            else _field_root(node, ref)
-        )
+        if _inherited_field_type(node) == "/Btn":
+            root_ref, root = _button_root(node, ref)
+            _qualified_button(root, node)
+        else:
+            root_ref = _field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
-        raise ValueError("widget must be a merged text or pushbutton field")
+        raise ValueError("widget must be a merged text or button field")
     if "/Parent" not in node and node.get("/FT") == "/Btn":
-        _pushbutton_field(node)
+        _qualified_button(node, node)
     form = _acroform(reader)
     if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
         raise ValueError("widget AcroForm is not qualified")
@@ -247,23 +248,47 @@ def _pushbutton_field(node: DictionaryObject) -> None:
         raise ValueError("widget button is not a qualified pushbutton")
 
 
-def _button_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+def _qualified_button(root: DictionaryObject, widget: DictionaryObject) -> None:
+    flags = root.raw_get("/Ff") if "/Ff" in root else None
+    if not isinstance(flags, NumberObject) or int(flags) < 0:
+        raise ValueError("widget button flags are invalid")
+    if int(flags) & _PUSHBUTTON_FLAG:
+        _pushbutton_field(root)
+        if widget is not root and any(key in widget for key in ("/V", "/DV", "/AS", "/DA")):
+            raise ValueError("widget pushbutton has a field state")
+        return
+    value = root.raw_get("/V") if "/V" in root else None
+    state = widget.raw_get("/AS") if "/AS" in widget else None
+    if (
+        not isinstance(value, NameObject)
+        or not isinstance(state, NameObject)
+        or ("/DV" in root and not isinstance(root.raw_get("/DV"), NameObject))
+        or (widget is not root and any(key in widget for key in ("/V", "/DV", "/Ff", "/DA")))
+    ):
+        raise ValueError("widget button state is not qualified")
+    if int(flags) & _RADIO_FLAG:
+        if state not in ("/Off", value):
+            raise ValueError("widget radio state differs from its field value")
+    elif state != value:
+        raise ValueError("widget checkbox state differs from its field value")
+
+
+def _button_root(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, DictionaryObject]:
     current, current_ref = node, ref
     seen = {ref}
     for _ in range(_MAX_FIELD_DEPTH):
-        if current.get("/FT") not in (None, "/Btn") or any(
-            key in current for key in ("/V", "/DV", "/AS", "/DA")
-        ):
+        if current.get("/FT") not in (None, "/Btn") or "/DA" in current:
             raise ValueError("widget field tree is not a static button")
         if current is not node and any(key in current for key in ("/Subtype", "/AP")):
             raise ValueError("widget button parent is not a plain field")
         if "/Parent" not in current:
             if current.get("/FT") != "/Btn":
                 raise ValueError("widget field tree has no button field type")
-            _pushbutton_field(current)
-            return current_ref
-        if "/Ff" in current:
-            raise ValueError("widget button flags must belong to the root field")
+            return current_ref, current
+        if "/Ff" in current or (
+            current is not node and any(key in current for key in ("/V", "/DV", "/AS"))
+        ):
+            raise ValueError("widget button intermediate field has state or flags")
         current_ref, parent = _field_parent(current, current_ref)
         if current_ref in seen:
             raise ValueError("widget button field tree has a cycle")
