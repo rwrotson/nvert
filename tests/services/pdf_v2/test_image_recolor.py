@@ -1024,6 +1024,67 @@ def test_recolor_flate_inline_image(content_pdf: Build, space: bytes, samples: b
     assert b"0.8 g" in content
 
 
+@pytest.mark.parametrize(
+    ("bits", "samples", "expected"),
+    [
+        (1, b"\xa5\x5f", b"\x45\xbf"),
+        (2, b"\x1b\xe4", b"\xe7\x18"),
+        (4, b"\x12\x3f\xab\xc7", b"\xed\xcf\x54\x37"),
+    ],
+)
+@pytest.mark.parametrize("flate", [False, True])
+def test_recolor_packed_gray_inline_rows(
+    content_pdf: Build, bits: int, samples: bytes, expected: bytes, flate: bool
+) -> None:
+    encoded = zlib.compress(samples) if flate else samples
+    filter_token = b" /F /Fl" if flate else b""
+    source = content_pdf(
+        b"BI /W 3 /H 2 /CS /G /BPC "
+        + str(bits).encode("ascii")
+        + filter_token
+        + b" ID "
+        + encoded
+        + b" EI"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    result = scan_inline_images(content)[0]
+    assert (zlib.decompress(result.data) if flate else result.data) == expected
+
+
+def test_packed_gray_inline_rejects_unrepresentable_target(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 2 ID \x40 EI")
+    plan = plan_bytes(
+        source,
+        Replace((85, 85, 85), (128, 128, 128)),
+        TransformPolicy(images="recolor"),
+    )
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_packed_gray_inline_verifier_rejects_changed_padding(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 3 /H 2 /CS /G /BPC 1 ID \xa5\x5f EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert not plan.rejected, plan.blockers
+    revision = plan.revisions[0]
+    wrong = replace(
+        plan,
+        revisions=(
+            replace(revision, patches=(replace(revision.patches[0], replacement=b"\x40\xbf"),)),
+        ),
+    )
+    candidate = append_content_batch_revision(source, wrong.input_sha256, wrong.revisions)
+
+    with pytest.raises(VerificationError, match="inline image pixels differ"):
+        verify_transform(source, candidate, wrong)
+
+
 def test_flate_inline_data_may_contain_ei(content_pdf: Build) -> None:
     samples = b" EI x "
     encoded = zlib.compress(samples, level=0)
@@ -1462,7 +1523,7 @@ def test_inline_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
         (b"BI /W 1 /H 1 /CS /G /BPC 8", "no ID"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 IDx", "ID separator"),
         (b"BI /W 1 /W 1 /H 1 /CS /G /BPC 8 ID x EI", "parameters are invalid"),
-        (b"BI /W 1 /H 1 /CS /G /BPC 4 ID x EI", "parameters are unsupported"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 3 ID x EI", "parameters are unsupported"),
         (b"BI /W 1 /H 1 /CS /CMYK /BPC 8 ID x EI", "color space is unsupported"),
         (b"BI /W 2 /H 1 /CS /G /BPC 8 ID x", "data length differs"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EZ", "no EI"),
@@ -1516,7 +1577,7 @@ def test_skip_rejects_inline_image_with_nonterminating_filter(content_pdf: Build
         b"BI /W 1 /H 1 /CS /G /BPC 8 ID",
         b"BI /W 1 /W 2 /H 1 /CS /G /BPC 8 ID x EI",
         b"BI /W 0 /H 1 /CS /G /BPC 8 ID x EI",
-        b"BI /W 1 /H 1 /CS /G /BPC 4 ID x EI",
+        b"BI /W 1 /H 1 /CS /G /BPC 3 ID x EI",
         b"BI /W 1 /H 1 /CS /CMYK /BPC 8 ID x EI",
         b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl ID x EI",
         b"BI /W 2 /H 1 /CS /G /BPC 8 ID x EI",

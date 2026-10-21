@@ -2794,8 +2794,8 @@ each operation result and preserves geometry and appearance references. Named `/
 state maps with the same state
 names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
 Shared streams, resources, and other painted programs remain blockers.
-Checkbox and radio-button Widgets with `/AP` remain unsupported for `/MK` recoloring. Fixed-length, unfiltered, 8-bit
-DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in direct
+Checkbox and radio-button Widgets with `/AP` remain unsupported for `/MK` recoloring. Fixed-length, unfiltered,
+8-bit DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in direct
 page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
 ASCIIHex, ASCII85, and RunLength data with explicit end markers, and Flate data whose zlib stream
 reaches its end. Default-early-change LZW data is also qualified when its end code and padding
@@ -2806,8 +2806,11 @@ sample count and no filter parameters. Repeated
 Form uses share the same stream edit; protected and non-Form invocations remain blocked. The
 independent verifier checks the header and each pixel against the operation while preserving
 dimensions and surrounding content, including stream clones. Each encoded inline filter stage is
-bounded to 4 MiB. Chains longer than eight stages, lossy inline codecs, and inline bit depths other
-than eight remain explicit blockers. Image XObjects with DCT, JPX, CCITT, or JBIG2 pixel data,
+bounded to 4 MiB. DeviceGray inline images with 1, 2, or 4 bits per component are also qualified
+when each target sample is representable at the original bit depth. Their rows retain the original
+padding bits, including after lossless filter decoding and re-encoding. Chains longer than eight
+stages, lossy inline codecs, packed RGB, and other inline bit depths remain explicit blockers.
+Image XObjects with DCT, JPX, CCITT, or JBIG2 pixel data,
 image-stream masks, `/Matte`, and embedded alpha remain outside the qualified recolor subset.
 Annotation appearance programs with text, graphics-state operators, resources, or shared streams
 remain blockers, as do Widgets with `/AP` and indirect or CMYK `/MK` colors. Stage 6 treats these
@@ -2822,11 +2825,10 @@ Acceptance:
 - Dynamic cases and unsupported codecs are explicit blockers, with no flattening fallback.
 
 Completion (2026-10-21): the qualified Stage 6 service paths and acceptance checks are complete.
-`uv run poe check` passes with 2,009 Python tests at 95.10% branch coverage and 146 native C++
-tests at 98.94% line, 95.31% branch, and 100% function coverage. The 124 local QA tests pass;
-synthetic image and annotation recolors pass PDFium and MuPDF checks at 72 and 144 DPI.
-The external smoke corpus still reflects the Stage 5 default image-skipping path. The unqualified
-Stage 6 cases above remain explicit blockers.
+The Python and native C++ suites, strict documentation build, and local QA suite pass. Synthetic
+image, packed inline image, and annotation recolors pass PDFium and MuPDF checks at 72 and 144 DPI.
+The external smoke corpus reflects the default image-skipping path. The unqualified Stage 6 cases
+above remain explicit blockers.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 

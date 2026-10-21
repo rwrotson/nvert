@@ -231,7 +231,7 @@ struct InlineHeader {
   std::size_t width = 0;
   std::size_t height = 0;
   std::size_t channels = 0;
-  bool bits_eight = false;
+  std::size_t bits = 0;
   Filter filter = Filter::kNone;
   bool filter_seen = false;
 
@@ -249,10 +249,11 @@ struct InlineHeader {
       }
       height = PositiveInteger(value);
     } else if (key == "/BPC" || key == "/BitsPerComponent") {
-      if (type != QPDFTokenizer::tt_integer || bits_eight || value != "8") {
+      if (type != QPDFTokenizer::tt_integer || bits != 0 ||
+          (value != "1" && value != "2" && value != "4" && value != "8")) {
         throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image bit depth");
       }
-      bits_eight = true;
+      bits = static_cast<std::size_t>(value[0] - '0');
     } else if (key == "/CS" || key == "/ColorSpace") {
       SetColorSpace(type, value);
     } else if (key == "/F" || key == "/Filter") {
@@ -345,7 +346,8 @@ struct InlineHeader {
 
   [[nodiscard]] std::size_t DataLength(const std::string& content,
                                        std::size_t start) const {
-    if (width == 0 || height == 0 || channels == 0 || !bits_eight) {
+    if (width == 0 || height == 0 || channels == 0 || bits == 0 ||
+        (bits != 8 && channels != 1)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
     }
     const std::size_t remaining = content.size() - start;
@@ -376,11 +378,15 @@ struct InlineHeader {
     }
     if (filter == Filter::kFlate) return FlateLength(content, start);
     if (filter == Filter::kLzw) return LzwLength(content, start);
-    if (width > remaining / channels ||
-        height > remaining / (width * channels)) {
+    if (width >
+        (std::numeric_limits<std::size_t>::max() - 7) / (channels * bits)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image data length");
     }
-    return width * height * channels;
+    const std::size_t row_bytes = ((width * channels * bits) + 7) / 8;
+    if (height > remaining / row_bytes) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image data length");
+    }
+    return row_bytes * height;
   }
 };
 

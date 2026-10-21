@@ -10,6 +10,7 @@
 #include <functional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -374,6 +375,27 @@ TEST(ScanTest, ScansEightInlineFilters) {
   EXPECT_EQ(image->raw, "78>");
 }
 
+TEST(ScanTest, ScansPackedGrayInlineRows) {
+  const std::vector<std::pair<std::string, std::string>> cases = {
+      {"1", std::string("\xA5\x4F", 2)},
+      {"2", std::string("\x1B\xE4", 2)},
+      {"4", std::string("\x12\x3F\xAB\xC7", 4)},
+  };
+  for (const auto& [bits, samples] : cases) {
+    std::string content = "BI /W 3 /H 2 /CS /G /BPC ";
+    content += bits;
+    content += " ID ";
+    content += samples;
+    content += " EI";
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end());
+    EXPECT_EQ(image->raw, samples);
+  }
+}
+
 TEST(ScanTest, ScansSingleNameInlineFilterArrays) {
   const std::string flate = Compress("x");
   const std::string lzw("\x80\x1e\x20\x20", 4);
@@ -499,7 +521,7 @@ TEST(ScanTest, RejectsInvalidFixedLengthInlineImageHeaders) {
       "BI /W 1 /H 1 /CS /CMYK /BPC 8 ID x EI",
       "BI /W 1 /H 1 /CS /G /CS /G /BPC 8 ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC /Bad ID x EI",
-      "BI /W 1 /H 1 /CS /G /BPC 4 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 3 ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /BPC 8 ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 IDx EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 ID",

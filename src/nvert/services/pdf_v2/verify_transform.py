@@ -1059,7 +1059,7 @@ def _inline_image_length(settings: dict[str, PdfObject]) -> tuple[int, tuple[str
         or not isinstance(bits, NumberObject)
         or width <= 0
         or height <= 0
-        or bits != _IMAGE_BITS
+        or bits not in (1, 2, 4, _IMAGE_BITS)
         or not isinstance(space, NameObject)
         or set(settings)
         - {
@@ -1080,7 +1080,12 @@ def _inline_image_length(settings: dict[str, PdfObject]) -> tuple[int, tuple[str
     channels = {"/G": 1, "/DeviceGray": 1, "/RGB": 3, "/DeviceRGB": 3}.get(str(space))
     if channels is None:
         raise _fail("inline image color space is unsupported")
-    return width * height * channels, _inline_filters(settings.get("/F", settings.get("/Filter")))
+    if bits != _IMAGE_BITS and channels != 1:
+        raise _fail("inline image packed color space is unsupported")
+    length = ((width * channels * bits + 7) // 8) * height
+    if length > _MAX_INLINE_SAMPLES:
+        raise _fail("inline image sample count exceeds the qualified limit")
+    return length, _inline_filters(settings.get("/F", settings.get("/Filter")))
 
 
 def _filtered_inline_length(stream: BytesIO, filter_name: str) -> int:
@@ -2569,6 +2574,9 @@ def _check_inline_pair(
         or before.trailer != after.trailer
         or before.family != after.family
         or before.channels != after.channels
+        or before.bits != after.bits
+        or before.width != after.width
+        or before.height != after.height
         or before.filters != after.filters
         or before.samples != after.samples
     ):

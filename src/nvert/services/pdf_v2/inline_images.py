@@ -42,6 +42,7 @@ _MAX_FILTER_CHAIN_LENGTH = 8
 _MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _MAX_INLINE_ENCODED_BYTES = 4 * 1024 * 1024
 _DEFAULT_LZW_CLEAR_CODES = 1_024
+_EIGHT_BITS = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,6 +55,9 @@ class InlineImage:
     trailer: bytes
     family: ColorFamily
     channels: int
+    bits: int
+    width: int
+    height: int
     filters: tuple[str, ...]
     samples: int
 
@@ -159,7 +163,9 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
     raise ValueError("inline image filter is unsupported")
 
 
-def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, tuple[str, ...]]:
+def _format(
+    settings: dict[str, PdfObject],
+) -> tuple[ColorFamily, int, int, int, int, int, tuple[str, ...]]:
     width = settings.get("/W", settings.get("/Width"))
     height = settings.get("/H", settings.get("/Height"))
     bits = settings.get("/BPC", settings.get("/BitsPerComponent"))
@@ -170,7 +176,7 @@ def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, tupl
         or not isinstance(bits, NumberObject)
         or width <= 0
         or height <= 0
-        or bits != 8  # noqa: PLR2004 - qualified image bit depth
+        or bits not in (1, 2, 4, 8)
         or not isinstance(space, NameObject)
         or set(settings)
         - {
@@ -192,10 +198,20 @@ def _format(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, int, tupl
     if selected is None:
         raise ValueError("inline image color space is unsupported")
     family, channels = selected
-    samples = width * height * channels
+    if bits != _EIGHT_BITS and channels != 1:
+        raise ValueError("inline image packed color space is unsupported")
+    samples = ((width * channels * bits + 7) // 8) * height
     if samples > _MAX_INLINE_SAMPLES:
         raise ValueError("inline image sample count exceeds the qualified limit")
-    return family, channels, samples, _filters(settings.get("/F", settings.get("/Filter")))
+    return (
+        family,
+        channels,
+        bits,
+        width,
+        height,
+        samples,
+        _filters(settings.get("/F", settings.get("/Filter"))),
+    )
 
 
 def _filtered_length(
@@ -248,7 +264,7 @@ def _flate_length(data: bytes) -> int:
 
 def _image(stream: BytesIO, decoded: bytes, start: int, max_lzw_clear_codes: int) -> InlineImage:
     settings = _settings(stream)
-    family, channels, samples, filters = _format(settings)
+    family, channels, bits, width, height, samples, filters = _format(settings)
     offset = stream.tell()
     length = (
         _filtered_length(stream, decoded, filters[0], max_lzw_clear_codes) if filters else samples
@@ -272,6 +288,9 @@ def _image(stream: BytesIO, decoded: bytes, start: int, max_lzw_clear_codes: int
         decoded[offset + length : end],
         family,
         channels,
+        bits,
+        width,
+        height,
         filters,
         samples,
     )
@@ -339,6 +358,33 @@ def _decode_samples(image: InlineImage, max_lzw_clear_codes: int) -> bytes:
     return decoded
 
 
+def _recolor_packed_gray(image: InlineImage, samples: bytes, operation: PaintOperation) -> bytes:
+    max_code = (1 << image.bits) - 1
+    step = 255 // max_code
+    row_bytes = (image.width * image.bits + 7) // 8
+    updated = bytearray(samples)
+    replacements: dict[int, int] = {}
+    for row in range(image.height):
+        for column in range(image.width):
+            bit = column * image.bits
+            offset = row * row_bytes + bit // 8
+            shift = 8 - image.bits - bit % 8
+            code = (samples[offset] >> shift) & max_code
+            if code not in replacements:
+                level = code * step
+                color = ColorValue.from_rgb8((level, level, level), "DeviceGray")
+                target = operation.apply(color)
+                if target.family != "DeviceGray":
+                    raise ValueError("inline image target changes its channel count")
+                value = quantize(target.components[0])
+                if value % step:
+                    raise ValueError("inline image target is not representable at its bit depth")
+                replacements[code] = value // step
+            mask = max_code << shift
+            updated[offset] = (updated[offset] & ~mask) | (replacements[code] << shift)
+    return bytes(updated)
+
+
 def recolor_inline_samples(
     image: InlineImage,
     operation: PaintOperation,
@@ -352,21 +398,25 @@ def recolor_inline_samples(
         raise ValueError("inline image filter data is invalid") from error
     if len(samples) != image.samples:
         raise ValueError("inline image decoded sample count differs")
-    updated = bytearray()
-    for offset in range(0, len(samples), image.channels):
-        sample = samples[offset : offset + image.channels]
-        rgb: RGB8 = (
-            (sample[0], sample[0], sample[0])
-            if image.channels == 1
-            else (sample[0], sample[1], sample[2])
-        )
-        color = ColorValue.from_rgb8(rgb, image.family)
-        target = operation.apply(color)
-        if target.family != image.family:
-            raise ValueError("inline image target changes its channel count")
-        updated.extend(quantize(component) for component in target.components)
+    if image.bits != _EIGHT_BITS:
+        updated = _recolor_packed_gray(image, samples, operation)
+    else:
+        pixels = bytearray()
+        for offset in range(0, len(samples), image.channels):
+            sample = samples[offset : offset + image.channels]
+            rgb: RGB8 = (
+                (sample[0], sample[0], sample[0])
+                if image.channels == 1
+                else (sample[0], sample[1], sample[2])
+            )
+            color = ColorValue.from_rgb8(rgb, image.family)
+            target = operation.apply(color)
+            if target.family != image.family:
+                raise ValueError("inline image target changes its channel count")
+            pixels.extend(quantize(component) for component in target.components)
+        updated = bytes(pixels)
     try:
-        return _encode_samples(bytes(updated), image.filters, max_lzw_clear_codes)
+        return _encode_samples(updated, image.filters, max_lzw_clear_codes)
     except InspectionError as error:
         raise ValueError("inline image LZW encoding exceeds the clear-code limit") from error
 
