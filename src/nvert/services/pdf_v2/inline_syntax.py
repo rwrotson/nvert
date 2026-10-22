@@ -2,6 +2,7 @@ import re
 import zlib
 from dataclasses import dataclass
 from io import BytesIO
+from typing import Literal
 
 from pypdf.generic import (
     ArrayObject,
@@ -21,11 +22,15 @@ from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, decode_lzw, inline
 
 WHITESPACE = b"\x00\t\n\f\r "
 DELIMITERS = WHITESPACE + b"()<>[]{}/%"
-_CHANNELS: dict[str, tuple[ColorFamily, int]] = {
+type InlineFamily = ColorFamily | Literal["DeviceCMYK"]
+
+_CHANNELS: dict[str, tuple[InlineFamily, int]] = {
     "/G": ("DeviceGray", 1),
     "/DeviceGray": ("DeviceGray", 1),
     "/RGB": ("DeviceRGB", 3),
     "/DeviceRGB": ("DeviceRGB", 3),
+    "/CMYK": ("DeviceCMYK", 4),
+    "/DeviceCMYK": ("DeviceCMYK", 4),
 }
 _PARAMETERS = frozenset(
     {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
@@ -57,7 +62,7 @@ class InlineImage:
     data: bytes
     header: bytes
     trailer: bytes
-    family: ColorFamily
+    family: InlineFamily
     channels: int
     bits: int
     width: int
@@ -182,7 +187,7 @@ def _parameters_present(value: PdfObject | None, filter_value: PdfObject | None)
 
 def _format(
     settings: dict[str, PdfObject],
-) -> tuple[ColorFamily, int, int, int, int, int, tuple[str, ...], bool, bool, bool]:
+) -> tuple[InlineFamily, int, int, int, int, int, tuple[str, ...], bool, bool, bool]:
     width = _single(settings, "/W", "/Width")
     height = _single(settings, "/H", "/Height")
     bits = _single(settings, "/BPC", "/BitsPerComponent")

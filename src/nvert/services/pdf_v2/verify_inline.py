@@ -46,6 +46,8 @@ def _check_inline_pair(
         if after.data != before.data:
             raise fail("inline image pixels differ from operation")
         return
+    if before.family == "DeviceCMYK":
+        raise fail("inline CMYK recoloring is unsupported")
     try:
         original = decode_inline_samples(before, max_lzw_clear_codes=clear_codes)
         updated = decode_inline_samples(after, max_lzw_clear_codes=clear_codes)

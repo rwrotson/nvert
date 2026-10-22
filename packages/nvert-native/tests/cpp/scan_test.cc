@@ -416,6 +416,29 @@ TEST(ScanTest, ScansInlineDecodeArray) {
   EXPECT_EQ(image->raw, "x");
 }
 
+TEST(ScanTest, ScansCmykInlineImageWithEightDecodeValues) {
+  for (const std::string& space : {"/CMYK", "/DeviceCMYK"}) {
+    const std::string content =
+        "BI /W 1 /H 1 /CS " + space + " /BPC 8 /D [0 1 0 1 0 1 0 1] ID abcd EI";
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end());
+    EXPECT_EQ(image->raw, "abcd");
+  }
+  for (const std::string& content : {
+           "BI /W 1 /H 1 /CS /CMYK /BPC 4 ID ab EI",
+           "BI /W 1 /H 1 /CS /CMYK /BPC 8 "
+           "/D [0 1 0 1 0 1 0 1 0] ID abcd EI",
+       }) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos);
+  }
+}
+
 TEST(ScanTest, ScansExplicitFalseInlineImageMask) {
   const std::vector<LexicalSpan> spans =
       ScanOne("BI /W 1 /H 1 /IM false /CS /G /BPC 8 ID x EI");

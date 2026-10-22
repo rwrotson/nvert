@@ -999,6 +999,33 @@ def test_skip_preserves_inline_image_while_recoloring_later_paint(
     assert b"0.2 g" not in actual
 
 
+@pytest.mark.parametrize("space", [b"/CMYK", b"/DeviceCMYK"])
+def test_skip_preserves_cmyk_inline_image(content_pdf: Build, space: bytes) -> None:
+    image = b"BI /W 1 /H 1 /CS " + space + b" /BPC 8 ID \x10\x20\x30\x40 EI"
+    source = content_pdf(image + b" 0.2 g 0 0 1 1 re f")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.counts.images_skipped == 1
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    parsed = scan_inline_images(content)[0]
+    assert parsed.family == "DeviceCMYK"
+    assert parsed.data == b"\x10\x20\x30\x40"
+    assert b"0.8 g" in content
+
+
+def test_recolor_rejects_cmyk_inline_image(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /CMYK /BPC 8 ID abcd EI")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
 def test_recolor_inline_rgb_preserves_later_paint(content_pdf: Build) -> None:
     source = content_pdf(b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID xyz EI 0.5 g 0 0 1 1 re f")
 
@@ -1748,7 +1775,8 @@ def test_inline_verifier_rejects_wrong_pixels(content_pdf: Build) -> None:
         (b"BI /W 1 /H 1 /CS /G /BPC 8 IDx", "ID separator"),
         (b"BI /W 1 /W 1 /H 1 /CS /G /BPC 8 ID x EI", "parameters are invalid"),
         (b"BI /W 1 /H 1 /CS /G /BPC 3 ID x EI", "parameters are unsupported"),
-        (b"BI /W 1 /H 1 /CS /CMYK /BPC 8 ID x EI", "color space is unsupported"),
+        (b"BI /W 1 /H 1 /CS /DeviceN /BPC 8 ID x EI", "color space is unsupported"),
+        (b"BI /W 1 /H 1 /CS /CMYK /BPC 4 ID ab EI", "packed color space is unsupported"),
         (b"BI /W 2 /H 1 /CS /G /BPC 8 ID x", "data length differs"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EZ", "no EI"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EIfoo", "not delimited"),

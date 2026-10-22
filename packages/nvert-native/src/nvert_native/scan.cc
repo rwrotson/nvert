@@ -279,6 +279,8 @@ struct InlineHeader {
       channels = 1;
     } else if (value == "/RGB" || value == "/DeviceRGB") {
       channels = 3;
+    } else if (value == "/CMYK" || value == "/DeviceCMYK") {
+      channels = 4;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
     }
@@ -334,7 +336,7 @@ struct InlineHeader {
 
   void AddDecodeValue(QPDFTokenizer::token_type_e type) {
     if ((type != QPDFTokenizer::tt_integer && type != QPDFTokenizer::tt_real) ||
-        decode_values >= 6) {
+        decode_values >= 8) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image Decode");
     }
     ++decode_values;
