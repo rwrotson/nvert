@@ -76,9 +76,19 @@ edits. It is a service-level API; the CLI still runs the V1 processor above.
    proven background or adds a canvas of its color, and rejects an ambiguous page.
    Shading and function edits are planned as object revisions, and shading patterns follow the
    path or text selection of the paint that uses them.
+   With `TransformPolicy(images="recolor")`, `images.py` recolors qualified Image XObject samples
+   and `inline_images.py` recolors qualified inline image data that `scan.cc` located. The default
+   `images="skip"` keeps image bytes. `annotations.py` recolors typed annotation and Widget color
+   entries (`/C`, `/IC`, `/MK`, `/DA`), and `appearances.py` recolors simple painted appearance
+   streams. One `IndependentContentDecoder` serves every planning stage.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.
+   `verify_images.py`, `verify_inline.py`, and `verify_annotations.py` check image pixels, inline
+   image data, and annotation colors with the verifier's own color model in `verify_common.py`,
+   including that every qualified image the operation changes was revised. An import-linter
+   contract keeps these modules from importing the planner's image and annotation modules; both
+   sides share only syntax in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`.
    `verify_background.py` repeats the background classification independently, so a canvas is
    accepted only on pages that need one and only as an isolated MediaBox fill.
 

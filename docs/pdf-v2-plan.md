@@ -5,7 +5,8 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, 2, 3, and 4 complete; Stage 5a–5e implemented. CalGray renderer qualification remains open.
+- Status: Stages 1, 1b, 1c, 2, 3, 4, and 6 complete; Stage 5a–5e implemented with CalGray
+  renderer qualification open; Stage 7 not started.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -560,6 +561,10 @@ XFA, JavaScript-driven colors, rich-text appearance regeneration, and inconsiste
 appearance behavior are unsupported when they prevent a stable requested result. Inspect and
 report them; do not silently delete dynamic behavior.
 
+When a viewer generates the appearance itself, recolor its source entries only where render checks
+show that viewers paint those colors directly. Derived shades, such as bevels, and default colors
+that no entry controls make the result differ from the requested operation and are blockers.
+
 ## 7. Incremental writer and publication
 
 ### 7.1 Writer rules
@@ -760,6 +765,15 @@ and wall time. Run risky native processing in a worker process so cancellation o
 cannot publish an unverified output. Resource-limit defaults must be established against the corpus
 in Stage 1, exposed as a typed policy, and included in diagnostic reports.
 
+Current coverage: Hypothesis property tests check LZW round trips and lengths, and that the Python
+inline image lexer and LZW decoder fail only with parser errors on arbitrary input. A differential
+test compares native inline image spans with the Python lexer over generated images. The native
+content scanner has a fuzz target (`tests/cpp/scan_fuzz.cc`) that checks span bounds and coded
+rejections; `poe cpp-fuzz` runs it with libFuzzer when the compiler provides it and otherwise with a
+deterministic mutation driver, both under ASan and UBSan. ctest runs a short driver campaign, so
+`cpp-sanitize` exercises it on every check. The interpreter, function parser, and resource
+traversal do not have fuzz targets yet.
+
 Test the verifier by deliberately altering one protected property at a time: coordinate, glyph
 string, font bytes, text advance, mask sample, alpha, annotation action, metadata value, or an
 unselected resource reference. Each mutation must be rejected. These tests are more useful than
@@ -957,8 +971,9 @@ is always an explicit command.
 | Full | About 5,000–10,000 files, about 30–50 GB; release qualification. |
 
 **Commands** (local poe tasks): `corpus-fetch --tier smoke|full`, `corpus-select --seed N`,
-`corpus-run --tier … --checks structure,render`, `corpus-report`, and
-`corpus-minimize <id> <page>`.
+`corpus-run --tier … --checks structure,render [--images skip|recolor]`, `corpus-report`, and
+`corpus-minimize <id> <page>`. A `recolor` run has its own run identity; `skip` runs keep the
+identity they had before the option existed, so they resume and compare as before.
 
 The runner parallelizes by file in processes (`--jobs`, default 6; largest files are submitted
 first), is resumable, and stores JSONL results keyed by file hash, git revision, and
@@ -1037,8 +1052,8 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Complete | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Complete | Explicit-background recognition and authorized canvas handling. |
-| 5 | In progress | Qualified complex color spaces, patterns, functions, and gradients. |
-| 6 | Not started | Optional image recoloring and supported annotation/form color surfaces. |
+| 5 | Implemented; CalGray renderer qualification open | Qualified complex color spaces, patterns, functions, and gradients. |
+| 6 | Complete | Optional image recoloring and supported annotation/form color surfaces. |
 | 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
 
 ### Stage 1: preservation infrastructure before recoloring
@@ -2711,111 +2726,115 @@ limitation.
 Implement lossless pixel recoloring for qualified formats, palette handling, protected alpha/masks,
 and supported annotation appearance/default-appearance color edits.
 
-Stage 6a adds the service-level `images=skip|recolor` policy. The qualified recolor subset is
-unfiltered or losslessly filtered 8-bit DeviceGray and DeviceRGB Image XObjects. Qualified filters
-are FlateDecode, LZWDecode,
-RunLengthDecode, ASCII85Decode, or ASCIIHexDecode. A single ASCII or RunLength filter may precede
-Flate or LZW. For 8-bit images, Flate and LZW streams may use TIFF predictor 2 or PNG predictors 10–15
-when Columns, Colors, and BitsPerComponent match the image exactly. Packed images may use PNG
-predictors 10–15 with matching parameters; rows that the two decoders reconstruct differently are
-blocked. Output streams drop the source DecodeParms before Flate recompression. Other predictors,
-LZW EarlyChange other than 1, and device-space
-remapping are not qualified. Explicit identity or reversed per-channel `/Decode` pairs are supported for 8-bit
-DeviceGray and DeviceRGB; Indexed images accept only their explicit `[0 255]` default. Other Decode
-mappings remain blockers. Shared uses of one image receive one stream revision.
-For 8-bit Indexed images with a direct DeviceGray or DeviceRGB lookup string or an indirect lookup
-stream, recoloring can remap pixel indices when every used target color already exists in the
-palette. Lookup streams use qualified lossless decoding and must have the exact table length.
-The lookup stays unchanged; missing target colors and out-of-range indices block recoloring.
-Unfiltered images cannot carry `/DecodeParms`. DeviceGray images with 1, 2, or 4 bits per sample are qualified when each recolored value is
-exactly representable at the original bit depth.
-Packed rows retain their original padding bits; identity and reversed `/Decode` pairs are supported.
-Indexed images with 1, 2, or 4 bits per sample may also remap used indices to existing colors
-in a DeviceGray or DeviceRGB palette stored as a direct string or an indirect stream.
-Their default or explicit identity `/Decode`
-passes indices unchanged; target indices must fit the original bit depth.
-An indirect, same-size, 8-bit DeviceGray `/SMask` may accompany a qualified image, including
-packed DeviceGray or Indexed images. Its decoded alpha samples and reference must remain identical
-in the output. Explicit identity or reversed `/Decode` pairs are accepted on the unchanged mask;
-unsupported mask formats still block recoloring.
-A color-key `/Mask` array is qualified for 8-bit and packed images only when every pixel keeps
-its original masked or visible state after recoloring. Packed mask bounds use the original sample
-bit depth and are checked before `/Decode`; row padding is excluded. Image-stream masks,
-conflicting masks, and color-key collisions remain blocked.
-Other image formats and protected roles are explicit blockers in recolor mode; skip mode keeps
-their original bytes. Static Link annotations without `/AP` can recolor their direct DeviceGray or
-DeviceRGB `/C` border; static Square and Circle annotations without `/AP` can recolor direct
-DeviceGray or DeviceRGB `/C` and `/IC` entries. A non-gray target may replace a DeviceGray entry
-with a DeviceRGB array. Empty `/C` and `/IC` arrays remain transparent while another colored
-entry on the same annotation may still be recolored.
-The operation and path selection apply to these colors, and the verifier checks their values while
-preserving actions and other annotation entries. Dynamic actions and malformed selected colors block
-the request. A FreeText annotation without `/AP`, `/RC`, or `/DS` can recolor a direct `/DA` string
-containing exactly one `Tf` font selection and one DeviceGray `g` or DeviceRGB `rg` fill color,
-in either order. The text selector controls this edit. The verifier preserves the font and command
-order while checking the requested color. Other `/DA` programs are explicit blockers. A merged
-AcroForm text-field Widget without `/AP` can recolor the direct `/MK` dictionary's DeviceGray or
-DeviceRGB `/BC` border and `/BG` background arrays. Empty arrays remain transparent. The field
-reference, value, and other `/MK` entries stay unchanged. Indirect `/MK`, CMYK entries, XFA,
-and `NeedAppearances` remain unsupported for this edit. The same Widget can
-recolor a direct `/DA` string with the restricted font and DeviceGray or DeviceRGB fill grammar
-used for FreeText. The text selector controls `/DA` independently of the path selector for `/MK`;
-both edits share one object revision when selected together. The verifier preserves the font,
-instruction order and field value. A merged text Widget without its own `/DA` can also recolor
-the direct default `/DA` string in its AcroForm. The planner adds a direct `/DA` override to each
-selected Widget, leaving the shared AcroForm value and other fields unchanged. The verifier checks
-the inherited source color against each field's override. Malformed or indirect AcroForm `/DA`
-blocks the edit. A text Widget in a field tree can inherit the nearest direct ancestor `/DA`,
-falling back to AcroForm `/DA` when no ancestor defines one. The planner adds the override to
-the Widget only after checking each `/Parent` and `/Kids` link and the root `/Fields`
-registration. Cycles and trees exceeding 32 field nodes block the edit. Qualified text Widgets
-in these trees can also recolor direct `/MK` colors; path and text selectors control `/MK` and
-`/DA` independently, and both edits share one Widget revision when selected together.
-A merged pushbutton Widget without
-`/AP`, `/V`, `/DV`, `/AS`, or `/DA` can also recolor direct `/MK` Gray or RGB `/BC` and `/BG`;
-its caption and static action remain unchanged. A Widget in a pushbutton field tree can make
-the same `/MK` edit when the root holds the pushbutton flag and no node has state or value
-entries. Each parent link is checked, and cycles or trees exceeding 32 field nodes block the edit.
-An AcroForm `/DA` does not select text color on this button.
-Static checkbox and radio-button Widgets without `/AP` can recolor direct `/MK` Gray or RGB
-`/BC` and `/BG` colors, whether merged with their field or linked to a root button field.
-The root `/V` and Widget `/AS` must be direct names with a consistent selected or `/Off`
-state; optional `/DV` must also be a direct name. Radio groups may keep other Widgets in
-`/Off`. The planner and verifier preserve field values, appearance states, captions, and
-parent links while the path selector controls the `/MK` edit.
-Nonpainting annotation appearance streams containing balanced `q` and `Q` operators, whitespace,
-and comments can remain unchanged while page content is edited. A static Link, Square, or Circle
-annotation without separate color entries and with unshared direct `/N`, `/R`, and `/D` Form
-streams can recolor up to sixteen independent canonical DeviceGray or DeviceRGB path paints,
-including rectangles, line segments, cubic curves, and closed paths, in each stream, optionally
-enclosed by `q` and `Q`. Even-odd fills and closing strokes are qualified. Each paint has its own
-explicit color instruction. Direct `/C` and `/IC` entries on these annotations
-can be recolored in the same incremental PDF revision as their appearances. The verifier checks
-each operation result and preserves geometry and appearance references. Named `/N`, `/R`, and `/D`
-state maps with the same state
-names and a selected `/AS` can recolor each distinct stream while preserving the selected state.
-Shared streams, resources, and other painted programs remain blockers.
-Checkbox and radio-button Widgets with `/AP` remain unsupported for `/MK` recoloring. Fixed-length, unfiltered,
-8-bit DeviceGray and DeviceRGB inline images are preserved with `images=skip` and recolored in direct
-page content or ordinary Form XObjects with `images=recolor`. The same policy supports inline
-ASCIIHex, ASCII85, and RunLength data with explicit end markers, and Flate data whose zlib stream
-reaches its end. Default-early-change LZW data is also qualified when its end code and padding
-are valid. A one-name `/Filter` array is equivalent to that filter name. Chains of up to eight
-filters may contain ASCIIHex, ASCII85, or RunLength stages,
-with Flate or LZW only as the final stage. Each qualified filter chain requires an exact decoded
-sample count and no filter parameters. Repeated
-Form uses share the same stream edit; protected and non-Form invocations remain blocked. The
-independent verifier checks the header and each pixel against the operation while preserving
-dimensions and surrounding content, including stream clones. Each encoded inline filter stage is
-bounded to 4 MiB. DeviceGray inline images with 1, 2, or 4 bits per component are also qualified
-when each target sample is representable at the original bit depth. Their rows retain the original
-padding bits, including after lossless filter decoding and re-encoding. Chains longer than eight
-stages, lossy inline codecs, packed RGB, and other inline bit depths remain explicit blockers.
-Image XObjects with DCT, JPX, CCITT, or JBIG2 pixel data,
-image-stream masks, `/Matte`, and embedded alpha remain outside the qualified recolor subset.
-Annotation appearance programs with text, graphics-state operators, resources, or shared streams
-remain blockers, as do Widgets with `/AP` and indirect or CMYK `/MK` colors. Stage 6 treats these
-unqualified cases as explicit rejections and never flattens them.
+#### Image policy
+
+The service-level `images=skip|recolor` policy selects image handling. `skip` preserves every image
+byte. `recolor` edits the qualified subset below and turns every other image use on a selected page
+into an explicit `UNSUPPORTED_IMAGE_TRANSFORM` blocker. A Background operation never revises image
+pixels. Shared uses of one image receive one stream revision.
+
+#### Image XObjects
+
+- Formats: 8-bit DeviceGray and DeviceRGB, packed (1, 2, or 4-bit) DeviceGray, and 1, 2, 4, or
+  8-bit Indexed images over a DeviceGray or DeviceRGB palette stored as a direct string or an
+  indirect stream of exact length.
+- Filters: none, or FlateDecode, LZWDecode, RunLengthDecode, ASCII85Decode, or ASCIIHexDecode; a
+  single ASCII or RunLength filter may precede Flate or LZW. Flate and LZW may use PNG predictors
+  10–15, and 8-bit images also TIFF predictor 2, when Columns, Colors, and BitsPerComponent match
+  the image. Packed rows that the two decoders reconstruct differently are blocked. Output streams
+  drop the source DecodeParms before Flate recompression. Unfiltered images cannot carry
+  DecodeParms; other predictors and LZW EarlyChange other than 1 are blockers.
+- `/Decode`: identity or reversed per-channel pairs for DeviceGray and DeviceRGB; Indexed images
+  accept only their default identity mapping. Other mappings are blockers.
+- Packed DeviceGray targets must be exactly representable at the original bit depth. Packed rows
+  keep their original padding bits.
+- Indexed images remap used indices to target colors that already exist in the palette. The
+  palette stays unchanged; missing targets, indices beyond the palette, and target indices that do
+  not fit the bit depth are blockers.
+- Alpha: an indirect, same-size, 8-bit DeviceGray `/SMask` keeps its reference and decoded samples;
+  identity or reversed `/Decode` on the mask is accepted. A color-key `/Mask` array is qualified
+  when every pixel keeps its masked or visible state; packed bounds use the original sample depth
+  before `/Decode` and exclude row padding.
+- Stencil masks (`/ImageMask true`) keep their samples, because the content fill color that paints
+  them is already recolored. An explicit `/ImageMask false` image is an ordinary sampled image.
+- Placement: only images bound directly in page resources and drawn from page content are
+  recolored. An image drawn inside a Form XObject, bound in any Form's resources, used as another
+  image's mask, or on a page with a protected invocation is a blocker. Output intents and
+  `/DefaultGray` or `/DefaultRGB` page spaces may remap device colors and also block.
+- Blockers: DCT, JPX, CCITT, and JBIG2 data; image-stream masks, conflicting masks, color-key
+  collisions, `/Matte`, and `/SMaskInData`; `/Alternates` and `/OPI` proxy versions; other color
+  spaces and bit depths.
+
+#### Inline images
+
+- Qualified headers contain only `/W`, `/H`, `/BPC`, `/CS`, and `/F` (or their long names, never
+  both spellings of one key). Color spaces are DeviceGray and DeviceRGB; DeviceGray may use 1, 2,
+  4, or 8 bits and DeviceRGB 8 bits.
+- Filters: ASCIIHex, ASCII85, and RunLength with explicit end markers; Flate data whose zlib stream
+  reaches its end; default-early-change LZW with a valid end code and padding. A one-name filter
+  array equals that name. Chains of up to eight stages may contain ASCII or RunLength stages, with
+  Flate or LZW only as the final stage. Filter parameters are not qualified.
+- Scope: direct page content and ordinary Form XObjects in both policies. Repeated Form uses share
+  one stream edit; protected and non-Form invocations are blockers.
+- Limits: 4 MiB of decoded samples per image; 4 MiB of re-encoded data per filter stage; inline LZW
+  length scanning stops after 8 MiB of encoded data and 1,024 clear codes (the lower of the policy
+  limit and the native scanner's fixed limit, shared through `INLINE_MAX_CLEAR_CODES`).
+- Unchanged samples keep their original encoded bytes. Recolored data that would contain a delimited
+  `EI` word not present in the source is blocked, because viewers that locate `EI` by searching the
+  data would end the image there.
+- The native scanner rejects every other inline header in both policies. With `images=skip`, a page
+  with an inline stencil (`/IM`), `/D`, `/DP`, Indexed, CMYK, or DCT inline image is therefore
+  rejected rather than preserved.
+
+#### Annotations and forms
+
+- Link annotations without `/AP` recolor a direct DeviceGray or DeviceRGB `/C`; Square and Circle
+  annotations without `/AP` also recolor `/IC`. A non-gray target may replace a DeviceGray entry
+  with a DeviceRGB array. Empty arrays stay transparent. The path selector controls these colors.
+- FreeText annotations without `/AP`, `/RC`, or `/DS` recolor a direct `/DA` with exactly one `Tf`
+  font selection and one DeviceGray `g` or DeviceRGB `rg` fill, in either order. The text selector
+  controls this edit; the verifier preserves the font and instruction order.
+- Text-field Widgets without `/AP` recolor direct `/MK` `/BC` and `/BG` arrays (path selector) and
+  a direct `/DA` with the same restricted grammar (text selector); both edits share one revision.
+  A Widget without its own `/DA` inherits the nearest ancestor `/DA` or the AcroForm `/DA`; the
+  planner writes a direct override on the Widget and leaves the shared value unchanged. Fields whose
+  value or style comes from rich text (the RichText flag, `/RV`, or `/DS` on the field or an
+  ancestor) block `/DA` recoloring.
+- Field trees: each `/Parent` and `/Kids` link and the root `/Fields` registration is checked.
+  Cycles and ancestor chains longer than 32 fields, counting the Widget, block the edit.
+- Checkbox and radio Widgets without `/AP` recolor `/MK` only in the `/Off` state; the root `/V`,
+  Widget `/AS`, and optional `/DV` must be direct, consistent names, and they stay unchanged.
+- Viewer-drawn widgets whose colors do not follow `/MK` block `/MK` recoloring. Synthetic render
+  checks show that MuPDF draws every pushbutton without `/AP` with a bevel derived from `/BG`, and
+  PDFium does the same for beveled (`/B`) and inset (`/I`) border styles; lightened or darkened
+  shades do not invert with their base color. Checked checkboxes and radios show a mark in the
+  viewer's default color, because qualified buttons have no `/DA`.
+- Appearance streams: nonpainting streams of balanced `q` and `Q`, whitespace, and comments stay
+  unchanged while page content is edited. Static Link, Square, and Circle annotations without color
+  entries and with unshared direct `/N`, `/R`, and `/D` Form streams recolor up to sixteen
+  independent canonical DeviceGray or DeviceRGB path paints per stream (rectangles, lines, cubic
+  curves, closed paths, even-odd fills, and closing strokes), optionally wrapped in `q` and `Q`.
+  Named state maps with the same states and a selected `/AS` recolor each stream and keep the
+  state. Direct `/C` and `/IC` entries change in the same revision.
+- Blockers: dynamic actions; Widgets with `/AP`; indirect or CMYK `/MK` colors; XFA and
+  `NeedAppearances`; other `/DA` programs; appearance programs with text, graphics-state operators,
+  resources, or shared streams. Stage 6 never flattens these cases.
+
+#### Verification
+
+`verify_transform` checks every surface without planner code: an import-linter contract forbids
+the verifier modules (`verify_transform`, `verify_images`, `verify_inline`, `verify_annotations`,
+`verify_common`) from importing `images`, `inline_images`, `annotations`, or `appearances`. Shared
+syntax lives in `inline_syntax` (the Python inline image lexer), `appearance_syntax` (appearance and
+`/DA` grammar and qualification), and `pixels` (packed sample layout and color-key states). The
+verifier computes expected colors with its own exact model and checks that:
+
+- every revised image has the expected decoded samples, unchanged masks, and color-key states, and
+  every unrevised qualified page image needs no change under the operation;
+- every inline image in an executed or revised stream decodes to the expected samples, keeps its
+  encoding when unchanged, and gains no `EI` word;
+- annotation colors, `/DA` overrides, and appearance paints match the operation within the plan's
+  six-place component encoding, and appearance geometry and paint operators are unchanged.
 
 Acceptance:
 
@@ -2831,16 +2850,34 @@ image, packed inline image, and annotation recolors pass PDFium and MuPDF checks
 The external smoke corpus reflects the default image-skipping path. The unqualified Stage 6 cases
 above remain explicit blockers.
 
-Potential Stage 6 expansion:
+Review follow-up (2026-10-22): the verifier became independent of planner code and checks complete
+image recoloring; inline limits are shared; `/Alternates`, `/OPI`, rich-text fields, new `EI`
+words, and viewer-drawn widget colors are blockers; a content operand that is an indirect
+reference is a parser rejection instead of an uncaught error. Property tests (Hypothesis) cover LZW
+and the inline lexer, a differential test compares native and Python inline spans, and
+`poe cpp-fuzz` fuzzes the native scanner under ASan and UBSan (a short run is part of ctest). The
+synthetic render suite adds soft-mask, color-key, reversed-Decode, Indexed, filtered inline, and
+viewer-drawn Widget cases; `qa-check` passes 150 tests. The smoke corpus with `--images recolor`
+(run `e41e1cdf616f42b2ad78015cf2ecb71e69cbe0b51eeb426dd701a78736657233`) has no failing render
+tier: 82 files publish, and the nine failing files are original-render crashes (seven also failed
+in the skip run). 47 files that publish under `skip` are rejected under `recolor` with
+`UNSUPPORTED_IMAGE_TRANSFORM`. The most frequent reasons per file are unqualified filter chains
+(27 files), color spaces or bit depths (15), images inside Forms (12), and soft-mask formats (7).
+
+Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
 
 - Qualify DCT, JPX, CCITT, and JBIG2 image data where pixel recoloring can preserve the required
-  color and coverage semantics.
-- Qualify image-stream masks, `/Matte`, and embedded alpha with explicit checks that coverage and
-  premultiplied colors remain correct.
+  color and coverage semantics (unqualified filter chains block 27 smoke files).
+- Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
+- Recolor Image XObjects drawn inside Form XObjects, with resource isolation for shared Forms (12).
+- Qualify more soft-mask formats, image-stream masks, `/Matte`, and embedded alpha with explicit
+  checks that coverage and premultiplied colors remain correct (7).
+- Preserve inline stencils (`/IM`), `/D`, `/DP`, Indexed, CMYK, and DCT inline images under
+  `images=skip` instead of rejecting their pages.
+- Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
+  button colors through generated appearance streams.
 - Extend annotation appearance handling to programs with text, graphics-state operators,
   resources, or shared streams, and to Widgets with `/AP` or indirect or CMYK `/MK` colors.
-- Run the external corpus with `images=recolor` and report its structure and render results
-  separately from the existing image-skipping smoke run.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 

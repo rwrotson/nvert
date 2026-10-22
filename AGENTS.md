@@ -37,7 +37,8 @@ uv run poe cpp-fmt      # clang-format -i on C++ sources and tests
 uv run poe cpp-lint     # cpplint and clang-tidy, warnings as errors
 uv run poe cpp-test     # GoogleTest suite built with -Werror
 uv run poe cpp-coverage # source-based coverage: lines 98%, branches 95%, functions 100%
-uv run poe cpp-sanitize # GoogleTest suite under ASan and UBSan
+uv run poe cpp-sanitize # GoogleTest suite and a short scanner fuzz run under ASan and UBSan
+uv run poe cpp-fuzz     # local scanner fuzzing; libFuzzer if available (--seconds, --iterations, --seed)
 uv run poe test         # pytest (parallel, 95% branch coverage enforced)
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
@@ -45,7 +46,7 @@ uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check # local renderer checks; never in CI
 uv run --group qa poe corpus-fetch --tier smoke --seed 0 --local-dir test_files # add --max-gib N to cap
 uv run --group qa poe corpus-select --tier smoke --seed 0
-uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6)
+uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6), --images recolor
 uv run --group qa poe corpus-report ~/.cache/nvert-corpus/runs/<run>.jsonl [--previous <run>.jsonl]
 uv run --group qa poe corpus-minimize <sha256> <page> --check noop --tier T0 --engine pdfium --dpi 72
 
@@ -171,12 +172,14 @@ Follow the layers in `docs/architecture.md`: commands call use cases in `nvert.s
 ### Native engine
 
 `packages/nvert-native` is a scikit-build-core/nanobind package. `scan.cc` decodes page `Contents`
-streams and tokenizes them into exact lexical spans with libqpdf; `interpret.cc` interprets the
+streams and tokenizes them into exact lexical spans with libqpdf, including the data of qualified
+inline images; `interpret.cc` interprets the
 graphics state, including Form, Type 3 glyph, soft-mask, and tiling-pattern invocations, and reports
 color instructions, paint uses with their defining color op, and page blockers with stable codes; `color.cc` converts colors between matrix/TRC ICC profiles and
 screen sRGB with Little CMS; `core.cc` holds only the Python bindings. Production callers use
 `nvert_native.isolated`, which runs scans, interpretations, and color conversions in bounded worker
-processes and validates every returned record. The GoogleTest suite lives in `packages/nvert-native/tests/cpp/`
+processes and validates every returned record. The GoogleTest suite and the scanner fuzz target
+(`scan_fuzz.cc`, driven by libFuzzer or `fuzz_driver.cc`) live in `packages/nvert-native/tests/cpp/`
 and the Python binding and worker tests in `packages/nvert-native/tests/`.
 
 All C++ follows the [Google C++ Style Guide](https://google.github.io/styleguide/cppguide.html):
@@ -190,7 +193,7 @@ comment that explains why.
 
 All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
 
-The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is a service-level API that the CLI does not use yet: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches, and `apply_transform` appends, verifies (`verify_transform`), and publishes one incremental revision. Never route V2 failures through V1.
+The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is a service-level API that the CLI does not use yet: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches; with `images="recolor"` it also recolors qualified image and inline image samples (`pdf_v2/images.py`, `pdf_v2/inline_images.py`), and it recolors typed annotation colors and simple appearance streams (`pdf_v2/annotations.py`, `pdf_v2/appearances.py`). `apply_transform` appends, verifies (`verify_transform` with `verify_images`, `verify_inline`, and `verify_annotations`), and publishes one incremental revision. The verifier must not import the planner's image and annotation modules (an import-linter contract); shared syntax lives in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`. Never route V2 failures through V1.
 
 ### Configuration via Environment Variables
 
