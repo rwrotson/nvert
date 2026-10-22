@@ -3,7 +3,16 @@ import zlib
 from dataclasses import dataclass
 from io import BytesIO
 
-from pypdf.generic import ArrayObject, NameObject, NumberObject, PdfObject, read_object
+from pypdf.generic import (
+    ArrayObject,
+    BooleanObject,
+    DictionaryObject,
+    FloatObject,
+    NameObject,
+    NumberObject,
+    PdfObject,
+    read_object,
+)
 
 from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import decode_plain_filter, strict_flate
@@ -20,7 +29,10 @@ _CHANNELS: dict[str, tuple[ColorFamily, int]] = {
 }
 _PARAMETERS = frozenset(
     {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
-    | {"/F", "/Filter"}
+    | {"/F", "/Filter", "/IM", "/ImageMask", "/D", "/Decode", "/DP", "/DecodeParms"}
+)
+_DECODE_PARAMETER_KEYS = frozenset(
+    {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent", "/EarlyChange"}
 )
 PLAIN_FILTERS = frozenset(
     {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
@@ -52,6 +64,9 @@ class InlineImage:
     height: int
     filters: tuple[str, ...]
     samples: int
+    stencil: bool = False
+    decode_present: bool = False
+    params_present: bool = False
 
 
 def skip_comment(stream: BytesIO) -> None:
@@ -137,14 +152,53 @@ def _single(settings: dict[str, PdfObject], short: str, long: str) -> PdfObject 
     return settings.get(short, settings.get(long))
 
 
+def _decode_present(value: PdfObject | None, channels: int) -> bool:
+    if value is None:
+        return False
+    if (
+        not isinstance(value, ArrayObject)
+        or len(value) != channels * 2
+        or any(not isinstance(item, (NumberObject, FloatObject)) for item in value)
+    ):
+        raise ValueError("inline image Decode is unsupported")
+    return True
+
+
+def _parameters_present(value: PdfObject | None, filter_value: PdfObject | None) -> bool:
+    if value is None:
+        return False
+    if (
+        filter_value is None
+        or not isinstance(value, DictionaryObject)
+        or len(value) > len(_DECODE_PARAMETER_KEYS)
+        or any(
+            str(key) not in _DECODE_PARAMETER_KEYS or not isinstance(item, NumberObject)
+            for key, item in value.items()
+        )
+    ):
+        raise ValueError("inline image DecodeParms is unsupported")
+    return True
+
+
 def _format(
     settings: dict[str, PdfObject],
-) -> tuple[ColorFamily, int, int, int, int, int, tuple[str, ...]]:
+) -> tuple[ColorFamily, int, int, int, int, int, tuple[str, ...], bool, bool, bool]:
     width = _single(settings, "/W", "/Width")
     height = _single(settings, "/H", "/Height")
     bits = _single(settings, "/BPC", "/BitsPerComponent")
     space = _single(settings, "/CS", "/ColorSpace")
     raw_filter = _single(settings, "/F", "/Filter")
+    decode = _single(settings, "/D", "/Decode")
+    parameters = _single(settings, "/DP", "/DecodeParms")
+    mask = _single(settings, "/IM", "/ImageMask")
+    stencil = isinstance(mask, BooleanObject) and mask.value
+    if mask is not None and not isinstance(mask, BooleanObject):
+        raise ValueError("inline image mask is unsupported")
+    if stencil:
+        if bits is not None or space is not None:
+            raise ValueError("inline stencil has color parameters")
+        bits = NumberObject(1)
+        space = NameObject("/DeviceGray")
     if (
         not isinstance(width, NumberObject)
         or not isinstance(height, NumberObject)
@@ -160,12 +214,25 @@ def _format(
     if selected is None:
         raise ValueError("inline image color space is unsupported")
     family, channels = selected
+    decoded_map = _decode_present(decode, channels)
+    params_present = _parameters_present(parameters, raw_filter)
     if bits != _EIGHT_BITS and channels != 1:
         raise ValueError("inline image packed color space is unsupported")
     samples = ((width * channels * bits + 7) // 8) * height
     if samples > MAX_INLINE_SAMPLES:
         raise ValueError("inline image sample count exceeds the qualified limit")
-    return family, channels, bits, width, height, samples, _filters(raw_filter)
+    return (
+        family,
+        channels,
+        bits,
+        width,
+        height,
+        samples,
+        _filters(raw_filter),
+        stencil,
+        decoded_map,
+        params_present,
+    )
 
 
 def _filtered_length(stream: BytesIO, filter_name: str, max_lzw_clear_codes: int) -> int:
@@ -217,7 +284,18 @@ def _flate_length(data: bytes) -> int:
 
 def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) -> InlineImage:
     """Read one inline image after its BI operator, which begins at the start offset."""
-    family, channels, bits, width, height, samples, filters = _format(_settings(stream))
+    (
+        family,
+        channels,
+        bits,
+        width,
+        height,
+        samples,
+        filters,
+        stencil,
+        decoded_map,
+        params_present,
+    ) = _format(_settings(stream))
     offset = stream.tell()
     length = _filtered_length(stream, filters[0], max_lzw_clear_codes) if filters else samples
     stream.seek(offset)
@@ -244,6 +322,9 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         height,
         filters,
         samples,
+        stencil,
+        decoded_map,
+        params_present,
     )
 
 

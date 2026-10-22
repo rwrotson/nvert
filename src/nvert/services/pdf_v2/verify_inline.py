@@ -37,6 +37,9 @@ def _check_inline_pair(
         or before.height != after.height
         or before.filters != after.filters
         or before.samples != after.samples
+        or before.stencil != after.stencil
+        or before.decode_present != after.decode_present
+        or before.params_present != after.params_present
     ):
         raise fail("inline image parameters changed")
     if plan.images != "recolor" or not selected or isinstance(plan.operation, Background):

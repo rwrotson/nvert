@@ -2767,13 +2767,13 @@ pixels. Shared uses of one image receive one stream revision.
 
 #### Inline images
 
-- Qualified headers contain only `/W`, `/H`, `/BPC`, `/CS`, and `/F` (or their long names, never
-  both spellings of one key). Color spaces are DeviceGray and DeviceRGB; DeviceGray may use 1, 2,
-  4, or 8 bits and DeviceRGB 8 bits.
+- Qualified headers contain `/W`, `/H`, `/BPC`, `/CS`, and `/F`, with optional `/IM false`, `/D`,
+  and `/DP` in the cases below (or their long names, never both spellings of one key). Color spaces are
+  DeviceGray and DeviceRGB; DeviceGray may use 1, 2, 4, or 8 bits and DeviceRGB 8 bits.
 - Filters: ASCIIHex, ASCII85, and RunLength with explicit end markers; Flate data whose zlib stream
   reaches its end; default-early-change LZW with a valid end code and padding. A one-name filter
   array equals that name. Chains of up to eight stages may contain ASCII or RunLength stages, with
-  Flate or LZW only as the final stage. Filter parameters are not qualified.
+  Flate or LZW only as the final stage. Filter parameters are not qualified for recoloring.
 - Scope: direct page content and ordinary Form XObjects in both policies. Repeated Form uses share
   one stream edit; protected and non-Form invocations are blockers.
 - Limits: 4 MiB of decoded samples per image; 4 MiB of re-encoded data per filter stage; inline LZW
@@ -2782,8 +2782,16 @@ pixels. Shared uses of one image receive one stream revision.
 - Unchanged samples keep their original encoded bytes. Recolored data that would contain a delimited
   `EI` word not present in the source is blocked, because viewers that locate `EI` by searching the
   data would end the image there.
+- With `images=skip`, a stencil inline image with `/IM true` (or `/ImageMask true`), no `/CS` or
+  `/BPC`, and a qualified fixed-length or lossless filter keeps its data unchanged. Recolor mode
+  rejects it until its fill-color semantics are qualified.
+- With `images=skip`, `/D` (or `/Decode`) may contain a direct numeric array with two entries per
+  channel. The original header and samples stay unchanged; recolor mode rejects this mapping.
+- With `images=skip`, `/DP` (or `/DecodeParms`) may contain a direct dictionary of integer
+  `/Predictor`, `/Columns`, `/Colors`, `/BitsPerComponent`, and `/EarlyChange` values when a
+  qualified filter is present. The encoded data stays unchanged; recolor mode rejects it.
 - The native scanner rejects every other inline header in both policies. With `images=skip`, a page
-  with an inline stencil (`/IM`), `/D`, `/DP`, Indexed, CMYK, or DCT inline image is therefore
+  with Indexed, CMYK, or DCT inline image is therefore
   rejected rather than preserved.
 
 #### Annotations and forms
@@ -2872,8 +2880,8 @@ Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
 - Recolor Image XObjects drawn inside Form XObjects, with resource isolation for shared Forms (12).
 - Qualify more soft-mask formats, image-stream masks, `/Matte`, and embedded alpha with explicit
   checks that coverage and premultiplied colors remain correct (7).
-- Preserve inline stencils (`/IM`), `/D`, `/DP`, Indexed, CMYK, and DCT inline images under
-  `images=skip` instead of rejecting their pages.
+- Qualify inline stencil fill colors, `/D` mappings, and `/DP` predictors in `images=recolor`;
+  preserve Indexed, CMYK, and DCT inline images under `images=skip` instead of rejecting their pages.
 - Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
   button colors through generated appearance streams.
 - Extend annotation appearance handling to programs with text, graphics-state operators,

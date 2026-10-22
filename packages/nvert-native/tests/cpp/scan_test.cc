@@ -396,6 +396,92 @@ TEST(ScanTest, ScansPackedGrayInlineRows) {
   }
 }
 
+TEST(ScanTest, ScansFixedLengthInlineStencil) {
+  const std::string content = "BI /W 3 /H 2 /IM true ID \xA5\x5F EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, "\xA5\x5F");
+}
+
+TEST(ScanTest, ScansInlineDecodeArray) {
+  const std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0] ID x EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, "x");
+}
+
+TEST(ScanTest, ScansExplicitFalseInlineImageMask) {
+  const std::vector<LexicalSpan> spans =
+      ScanOne("BI /W 1 /H 1 /IM false /CS /G /BPC 8 ID x EI");
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, "x");
+}
+
+TEST(ScanTest, RejectsMalformedInlineMasksAndDecodeArrays) {
+  const std::vector<std::string> invalid = {
+      "BI /W 1 /H 1 /IM /G ID x EI",
+      "BI /W 1 /H 1 /IM false /ImageMask false /CS /G /BPC 8 ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 1 /IM true ID x EI",
+      "BI /W 1 /H 1 /CS /G /IM true ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0] /Decode [0 1] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /D [true 0] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0 1 0 1 0 1] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /D [1] ID x EI",
+  };
+  for (const std::string& content : invalid) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos)
+        << content;
+  }
+  EXPECT_NO_THROW(ScanOne("BI /W 1 /H 1 /CS /G /BPC 8 /D [1.0 0.0] ID x EI"));
+}
+
+TEST(ScanTest, ScansInlineDecodeParameters) {
+  std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /DP << ";
+  content.append("/Predictor 1 /Columns 1 /Colors 1 ");
+  content.append("/BitsPerComponent 8 /EarlyChange 1 >> ID 78> EI");
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, "78>");
+}
+
+TEST(ScanTest, RejectsMalformedInlineDecodeParameters) {
+  std::string duplicate =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /DP << /Predictor 1 ";
+  duplicate.append("/Predictor 1 >> ID 78> EI");
+  std::string repeated =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /DP << /Predictor 1 >> ";
+  repeated.append("/DecodeParms << /Columns 1 >> ID 78> EI");
+  const std::vector<std::string> invalid = {
+      "BI /W 1 /H 1 /CS /G /BPC 8 /DP << /Predictor 1 >> ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /DP << /Unknown 1 >> ID 78> EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /DP << /Predictor true >> ID 78> EI",
+      duplicate,
+      repeated,
+  };
+  for (const std::string& content : invalid) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos)
+        << content;
+  }
+}
+
 TEST(ScanTest, ScansSingleNameInlineFilterArrays) {
   const std::string flate = Compress("x");
   const std::string lzw("\x80\x1e\x20\x20", 4);

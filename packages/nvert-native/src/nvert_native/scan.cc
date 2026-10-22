@@ -232,6 +232,11 @@ struct InlineHeader {
   std::size_t height = 0;
   std::size_t channels = 0;
   std::size_t bits = 0;
+  bool image_mask_seen = false;
+  bool decode_seen = false;
+  std::size_t decode_values = 0;
+  bool params_seen = false;
+  std::uint8_t params_bits = 0;
   Filter filter = Filter::kNone;
   bool filter_seen = false;
 
@@ -256,6 +261,8 @@ struct InlineHeader {
       bits = static_cast<std::size_t>(value[0] - '0');
     } else if (key == "/CS" || key == "/ColorSpace") {
       SetColorSpace(type, value);
+    } else if (key == "/IM" || key == "/ImageMask") {
+      SetImageMask(type, value);
     } else if (key == "/F" || key == "/Filter") {
       SetFilter(type, value);
     } else {
@@ -274,6 +281,20 @@ struct InlineHeader {
       channels = 3;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
+    }
+  }
+
+  void SetImageMask(QPDFTokenizer::token_type_e type,
+                    const std::string& value) {
+    if (type != QPDFTokenizer::tt_bool || image_mask_seen ||
+        (value != "true" && value != "false") ||
+        (value == "true" && (channels != 0 || bits != 0))) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image mask");
+    }
+    image_mask_seen = true;
+    if (value == "true") {
+      channels = 1;
+      bits = 1;
     }
   }
 
@@ -302,6 +323,42 @@ struct InlineHeader {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
     }
     filter_seen = true;
+  }
+
+  void BeginDecodeArray() {
+    if (decode_seen) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image Decode");
+    }
+    decode_seen = true;
+  }
+
+  void AddDecodeValue(QPDFTokenizer::token_type_e type) {
+    if ((type != QPDFTokenizer::tt_integer && type != QPDFTokenizer::tt_real) ||
+        decode_values >= 6) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image Decode");
+    }
+    ++decode_values;
+  }
+
+  void BeginParameters() {
+    if (params_seen) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
+    }
+    params_seen = true;
+  }
+
+  void AddParameter(const std::string& key, QPDFTokenizer::token_type_e type) {
+    std::uint8_t bit = 0;
+    if (key == "/Predictor") bit = 1;
+    if (key == "/Columns") bit = 2;
+    if (key == "/Colors") bit = 4;
+    if (key == "/BitsPerComponent") bit = 8;
+    if (key == "/EarlyChange") bit = 16;
+    if (type != QPDFTokenizer::tt_integer || bit == 0 ||
+        (params_bits & bit) != 0) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
+    }
+    params_bits |= bit;
   }
 
   bool SetChainOuter(QPDFTokenizer::token_type_e type,
@@ -346,10 +403,7 @@ struct InlineHeader {
 
   [[nodiscard]] std::size_t DataLength(const std::string& content,
                                        std::size_t start) const {
-    if (width == 0 || height == 0 || channels == 0 || bits == 0 ||
-        (bits != 8 && channels != 1)) {
-      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
-    }
+    ValidateHeader();
     const std::size_t remaining = content.size() - start;
     if (filter == Filter::kAsciiHex) {
       const std::size_t end = content.find('>', start);
@@ -388,6 +442,15 @@ struct InlineHeader {
     }
     return row_bytes * height;
   }
+
+  void ValidateHeader() const {
+    if (width == 0 || height == 0 || channels == 0 || bits == 0 ||
+        (bits != 8 && channels != 1) ||
+        (decode_seen && decode_values != channels * 2) ||
+        (params_seen && filter == Filter::kNone)) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
+    }
+  }
 };
 
 class InlineScanner {
@@ -412,6 +475,18 @@ class InlineScanner {
       ConsumeFilter(token);
       return;
     }
+    if (state_ == State::kDecodeValues) {
+      if (type == QPDFTokenizer::tt_array_close) {
+        state_ = State::kKey;
+      } else {
+        header_.AddDecodeValue(type);
+      }
+      return;
+    }
+    if (state_ == State::kParamsKey || state_ == State::kParamsValue) {
+      ConsumeParameters(token);
+      return;
+    }
     if (state_ == State::kEnd) {
       if (type != QPDFTokenizer::tt_word || token.getValue() != "EI") {
         throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: missing EI");
@@ -427,14 +502,7 @@ class InlineScanner {
         throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
       }
     } else if (state_ == State::kValue) {
-      if ((key_ == "/F" || key_ == "/Filter") &&
-          type == QPDFTokenizer::tt_array_open) {
-        header_.BeginFilterArray();
-        state_ = State::kFilterOuter;
-      } else {
-        header_.SetValue(key_, token);
-        state_ = State::kKey;
-      }
+      ConsumeHeaderValue(token);
     } else if (type == QPDFTokenizer::tt_word && token.getValue() == "BI") {
       header_ = {};
       state_ = State::kKey;
@@ -451,8 +519,46 @@ class InlineScanner {
     kFilterOuter,
     kFilterNext,
     kFilterClose,
+    kDecodeValues,
+    kParamsKey,
+    kParamsValue,
     kEnd,
   };
+
+  void ConsumeHeaderValue(const QPDFTokenizer::Token& token) {
+    if ((key_ == "/F" || key_ == "/Filter") &&
+        token.getType() == QPDFTokenizer::tt_array_open) {
+      header_.BeginFilterArray();
+      state_ = State::kFilterOuter;
+    } else if ((key_ == "/D" || key_ == "/Decode") &&
+               token.getType() == QPDFTokenizer::tt_array_open) {
+      header_.BeginDecodeArray();
+      state_ = State::kDecodeValues;
+    } else if ((key_ == "/DP" || key_ == "/DecodeParms") &&
+               token.getType() == QPDFTokenizer::tt_dict_open) {
+      header_.BeginParameters();
+      state_ = State::kParamsKey;
+    } else {
+      header_.SetValue(key_, token);
+      state_ = State::kKey;
+    }
+  }
+
+  void ConsumeParameters(const QPDFTokenizer::Token& token) {
+    if (state_ == State::kParamsKey) {
+      if (token.getType() == QPDFTokenizer::tt_dict_close) {
+        state_ = State::kKey;
+      } else if (token.getType() == QPDFTokenizer::tt_name) {
+        param_key_ = token.getValue();
+        state_ = State::kParamsValue;
+      } else {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
+      }
+    } else {
+      header_.AddParameter(param_key_, token.getType());
+      state_ = State::kParamsKey;
+    }
+  }
 
   void ConsumeFilter(const QPDFTokenizer::Token& token) {
     if (state_ == State::kFilterOuter) {
@@ -519,6 +625,7 @@ class InlineScanner {
   std::size_t filter_count_ = 0;
   InlineHeader header_;
   std::string key_;
+  std::string param_key_;
 };
 
 // Tokenizes one content stream on its own: viewers treat the boundary between

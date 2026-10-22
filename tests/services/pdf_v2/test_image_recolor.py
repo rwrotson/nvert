@@ -1185,6 +1185,130 @@ def test_packed_gray_inline_verifier_rejects_changed_padding(content_pdf: Build)
         verify_transform(source, candidate, wrong)
 
 
+@pytest.mark.parametrize(
+    ("mask", "filter_name", "payload"),
+    [
+        (b"/IM", b"", b"\xa5\x5f"),
+        (b"/ImageMask", b"/F /Fl", zlib.compress(b"\xa5\x5f")),
+    ],
+)
+def test_skip_preserves_fixed_length_inline_stencil(
+    content_pdf: Build, mask: bytes, filter_name: bytes, payload: bytes
+) -> None:
+    source = content_pdf(
+        b"BI /W 3 /H 2 "
+        + mask
+        + b" true "
+        + filter_name
+        + b" ID "
+        + payload
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert image.stencil
+    assert image.data == payload
+    assert b"0.8 g" in content
+
+
+def test_recolor_rejects_fixed_length_inline_stencil(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 3 /H 2 /IM true ID \xa5\x5f EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize("extra", [b"/BPC 1", b"/CS /G", b"/ImageMask true"])
+def test_inline_stencil_rejects_conflicting_header(content_pdf: Build, extra: bytes) -> None:
+    source = content_pdf(b"BI /W 3 /H 2 /IM true " + extra + b" ID \xa5\x5f EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert RejectionCode.UNSUPPORTED_INLINE_IMAGE in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize("decode", [b"/D [1 0]", b"/Decode [0 1]"])
+def test_skip_preserves_inline_decode_array(content_pdf: Build, decode: bytes) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 " + decode + b" ID x EI 0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert image.decode_present
+    assert image.data == b"x"
+    assert b"0.8 g" in content
+
+
+def test_recolor_rejects_inline_decode_array(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0] ID x EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize("decode", [b"/D [1]", b"/D [1 0 1 0]", b"/D [true false]"])
+def test_inline_decode_array_rejects_invalid_values(content_pdf: Build, decode: bytes) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 " + decode + b" ID x EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert RejectionCode.UNSUPPORTED_INLINE_IMAGE in {blocker.code for blocker in plan.blockers}
+
+
+def test_explicit_false_inline_image_mask_recolors(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /IM false /CS /G /BPC 8 ID x EI")
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert not image.stencil
+    assert image.data == b"\x87"
+
+
+@pytest.mark.parametrize("parameters", [b"/DP", b"/DecodeParms"])
+def test_skip_preserves_inline_decode_parameters(content_pdf: Build, parameters: bytes) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl "
+        + parameters
+        + b" << /Predictor 1 /Columns 1 >> ID "
+        + zlib.compress(b"x")
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert image.params_present
+    assert zlib.decompress(image.data) == b"x"
+
+
+def test_recolor_rejects_inline_decode_parameters(content_pdf: Build) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl /DP << /Predictor 1 >> ID "
+        + zlib.compress(b"x")
+        + b" EI"
+    )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
 def test_flate_inline_data_may_contain_ei(content_pdf: Build) -> None:
     samples = b" EI x "
     encoded = zlib.compress(samples, level=0)

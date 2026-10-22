@@ -128,6 +128,12 @@ def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext)
     image = context.cache[ref][offset]
     if image.data != raw:
         raise ValueError("inline image parsers disagree on pixel bytes")
+    if image.stencil:
+        raise ValueError("inline stencil recoloring is unsupported")
+    if image.decode_present:
+        raise ValueError("inline image Decode recoloring is unsupported")
+    if image.params_present:
+        raise ValueError("inline image DecodeParms recoloring is unsupported")
     return recolor_inline_samples(
         image, context.operation, max_lzw_clear_codes=context.max_lzw_clear_codes
     )
