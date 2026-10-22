@@ -382,6 +382,36 @@ def _check_annotation_qualification(
         _check_widget_field(reader, before, annotation.ref)
 
 
+def _inherited_flags(node: DictionaryObject) -> int:
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        flags = current.raw_get("/Ff") if "/Ff" in current else None
+        if isinstance(flags, NumberObject):
+            return int(flags)
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            break
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            break
+        current = parent
+    return 0
+
+
+def _viewer_drawn_color(node: DictionaryObject) -> str | None:
+    """Return why a viewer-drawn widget shows colors that /MK recoloring cannot invert."""
+    style = node.get("/BS")
+    if isinstance(style, DictionaryObject) and style.get("/S") in ("/B", "/I"):
+        return "widget border shades derive from its colors"
+    if _inherited_field_type(node) != "/Btn":
+        return None
+    # MuPDF bevels every pushbutton it draws without an appearance stream.
+    if _inherited_flags(node) & _PUSHBUTTON_FLAG:
+        return "widget border shades derive from its colors"
+    # Without /DA, viewers draw the check or radio mark in their default color.
+    return None if node.get("/AS") == "/Off" else "widget button mark keeps the viewer color"
+
+
 def _rich_text_field(node: DictionaryObject) -> bool:
     """Report whether a field or its ancestors take text style from rich text."""
     current = node
@@ -426,6 +456,9 @@ def _check_annotation(
     )
     if not expected_names:
         return False
+    reason = _viewer_drawn_color(before) if "/MK" in expected_names else None
+    if reason is not None:
+        raise fail(reason)
     revision = revised.get(annotation.ref)
     if revision is None or {name for name, _ in revision.entries} != expected_names:
         raise fail("annotation color revision is missing or has extra entries")

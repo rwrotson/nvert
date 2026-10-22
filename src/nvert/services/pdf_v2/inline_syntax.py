@@ -71,6 +71,15 @@ def read_word(stream: BytesIO, first: bytes) -> bytes:
     return bytes(word)
 
 
+def read_operand(stream: BytesIO) -> PdfObject:
+    """Read one content-stream operand without a document to resolve references."""
+    try:
+        return read_object(stream, None)
+    except AssertionError as error:
+        # pypdf asserts that a document exists when it meets an indirect reference (n g R).
+        raise ValueError("content stream operand is an indirect reference") from error
+
+
 def _next_character(stream: BytesIO) -> bytes:
     while character := stream.read(1):
         if character == b"%":
@@ -88,11 +97,11 @@ def _settings(stream: BytesIO) -> dict[str, PdfObject]:
                 raise ValueError("inline image has no ID separator")
             return settings
         stream.seek(-1, 1)
-        key = read_object(stream, None)
+        key = read_operand(stream)
         if not _next_character(stream):
             raise ValueError("inline image parameter has no value")
         stream.seek(-1, 1)
-        value = read_object(stream, None)
+        value = read_operand(stream)
         if not isinstance(key, NameObject) or str(key) in settings:
             raise ValueError("inline image parameters are invalid")
         settings[str(key)] = value
@@ -258,7 +267,7 @@ def scan_inline_images(
                 )
             continue
         stream.seek(-1, 1)
-        read_object(stream, None)
+        read_operand(stream)
     return tuple(images)
 
 

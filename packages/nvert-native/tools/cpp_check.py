@@ -177,6 +177,49 @@ def sanitize() -> None:
     _run(["ctest", "--test-dir", build, "--output-on-failure"])
 
 
+def _supports_libfuzzer() -> bool:
+    """Report whether the C++ compiler links -fsanitize=fuzzer targets."""
+    probe = BUILD / "libfuzzer-probe"
+    probe.mkdir(parents=True, exist_ok=True)
+    source = probe / "probe.cc"
+    source.write_text(
+        "#include <cstddef>\n#include <cstdint>\n"
+        'extern "C" int LLVMFuzzerTestOneInput(const uint8_t*, size_t) { return 0; }\n'
+    )
+    compiler = os.environ.get("CXX", "c++")
+    # The compiler comes from the developer's environment; arguments are fixed.
+    result = subprocess.run(  # noqa: S603
+        [compiler, "-fsanitize=fuzzer", str(source), "-o", str(probe / "probe")],
+        capture_output=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def fuzz(arguments: argparse.Namespace) -> None:
+    """Fuzz the content scanner under ASan and UBSan, with libFuzzer when available."""
+    libfuzzer = _supports_libfuzzer()
+    build = _configure(
+        "cpp-fuzz",
+        "-DNVERT_NATIVE_SANITIZERS=address,undefined",
+        f"-DNVERT_NATIVE_LIBFUZZER={'ON' if libfuzzer else 'OFF'}",
+    )
+    if libfuzzer:
+        corpus = build / "corpus"
+        corpus.mkdir(exist_ok=True)
+        _run(
+            [
+                build / "nvert_native_scan_libfuzzer",
+                f"-max_total_time={arguments.seconds}",
+                f"-seed={arguments.seed}",
+                corpus,
+            ]
+        )
+        return
+    sys.stdout.write("libFuzzer is unavailable; running the mutation driver\n")
+    _run([build / "nvert_native_scan_fuzz", str(arguments.iterations), str(arguments.seed)])
+
+
 COMMANDS = {
     "fmt": fmt,
     "fmt-check": fmt_check,
@@ -190,10 +233,16 @@ COMMANDS = {
 def main() -> None:
     """Run one C++ check by name."""
     parser = argparse.ArgumentParser(description="Run nvert-native C++ checks.")
-    parser.add_argument("command", choices=sorted(COMMANDS))
+    parser.add_argument("command", choices=sorted([*COMMANDS, "fuzz"]))
+    parser.add_argument("--seconds", type=int, default=60, help="libFuzzer time budget")
+    parser.add_argument("--iterations", type=int, default=1_000_000, help="driver inputs")
+    parser.add_argument("--seed", type=int, default=0, help="fuzzing random seed")
     arguments = parser.parse_args()
     try:
-        COMMANDS[arguments.command]()
+        if arguments.command == "fuzz":
+            fuzz(arguments)
+        else:
+            COMMANDS[arguments.command]()
     except CheckError as error:
         sys.stderr.write(f"{error}\n")
         raise SystemExit(1) from None

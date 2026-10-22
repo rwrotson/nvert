@@ -20,7 +20,6 @@ from pypdf.generic import (
     PdfObject,
     StreamObject,
     TextStringObject,
-    read_object,
 )
 
 from nvert.services.pdf_v2.colors import ColorValue, format_number
@@ -31,6 +30,7 @@ from nvert.services.pdf_v2.inline_syntax import (
     WHITESPACE,
     inline_clear_codes,
     read_inline_image,
+    read_operand,
     read_word,
     skip_comment,
 )
@@ -935,11 +935,19 @@ def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
             operands.clear()
             continue
         stream.seek(-1, 1)
-        start = stream.tell()
-        read_object(stream, None)
-        raw = decoded[start : stream.tell()]
-        operands.append(Decimal(raw.decode("ascii")) if _NUMBER.fullmatch(raw) else None)
+        operands.append(_exact_number(stream))
     return colors
+
+
+def _exact_number(stream: BytesIO) -> Decimal | None:
+    """Read one operand and return its exact value when it is a number."""
+    start = stream.tell()
+    try:
+        read_operand(stream)
+    except ValueError as error:
+        raise fail(str(error)) from error
+    raw = stream.getvalue()[start : stream.tell()]
+    return Decimal(raw.decode("ascii")) if _NUMBER.fullmatch(raw) else None
 
 
 def _compare_page(

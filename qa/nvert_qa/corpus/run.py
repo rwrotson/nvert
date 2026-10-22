@@ -22,7 +22,7 @@ from nvert_native import _core
 
 from nvert.services.pdf_v2.errors import PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_document
-from nvert.services.pdf_v2.operations import Invert
+from nvert.services.pdf_v2.operations import ImagePolicy, Invert, TransformPolicy
 from nvert.services.pdf_v2.planner import plan_transform
 from nvert.services.pdf_v2.publish import apply_transform, publish_comment_probe
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
@@ -52,6 +52,7 @@ class RunOptions:
     run_sha256: str
     lock_sha256: str
     artifacts: Path
+    images: ImagePolicy = "skip"
 
 
 def _error_code(error: Exception) -> str:
@@ -443,15 +444,21 @@ def comment_target(inventory: DocumentInventory) -> ObjectRef | None:
     )
 
 
-def publish_check(
-    source: Path, sha256: str, inventory: DocumentInventory | None, check: str, folder: Path
+def publish_check(  # noqa: PLR0913 - the image policy applies only to the invert check
+    source: Path,
+    sha256: str,
+    inventory: DocumentInventory | None,
+    check: str,
+    folder: Path,
+    *,
+    images: ImagePolicy = "skip",
 ) -> Path:
     """Publish the no-op, comment-probe, or inverted output that a corpus check compares."""
     if check not in {"noop", "comment", "invert"}:
         raise ValueError(f"unknown publication check: {check}")
     if check == "invert":
         destination = folder / "invert.pdf"
-        plan = plan_transform(source, Invert())
+        plan = plan_transform(source, Invert(), TransformPolicy(images=images))
         if plan.input_sha256 != sha256:
             raise CorpusError("SOURCE_CHANGED", "corpus file differs from its recorded hash")
         if plan.rejected:
@@ -514,7 +521,9 @@ def _publish_invert(
     records: list[dict[str, object]],
 ) -> Path | None:
     try:
-        output = publish_check(source_path, candidate.sha256, None, "invert", folder)
+        output = publish_check(
+            source_path, candidate.sha256, None, "invert", folder, images=options.images
+        )
     except TransformRejectedError as error:
         status = "PASS" if error.code == "UNCHANGED" else "REJECTED"
         records.append(_document(candidate, options, "invert", status, code=error.code))
@@ -737,19 +746,22 @@ def _run_pool(
     return sorted(broken, key=lambda item: item.sha256)
 
 
-def run_corpus(
+def run_corpus(  # noqa: PLR0913 - one argument per run identity field
     root: Path,
     *,
     tier: str,
     checks: tuple[str, ...],
     jobs: int = DEFAULT_JOBS,
     max_pages_per_file: int | None = None,
+    images: ImagePolicy = "skip",
 ) -> Path:
     """Run resumable structural and render checks on a selected corpus."""
     if not checks or set(checks) - {"structure", "render"} or jobs <= 0:
         raise ValueError("invalid checks or worker count")
     if max_pages_per_file is not None and max_pages_per_file <= 0:
         raise ValueError("page limit must be positive")
+    if images not in ("skip", "recolor"):
+        raise ValueError("image policy must be skip or recolor")
     lock, entries = _load_lock(root, tier)
     lock_sha256 = hashlib.sha256(lock).hexdigest()
     dpis = (72, 144) if tier == "smoke" else (144,)
@@ -761,9 +773,14 @@ def run_corpus(
         "dpis": dpis if "render" in checks else (),
         "max_pages_per_file": max_pages_per_file,
     }
+    # Skip runs keep their earlier identity, so they resume and compare as before.
+    if images != "skip":
+        identity["images"] = images
     run_sha256 = hashlib.sha256(canonical_json(identity)).hexdigest()
     path = root / "runs" / f"{run_sha256}.jsonl"
-    options = RunOptions(checks, dpis, max_pages_per_file, run_sha256, lock_sha256, path.parent)
+    options = RunOptions(
+        checks, dpis, max_pages_per_file, run_sha256, lock_sha256, path.parent, images
+    )
     completed = _existing_records(path, run_sha256)
     # Largest files first, so a huge file does not start last and form the tail of the run.
     pending = sorted(
@@ -796,6 +813,7 @@ def main() -> None:
     parser.add_argument("--checks", default="structure,render")
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
     parser.add_argument("--max-pages-per-file", type=int)
+    parser.add_argument("--images", choices=("skip", "recolor"), default="skip")
     args = parser.parse_args()
     try:
         path = run_corpus(
@@ -804,6 +822,7 @@ def main() -> None:
             checks=tuple(args.checks.split(",")),
             jobs=args.jobs,
             max_pages_per_file=args.max_pages_per_file,
+            images=args.images,
         )
     except (CorpusError, ValueError) as error:
         code = error.code if isinstance(error, CorpusError) else "RUN_INVALID"

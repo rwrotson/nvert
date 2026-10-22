@@ -239,6 +239,36 @@ def _inherited_field_type(node: DictionaryObject) -> object | None:
     return None
 
 
+def _inherited_flags(node: DictionaryObject) -> int:
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        flags = current.raw_get("/Ff") if "/Ff" in current else None
+        if isinstance(flags, NumberObject):
+            return int(flags)
+        parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
+        if not isinstance(parent_ref, IndirectObject):
+            break
+        parent = parent_ref.get_object()
+        if not isinstance(parent, DictionaryObject):
+            break
+        current = parent
+    return 0
+
+
+def _viewer_drawn_color(node: DictionaryObject) -> str | None:
+    """Return why a viewer-drawn widget shows colors that /MK recoloring cannot invert."""
+    style = node.get("/BS")
+    if isinstance(style, DictionaryObject) and style.get("/S") in ("/B", "/I"):
+        return "widget border shades derive from its colors"
+    if _inherited_field_type(node) != "/Btn":
+        return None
+    # MuPDF bevels every pushbutton it draws without an appearance stream.
+    if _inherited_flags(node) & _PUSHBUTTON_FLAG:
+        return "widget border shades derive from its colors"
+    # Without /DA, viewers draw the check or radio mark in their default color.
+    return None if node.get("/AS") == "/Off" else "widget button mark keeps the viewer color"
+
+
 def _rich_text_field(node: DictionaryObject) -> bool:
     """Report whether a field or its ancestors take text style from rich text."""
     current = node
@@ -403,6 +433,9 @@ def _revision(
             raise ValueError("widget source snapshot is missing")
         revised_mk = _widget_mk(node, annotation.ref, snapshot, operation)
         if revised_mk is not None:
+            reason = _viewer_drawn_color(node)
+            if reason is not None:
+                raise ValueError(reason)
             entries.append(("/MK", revised_mk))
     inherited_da = (
         _inherited_default_appearance(reader, node)

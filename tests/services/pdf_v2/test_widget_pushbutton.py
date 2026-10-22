@@ -15,6 +15,7 @@ from nvert.services.pdf_v2 import (
     verify_transform,
 )
 from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -78,23 +79,30 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
     )
 
 
-def test_pushbutton_mk_recolors_and_preserves_action_and_caption(content_pdf: Build) -> None:
-    source = _pushbutton(content_pdf)
-    plan = plan_bytes(source, Invert(canvas="preserve"))
-    assert not plan.rejected, plan.blockers
-    assert [name for name, _ in plan.object_revisions[0].entries] == ["/MK"]
+def _bevel_blocked(plan: TransformPlan) -> bool:
+    return [blocker.message for blocker in plan.blockers] == [
+        "widget border shades derive from its colors"
+    ]
 
-    candidate = _candidate(source, plan)
-    verify_transform(source, candidate, plan)
-    with pikepdf.open(BytesIO(candidate)) as pdf:
-        button = pdf.pages[0].Annots[0]
-        assert [float(value) for value in button.MK.BC] == pytest.approx([0.8, 0.6, 0.4])
-        assert [float(value) for value in button.MK.BG] == pytest.approx([0.9])
-        assert str(button.MK.CA) == "Open"
-        assert str(button.A.URI) == "https://example.test/"
-        assert button.Ff == _PUSHBUTTON_FLAG
-        assert "/V" not in button
-        assert pdf.Root.AcroForm.Fields[0].objgen == button.objgen
+
+def test_pushbutton_mk_recolor_is_blocked_by_viewer_bevels(content_pdf: Build) -> None:
+    # Viewers draw pushbuttons without /AP with bevel shades derived from /BG,
+    # which do not invert with the background color.
+    plan = plan_bytes(_pushbutton(content_pdf), Invert(canvas="preserve"))
+
+    assert _bevel_blocked(plan)
+
+
+def test_verifier_rejects_a_pushbutton_mk_revision(content_pdf: Build) -> None:
+    source = _pushbutton(content_pdf)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy())
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Annots[0].objgen)
+    mk = b"<< /BC [0.8 0.6 0.4] /BG [0.9] /CA (Open) >>"
+    forged = replace(plan, blockers=(), object_revisions=(ObjectRevision(ref, (("/MK", mk),)),))
+
+    with pytest.raises(VerificationError, match="border shades"):
+        verify_transform(source, _candidate(source, forged), forged)
 
 
 def test_pushbutton_mk_obeys_path_selector(content_pdf: Build) -> None:
@@ -106,26 +114,12 @@ def test_pushbutton_mk_obeys_path_selector(content_pdf: Build) -> None:
 
 
 @pytest.mark.parametrize("form_appearance", [False, True])
-def test_parented_pushbutton_mk_recolors_without_text_override(
+def test_parented_pushbutton_mk_is_blocked_through_inherited_flags(
     content_pdf: Build, form_appearance: bool
 ) -> None:
     source = _parented_pushbutton(content_pdf, form_appearance=form_appearance)
-    plan = plan_bytes(source, Invert(canvas="preserve"))
-    assert not plan.rejected, plan.blockers
-    assert [name for name, _ in plan.object_revisions[0].entries] == ["/MK"]
-    candidate = _candidate(source, plan)
-    verify_transform(source, candidate, plan)
-    with pikepdf.open(BytesIO(candidate)) as pdf:
-        button = pdf.pages[0].Annots[0]
-        parent = button.Parent
-        assert [float(value) for value in button.MK.BC] == pytest.approx([0.8, 0.6, 0.4])
-        assert [float(value) for value in button.MK.BG] == pytest.approx([0.9])
-        assert str(button.MK.CA) == "Open"
-        assert str(button.A.URI) == "https://example.test/"
-        assert "/DA" not in button
-        assert parent.Ff == _PUSHBUTTON_FLAG
-        assert pdf.Root.AcroForm.Fields[0].objgen == parent.objgen
-        assert parent.Kids[0].objgen == button.objgen
+
+    assert _bevel_blocked(plan_bytes(source, Invert(canvas="preserve")))
 
 
 def test_parented_pushbutton_mk_obeys_path_selector(content_pdf: Build) -> None:
@@ -137,23 +131,12 @@ def test_parented_pushbutton_mk_obeys_path_selector(content_pdf: Build) -> None:
 
 
 @pytest.mark.parametrize("depth", [3, 31])
-def test_nested_pushbutton_mk_preserves_field_tree(content_pdf: Build, depth: int) -> None:
+def test_nested_pushbutton_mk_is_blocked_through_inherited_flags(
+    content_pdf: Build, depth: int
+) -> None:
     source = _parented_pushbutton(content_pdf, form_appearance=True, depth=depth)
-    plan = plan_bytes(source, Invert(canvas="preserve"))
-    assert not plan.rejected, plan.blockers
-    assert [name for name, _ in plan.object_revisions[0].entries] == ["/MK"]
-    candidate = _candidate(source, plan)
-    verify_transform(source, candidate, plan)
-    with pikepdf.open(BytesIO(candidate)) as pdf:
-        button = pdf.pages[0].Annots[0]
-        root = button
-        for _ in range(depth):
-            root = root.Parent
-        assert [float(value) for value in button.MK.BC] == pytest.approx([0.8, 0.6, 0.4])
-        assert str(button.A.URI) == "https://example.test/"
-        assert "/DA" not in button
-        assert root.Ff == _PUSHBUTTON_FLAG
-        assert pdf.Root.AcroForm.Fields[0].objgen == root.objgen
+
+    assert _bevel_blocked(plan_bytes(source, Invert(canvas="preserve")))
 
 
 @pytest.mark.parametrize(
@@ -236,14 +219,3 @@ def test_unqualified_button_is_blocked(content_pdf: Build, alteration: str) -> N
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
     ]
-
-
-def test_pushbutton_contract_rejects_changed_caption(content_pdf: Build) -> None:
-    source = _pushbutton(content_pdf)
-    plan = plan_bytes(source, Invert(canvas="preserve"))
-    revised = plan.object_revisions[0]
-    raw = revised.entries[0][1].replace(b"/CA (Open)", b"/CA (Close)")
-    assert raw != revised.entries[0][1]
-    wrong = replace(plan, object_revisions=(replace(revised, entries=(("/MK", raw),)),))
-    with pytest.raises(VerificationError, match="characteristics changed"):
-        verify_transform(source, _candidate(source, wrong), wrong)

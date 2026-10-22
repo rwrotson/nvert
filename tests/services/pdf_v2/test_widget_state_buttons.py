@@ -89,10 +89,25 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
 
 @pytest.mark.parametrize("radio", [False, True])
 @pytest.mark.parametrize("parented", [False, True])
-@pytest.mark.parametrize("checked", [False, True])
-def test_stateful_widget_mk_recolors_without_changing_field_state(
-    content_pdf: Build, radio: bool, parented: bool, checked: bool
+def test_checked_widget_mk_is_blocked_by_its_viewer_drawn_mark(
+    content_pdf: Build, radio: bool, parented: bool
 ) -> None:
+    # Without /DA, viewers draw the mark of an on state in their default color.
+    plan = plan_bytes(
+        _button(content_pdf, radio=radio, parented=parented), Invert(canvas="preserve")
+    )
+
+    assert "widget button mark keeps the viewer color" in {
+        blocker.message for blocker in plan.blockers
+    }
+
+
+@pytest.mark.parametrize("radio", [False, True])
+@pytest.mark.parametrize("parented", [False, True])
+def test_unchecked_widget_mk_recolors_without_changing_field_state(
+    content_pdf: Build, radio: bool, parented: bool
+) -> None:
+    checked = False
     source = _button(content_pdf, radio=radio, parented=parented, checked=checked)
     plan = plan_bytes(source, Invert(canvas="preserve"))
 
@@ -135,7 +150,7 @@ def test_stateful_widget_mk_obeys_path_selector(content_pdf: Build, radio: bool)
 
 @pytest.mark.parametrize("radio", [False, True])
 def test_nested_stateful_widget_preserves_parent_links(content_pdf: Build, radio: bool) -> None:
-    source = _button(content_pdf, radio=radio, parented=True)
+    source = _button(content_pdf, radio=radio, parented=True, checked=False)
     with pikepdf.open(BytesIO(source)) as pdf:
         widget = pdf.pages[0].Annots[0]
         root = widget.Parent
@@ -158,7 +173,7 @@ def test_nested_stateful_widget_preserves_parent_links(content_pdf: Build, radio
         widget = pdf.pages[0].Annots[0]
         root = widget.Parent.Parent.Parent.Parent
         assert root.Kids[0].objgen == widget.Parent.Parent.Parent.objgen
-        assert str(root.V) == ("/Choice" if radio else "/Yes")
+        assert str(root.V) == "/Off"
         assert str(widget.AS) == str(root.V)
         assert [float(value) for value in widget.MK.BG] == pytest.approx([0.9])
 
@@ -227,13 +242,13 @@ def test_widget_inspection_rejects_non_name_state(content_pdf: Build) -> None:
 
 
 def test_stateful_widget_contract_rejects_changed_selection(content_pdf: Build) -> None:
-    source = _button(content_pdf, radio=False, parented=True)
+    source = _button(content_pdf, radio=False, parented=True, checked=False)
     plan = plan_bytes(source, Invert(canvas="preserve"))
     assert not plan.rejected, plan.blockers
     revision = plan.object_revisions[0]
     wrong = replace(
         plan,
-        object_revisions=(replace(revision, entries=(*revision.entries, ("/AS", b"/Off"))),),
+        object_revisions=(replace(revision, entries=(*revision.entries, ("/AS", b"/Yes"))),),
     )
 
     with pytest.raises(VerificationError):

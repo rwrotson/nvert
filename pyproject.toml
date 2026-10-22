@@ -46,6 +46,7 @@ dev = [
     "cpplint>=2.0.2",
     "cryptography>=50.0.2",
     "emojis>=0.7.0",
+    "hypothesis>=6.170.5",
     "import-linter>=2.15",
     "mypy>=2.4.0",
     "nanobind==2.15.0",
@@ -345,6 +346,7 @@ cpp-lint = "python packages/nvert-native/tools/cpp_check.py lint"
 cpp-test = "python packages/nvert-native/tools/cpp_check.py test"
 cpp-coverage = "python packages/nvert-native/tools/cpp_check.py coverage"
 cpp-sanitize = "python packages/nvert-native/tools/cpp_check.py sanitize"
+cpp-fuzz = "python packages/nvert-native/tools/cpp_check.py fuzz" # local only; --seconds, --iterations, --seed
 cpp-check = ["cpp-fmt-check", "cpp-lint", "cpp-coverage", "cpp-sanitize"]
 qa-typecheck = { shell = "MYPYPATH=src:qa mypy --strict qa/nvert_qa tests/qa/*.py" }
 qa-test = "pytest -q -n 0 -o addopts= --timeout=120 tests/qa"

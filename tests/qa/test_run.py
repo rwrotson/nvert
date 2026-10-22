@@ -1,3 +1,4 @@
+import hashlib
 import json
 import sqlite3
 import sys
@@ -10,6 +11,13 @@ import pikepdf
 import pytest
 from nvert_native import _core
 
+from nvert.services.pdf_v2 import (
+    ImagePolicy,
+    Invert,
+    TransformPlan,
+    TransformPolicy,
+    plan_transform,
+)
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert_qa.corpus import run
 from nvert_qa.corpus.run import run_corpus
@@ -395,3 +403,42 @@ def test_report_counts_engine_mismatch_as_failure(tmp_path: Path) -> None:
     record = {"file_sha256": "e" * 64, "kind": "page", "page": 0, "check": "noop"}
     path.write_bytes(canonical_json({**record, "tier": "T0", "status": "ENGINE_MISMATCH"}))
     assert build_report(path)["new_failures"] == 1
+
+
+def test_recolor_run_has_its_own_identity(tmp_path: Path, make_pdf: Callable[..., Path]) -> None:
+    root = tmp_path / "corpus"
+    _lock_fixture(root, make_pdf(b"0 0 10 10 re f\n"))
+
+    skipped = run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+    recolored = run_corpus(root, tier="smoke", checks=("structure",), jobs=1, images="recolor")
+
+    assert skipped != recolored
+
+
+@pytest.mark.parametrize("images", ["skip", "recolor"])
+def test_invert_check_plans_with_the_run_image_policy(
+    tmp_path: Path,
+    make_pdf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    images: ImagePolicy,
+) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n")
+    policies: list[str] = []
+
+    def recording(
+        path: Path, operation: Invert, policy: TransformPolicy | None = None
+    ) -> TransformPlan:
+        policies.append(policy.images if policy is not None else "default")
+        return plan_transform(path, operation, policy)
+
+    monkeypatch.setattr(run, "plan_transform", recording)
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    run.publish_check(source, digest, None, "invert", tmp_path, images=images)
+
+    assert policies == [images]
+
+
+def test_run_rejects_an_unknown_image_policy(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="image policy"):
+        run_corpus(tmp_path, tier="smoke", checks=("structure",), images="decode")  # type: ignore[arg-type]  # checks the runtime guard

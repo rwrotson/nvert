@@ -1,3 +1,4 @@
+import zlib
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -14,6 +15,7 @@ from nvert.services.pdf_v2 import (
     apply_transform,
     plan_transform,
 )
+from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, encode_lzw
 from nvert_qa.corpus.run import canvas_pages
 from nvert_qa.engines import RenderedPage
 from nvert_qa.oracle import color_tier, drift_tier, geometry_tier, identity_tier
@@ -714,3 +716,145 @@ def test_canvas_on_a_page_with_fractional_pixel_edges(tmp_path: Path, dpi: int) 
 
     assert canvas_pages(original, inverted) == {0}
     _assert_inverted(original, inverted, dpi)
+
+
+def _image_variant(name: str) -> bytes:
+    """Build a 2x2 page image that exercises one qualified Stage 6 image feature."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(PAGE_WIDTH, PAGE_HEIGHT))
+    image = pdf.make_stream(
+        zlib.compress(bytes([0, 120, 200, 255])),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=2,
+        Height=2,
+        BitsPerComponent=8,
+        ColorSpace=pikepdf.Name.DeviceGray,
+        Filter=pikepdf.Name.FlateDecode,
+    )
+    if name == "soft-mask":
+        image.write(
+            zlib.compress(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 90, 90, 90])),
+            filter=pikepdf.Name.FlateDecode,
+        )
+        image.ColorSpace = pikepdf.Name.DeviceRGB
+        image.SMask = pdf.make_stream(
+            zlib.compress(bytes([255, 128, 64, 0])),
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=2,
+            Height=2,
+            BitsPerComponent=8,
+            ColorSpace=pikepdf.Name.DeviceGray,
+            Filter=pikepdf.Name.FlateDecode,
+        )
+    elif name == "color-key":
+        # 120 and its inverse 135 stay transparent; 0, 200, and 255 stay opaque.
+        image.Mask = pikepdf.Array([100, 155])
+    elif name == "reversed-decode":
+        image.Decode = pikepdf.Array([1, 0])
+    else:
+        palette = bytes([0, 0, 0, 255, 255, 255, 255, 0, 0, 0, 255, 255])
+        image.ColorSpace = pikepdf.Array(
+            [pikepdf.Name.Indexed, pikepdf.Name.DeviceRGB, 3, pikepdf.String(palette)]
+        )
+        image.write(zlib.compress(bytes([0, 1, 2, 3])), filter=pikepdf.Name.FlateDecode)
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=image))
+    page.obj.Contents = pdf.make_stream(b"0.5 g 0 0 612 792 re f " + IMAGE_DRAW)
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("variant", ["soft-mask", "color-key", "reversed-decode", "indexed"])
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_image_feature_recolor_matches_rendered_inversion(
+    tmp_path: Path, variant: str, dpi: int
+) -> None:
+    original = _image_variant(variant)
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize(
+    ("filters", "data"),
+    [
+        (b"/Fl", zlib.compress(bytes([0, 64, 128, 255, 10, 20, 30, 40, 50, 60, 70, 80]))),
+        (
+            b"/LZW",
+            encode_lzw(
+                bytes([0, 64, 128, 255, 10, 20, 30, 40, 50, 60, 70, 80]),
+                max_clear_codes=INLINE_MAX_CLEAR_CODES,
+            ),
+        ),
+        (b"[/AHx /Fl]", zlib.compress(bytes(range(0, 240, 20))).hex().encode() + b">"),
+    ],
+    ids=["flate", "lzw", "hex-flate"],
+)
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_filtered_inline_recolor_matches_rendered_inversion(
+    tmp_path: Path, filters: bytes, data: bytes, dpi: int
+) -> None:
+    content = b"q 100 0 0 100 300 300 cm BI /W 2 /H 2 /CS /RGB /BPC 8 /F %s ID %s EI Q" % (
+        filters,
+        data,
+    )
+    original = _contents(content)
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+def _widget_page(field_type: str) -> bytes:
+    """Build a field widget without an appearance stream, so each viewer draws it."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(PAGE_WIDTH, PAGE_HEIGHT))
+    widget = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot,
+            Subtype=pikepdf.Name.Widget,
+            Rect=pikepdf.Array([100, 600, 300, 640]),
+            F=4,
+            T=field_type,
+            MK=pikepdf.Dictionary(BG=pikepdf.Array([0.9, 0.8, 0.2]), BC=pikepdf.Array([0.2])),
+        )
+    )
+    if field_type == "text":
+        widget.FT = pikepdf.Name.Tx
+        widget.V = pikepdf.String("Ada")
+        widget.DA = pikepdf.String("/Helv 18 Tf 0.1 0.3 0.7 rg")
+    else:
+        widget.FT = pikepdf.Name.Btn
+        widget.Ff = 0
+        # A checked box is blocked: viewers draw its mark in their default color.
+        widget.V = widget.AS = pikepdf.Name.Off
+    page.obj.Annots = pikepdf.Array([widget])
+    pdf.Root.AcroForm = pikepdf.Dictionary(
+        Fields=pikepdf.Array([widget]),
+        DR=pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(
+                Helv=pikepdf.Dictionary(
+                    Type=pikepdf.Name.Font,
+                    Subtype=pikepdf.Name.Type1,
+                    BaseFont=pikepdf.Name.Helvetica,
+                )
+            )
+        ),
+    )
+    page.obj.Contents = pdf.make_stream(b"0.5 g 0 0 612 792 re f")
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("field_type", ["text", "checkbox-off"])
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_widget_recolor_matches_viewer_drawn_appearance(
+    tmp_path: Path, field_type: str, dpi: int
+) -> None:
+    original = _widget_page(field_type)
+
+    _assert_inverted(original, _planned_inversion(original, tmp_path), dpi)

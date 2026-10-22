@@ -18,6 +18,7 @@ from nvert.services.pdf_v2 import (
     verify_transform,
 )
 from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_annotations import _check_widget_colors
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
@@ -751,3 +752,41 @@ def test_unqualified_inherited_widget_appearance_is_blocked(
     assert [blocker.code for blocker in plan.blockers] == [
         RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
     ]
+
+
+def _bordered(content_pdf: Build, style: str) -> bytes:
+    with pikepdf.open(BytesIO(_widget(content_pdf))) as pdf:
+        pdf.pages[0].Annots[0].BS = pikepdf.Dictionary(S=pikepdf.Name(f"/{style}"), W=2)
+        output = BytesIO()
+        pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize("style", ["B", "I"])
+def test_beveled_or_inset_widget_mk_is_blocked(content_pdf: Build, style: str) -> None:
+    plan = plan_bytes(_bordered(content_pdf, style), Invert(canvas="preserve"))
+
+    assert [blocker.message for blocker in plan.blockers] == [
+        "widget border shades derive from its colors"
+    ]
+
+
+@pytest.mark.parametrize("style", ["S", "D", "U"])
+def test_flat_widget_border_styles_recolor(content_pdf: Build, style: str) -> None:
+    source = _bordered(content_pdf, style)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_verifier_rejects_a_beveled_widget_mk_revision(content_pdf: Build) -> None:
+    source = _bordered(content_pdf, "B")
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Annots[0].objgen)
+    mk = b"<< /BC [0.8 0.6 0.4] /BG [0.9] /R 90 >>"
+    forged = replace(plan, blockers=(), object_revisions=(ObjectRevision(ref, (("/MK", mk),)),))
+
+    with pytest.raises(VerificationError, match="border shades"):
+        verify_transform(source, _candidate(source, forged), forged)
