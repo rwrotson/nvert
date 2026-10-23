@@ -4,7 +4,7 @@ from dataclasses import dataclass
 
 from pypdf.errors import PdfReadError
 
-from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.decode import IndependentContentDecoder, _png_prediction
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.images import recolor_packed_gray, recolor_samples
 from nvert.services.pdf_v2.inline_syntax import (
@@ -29,6 +29,9 @@ from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
 _MAX_INLINE_ENCODED_BYTES = 4 * 1024 * 1024
 _EIGHT_BITS = 8
+_TIFF_PREDICTOR = 2
+_PNG_ADAPTIVE = 15
+_PNG_FIRST = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +97,36 @@ def _encode_samples(samples: bytes, filters: tuple[str, ...], max_lzw_clear_code
     return encoded
 
 
+def _predict_samples(samples: bytes, image: InlineImage) -> bytes:
+    predictor = image.predictor
+    if predictor is None:
+        raise ValueError("inline image DecodeParms recoloring is unsupported")
+    if predictor == 1:
+        return samples
+    row_width = (image.width * image.channels * image.bits + 7) // 8
+    if predictor == _TIFF_PREDICTOR:
+        output = bytearray(samples)
+        for row in range(0, len(samples), row_width):
+            for offset in range(image.channels, row_width):
+                index = row + offset
+                output[index] = (samples[index] - samples[index - image.channels]) & 255
+        return bytes(output)
+    filter_byte = predictor - _PNG_FIRST if predictor < _PNG_ADAPTIVE else 0
+    bytes_per_pixel = max(1, (image.channels * image.bits + 7) // 8)
+    output = bytearray()
+    previous = bytes(row_width)
+    for row in range(0, len(samples), row_width):
+        current = samples[row : row + row_width]
+        output.append(filter_byte)
+        for offset, value in enumerate(current):
+            left = current[offset - bytes_per_pixel] if offset >= bytes_per_pixel else 0
+            above = previous[offset]
+            upper_left = previous[offset - bytes_per_pixel] if offset >= bytes_per_pixel else 0
+            output.append((value - _png_prediction(filter_byte, left, above, upper_left)) & 255)
+        previous = current
+    return bytes(output)
+
+
 def recolor_inline_samples(
     image: InlineImage,
     operation: PaintOperation,
@@ -116,7 +149,9 @@ def recolor_inline_samples(
     if updated == samples:
         return image.data
     try:
-        encoded = _encode_samples(updated, image.filters, max_lzw_clear_codes)
+        encoded = _encode_samples(
+            _predict_samples(updated, image), image.filters, max_lzw_clear_codes
+        )
     except InspectionError as error:
         raise ValueError("inline image LZW encoding exceeds the clear-code limit") from error
     if has_end_word(encoded) and not has_end_word(image.data):
@@ -137,7 +172,7 @@ def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext)
         raise ValueError("inline image parsers disagree on pixel bytes")
     if image.stencil:
         raise ValueError("inline stencil recoloring is unsupported")
-    if image.params_present:
+    if image.params_present and image.predictor is None:
         raise ValueError("inline image DecodeParms recoloring is unsupported")
     return recolor_inline_samples(
         image, context.operation, max_lzw_clear_codes=context.max_lzw_clear_codes

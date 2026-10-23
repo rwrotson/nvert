@@ -1,8 +1,11 @@
 import hashlib
+import warnings
 import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
+from io import BytesIO
 
+from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
@@ -317,6 +320,37 @@ def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> b
     )
 
 
+def _decode_jpeg(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
+    if parameters and (
+        set(parameters) != {"/ColorTransform"} or parameters.get("/ColorTransform") != 0
+    ):
+        raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "JPEG parameters are not qualified")
+    if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "JPEG envelope is incomplete")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(data)) as image:
+                if image.format != "JPEG" or image.mode != "L":
+                    raise InspectionError(
+                        RejectionCode.UNSUPPORTED_FILTER, "JPEG sample format is not qualified"
+                    )
+                width, height = image.size
+                if width * height > budget.output:
+                    raise InspectionError(
+                        RejectionCode.RESOURCE_LIMIT, "JPEG exceeds decoder byte limit"
+                    )
+                image.load()
+                samples = image.tobytes()
+    except (Image.DecompressionBombWarning, Image.DecompressionBombError) as error:
+        raise InspectionError(
+            RejectionCode.RESOURCE_LIMIT, "JPEG exceeds decoder byte limit"
+        ) from error
+    except (OSError, ValueError, UnidentifiedImageError) as error:
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "JPEG data is invalid") from error
+    return samples
+
+
 def decode_plain_filter(name: str, data: bytes, limit: int) -> bytes:
     """Decode one ASCII or RunLength filter strictly within a byte limit."""
     match name:
@@ -351,15 +385,23 @@ def _decode_filter_chain(
         raise InspectionError(
             RejectionCode.UNSUPPORTED_FILTER, "content filter chain is not qualified"
         )
-    if names[0] in ("/FlateDecode", "/Fl"):
-        return _decode_flate(raw, parameters[0], budget)
-    if names[0] in ("/LZWDecode", "/LZW"):
-        return _decode_lzw(raw, parameters[0], budget)
-    if parameters[0]:
+    return _decode_single_filter(names[0], parameters[0], raw, budget)
+
+
+def _decode_single_filter(
+    name: str, parameters: DictionaryObject, raw: bytes, budget: _Budget
+) -> bytes:
+    if name in ("/FlateDecode", "/Fl"):
+        return _decode_flate(raw, parameters, budget)
+    if name in ("/LZWDecode", "/LZW"):
+        return _decode_lzw(raw, parameters, budget)
+    if name in ("/DCTDecode", "/DCT"):
+        return _decode_jpeg(raw, parameters, budget)
+    if parameters:
         raise InspectionError(
             RejectionCode.UNSUPPORTED_FILTER, "content filter parameters are not qualified"
         )
-    return decode_plain_filter(names[0], raw, budget.output)
+    return decode_plain_filter(name, raw, budget.output)
 
 
 def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None:
@@ -370,6 +412,8 @@ def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None
                 RejectionCode.UNSUPPORTED_FILTER, "parameters require a content filter"
             )
         return None
+    if _is_jpeg_stream(stream) and stream.get("/Subtype") != "/Image":
+        raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "JPEG content is not qualified")
     names = (
         tuple(str(item) for item in filters)
         if isinstance(filters, ArrayObject)
@@ -381,6 +425,16 @@ def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder work limit")
     parameters = _filter_parameters(stream, len(names))
     return _decode_filter_chain(names, parameters, raw, budget)
+
+
+def _is_jpeg_stream(stream: StreamObject) -> bool:
+    filters = stream.get("/Filter")
+    names = (
+        tuple(str(item) for item in filters)
+        if isinstance(filters, ArrayObject)
+        else (str(filters),)
+    )
+    return len(names) == 1 and names[0] in ("/DCTDecode", "/DCT")
 
 
 def _open_reader(source: bytes, password: str) -> PdfReader:
@@ -399,13 +453,7 @@ def _decode_ref(reader: PdfReader, ref: ObjectRef, budget: _Budget) -> bytes:
         stream = IndirectObject(ref.number, ref.generation, reader).get_object()
         if not isinstance(stream, StreamObject):
             raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page content is not a stream")
-        checked = _validate_filter_data(stream, budget)
-        with apply_configuration(
-            zlib_maximum_output_length=budget.work + 1,
-            lzw_maximum_output_length=budget.output,
-            stream_decoding_work_maximum_length=budget.work,
-        ):
-            decoded = stream.get_data()
+        decoded, checked = _decode_checked_stream(stream, budget)
     except LimitReachedError as error:
         raise InspectionError(
             RejectionCode.RESOURCE_LIMIT, "page exceeds decoder work limit"
@@ -421,6 +469,20 @@ def _decode_ref(reader: PdfReader, ref: ObjectRef, budget: _Budget) -> bytes:
     if checked is not None and decoded != checked:
         raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "content decoders disagree")
     return decoded
+
+
+def _decode_checked_stream(stream: StreamObject, budget: _Budget) -> tuple[bytes, bytes | None]:
+    checked = _validate_filter_data(stream, budget)
+    if _is_jpeg_stream(stream):
+        if checked is None:
+            raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "JPEG has no decoded bytes")
+        return checked, checked
+    with apply_configuration(
+        zlib_maximum_output_length=budget.work + 1,
+        lzw_maximum_output_length=budget.output,
+        stream_decoding_work_maximum_length=budget.work,
+    ):
+        return stream.get_data(), checked
 
 
 def _page_budget(policy: InspectionPolicy, remaining: int) -> _Budget:

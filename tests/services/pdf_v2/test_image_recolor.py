@@ -8,6 +8,7 @@ from typing import Any, cast
 
 import pikepdf
 import pytest
+from PIL import Image
 from pypdf import PdfReader
 from pypdf._codecs._codecs import LzwCodec
 from pypdf.generic import DictionaryObject, StreamObject
@@ -20,13 +21,16 @@ from nvert.services.pdf_v2 import (
     TransformPolicy,
     plan_bytes,
 )
-from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.decode import decode_stream_bytes
+from nvert.services.pdf_v2.errors import InspectionError, VerificationError
 from nvert.services.pdf_v2.inline_images import _encode_samples
-from nvert.services.pdf_v2.inline_syntax import scan_inline_images
-from nvert.services.pdf_v2.types import ObjectRef, ObjectRevision
+from nvert.services.pdf_v2.inline_syntax import decode_inline_samples, scan_inline_images
+from nvert.services.pdf_v2.lzw import encode_lzw
+from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef, ObjectRevision
 from nvert.services.pdf_v2.verify_images import (
     _check_packed_image_color_key,
     _image_color_key,
+    _image_explicit_mask,
     _image_format,
     _image_soft_mask,
     expected_packed_bytes,
@@ -86,6 +90,48 @@ def _unfiltered_image_pdf(
     return output.getvalue()
 
 
+def _gray_jpeg_pdf(samples: bytes, *, parameters: pikepdf.Dictionary | None = None) -> bytes:
+    encoded = BytesIO()
+    Image.frombytes("L", (2, 2), samples).save(encoded, format="JPEG", quality=100)
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(encoded.getvalue())
+    image.Type = pikepdf.Name.XObject
+    image.Subtype = pikepdf.Name.Image
+    image.Width = image.Height = 2
+    image.BitsPerComponent = 8
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    image.Filter = pikepdf.Name.DCTDecode
+    if parameters is not None:
+        image.DecodeParms = parameters
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    return output.getvalue()
+
+
+def _rgb_jpeg_pdf(samples: bytes, *, parameters: pikepdf.Dictionary | None = None) -> bytes:
+    encoded = BytesIO()
+    Image.frombytes("RGB", (2, 2), samples).save(encoded, format="JPEG", quality=100)
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(encoded.getvalue())
+    image.Type = pikepdf.Name.XObject
+    image.Subtype = pikepdf.Name.Image
+    image.Width = image.Height = 2
+    image.BitsPerComponent = 8
+    image.ColorSpace = pikepdf.Name.DeviceRGB
+    image.Filter = pikepdf.Name.DCTDecode
+    if parameters is not None:
+        image.DecodeParms = parameters
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    return output.getvalue()
+
+
 @pytest.mark.parametrize(
     ("bits", "space", "size", "samples", "expected"),
     [
@@ -115,6 +161,224 @@ def test_unfiltered_image_recolors(
         assert image.read_bytes() == expected
         assert image.Width == size[0]
         assert image.Height == size[1]
+
+
+@pytest.mark.parametrize("parameters", [None, pikepdf.Dictionary(ColorTransform=0)])
+def test_grayscale_jpeg_image_recolors_losslessly(parameters: pikepdf.Dictionary | None) -> None:
+    samples = bytes((0, 64, 128, 255))
+    source = _gray_jpeg_pdf(samples, parameters=parameters)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        raw = pdf.pages[0].Resources.XObject.Im.read_raw_bytes()
+    with Image.open(BytesIO(raw)) as jpeg:
+        decoded = jpeg.tobytes()
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.Filter == pikepdf.Name.FlateDecode
+        assert image.read_bytes() == bytes(255 - value for value in decoded)
+
+
+@pytest.mark.parametrize("parameters", [None, pikepdf.Dictionary(ColorTransform=1)])
+def test_rgb_jpeg_image_remains_blocked(parameters: pikepdf.Dictionary | None) -> None:
+    source = _rgb_jpeg_pdf(
+        bytes((0, 40, 80, 120, 160, 200, 255, 30, 60, 90, 130, 170)), parameters=parameters
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_rgb_jpeg_rejects_unqualified_color_transform() -> None:
+    source = _rgb_jpeg_pdf(bytes(range(12)), parameters=pikepdf.Dictionary(ColorTransform=0))
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    "parameters", [pikepdf.Dictionary(ColorTransform=1), pikepdf.Dictionary(Predictor=1)]
+)
+def test_grayscale_jpeg_rejects_unqualified_parameters(parameters: pikepdf.Dictionary) -> None:
+    source = _gray_jpeg_pdf(bytes((0, 64, 128, 255)), parameters=parameters)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_grayscale_jpeg_decoder_rejects_color_transform() -> None:
+    source = _gray_jpeg_pdf(
+        bytes((0, 64, 128, 255)), parameters=pikepdf.Dictionary(ColorTransform=1)
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+
+    with pytest.raises(InspectionError, match="JPEG parameters are not qualified"):
+        decode_stream_bytes(source, ref)
+
+
+@pytest.mark.parametrize(
+    "payload", [b"not a jpeg", b"\xff\xd8\xff\xd9x", b"\xff\xd8garbage\xff\xd9"]
+)
+def test_grayscale_jpeg_rejects_invalid_data(payload: bytes) -> None:
+    source = _gray_jpeg_pdf(bytes((0, 64, 128, 255)))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Resources.XObject.Im.write(payload, filter=pikepdf.Name.DCTDecode)
+        output = BytesIO()
+        pdf.save(output, compress_streams=False)
+
+    plan = plan_bytes(
+        output.getvalue(), Invert(canvas="preserve"), TransformPolicy(images="recolor")
+    )
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_grayscale_jpeg_respects_decoded_byte_limit() -> None:
+    source = _gray_jpeg_pdf(bytes((0, 64, 128, 255)))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+
+    with pytest.raises(InspectionError, match="JPEG exceeds decoder byte limit"):
+        decode_stream_bytes(
+            source, ref, policy=InspectionPolicy(max_page_content_bytes=3, decode_work_factor=1000)
+        )
+
+
+def test_grayscale_jpeg_rejects_pdf_dimensions_that_disagree_with_samples() -> None:
+    source = _gray_jpeg_pdf(bytes((0, 64, 128, 255)))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Resources.XObject.Im.Width = 3
+        output = BytesIO()
+        pdf.save(output, compress_streams=False)
+
+    plan = plan_bytes(
+        output.getvalue(), Invert(canvas="preserve"), TransformPolicy(images="recolor")
+    )
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_cmyk_jpeg_image_remains_blocked() -> None:
+    encoded = BytesIO()
+    Image.frombytes("CMYK", (1, 1), b"\x10\x20\x30\x40").save(encoded, format="JPEG")
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(encoded.getvalue())
+    image.Type = pikepdf.Name.XObject
+    image.Subtype = pikepdf.Name.Image
+    image.Width = image.Height = 1
+    image.BitsPerComponent = 8
+    image.ColorSpace = pikepdf.Name.DeviceCMYK
+    image.Filter = pikepdf.Name.DCTDecode
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+    with pytest.raises(InspectionError, match="JPEG sample format"):
+        decode_stream_bytes(source, ref)
+
+
+def test_image_in_single_form_recolors(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"x", gray=True)
+        form = pdf.make_stream(
+            b"/Im Do",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+            Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image)),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.counts.images_recolored == 1
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Fm.Resources.XObject.Im
+        assert image.read_bytes() == b"\x87"
+
+
+def test_image_in_repeated_form_remains_blocked(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"x", gray=True)
+        form = pdf.make_stream(
+            b"/Im Do",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+            Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image)),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do /Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_image_in_form_without_own_resources_remains_blocked(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"x", gray=True)
+        form = pdf.make_stream(
+            b"/Im Do",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form, Im=image))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_image_in_nested_form_remains_blocked(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"x", gray=True)
+        inner = pdf.make_stream(
+            b"/Im Do",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+            Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image)),
+        )
+        outer = pdf.make_stream(
+            b"/Inner Do",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+            Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Inner=inner)),
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=outer))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
 
 
 def test_unfiltered_image_rejects_decoder_parameters() -> None:
@@ -1177,6 +1441,46 @@ def test_skip_preserves_dct_color_transform(
     assert image.data == _JPEG_ENVELOPE
 
 
+@pytest.mark.parametrize("prefix", [b"", b"/DP [null << /ColorTransform 1 >>] "])
+def test_skip_preserves_wrapped_dct_parameters(content_pdf: Build, prefix: bytes) -> None:
+    encoded = _JPEG_ENVELOPE.hex().encode() + b">"
+    header = b"BI /W 1 /H 1 /CS /G /BPC 8 "
+    if prefix:
+        header += prefix + b"/F [/AHx /DCT] "
+    else:
+        header += b"/F [/AHx /DCT] /DP [null << /ColorTransform 0 >>] "
+    source = content_pdf(header + b"ID " + encoded + b" EI 0.2 g 0 0 1 1 re f")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert scan_inline_images(content)[0].data == encoded
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        b"[<< /ColorTransform 0 >>]",
+        b"[<< /ColorTransform 0 >> null]",
+        b"[null null]",
+        b"[null << /Predictor 1 >>]",
+        b"[null << /ColorTransform 2 >>]",
+    ],
+)
+def test_inline_parser_rejects_invalid_wrapped_dct_parameters(parameters: bytes) -> None:
+    encoded = _JPEG_ENVELOPE.hex().encode() + b">"
+    content = (
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] /DP " + parameters + b" ID " + encoded + b" EI"
+    )
+
+    with pytest.raises(ValueError, match="JPEG DecodeParms"):
+        scan_inline_images(content)
+
+
 @pytest.mark.parametrize(
     "parameters",
     [
@@ -1574,12 +1878,125 @@ def test_skip_preserves_inline_decode_parameters(content_pdf: Build, parameters:
     assert zlib.decompress(image.data) == b"x"
 
 
-def test_recolor_rejects_inline_decode_parameters(content_pdf: Build) -> None:
+@pytest.mark.parametrize(
+    ("predictor", "encoded_samples"),
+    [
+        (1, b"\x00\x40\x80\xff"),
+        (2, b"\x00\x40\x80\x7f"),
+        (10, b"\x00\x00\x40\x00\x80\xff"),
+        (11, b"\x01\x00\x40\x01\x80\x7f"),
+        (12, b"\x02\x00\x40\x02\x80\xbf"),
+        (13, b"\x03\x00\x40\x03\x80\x9f"),
+        (14, b"\x04\x00\x40\x04\x80\x7f"),
+        (15, b"\x00\x00\x40\x00\x80\xff"),
+    ],
+)
+def test_recolor_inline_flate_predictor(
+    content_pdf: Build, predictor: int, encoded_samples: bytes
+) -> None:
+    header = (
+        b"BI /W 2 /H 2 /CS /G /BPC 8 /F /Fl /DP << /Predictor "
+        + str(predictor).encode()
+        + (b" >> ID " if predictor == 1 else b" /Columns 2 /Colors 1 /BitsPerComponent 8 >> ID ")
+    )
+    source = content_pdf(header + zlib.compress(encoded_samples) + b" EI")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert image.predictor == predictor
+    assert decode_inline_samples(image, max_lzw_clear_codes=1024) == b"\xff\xbf\x7f\x00"
+
+
+def test_recolor_packed_inline_png_predictor_preserves_padding(content_pdf: Build) -> None:
     source = content_pdf(
-        b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl /DP << /Predictor 1 >> ID "
+        b"BI /W 3 /H 2 /CS /G /BPC 2 /F /Fl "
+        b"/DP << /Predictor 15 /Columns 3 /Colors 1 /BitsPerComponent 2 >> ID "
+        + zlib.compress(b"\x00\x1b\x00\xe4")
+        + b" EI"
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert (
+        decode_inline_samples(scan_inline_images(content)[0], max_lzw_clear_codes=1024)
+        == b"\xe7\x18"
+    )
+
+
+def test_recolor_inline_lzw_png_predictor(content_pdf: Build) -> None:
+    predicted = b"\x00\x00\x40\x00\x80\xff"
+    source = content_pdf(
+        b"BI /W 2 /H 2 /CS /G /BPC 8 /F /LZW "
+        b"/DP << /Predictor 15 /Columns 2 /Colors 1 /BitsPerComponent 8 /EarlyChange 1 >> ID "
+        + encode_lzw(predicted, max_clear_codes=1024)
+        + b" EI"
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert (
+        decode_inline_samples(scan_inline_images(content)[0], max_lzw_clear_codes=1024)
+        == b"\xff\xbf\x7f\x00"
+    )
+
+
+def test_recolor_rejects_unqualified_inline_decode_parameters(content_pdf: Build) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl /DP << /Predictor 9 >> ID "
         + zlib.compress(b"x")
         + b" EI"
     )
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    ("filter_name", "parameters"),
+    [
+        (b"/Fl", b"<< /Predictor 2 /Columns 2 /Colors 1 /BitsPerComponent 8 >>"),
+        (b"/Fl", b"<< /Predictor 15 /Columns 2 /Colors 1 /BitsPerComponent 4 >>"),
+        (b"/LZW", b"<< /Predictor 1 /EarlyChange 0 >>"),
+        (b"/AHx", b"<< /Predictor 1 >>"),
+    ],
+)
+def test_recolor_rejects_unqualified_inline_predictor(
+    content_pdf: Build, filter_name: bytes, parameters: bytes
+) -> None:
+    samples = b"x"
+    encoded = (
+        zlib.compress(samples)
+        if filter_name == b"/Fl"
+        else encode_lzw(samples, max_clear_codes=1024)
+        if filter_name == b"/LZW"
+        else samples.hex().encode() + b">"
+    )
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F "
+        + filter_name
+        + b" /DP "
+        + parameters
+        + b" ID "
+        + encoded
+        + b" EI"
+    )
+
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
@@ -2525,6 +2942,145 @@ def test_recolor_rejects_image_mask_or_conflicting_masks(
     ]
 
 
+def test_recolor_preserves_explicit_image_mask(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = pdf.make_stream(
+            b"\xa0",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=3,
+            Height=1,
+            ImageMask=True,
+        )
+        image = _image(pdf, bytes((10, 20, 30)) * 3)
+        image.Width = 3
+        image.Mask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == bytes((245, 235, 225)) * 3
+        assert image.Mask.read_bytes() == b"\xa0"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("ImageMask", False),
+        ("ImageMask", pikepdf.Name.Image),
+        ("Subtype", pikepdf.Name.Form),
+        ("BitsPerComponent", 1),
+        ("ColorSpace", pikepdf.Name.DeviceGray),
+        ("Width", 2),
+        ("Height", 2),
+        ("Decode", pikepdf.Array([0, 0])),
+        ("Filter", pikepdf.Name.DCTDecode),
+        ("Mask", pikepdf.Array([0, 1])),
+        ("SMask", pikepdf.Array([0, 1])),
+        ("Matte", pikepdf.Array([0])),
+        ("SMaskInData", 1),
+        ("Alternates", pikepdf.Array([])),
+        ("OPI", pikepdf.Dictionary()),
+    ],
+)
+def test_recolor_rejects_unqualified_explicit_image_mask(
+    content_pdf: Build, field: str, value: object
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = pdf.make_stream(
+            b"\xa0",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=3,
+            Height=1,
+            ImageMask=True,
+        )
+        mask["/" + field] = value
+        image = _image(pdf, bytes((10, 20, 30)) * 3)
+        image.Width = 3
+        image.Mask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+    reader = PdfReader(BytesIO(source))
+    page_resources = reader.pages[0]["/Resources"]
+    assert isinstance(page_resources, DictionaryObject)
+    xobjects = page_resources["/XObject"]
+    assert isinstance(xobjects, DictionaryObject)
+    image = xobjects["/Im"]
+    assert isinstance(image, StreamObject)
+    with pytest.raises(VerificationError):
+        _image_explicit_mask(image)
+
+
+def test_recolor_rejects_explicit_mask_with_wrong_sample_count(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = pdf.make_stream(
+            b"\xa0\x00",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=3,
+            Height=1,
+            ImageMask=True,
+        )
+        image = _image(pdf, bytes((10, 20, 30)) * 3)
+        image.Width = 3
+        image.Mask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+    assert "explicit mask sample count" in plan.blockers[0].message
+
+
+@pytest.mark.parametrize("kind", ["direct", "nonstream", "conflicting"])
+def test_recolor_rejects_invalid_explicit_mask_reference(content_pdf: Build, kind: str) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, bytes((10, 20, 30)))
+        if kind == "direct":
+            image.Mask = pikepdf.Dictionary(ImageMask=True)
+        elif kind == "nonstream":
+            image.Mask = pdf.make_indirect(pikepdf.Dictionary(ImageMask=True))
+        else:
+            image.Mask = pdf.make_stream(
+                b"\x80",
+                Type=pikepdf.Name.XObject,
+                Subtype=pikepdf.Name.Image,
+                Width=1,
+                Height=1,
+                ImageMask=True,
+            )
+            image.SMask = _image(pdf, b"\x80", gray=True)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+    reader = PdfReader(BytesIO(source))
+    page_resources = reader.pages[0]["/Resources"]
+    assert isinstance(page_resources, DictionaryObject)
+    xobjects = page_resources["/XObject"]
+    assert isinstance(xobjects, DictionaryObject)
+    image = xobjects["/Im"]
+    assert isinstance(image, StreamObject)
+    with pytest.raises(VerificationError):
+        _image_explicit_mask(image)
+
+
 @pytest.mark.parametrize("decode", [None, [0, 1], [1, 0]])
 def test_recolor_preserves_soft_mask_pixels(content_pdf: Build, decode: list[int] | None) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
@@ -2548,6 +3104,37 @@ def test_recolor_preserves_soft_mask_pixels(content_pdf: Build, decode: list[int
         assert image.SMask.read_bytes() == b"\x40"
         if decode is not None:
             assert list(image.SMask.Decode) == decode
+
+
+@pytest.mark.parametrize(
+    ("bits", "alpha"),
+    [(1, b"\xa0\x60"), (2, b"\x1b\xe4"), (4, b"\x12\x30\x45\x60")],
+)
+def test_recolor_preserves_packed_soft_mask_pixels(
+    content_pdf: Build, bits: int, alpha: bytes
+) -> None:
+    samples = bytes((10, 20, 30)) * 6
+
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        mask = _packed_image(pdf, alpha, bits, 3, 2)
+        image = _image(pdf, samples)
+        image.Width = 3
+        image.Height = 2
+        image.SMask = mask
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        assert image.read_bytes() == bytes((245, 235, 225)) * 6
+        assert image.SMask.read_bytes() == alpha
 
 
 def test_recolor_preserves_predicted_soft_mask_pixels(content_pdf: Build) -> None:
@@ -2603,7 +3190,7 @@ def test_recolor_verifier_rejects_changed_soft_mask_pixels(
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("BitsPerComponent", 4),
+        ("BitsPerComponent", 16),
         ("ColorSpace", pikepdf.Name.DeviceRGB),
         ("Width", 2),
         ("Height", 2),

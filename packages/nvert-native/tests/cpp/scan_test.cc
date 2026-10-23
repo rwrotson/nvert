@@ -510,13 +510,22 @@ TEST(ScanTest, ScansWrappedDctInlineImageAndColorTransform) {
       "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
       "/DP << /ColorTransform 1 >> ID ";
   with_transform_one.append(JpegEnvelope()).append(" EI");
-  const std::vector<std::string> contents = {
+  const std::string wrapped_parameters =
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
-      "ID ffd8ffda0002ffd9> EI",
+      "/DP [null << /ColorTransform 0 >>] ID ffd8ffda0002ffd9> EI";
+  const std::string early_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 "
+      "/DP [null << /ColorTransform 1 >>] /F [/AHx /DCT] "
+      "ID ffd8ffda0002ffd9> EI";
+  const std::string wrapped_hex =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "ID ffd8ffda0002ffd9> EI";
+  const std::string wrapped_hex_run_length =
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /RL /DCT] "
-      "ID 07ffd8ffda0002ffd980> EI",
-      with_parameters,
-      with_transform_one,
+      "ID 07ffd8ffda0002ffd980> EI";
+  const std::vector<std::string> contents = {
+      wrapped_hex,        wrapped_hex_run_length, with_parameters,
+      with_transform_one, wrapped_parameters,     early_parameters,
   };
   for (const std::string& content : contents) {
     const std::vector<LexicalSpan> spans = ScanOne(content);
@@ -534,6 +543,34 @@ TEST(ScanTest, RejectsMalformedDctInlineData) {
       "/DP << /ColorTransform 0 >> ID ffd8ffda0002ffd9> EI");
   std::string non_dct_parameters = "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ";
   non_dct_parameters.append("/DP << /ColorTransform 0 >> ID 78> EI");
+  const std::string wrong_array_length =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [<< /ColorTransform 0 >>] ID ffd8ffda0002ffd9> EI";
+  const std::string wrong_array_position =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [<< /ColorTransform 0 >> null] ID ffd8ffda0002ffd9> EI";
+  const std::string sole_dct_array =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+      "/DP [<< /ColorTransform 0 >>] ID " +
+      jpeg + " EI";
+  const std::string non_dct_array =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] "
+      "/DP [null << /ColorTransform 0 >>] ID 78> EI";
+  const std::string too_many_nulls =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [null null null null null null null null null] "
+      "ID ffd8ffda0002ffd9> EI";
+  const std::string duplicate_dict =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [<< /ColorTransform 0 >> << /ColorTransform 1 >>] "
+      "ID ffd8ffda0002ffd9> EI";
+  const std::string too_many_before_dict =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [null null null null null null null null "
+      "<< /ColorTransform 0 >>] ID ffd8ffda0002ffd9> EI";
+  const std::string invalid_array_item =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [null 1] ID ffd8ffda0002ffd9> EI";
   const std::vector<std::string> invalid = {
       "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + jpeg.substr(0, 8) + " EI",
@@ -554,6 +591,14 @@ TEST(ScanTest, RejectsMalformedDctInlineData) {
       "/DP << /ColorTransform 0 /Predictor 1 >> ID " +
           jpeg + " EI",
       non_dct_parameters,
+      wrong_array_length,
+      wrong_array_position,
+      sole_dct_array,
+      non_dct_array,
+      too_many_nulls,
+      duplicate_dict,
+      too_many_before_dict,
+      invalid_array_item,
   };
   for (const std::string& content : invalid) {
     EXPECT_NE(ErrorMessage([&content] {

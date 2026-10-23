@@ -11,6 +11,7 @@ from pypdf.generic import (
     DictionaryObject,
     FloatObject,
     NameObject,
+    NullObject,
     NumberObject,
     PdfObject,
     TextStringObject,
@@ -18,7 +19,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.colors import ColorFamily
-from nvert.services.pdf_v2.decode import decode_plain_filter, strict_flate
+from nvert.services.pdf_v2.decode import _apply_predictor, decode_plain_filter, strict_flate
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, decode_lzw, inline_lzw_length
 
@@ -53,6 +54,9 @@ _MAX_FILTER_CHAIN_LENGTH = 8
 MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 MAX_INLINE_JPEG_BYTES = 8 * 1024 * 1024
 _EIGHT_BITS = 8
+_TIFF_PREDICTOR = 2
+_PNG_PREDICTORS = range(10, 16)
+_PNG_FIRST = 10
 _INDEXED_ELEMENTS = 4
 _MAX_INDEX = 255
 _JPEG_PREFIX = 0xFF
@@ -87,6 +91,7 @@ class InlineImage:
     decode_present: bool = False
     params_present: bool = False
     decode_reversals: tuple[bool, ...] | None = ()
+    predictor: int | None = 1
 
 
 def skip_comment(stream: BytesIO) -> None:
@@ -195,9 +200,16 @@ def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bo
     if value is None:
         return False
     if filters and filters[-1] in DCT_FILTERS:
+        if len(filters) > 1:
+            if (
+                not isinstance(value, ArrayObject)
+                or len(value) != len(filters)
+                or any(not isinstance(item, NullObject) for item in value[:-1])
+            ):
+                raise ValueError("inline JPEG DecodeParms is unsupported")
+            value = value[-1]
         if (
-            len(filters) != 1
-            or not isinstance(value, DictionaryObject)
+            not isinstance(value, DictionaryObject)
             or set(value) != {NameObject("/ColorTransform")}
             or not isinstance(value["/ColorTransform"], NumberObject)
             or value["/ColorTransform"] not in (0, 1)
@@ -215,6 +227,46 @@ def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bo
     ):
         raise ValueError("inline image DecodeParms is unsupported")
     return True
+
+
+def _recolor_predictor(
+    value: PdfObject | None, filters: tuple[str, ...], width: int, channels: int, bits: int
+) -> int | None:
+    if value is None:
+        return 1
+    if (
+        len(filters) != 1
+        or filters[0] not in FLATE_FILTERS | LZW_FILTERS
+        or not isinstance(value, DictionaryObject)
+    ):
+        return None
+    return _qualified_predictor(value, filters[0] in LZW_FILTERS, width, channels, bits)
+
+
+def _qualified_predictor(
+    value: DictionaryObject, lzw: bool, width: int, channels: int, bits: int
+) -> int | None:
+    allowed = {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
+    if lzw:
+        allowed.add("/EarlyChange")
+    predictor = value.get("/Predictor", 1)
+    if (
+        any(str(key) not in allowed for key in value)
+        or not isinstance(predictor, NumberObject)
+        or (lzw and value.get("/EarlyChange", 1) != 1)
+    ):
+        return None
+    if predictor == 1:
+        return 1 if set(value) <= {NameObject("/Predictor"), NameObject("/EarlyChange")} else None
+    if (
+        (predictor != _TIFF_PREDICTOR and predictor not in _PNG_PREDICTORS)
+        or (predictor == _TIFF_PREDICTOR and bits != _EIGHT_BITS)
+        or value.get("/Columns", 1) != width
+        or value.get("/Colors", 1) != channels
+        or value.get("/BitsPerComponent", 8) != bits
+    ):
+        return None
+    return int(predictor)
 
 
 def _indexed_space(space: ArrayObject) -> tuple[InlineFamily, int]:
@@ -256,6 +308,7 @@ def _format(
     bool,
     bool,
     tuple[bool, ...] | None,
+    int | None,
 ]:
     width = _single(settings, "/W", "/Width")
     height = _single(settings, "/H", "/Height")
@@ -296,6 +349,7 @@ def _format(
     )
     filters = _filters(raw_filter)
     params_present = _parameters_present(parameters, filters)
+    predictor = _recolor_predictor(parameters, filters, width, channels, bits)
     if bits != _EIGHT_BITS and channels != 1:
         raise ValueError("inline image packed color space is unsupported")
     _validate_dct_format(filters, bits, family)
@@ -314,6 +368,7 @@ def _format(
         decoded_map,
         params_present,
         decode_reversals,
+        predictor,
     )
 
 
@@ -449,6 +504,7 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         decoded_map,
         params_present,
         decode_reversals,
+        predictor,
     ) = _format(_settings(stream))
     offset = stream.tell()
     length = _filtered_length(stream, filters[0], max_lzw_clear_codes) if filters else samples
@@ -481,6 +537,7 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         decoded_map,
         params_present,
         decode_reversals,
+        predictor,
     )
 
 
@@ -510,17 +567,30 @@ def scan_inline_images(
 
 def decode_inline_samples(image: InlineImage, *, max_lzw_clear_codes: int) -> bytes:
     """Decode an inline image's filter chain to exactly its declared sample bytes."""
+    if image.predictor is None:
+        raise ValueError("inline image DecodeParms recoloring is unsupported")
+    predicted_size = image.samples + (image.height if image.predictor >= _PNG_FIRST else 0)
     decoded = image.data
     try:
         for index, filter_name in enumerate(image.filters):
             if filter_name in LZW_FILTERS:
-                decoded = decode_lzw(decoded, image.samples, max_clear_codes=max_lzw_clear_codes)
+                decoded = decode_lzw(decoded, predicted_size, max_clear_codes=max_lzw_clear_codes)
             elif filter_name in FLATE_FILTERS:
-                decoded = strict_flate(decoded, image.samples)
+                decoded = strict_flate(decoded, predicted_size)
             else:
                 last = index == len(image.filters) - 1
                 limit = image.samples if last else 2 * MAX_INLINE_SAMPLES
                 decoded = decode_plain_filter(filter_name, decoded, limit)
+        if image.predictor != 1:
+            parameters = DictionaryObject(
+                {
+                    NameObject("/Predictor"): NumberObject(image.predictor),
+                    NameObject("/Columns"): NumberObject(image.width),
+                    NameObject("/Colors"): NumberObject(image.channels),
+                    NameObject("/BitsPerComponent"): NumberObject(image.bits),
+                }
+            )
+            decoded = _apply_predictor(decoded, parameters, image.samples)
     except InspectionError as error:
         raise ValueError("inline image filter data is invalid") from error
     if len(decoded) != image.samples:

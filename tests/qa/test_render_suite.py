@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pikepdf
 import pytest
+from PIL import Image
 
 from nvert.services.pdf_v2 import (
     Background,
@@ -340,6 +341,34 @@ def test_planned_unfiltered_image_recolor_matches_rendered_inversion(
 
 
 @pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_image_in_single_form_matches_rendered_inversion(tmp_path: Path, dpi: int) -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(PAGE_WIDTH, PAGE_HEIGHT))
+    image = pdf.make_stream(bytes((0, 85, 170, 255)))
+    image.Type = pikepdf.Name.XObject
+    image.Subtype = pikepdf.Name.Image
+    image.Width = image.Height = 2
+    image.BitsPerComponent = 8
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    form = pdf.make_stream(
+        b"/Im Do",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=pikepdf.Array([0, 0, 1, 1]),
+        Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image)),
+    )
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+    page.obj.Contents = pdf.make_stream(b"q 100 0 0 100 300 300 cm /Fm Do Q")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    original = output.getvalue()
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
 def test_planned_packed_inline_recolor_matches_rendered_inversion(tmp_path: Path, dpi: int) -> None:
     content = b"q 100 0 0 100 300 300 cm BI /W 3 /H 2 /CS /G /BPC 2 ID \x1b\xe4 EI Q"
     original = _contents(content)
@@ -357,6 +386,32 @@ def test_planned_reversed_inline_decode_matches_rendered_inversion(
         b"q 100 0 0 100 300 300 cm "
         b"BI /W 2 /H 2 /CS /RGB /BPC 8 /D [1 0 0 1 1 0] "
         b"ID \x00\x40\x80\xff\x20\x60\x80\xa0\xc0\x10\x50\x90 EI Q"
+    )
+    original = _contents(content)
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize(
+    ("predictor", "samples"),
+    [
+        (2, b"\x00\x40\x80\x7f"),
+        (15, b"\x00\x00\x40\x00\x80\xff"),
+    ],
+)
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_inline_predictor_matches_rendered_inversion(
+    tmp_path: Path, predictor: int, samples: bytes, dpi: int
+) -> None:
+    content = (
+        b"q 100 0 0 100 300 300 cm "
+        b"BI /W 2 /H 2 /CS /G /BPC 8 /F /Fl /DP << /Predictor "
+        + str(predictor).encode()
+        + b" /Columns 2 /Colors 1 /BitsPerComponent 8 >> ID "
+        + zlib.compress(samples)
+        + b" EI Q"
     )
     original = _contents(content)
 
@@ -748,25 +803,40 @@ def _image_variant(name: str) -> bytes:
         ColorSpace=pikepdf.Name.DeviceGray,
         Filter=pikepdf.Name.FlateDecode,
     )
-    if name == "soft-mask":
+    if name in ("soft-mask", "packed-soft-mask"):
         image.write(
             zlib.compress(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 90, 90, 90])),
             filter=pikepdf.Name.FlateDecode,
         )
         image.ColorSpace = pikepdf.Name.DeviceRGB
         image.SMask = pdf.make_stream(
-            zlib.compress(bytes([255, 128, 64, 0])),
+            zlib.compress(b"\xe0\x40" if name == "packed-soft-mask" else bytes([255, 128, 64, 0])),
             Type=pikepdf.Name.XObject,
             Subtype=pikepdf.Name.Image,
             Width=2,
             Height=2,
-            BitsPerComponent=8,
+            BitsPerComponent=2 if name == "packed-soft-mask" else 8,
             ColorSpace=pikepdf.Name.DeviceGray,
             Filter=pikepdf.Name.FlateDecode,
         )
     elif name == "color-key":
         # 120 and its inverse 135 stay transparent; 0, 200, and 255 stay opaque.
         image.Mask = pikepdf.Array([100, 155])
+    elif name == "explicit-mask":
+        image.Mask = pdf.make_stream(
+            b"\x80\x40",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Image,
+            Width=2,
+            Height=2,
+            ImageMask=True,
+        )
+    elif name == "gray-jpeg":
+        encoded = BytesIO()
+        Image.frombytes("L", (2, 2), bytes((0, 85, 170, 255))).save(
+            encoded, format="JPEG", quality=100
+        )
+        image.write(encoded.getvalue(), filter=pikepdf.Name.DCTDecode)
     elif name == "reversed-decode":
         image.Decode = pikepdf.Array([1, 0])
     else:
@@ -782,7 +852,18 @@ def _image_variant(name: str) -> bytes:
     return output.getvalue()
 
 
-@pytest.mark.parametrize("variant", ["soft-mask", "color-key", "reversed-decode", "indexed"])
+@pytest.mark.parametrize(
+    "variant",
+    [
+        "soft-mask",
+        "packed-soft-mask",
+        "color-key",
+        "explicit-mask",
+        "gray-jpeg",
+        "reversed-decode",
+        "indexed",
+    ],
+)
 @pytest.mark.parametrize("dpi", [72, 144])
 def test_planned_image_feature_recolor_matches_rendered_inversion(
     tmp_path: Path, variant: str, dpi: int

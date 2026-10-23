@@ -309,6 +309,7 @@ struct InlineHeader {
   bool decode_seen = false;
   std::size_t decode_values = 0;
   bool params_seen = false;
+  bool params_array = false;
   std::uint8_t params_bits = 0;
   bool dct_final = false;
   Filter filter = Filter::kNone;
@@ -463,11 +464,12 @@ struct InlineHeader {
     ++decode_values;
   }
 
-  void BeginParameters() {
+  void BeginParameters(bool array) {
     if (params_seen) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
     }
     params_seen = true;
+    params_array = array;
   }
 
   void AddParameter(const std::string& key, QPDFTokenizer::token_type_e type,
@@ -584,7 +586,8 @@ struct InlineHeader {
         (bits != 8 && channels != 1) ||
         (dct_final && (bits != 8 || indexed_space)) ||
         (dct_final && params_seen &&
-         (filter != Filter::kDct || params_bits != 32U)) ||
+         (params_bits != 32U || (params_array && filter == Filter::kDct) ||
+          (!params_array && filter != Filter::kDct))) ||
         (!dct_final && (params_bits & 32U) != 0) ||
         (decode_seen && decode_values != channels * 2) ||
         (params_seen && filter == Filter::kNone)) {
@@ -629,7 +632,8 @@ class InlineScanner {
       ConsumeIndexed(token);
       return;
     }
-    if (state_ == State::kParamsKey || state_ == State::kParamsValue) {
+    if (state_ == State::kParamsKey || state_ == State::kParamsValue ||
+        state_ == State::kParamsArrayItem) {
       ConsumeParameters(token);
       return;
     }
@@ -651,6 +655,9 @@ class InlineScanner {
       ConsumeHeaderValue(token);
     } else if (type == QPDFTokenizer::tt_word && token.getValue() == "BI") {
       header_ = {};
+      filter_count_ = 0;
+      params_count_ = 0;
+      params_dict_index_ = kMaxInlineFilterChain;
       state_ = State::kKey;
     }
   }
@@ -673,6 +680,7 @@ class InlineScanner {
     kIndexedClose,
     kParamsKey,
     kParamsValue,
+    kParamsArrayItem,
     kEnd,
   };
 
@@ -687,8 +695,12 @@ class InlineScanner {
       state_ = State::kDecodeValues;
     } else if ((key_ == "/DP" || key_ == "/DecodeParms") &&
                token.getType() == QPDFTokenizer::tt_dict_open) {
-      header_.BeginParameters();
+      header_.BeginParameters(false);
       state_ = State::kParamsKey;
+    } else if ((key_ == "/DP" || key_ == "/DecodeParms") &&
+               token.getType() == QPDFTokenizer::tt_array_open) {
+      header_.BeginParameters(true);
+      state_ = State::kParamsArrayItem;
     } else if ((key_ == "/CS" || key_ == "/ColorSpace") &&
                token.getType() == QPDFTokenizer::tt_array_open) {
       header_.BeginIndexed();
@@ -726,9 +738,28 @@ class InlineScanner {
   }
 
   void ConsumeParameters(const QPDFTokenizer::Token& token) {
-    if (state_ == State::kParamsKey) {
-      if (token.getType() == QPDFTokenizer::tt_dict_close) {
+    if (state_ == State::kParamsArrayItem) {
+      if (token.getType() == QPDFTokenizer::tt_array_close) {
         state_ = State::kKey;
+      } else if (token.getType() == QPDFTokenizer::tt_null &&
+                 params_count_ < kMaxInlineFilterChain) {
+        ++params_count_;
+      } else if (token.getType() == QPDFTokenizer::tt_dict_open &&
+                 params_count_ < kMaxInlineFilterChain &&
+                 params_dict_index_ == kMaxInlineFilterChain) {
+        params_dict_index_ = params_count_;
+        state_ = State::kParamsKey;
+      } else {
+        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
+      }
+    } else if (state_ == State::kParamsKey) {
+      if (token.getType() == QPDFTokenizer::tt_dict_close) {
+        if (header_.params_array) {
+          ++params_count_;
+          state_ = State::kParamsArrayItem;
+        } else {
+          state_ = State::kKey;
+        }
       } else if (token.getType() == QPDFTokenizer::tt_name) {
         param_key_ = token.getValue();
         state_ = State::kParamsValue;
@@ -784,6 +815,11 @@ class InlineScanner {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
     }
     const std::size_t data_start = end + 1;
+    if (header_.params_array &&
+        (filter_count_ < 2 || params_count_ != filter_count_ ||
+         params_dict_index_ != filter_count_ - 1 || !header_.dct_final)) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
+    }
     const std::size_t length = header_.DataLength(content_, data_start);
     const std::size_t data_end = data_start + length;
     if (data_end >= content_.size() || !IsWhite(content_[data_end])) {
@@ -804,6 +840,8 @@ class InlineScanner {
   std::vector<LexicalSpan>* spans_;
   State state_ = State::kOutside;
   std::size_t filter_count_ = 0;
+  std::size_t params_count_ = 0;
+  std::size_t params_dict_index_ = kMaxInlineFilterChain;
   InlineHeader header_;
   std::string key_;
   std::string param_key_;

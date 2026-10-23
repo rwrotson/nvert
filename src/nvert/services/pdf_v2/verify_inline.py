@@ -51,6 +51,7 @@ def _check_inline_pair(
         or before.decode_present != after.decode_present
         or before.decode_reversals != after.decode_reversals
         or before.params_present != after.params_present
+        or before.predictor != after.predictor
     ):
         raise fail("inline image parameters changed")
     if plan.images != "recolor" or not selected or isinstance(plan.operation, Background):
