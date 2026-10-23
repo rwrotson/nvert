@@ -173,6 +173,48 @@ def test_verifier_rejects_undecodable_inline_data(content_pdf: Build) -> None:
         _check_inline_pair(image, image, plan, INLINE_MAX_CLEAR_CODES, selected=True)
 
 
+def test_verifier_checks_reversed_inline_decode_independently(content_pdf: Build) -> None:
+    plan = plan_bytes(content_pdf(b"0.2 g 0 0 1 1 re f"), SetColor((0, 0, 0)), _RECOLOR)
+    before = replace(_gray(b"x"), decode_present=True, decode_reversals=(True,))
+    after = replace(before, data=b"\xff")
+
+    _check_inline_pair(before, after, plan, INLINE_MAX_CLEAR_CODES, selected=True)
+
+    with pytest.raises(VerificationError, match="parameters changed"):
+        _check_inline_pair(
+            before,
+            replace(after, decode_reversals=(False,)),
+            plan,
+            INLINE_MAX_CLEAR_CODES,
+            selected=True,
+        )
+    with pytest.raises(VerificationError, match="pixels differ"):
+        _check_inline_pair(
+            before, replace(after, data=b"\x00"), plan, INLINE_MAX_CLEAR_CODES, selected=True
+        )
+    unsupported = replace(before, decode_reversals=None)
+    with pytest.raises(VerificationError, match="Decode recoloring is unsupported"):
+        _check_inline_pair(unsupported, unsupported, plan, INLINE_MAX_CLEAR_CODES, selected=True)
+    with pytest.raises(VerificationError, match="pixels differ"):
+        _check_inline_pair(before, after, plan, INLINE_MAX_CLEAR_CODES, selected=False)
+
+
+@pytest.mark.parametrize(
+    ("image", "message"),
+    [
+        (replace(_gray(b"x"), family="Indexed"), "color space recoloring"),
+        (replace(_gray(b"x"), filters=("/DCT",)), "JPEG recoloring"),
+    ],
+)
+def test_verifier_rejects_unqualified_inline_recolor_format(
+    content_pdf: Build, image: InlineImage, message: str
+) -> None:
+    plan = plan_bytes(content_pdf(b"0.2 g 0 0 1 1 re f"), Invert(canvas="preserve"), _RECOLOR)
+
+    with pytest.raises(VerificationError, match=message):
+        _check_inline_pair(image, image, plan, INLINE_MAX_CLEAR_CODES, selected=True)
+
+
 def test_gray_sample_cannot_take_a_chromatic_target() -> None:
     with pytest.raises(VerificationError, match="another family"):
         _expected_sample((10,), "DeviceGray", SetColor((255, 0, 0)))

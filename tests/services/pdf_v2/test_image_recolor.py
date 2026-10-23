@@ -1105,10 +1105,110 @@ def test_inline_parser_follows_multiple_jpeg_scans() -> None:
     assert scan_inline_images(content)[0].data == _PROGRESSIVE_JPEG_ENVELOPE
 
 
-def test_inline_parser_rejects_chained_dct_filter() -> None:
+def test_inline_parser_rejects_invalid_chained_jpeg() -> None:
     content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID 00> EI"
 
-    with pytest.raises(ValueError, match="filter chain is unsupported"):
+    with pytest.raises(ValueError, match="JPEG"):
+        scan_inline_images(content)
+
+
+def test_inline_parser_rejects_chained_jpeg_with_trailing_data() -> None:
+    encoded = (_JPEG_ENVELOPE + b"x").hex().encode() + b">"
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID " + encoded + b" EI"
+
+    with pytest.raises(ValueError, match="trailing data"):
+        scan_inline_images(content)
+
+
+@pytest.mark.parametrize(
+    ("filters", "payload"),
+    [
+        (b"[/AHx /DCT]", _JPEG_ENVELOPE.hex().encode() + b">"),
+        (b"[/A85 /DCT]", base64.a85encode(_JPEG_ENVELOPE) + b"~>"),
+        (b"[/RL /DCT]", bytes((len(_JPEG_ENVELOPE) - 1,)) + _JPEG_ENVELOPE + b"\x80"),
+        (
+            b"[/AHx /RL /DCT]",
+            (bytes((len(_JPEG_ENVELOPE) - 1,)) + _JPEG_ENVELOPE + b"\x80").hex().encode() + b">",
+        ),
+    ],
+)
+def test_skip_preserves_wrapped_dct_inline_image(
+    content_pdf: Build, filters: bytes, payload: bytes
+) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F " + filters + b" ID " + payload + b" EI 0.2 g 0 0 1 1 re f"
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert scan_inline_images(content)[0].data == payload
+    assert b"0.8 g" in content
+
+
+@pytest.mark.parametrize("parameters", [b"/DP", b"/DecodeParms"])
+@pytest.mark.parametrize("transform", [0, 1])
+def test_skip_preserves_dct_color_transform(
+    content_pdf: Build, parameters: bytes, transform: int
+) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+        + parameters
+        + b" << /ColorTransform "
+        + str(transform).encode()
+        + b" >> ID "
+        + _JPEG_ENVELOPE
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert image.params_present
+    assert image.data == _JPEG_ENVELOPE
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        b"<< /ColorTransform 2 >>",
+        b"<< /Predictor 1 >>",
+        b"<< >>",
+    ],
+)
+def test_inline_parser_rejects_invalid_dct_parameters(parameters: bytes) -> None:
+    content = (
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT /DP " + parameters + b" ID " + _JPEG_ENVELOPE + b" EI"
+    )
+
+    with pytest.raises(ValueError, match="JPEG DecodeParms"):
+        scan_inline_images(content)
+
+
+def test_inline_parser_rejects_direct_parameters_for_chained_dct() -> None:
+    encoded = _JPEG_ENVELOPE.hex().encode() + b">"
+    content = (
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+        b"/DP << /ColorTransform 0 >> ID " + encoded + b" EI"
+    )
+
+    with pytest.raises(ValueError, match="JPEG DecodeParms"):
+        scan_inline_images(content)
+
+
+def test_inline_parser_rejects_decode_parameters_without_filter() -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /DP << /Predictor 1 >> ID x EI"
+
+    with pytest.raises(ValueError, match="DecodeParms is unsupported"):
         scan_inline_images(content)
 
 
@@ -1401,8 +1501,31 @@ def test_skip_preserves_inline_decode_array(content_pdf: Build, decode: bytes) -
     assert b"0.8 g" in content
 
 
-def test_recolor_rejects_inline_decode_array(content_pdf: Build) -> None:
-    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0] ID x EI")
+@pytest.mark.parametrize(
+    ("header", "samples", "target", "expected"),
+    [
+        (b"/CS /G /BPC 8 /D [1 0]", b"x", (0, 0, 0), b"\xff"),
+        (b"/CS /G /BPC 8 /Decode [0 1]", b"x", (0, 0, 0), b"\x00"),
+        (b"/CS /RGB /BPC 8 /D [1 0 0 1 1 0]", b"xyz", (0, 0, 0), b"\xff\x00\xff"),
+        (b"/CS /G /BPC 2 /D [1 0]", b"\x1b", (0, 0, 0), b"\xdb"),
+    ],
+)
+def test_recolor_inline_decode_array(
+    content_pdf: Build, header: bytes, samples: bytes, target: tuple[int, int, int], expected: bytes
+) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 " + header + b" ID " + samples + b" EI")
+    plan = plan_bytes(source, SetColor(target), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert scan_inline_images(content)[0].data == expected
+
+
+def test_recolor_rejects_unqualified_inline_decode_array(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /D [0.2 0.8] ID x EI")
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
@@ -1581,7 +1704,7 @@ def test_recolor_inline_filter_chain(
     "filters",
     [
         b"[/Fl /AHx]",
-        b"[/AHx /DCT]",
+        b"[/Fl /DCT]",
         b"[/AHx /Fl /Fl]",
         b"[/AHx /RL /A85 /AHx /RL /A85 /AHx /RL /Fl]",
     ],

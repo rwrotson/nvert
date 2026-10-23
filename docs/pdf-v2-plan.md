@@ -2786,7 +2786,9 @@ pixels. Shared uses of one image receive one stream revision.
   `/BPC`, and a qualified fixed-length or lossless filter keeps its data unchanged. Recolor mode
   rejects it until its fill-color semantics are qualified.
 - With `images=skip`, `/D` (or `/Decode`) may contain a direct numeric array with two entries per
-  channel. The original header and samples stay unchanged; recolor mode rejects this mapping.
+  channel. The original header and samples stay unchanged. Recolor mode accepts identity or
+  reversed per-channel pairs for DeviceGray and DeviceRGB and applies the color operation in the
+  decoded color space. Other numeric pairs remain skip-only.
 - With `images=skip`, `/DP` (or `/DecodeParms`) may contain a direct dictionary of integer
   `/Predictor`, `/Columns`, `/Colors`, `/BitsPerComponent`, and `/EarlyChange` values when a
   qualified filter is present. The encoded data stays unchanged; recolor mode rejects it.
@@ -2794,10 +2796,12 @@ pixels. Shared uses of one image receive one stream revision.
   framing and keep their encoded data unchanged. Recolor mode rejects them.
 - With `images=skip`, Indexed inline images with a direct DeviceGray, DeviceRGB, or DeviceCMYK
   lookup string of exact length keep their encoded data unchanged. Recolor mode rejects them.
-- With `images=skip`, an 8-bit DeviceGray, DeviceRGB, or DeviceCMYK DCT inline image with one
-  `/DCT` or `/DCTDecode` filter keeps its JPEG data unchanged. The scanner follows JPEG segment
-  lengths and entropy markers through the first end-of-image marker, up to 8 MiB; recolor mode
-  rejects the image. Chained DCT filters and DCT DecodeParms remain blockers.
+- With `images=skip`, an 8-bit DeviceGray, DeviceRGB, or DeviceCMYK DCT inline image keeps its
+  encoded data unchanged. The JPEG may be the sole `/DCT` or `/DCTDecode` filter or the final
+  filter after qualified ASCII or RunLength stages. Direct `/DP << /ColorTransform 0|1 >>` is
+  accepted for a sole DCT filter. A sole DCT scan follows JPEG segments and entropy markers to
+  the first end-of-image marker, up to 8 MiB. Wrapped JPEG data is checked after outer decoding;
+  recolor mode rejects the image.
 - The native scanner rejects every other inline header in both policies.
 
 #### Annotations and forms
@@ -2886,8 +2890,8 @@ Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
 - Recolor Image XObjects drawn inside Form XObjects, with resource isolation for shared Forms (12).
 - Qualify more soft-mask formats, image-stream masks, `/Matte`, and embedded alpha with explicit
   checks that coverage and premultiplied colors remain correct (7).
-- Qualify inline stencil fill colors, `/D` mappings, and `/DP` predictors in `images=recolor`;
-  qualify chained DCT filters and DCT DecodeParms for `images=skip`.
+- Qualify inline stencil fill colors and `/DP` predictors in `images=recolor`;
+  qualify DCT DecodeParms arrays for chained filters in `images=skip`.
 - Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
   button colors through generated appearance streams.
 - Extend annotation appearance handling to programs with text, graphics-state operators,

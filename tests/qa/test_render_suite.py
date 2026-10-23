@@ -350,6 +350,22 @@ def test_planned_packed_inline_recolor_matches_rendered_inversion(tmp_path: Path
 
 
 @pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_reversed_inline_decode_matches_rendered_inversion(
+    tmp_path: Path, dpi: int
+) -> None:
+    content = (
+        b"q 100 0 0 100 300 300 cm "
+        b"BI /W 2 /H 2 /CS /RGB /BPC 8 /D [1 0 0 1 1 0] "
+        b"ID \x00\x40\x80\xff\x20\x60\x80\xa0\xc0\x10\x50\x90 EI Q"
+    )
+    original = _contents(content)
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
 def test_planned_annotation_recolor_matches_rendered_inversion(
     make_pdf: Callable[..., Path], tmp_path: Path, dpi: int
 ) -> None:

@@ -501,8 +501,39 @@ TEST(ScanTest, ScansDctInlineImageThroughJpegEndMarker) {
   EXPECT_EQ(image->raw, progressive);
 }
 
+TEST(ScanTest, ScansWrappedDctInlineImageAndColorTransform) {
+  std::string with_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+      "/DP << /ColorTransform 0 >> ID ";
+  with_parameters.append(JpegEnvelope()).append(" EI");
+  std::string with_transform_one =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+      "/DP << /ColorTransform 1 >> ID ";
+  with_transform_one.append(JpegEnvelope()).append(" EI");
+  const std::vector<std::string> contents = {
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "ID ffd8ffda0002ffd9> EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /RL /DCT] "
+      "ID 07ffd8ffda0002ffd980> EI",
+      with_parameters,
+      with_transform_one,
+  };
+  for (const std::string& content : contents) {
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end());
+  }
+}
+
 TEST(ScanTest, RejectsMalformedDctInlineData) {
   const std::string jpeg = JpegEnvelope();
+  std::string chain_parameters = "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ";
+  chain_parameters.append(
+      "/DP << /ColorTransform 0 >> ID ffd8ffda0002ffd9> EI");
+  std::string non_dct_parameters = "BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ";
+  non_dct_parameters.append("/DP << /ColorTransform 0 >> ID 78> EI");
   const std::vector<std::string> invalid = {
       "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + jpeg.substr(0, 8) + " EI",
@@ -510,7 +541,19 @@ TEST(ScanTest, RejectsMalformedDctInlineData) {
       "BI /W 1 /H 1 /CS /G /BPC 4 /F /DCT ID " + jpeg + " EI",
       "BI /W 1 /H 1 /CS [/I /G 0 (x)] /BPC 8 /F /DCT ID " + jpeg + " EI",
       "BI /W 1 /H 1 /IM true /F /DCT ID " + jpeg + " EI",
-      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID 00> EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/Fl /DCT] ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+      "/DP << /ColorTransform 2 >> ID " +
+          jpeg + " EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+      "/DP << /Predictor 1 >> ID " +
+          jpeg + " EI",
+      chain_parameters,
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT /DP << >> ID " + jpeg + " EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
+      "/DP << /ColorTransform 0 /Predictor 1 >> ID " +
+          jpeg + " EI",
+      non_dct_parameters,
   };
   for (const std::string& content : invalid) {
     EXPECT_NE(ErrorMessage([&content] {

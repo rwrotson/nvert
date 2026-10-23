@@ -49,6 +49,7 @@ def _check_inline_pair(
         or before.samples != after.samples
         or before.stencil != after.stencil
         or before.decode_present != after.decode_present
+        or before.decode_reversals != after.decode_reversals
         or before.params_present != after.params_present
     ):
         raise fail("inline image parameters changed")
@@ -57,15 +58,19 @@ def _check_inline_pair(
             raise fail("inline image pixels differ from operation")
         return
     family = _check_recolor_format(before)
+    if before.decode_reversals is None:
+        raise fail("inline image Decode recoloring is unsupported")
     try:
         original = decode_inline_samples(before, max_lzw_clear_codes=clear_codes)
         updated = decode_inline_samples(after, max_lzw_clear_codes=clear_codes)
     except ValueError as error:
         raise fail("inline image data is unsupported") from error
     expected = (
-        expected_packed_bytes(original, (before.bits, before.width), plan.operation, ())
+        expected_packed_bytes(
+            original, (before.bits, before.width), plan.operation, before.decode_reversals
+        )
         if before.bits != _IMAGE_BITS
-        else expected_image_bytes(original, family, plan.operation)
+        else expected_image_bytes(original, family, plan.operation, before.decode_reversals)
     )
     if updated != expected or (expected == original and after.data != before.data):
         raise fail("inline image pixels differ from operation")

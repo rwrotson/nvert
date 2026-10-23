@@ -303,7 +303,6 @@ struct InlineHeader {
   std::size_t channels = 0;
   std::size_t bits = 0;
   bool image_mask_seen = false;
-  bool stencil = false;
   bool indexed_space = false;
   std::size_t indexed_base_channels = 0;
   std::size_t indexed_entries = 0;
@@ -311,6 +310,7 @@ struct InlineHeader {
   std::size_t decode_values = 0;
   bool params_seen = false;
   std::uint8_t params_bits = 0;
+  bool dct_final = false;
   Filter filter = Filter::kNone;
   bool filter_seen = false;
 
@@ -415,7 +415,6 @@ struct InlineHeader {
     if (value == "true") {
       channels = 1;
       bits = 1;
-      stencil = true;
     }
   }
 
@@ -436,6 +435,7 @@ struct InlineHeader {
       filter = Filter::kLzw;
     } else if (value == "/DCT" || value == "/DCTDecode") {
       filter = Filter::kDct;
+      dct_final = true;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
     }
@@ -470,13 +470,17 @@ struct InlineHeader {
     params_seen = true;
   }
 
-  void AddParameter(const std::string& key, QPDFTokenizer::token_type_e type) {
+  void AddParameter(const std::string& key, QPDFTokenizer::token_type_e type,
+                    const std::string& value) {
     std::uint8_t bit = 0;
     if (key == "/Predictor") bit = 1;
     if (key == "/Columns") bit = 2;
     if (key == "/Colors") bit = 4;
     if (key == "/BitsPerComponent") bit = 8;
     if (key == "/EarlyChange") bit = 16;
+    if (key == "/ColorTransform" && (value == "0" || value == "1")) {
+      bit = 32;
+    }
     if (type != QPDFTokenizer::tt_integer || bit == 0 ||
         (params_bits & bit) != 0) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
@@ -503,6 +507,7 @@ struct InlineHeader {
       return true;
     } else if (value == "/DCT" || value == "/DCTDecode") {
       filter = Filter::kDct;
+      dct_final = true;
       return true;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
@@ -510,8 +515,8 @@ struct InlineHeader {
     return false;
   }
 
-  static bool ChainFilterIsCompressed(QPDFTokenizer::token_type_e type,
-                                      const std::string& value) {
+  bool ChainFilterIsCompressed(QPDFTokenizer::token_type_e type,
+                               const std::string& value) {
     if (type != QPDFTokenizer::tt_name) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
     }
@@ -522,6 +527,10 @@ struct InlineHeader {
     }
     if (value == "/Fl" || value == "/FlateDecode" || value == "/LZW" ||
         value == "/LZWDecode") {
+      return true;
+    }
+    if (value == "/DCT" || value == "/DCTDecode") {
+      dct_final = true;
       return true;
     }
     throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
@@ -573,7 +582,10 @@ struct InlineHeader {
   void ValidateHeader() const {
     if (width == 0 || height == 0 || channels == 0 || bits == 0 ||
         (bits != 8 && channels != 1) ||
-        (filter == Filter::kDct && (bits != 8 || stencil || indexed_space)) ||
+        (dct_final && (bits != 8 || indexed_space)) ||
+        (dct_final && params_seen &&
+         (filter != Filter::kDct || params_bits != 32U)) ||
+        (!dct_final && (params_bits & 32U) != 0) ||
         (decode_seen && decode_values != channels * 2) ||
         (params_seen && filter == Filter::kNone)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
@@ -724,7 +736,7 @@ class InlineScanner {
         throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
       }
     } else {
-      header_.AddParameter(param_key_, token.getType());
+      header_.AddParameter(param_key_, token.getType(), token.getValue());
       state_ = State::kParamsKey;
     }
   }
@@ -743,8 +755,8 @@ class InlineScanner {
           throw std::runtime_error(
               "UNSUPPORTED_INLINE_IMAGE: image filter chain");
         }
-        const bool compressed = InlineHeader::ChainFilterIsCompressed(
-            token.getType(), token.getValue());
+        const bool compressed =
+            header_.ChainFilterIsCompressed(token.getType(), token.getValue());
         ++filter_count_;
         state_ = compressed ? State::kFilterClose : State::kFilterNext;
       }

@@ -106,10 +106,12 @@ def recolor_inline_samples(
     if any(name in DCT_FILTERS for name in image.filters):
         raise ValueError("inline JPEG recoloring is unsupported")
     samples = decode_inline_samples(image, max_lzw_clear_codes=max_lzw_clear_codes)
+    if image.decode_reversals is None:
+        raise ValueError("inline image Decode recoloring is unsupported")
     updated = (
-        recolor_packed_gray(samples, image.bits, image.width, operation)
+        recolor_packed_gray(samples, image.bits, image.width, operation, image.decode_reversals)
         if image.bits != _EIGHT_BITS
-        else recolor_samples(samples, image.family, operation)
+        else recolor_samples(samples, image.family, operation, image.decode_reversals)
     )
     if updated == samples:
         return image.data
@@ -135,8 +137,6 @@ def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext)
         raise ValueError("inline image parsers disagree on pixel bytes")
     if image.stencil:
         raise ValueError("inline stencil recoloring is unsupported")
-    if image.decode_present:
-        raise ValueError("inline image Decode recoloring is unsupported")
     if image.params_present:
         raise ValueError("inline image DecodeParms recoloring is unsupported")
     return recolor_inline_samples(

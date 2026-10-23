@@ -86,6 +86,7 @@ class InlineImage:
     stencil: bool = False
     decode_present: bool = False
     params_present: bool = False
+    decode_reversals: tuple[bool, ...] | None = ()
 
 
 def skip_comment(stream: BytesIO) -> None:
@@ -156,10 +157,8 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
         ):
             raise ValueError("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if (
-            any(name not in PLAIN_FILTERS for name in names[:-1])
-            or names[-1] not in (PLAIN_FILTERS | _COMPRESSED_FILTERS)
-            or (names[-1] in DCT_FILTERS and len(names) != 1)
+        if any(name not in PLAIN_FILTERS for name in names[:-1]) or names[-1] not in (
+            PLAIN_FILTERS | _COMPRESSED_FILTERS
         ):
             raise ValueError("inline image filter chain is unsupported")
         return names
@@ -185,11 +184,28 @@ def _decode_present(value: PdfObject | None, channels: int) -> bool:
     return True
 
 
-def _parameters_present(value: PdfObject | None, filter_value: PdfObject | None) -> bool:
+def _decode_reversals(value: ArrayObject, channels: int) -> tuple[bool, ...] | None:
+    pairs = tuple((value[index], value[index + 1]) for index in range(0, channels * 2, 2))
+    if any(pair not in ((0, 1), (1, 0)) for pair in pairs):
+        return None
+    return tuple(pair == (1, 0) for pair in pairs)
+
+
+def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bool:
     if value is None:
         return False
+    if filters and filters[-1] in DCT_FILTERS:
+        if (
+            len(filters) != 1
+            or not isinstance(value, DictionaryObject)
+            or set(value) != {NameObject("/ColorTransform")}
+            or not isinstance(value["/ColorTransform"], NumberObject)
+            or value["/ColorTransform"] not in (0, 1)
+        ):
+            raise ValueError("inline JPEG DecodeParms is unsupported")
+        return True
     if (
-        filter_value is None
+        not filters
         or not isinstance(value, DictionaryObject)
         or len(value) > len(_DECODE_PARAMETER_KEYS)
         or any(
@@ -221,20 +237,26 @@ def _indexed_space(space: ArrayObject) -> tuple[InlineFamily, int]:
     return "Indexed", 1
 
 
-def _validate_dct_format(
-    filters: tuple[str, ...], bits: int, stencil: bool, family: InlineFamily
-) -> None:
-    if (
-        filters
-        and filters[0] in DCT_FILTERS
-        and (bits != _EIGHT_BITS or stencil or family == "Indexed")
-    ):
+def _validate_dct_format(filters: tuple[str, ...], bits: int, family: InlineFamily) -> None:
+    if filters and filters[-1] in DCT_FILTERS and (bits != _EIGHT_BITS or family == "Indexed"):
         raise ValueError("inline JPEG color space or bit depth is unsupported")
 
 
 def _format(
     settings: dict[str, PdfObject],
-) -> tuple[InlineFamily, int, int, int, int, int, tuple[str, ...], bool, bool, bool]:
+) -> tuple[
+    InlineFamily,
+    int,
+    int,
+    int,
+    int,
+    int,
+    tuple[str, ...],
+    bool,
+    bool,
+    bool,
+    tuple[bool, ...] | None,
+]:
     width = _single(settings, "/W", "/Width")
     height = _single(settings, "/H", "/Height")
     bits = _single(settings, "/BPC", "/BitsPerComponent")
@@ -269,11 +291,14 @@ def _format(
         raise ValueError("inline image color space is unsupported")
     family, channels = selected
     decoded_map = _decode_present(decode, channels)
-    params_present = _parameters_present(parameters, raw_filter)
+    decode_reversals = (
+        _decode_reversals(decode, channels) if isinstance(decode, ArrayObject) else ()
+    )
     filters = _filters(raw_filter)
+    params_present = _parameters_present(parameters, filters)
     if bits != _EIGHT_BITS and channels != 1:
         raise ValueError("inline image packed color space is unsupported")
-    _validate_dct_format(filters, bits, stencil, family)
+    _validate_dct_format(filters, bits, family)
     samples = ((width * channels * bits + 7) // 8) * height
     if samples > MAX_INLINE_SAMPLES:
         raise ValueError("inline image sample count exceeds the qualified limit")
@@ -288,6 +313,7 @@ def _format(
         stencil,
         decoded_map,
         params_present,
+        decode_reversals,
     )
 
 
@@ -383,6 +409,19 @@ def _jpeg_length(data: bytes) -> int:
     raise ValueError("inline JPEG end marker is missing")
 
 
+def _validate_chained_jpeg(filters: tuple[str, ...], encoded: bytes) -> None:
+    if len(filters) <= _MIN_FILTER_CHAIN_LENGTH or filters[-1] not in DCT_FILTERS:
+        return
+    decoded = encoded
+    try:
+        for filter_name in filters[:-1]:
+            decoded = decode_plain_filter(filter_name, decoded, MAX_INLINE_JPEG_BYTES)
+    except InspectionError as error:
+        raise ValueError("inline JPEG filter chain is invalid") from error
+    if _jpeg_length(decoded) != len(decoded):
+        raise ValueError("inline JPEG filter chain has trailing data")
+
+
 def _flate_length(data: bytes) -> int:
     try:
         decoder = zlib.decompressobj()
@@ -409,6 +448,7 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         stencil,
         decoded_map,
         params_present,
+        decode_reversals,
     ) = _format(_settings(stream))
     offset = stream.tell()
     length = _filtered_length(stream, filters[0], max_lzw_clear_codes) if filters else samples
@@ -416,6 +456,7 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
     data = stream.read(length)
     if len(data) != length or stream.read(1) not in WHITESPACE:
         raise ValueError("inline image data length differs")
+    _validate_chained_jpeg(filters, data)
     if _next_character(stream) != b"E" or stream.read(1) != b"I":
         raise ValueError("inline image has no EI")
     trailing = stream.read(1)
@@ -439,6 +480,7 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         stencil,
         decoded_map,
         params_present,
+        decode_reversals,
     )
 
 
