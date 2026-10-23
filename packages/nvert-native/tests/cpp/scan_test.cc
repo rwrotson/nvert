@@ -49,6 +49,12 @@ std::string Compress(const std::string& samples) {
   return compressed;
 }
 
+std::string JpegEnvelope() {
+  return {'\xFF', '\xD8', '\xFF', '\xE0', '\x00', '\x06', '\xFF', '\xD9',
+          'E',    'I',    '\xFF', '\xDA', '\x00', '\x02', '\x10', '\xFF',
+          '\x00', '\x20', '\xFF', '\xD0', '\x30', '\xFF', '\xD9'};
+}
+
 std::string PackLzwCodes(const std::vector<int>& codes) {
   std::string output;
   std::uint32_t buffer = 0;
@@ -437,6 +443,17 @@ TEST(ScanTest, ScansCmykInlineImageWithEightDecodeValues) {
               }).find("UNSUPPORTED_INLINE_IMAGE"),
               std::string::npos);
   }
+  for (const std::string& data : {
+           std::string{},
+           std::string{'\xFF', '\xD8', '\xFF'},
+           std::string{'\xFF', '\xD8', '\xFF', '\xE0'},
+       }) {
+    const std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + data;
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos);
+  }
 }
 
 TEST(ScanTest, ScansIndexedInlineImageWithDirectLookup) {
@@ -457,6 +474,71 @@ TEST(ScanTest, ScansIndexedInlineImageWithDirectLookup) {
     });
     ASSERT_NE(image, spans.end());
     EXPECT_EQ(image->raw, "x");
+  }
+}
+
+TEST(ScanTest, ScansDctInlineImageThroughJpegEndMarker) {
+  const std::string jpeg = JpegEnvelope();
+  for (const std::string& filter : {"/DCT", "/DCTDecode", "[/DCT]"}) {
+    std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 /F ";
+    content.append(filter).append(" ID ").append(jpeg).append(" EI 0.2 g");
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end());
+    EXPECT_EQ(image->raw, jpeg);
+  }
+  const std::string progressive{'\xFF', '\xD8', '\xFF', '\xDA', '\x00', '\x02',
+                                '\x10', '\xFF', '\xC4', '\x00', '\x02', '\xFF',
+                                '\xDA', '\x00', '\x02', '\x20', '\xFF', '\xD9'};
+  const std::vector<LexicalSpan> spans =
+      ScanOne("BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + progressive + " EI");
+  const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+    return span.kind == "inline_image";
+  });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, progressive);
+}
+
+TEST(ScanTest, RejectsMalformedDctInlineData) {
+  const std::string jpeg = JpegEnvelope();
+  const std::vector<std::string> invalid = {
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID x EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + jpeg.substr(0, 8) + " EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + jpeg.substr(0, 21) + " EI",
+      "BI /W 1 /H 1 /CS /G /BPC 4 /F /DCT ID " + jpeg + " EI",
+      "BI /W 1 /H 1 /CS [/I /G 0 (x)] /BPC 8 /F /DCT ID " + jpeg + " EI",
+      "BI /W 1 /H 1 /IM true /F /DCT ID " + jpeg + " EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID 00> EI",
+  };
+  for (const std::string& content : invalid) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos);
+  }
+  const std::vector<std::string> malformed = {
+      std::string{'\xFF'},
+      std::string{'\xFF', '\x00'},
+      std::string{'\xFF', '\xD8', '\xFF', '\x00'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xD8'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xD9'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xD0'},
+      std::string{'\xFF', '\xD8', '\xFF', '\x01'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xE0', '\x00'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xE0', '\x00', '\x01'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xE0', '\x00', '\x08', '\x10'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xFF'},
+      std::string{'\xFF', '\xD8', '\xFF', '\xFF', '\xE0', '\x00', '\x02'},
+  };
+  for (const std::string& data : malformed) {
+    const std::string content =
+        "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + data + " EI";
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos);
   }
 }
 

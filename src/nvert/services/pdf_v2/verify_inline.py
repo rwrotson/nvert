@@ -1,5 +1,7 @@
+from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.inline_syntax import (
+    DCT_FILTERS,
     InlineImage,
     decode_inline_samples,
     has_end_word,
@@ -17,6 +19,14 @@ from nvert.services.pdf_v2.verify_common import (
 from nvert.services.pdf_v2.verify_images import expected_image_bytes, expected_packed_bytes
 
 _IMAGE_BITS = 8
+
+
+def _check_recolor_format(image: InlineImage) -> ColorFamily:
+    if image.family not in ("DeviceGray", "DeviceRGB"):
+        raise fail("inline image color space recoloring is unsupported")
+    if any(name in DCT_FILTERS for name in image.filters):
+        raise fail("inline JPEG recoloring is unsupported")
+    return image.family
 
 
 def _check_inline_pair(
@@ -46,8 +56,7 @@ def _check_inline_pair(
         if after.data != before.data:
             raise fail("inline image pixels differ from operation")
         return
-    if before.family not in ("DeviceGray", "DeviceRGB"):
-        raise fail("inline image color space recoloring is unsupported")
+    family = _check_recolor_format(before)
     try:
         original = decode_inline_samples(before, max_lzw_clear_codes=clear_codes)
         updated = decode_inline_samples(after, max_lzw_clear_codes=clear_codes)
@@ -56,7 +65,7 @@ def _check_inline_pair(
     expected = (
         expected_packed_bytes(original, (before.bits, before.width), plan.operation, ())
         if before.bits != _IMAGE_BITS
-        else expected_image_bytes(original, before.family, plan.operation)
+        else expected_image_bytes(original, family, plan.operation)
     )
     if updated != expected or (expected == original and after.data != before.data):
         raise fail("inline image pixels differ from operation")

@@ -1061,6 +1061,97 @@ def test_recolor_rejects_indexed_inline_image(content_pdf: Build) -> None:
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
 
 
+_JPEG_ENVELOPE = (
+    b"\xff\xd8\xff\xe0\x00\x06\xff\xd9EI\xff\xda\x00\x02\x10\xff\x00\x20\xff\xd0\x30\xff\xd9"
+)
+_PROGRESSIVE_JPEG_ENVELOPE = (
+    b"\xff\xd8\xff\xda\x00\x02\x10\xff\xc4\x00\x02\xff\xda\x00\x02\x20\xff\xd9"
+)
+
+
+@pytest.mark.parametrize("filter_name", [b"/DCT", b"/DCTDecode", b"[/DCT]"])
+def test_skip_preserves_dct_inline_image(content_pdf: Build, filter_name: bytes) -> None:
+    source = content_pdf(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F "
+        + filter_name
+        + b" ID "
+        + _JPEG_ENVELOPE
+        + b" EI 0.2 g 0 0 1 1 re f"
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.counts.images_skipped == 1
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert scan_inline_images(content)[0].data == _JPEG_ENVELOPE
+    assert b"0.8 g" in content
+
+
+def test_recolor_rejects_dct_inline_image(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + _JPEG_ENVELOPE + b" EI")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
+def test_inline_parser_follows_multiple_jpeg_scans() -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + _PROGRESSIVE_JPEG_ENVELOPE + b" EI"
+
+    assert scan_inline_images(content)[0].data == _PROGRESSIVE_JPEG_ENVELOPE
+
+
+def test_inline_parser_rejects_chained_dct_filter() -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ID 00> EI"
+
+    with pytest.raises(ValueError, match="filter chain is unsupported"):
+        scan_inline_images(content)
+
+
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        b"x",
+        _JPEG_ENVELOPE[:8],
+        _JPEG_ENVELOPE[:-2],
+        b"\xff\xd8\xff\xe0\x00\x01\xff\xda\x00\x02\xff\xd9",
+        b"\xff\xd8\xff\xd9",
+        b"\xff\xd8x",
+        b"\xff\xd8\xff\x00",
+        b"\xff\xd8\xff\xd0",
+        b"\xff\xd8\xff\xe0\x00",
+        b"\xff\xd8\xff\xe0\x00\x08\x10",
+        b"\xff\xd8\xff",
+        b"\xff\xd8\xff\xff",
+        b"\xff\xd8\xff\xda\x00\x02\x10\xff\xff",
+    ],
+)
+def test_inline_parser_rejects_malformed_jpeg(encoded: bytes) -> None:
+    content = b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID " + encoded + b" EI"
+
+    with pytest.raises(ValueError, match="JPEG"):
+        scan_inline_images(content)
+
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"/CS /G /BPC 4",
+        b"/CS [/I /G 0 (x)] /BPC 8",
+        b"/IM true",
+    ],
+)
+def test_inline_parser_rejects_unqualified_jpeg_header(header: bytes) -> None:
+    content = b"BI /W 1 /H 1 " + header + b" /F /DCT ID " + _JPEG_ENVELOPE + b" EI"
+
+    with pytest.raises(ValueError, match="JPEG"):
+        scan_inline_images(content)
+
+
 def test_recolor_inline_rgb_preserves_later_paint(content_pdf: Build) -> None:
     source = content_pdf(b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID xyz EI 0.5 g 0 0 1 1 re f")
 
@@ -1838,7 +1929,7 @@ def test_inline_pixel_parser_ignores_comments_and_literal_bi() -> None:
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx ID 78 EI", "filter end marker"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /A85 ID F) EI", "filter end marker"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /RL ID \x02x", "filter end marker"),
-        (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT ID x EI", "filter is unsupported"),
+        (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /JPX ID x EI", "filter is unsupported"),
         (b"BI /W 1 /H 1 /CS /G /BPC 8 /F /AHx /Filter /AHx ID 78> EI", "unsupported"),
         (b"BI /W 4194305 /H 1 /CS /G /BPC 8 ID x EI", "sample count exceeds"),
     ],

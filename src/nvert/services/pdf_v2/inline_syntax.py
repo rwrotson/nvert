@@ -46,13 +46,23 @@ PLAIN_FILTERS = frozenset(
 )
 FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
 LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
-_COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS
+DCT_FILTERS = frozenset({"/DCT", "/DCTDecode"})
+_COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS | DCT_FILTERS
 _MIN_FILTER_CHAIN_LENGTH = 1
 _MAX_FILTER_CHAIN_LENGTH = 8
 MAX_INLINE_SAMPLES = 4 * 1024 * 1024
+MAX_INLINE_JPEG_BYTES = 8 * 1024 * 1024
 _EIGHT_BITS = 8
 _INDEXED_ELEMENTS = 4
 _MAX_INDEX = 255
+_JPEG_PREFIX = 0xFF
+_JPEG_RESTART_FIRST = 0xD0
+_JPEG_RESTART_LAST = 0xD7
+_JPEG_START = 0xD8
+_JPEG_END = 0xD9
+_JPEG_SCAN = 0xDA
+_JPEG_TEM = 0x01
+_JPEG_LENGTH_BYTES = 2
 _RUN_LENGTH_END = 128
 # Viewers that locate EI by searching the data stop at a delimited EI word.
 _END_WORD = re.compile(rb"[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ()<>\[\]{}/%]|\Z)")
@@ -146,8 +156,10 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
         ):
             raise ValueError("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if any(name not in PLAIN_FILTERS for name in names[:-1]) or names[-1] not in (
-            PLAIN_FILTERS | _COMPRESSED_FILTERS
+        if (
+            any(name not in PLAIN_FILTERS for name in names[:-1])
+            or names[-1] not in (PLAIN_FILTERS | _COMPRESSED_FILTERS)
+            or (names[-1] in DCT_FILTERS and len(names) != 1)
         ):
             raise ValueError("inline image filter chain is unsupported")
         return names
@@ -209,6 +221,17 @@ def _indexed_space(space: ArrayObject) -> tuple[InlineFamily, int]:
     return "Indexed", 1
 
 
+def _validate_dct_format(
+    filters: tuple[str, ...], bits: int, stencil: bool, family: InlineFamily
+) -> None:
+    if (
+        filters
+        and filters[0] in DCT_FILTERS
+        and (bits != _EIGHT_BITS or stencil or family == "Indexed")
+    ):
+        raise ValueError("inline JPEG color space or bit depth is unsupported")
+
+
 def _format(
     settings: dict[str, PdfObject],
 ) -> tuple[InlineFamily, int, int, int, int, int, tuple[str, ...], bool, bool, bool]:
@@ -247,8 +270,10 @@ def _format(
     family, channels = selected
     decoded_map = _decode_present(decode, channels)
     params_present = _parameters_present(parameters, raw_filter)
+    filters = _filters(raw_filter)
     if bits != _EIGHT_BITS and channels != 1:
         raise ValueError("inline image packed color space is unsupported")
+    _validate_dct_format(filters, bits, stencil, family)
     samples = ((width * channels * bits + 7) // 8) * height
     if samples > MAX_INLINE_SAMPLES:
         raise ValueError("inline image sample count exceeds the qualified limit")
@@ -259,7 +284,7 @@ def _format(
         width,
         height,
         samples,
-        _filters(raw_filter),
+        filters,
         stencil,
         decoded_map,
         params_present,
@@ -269,13 +294,8 @@ def _format(
 def _filtered_length(stream: BytesIO, filter_name: str, max_lzw_clear_codes: int) -> int:
     start = stream.tell()
     decoded = stream.getvalue()
-    if filter_name in FLATE_FILTERS:
-        return _flate_length(decoded[start:])
-    if filter_name in LZW_FILTERS:
-        try:
-            return inline_lzw_length(decoded[start:], max_clear_codes=max_lzw_clear_codes)
-        except InspectionError as error:
-            raise ValueError("inline image LZW data is invalid") from error
+    if filter_name in _COMPRESSED_FILTERS:
+        return _compressed_length(decoded[start:], filter_name, max_lzw_clear_codes)
     if filter_name in ("/AHx", "/ASCIIHexDecode"):
         end = decoded.find(b">", start)
         if end < 0:
@@ -289,6 +309,17 @@ def _filtered_length(stream: BytesIO, filter_name: str, max_lzw_clear_codes: int
     return _run_length(stream)
 
 
+def _compressed_length(data: bytes, filter_name: str, max_lzw_clear_codes: int) -> int:
+    if filter_name in FLATE_FILTERS:
+        return _flate_length(data)
+    if filter_name in LZW_FILTERS:
+        try:
+            return inline_lzw_length(data, max_clear_codes=max_lzw_clear_codes)
+        except InspectionError as error:
+            raise ValueError("inline image LZW data is invalid") from error
+    return _jpeg_length(data)
+
+
 def _run_length(stream: BytesIO) -> int:
     start = stream.tell()
     while control := stream.read(1):
@@ -298,6 +329,58 @@ def _run_length(stream: BytesIO) -> int:
         if len(stream.read(count)) != count:
             break
     raise ValueError("inline image has no filter end marker")
+
+
+def _jpeg_marker(data: bytes, position: int, limit: int, in_scan: bool) -> tuple[int, int]:
+    while position < limit:
+        byte = data[position]
+        position += 1
+        if byte != _JPEG_PREFIX:
+            if in_scan:
+                continue
+            raise ValueError("inline JPEG marker is invalid")
+        while position < limit and data[position] == _JPEG_PREFIX:
+            position += 1
+        if position >= limit:
+            break
+        marker = data[position]
+        position += 1
+        if in_scan and (marker == 0 or _JPEG_RESTART_FIRST <= marker <= _JPEG_RESTART_LAST):
+            continue
+        return marker, position
+    return -1, position
+
+
+def _jpeg_segment_end(data: bytes, position: int, limit: int) -> int:
+    if limit - position < _JPEG_LENGTH_BYTES:
+        raise ValueError("inline JPEG segment length is invalid")
+    segment_length = int.from_bytes(data[position : position + _JPEG_LENGTH_BYTES], "big")
+    if segment_length < _JPEG_LENGTH_BYTES or segment_length > limit - position:
+        raise ValueError("inline JPEG segment length is invalid")
+    return position + segment_length
+
+
+def _jpeg_length(data: bytes) -> int:
+    limit = min(len(data), MAX_INLINE_JPEG_BYTES)
+    if data[:_JPEG_LENGTH_BYTES] != b"\xff\xd8":
+        raise ValueError("inline JPEG start marker is invalid")
+    position = _JPEG_LENGTH_BYTES
+    in_scan = False
+    saw_scan = False
+    while position < limit:
+        marker, position = _jpeg_marker(data, position, limit, in_scan)
+        if marker < 0:
+            break
+        if marker == _JPEG_END and saw_scan:
+            return position
+        if marker in (0, _JPEG_TEM, _JPEG_START, _JPEG_END) or (
+            _JPEG_RESTART_FIRST <= marker <= _JPEG_RESTART_LAST
+        ):
+            raise ValueError("inline JPEG marker is invalid")
+        position = _jpeg_segment_end(data, position, limit)
+        in_scan = marker == _JPEG_SCAN
+        saw_scan |= in_scan
+    raise ValueError("inline JPEG end marker is missing")
 
 
 def _flate_length(data: bytes) -> int:

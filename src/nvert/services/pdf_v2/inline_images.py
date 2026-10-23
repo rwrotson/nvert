@@ -8,6 +8,7 @@ from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.images import recolor_packed_gray, recolor_samples
 from nvert.services.pdf_v2.inline_syntax import (
+    DCT_FILTERS,
     FLATE_FILTERS,
     LZW_FILTERS,
     InlineImage,
@@ -102,6 +103,8 @@ def recolor_inline_samples(
     """Apply a color operation to every complete Gray or RGB pixel."""
     if image.family not in ("DeviceGray", "DeviceRGB"):
         raise ValueError("inline image color space recoloring is unsupported")
+    if any(name in DCT_FILTERS for name in image.filters):
+        raise ValueError("inline JPEG recoloring is unsupported")
     samples = decode_inline_samples(image, max_lzw_clear_codes=max_lzw_clear_codes)
     updated = (
         recolor_packed_gray(samples, image.bits, image.width, operation)

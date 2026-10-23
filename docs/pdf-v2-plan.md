@@ -2794,9 +2794,11 @@ pixels. Shared uses of one image receive one stream revision.
   framing and keep their encoded data unchanged. Recolor mode rejects them.
 - With `images=skip`, Indexed inline images with a direct DeviceGray, DeviceRGB, or DeviceCMYK
   lookup string of exact length keep their encoded data unchanged. Recolor mode rejects them.
-- The native scanner rejects every other inline header in both policies. With `images=skip`, a page
-  with a DCT inline image is therefore
-  rejected rather than preserved.
+- With `images=skip`, an 8-bit DeviceGray, DeviceRGB, or DeviceCMYK DCT inline image with one
+  `/DCT` or `/DCTDecode` filter keeps its JPEG data unchanged. The scanner follows JPEG segment
+  lengths and entropy markers through the first end-of-image marker, up to 8 MiB; recolor mode
+  rejects the image. Chained DCT filters and DCT DecodeParms remain blockers.
+- The native scanner rejects every other inline header in both policies.
 
 #### Annotations and forms
 
@@ -2885,7 +2887,7 @@ Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
 - Qualify more soft-mask formats, image-stream masks, `/Matte`, and embedded alpha with explicit
   checks that coverage and premultiplied colors remain correct (7).
 - Qualify inline stencil fill colors, `/D` mappings, and `/DP` predictors in `images=recolor`;
-  preserve DCT inline images under `images=skip` instead of rejecting their pages.
+  qualify chained DCT filters and DCT DecodeParms for `images=skip`.
 - Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
   button colors through generated appearance streams.
 - Extend annotation appearance handling to programs with text, graphics-state operators,

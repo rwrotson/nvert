@@ -218,6 +218,75 @@ std::size_t LzwLength(const std::string& content, std::size_t start) {
   throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: LZW end code");
 }
 
+struct JpegMarker {
+  int code;
+  std::size_t position;
+};
+
+bool IsJpegRestart(int marker) { return marker >= 0xd0 && marker <= 0xd7; }
+
+JpegMarker NextJpegMarker(const std::string& content, std::size_t position,
+                          std::size_t end, bool in_scan) {
+  while (position < end) {
+    if (static_cast<unsigned char>(content[position++]) != 0xff) {
+      if (in_scan) continue;
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: JPEG marker");
+    }
+    while (position < end &&
+           static_cast<unsigned char>(content[position]) == 0xff) {
+      ++position;
+    }
+    if (position >= end) return {.code = -1, .position = position};
+    const auto marker = static_cast<unsigned char>(content[position++]);
+    if (in_scan && (marker == 0x00 || IsJpegRestart(marker))) {
+      continue;
+    }
+    return {.code = marker, .position = position};
+  }
+  return {.code = -1, .position = position};
+}
+
+std::size_t JpegSegmentEnd(const std::string& content, std::size_t position,
+                           std::size_t end) {
+  if (end - position < 2) {
+    throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: JPEG segment length");
+  }
+  const std::size_t segment_length =
+      (static_cast<unsigned char>(content[position]) << 8) |
+      static_cast<unsigned char>(content[position + 1]);
+  if (segment_length < 2 || segment_length > end - position) {
+    throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: JPEG segment length");
+  }
+  return position + segment_length;
+}
+
+std::size_t JpegLength(const std::string& content, std::size_t start) {
+  constexpr std::size_t kMaxEncodedBytes = std::size_t{8} * 1024 * 1024;
+  const std::size_t end =
+      start + std::min(content.size() - start, kMaxEncodedBytes);
+  if (end - start < 2 || static_cast<unsigned char>(content[start]) != 0xff ||
+      static_cast<unsigned char>(content[start + 1]) != 0xd8) {
+    throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: JPEG start marker");
+  }
+  std::size_t position = start + 2;
+  bool in_scan = false;
+  bool saw_scan = false;
+  while (position < end) {
+    const JpegMarker marker = NextJpegMarker(content, position, end, in_scan);
+    position = marker.position;
+    if (marker.code < 0) break;
+    if (marker.code == 0xd9 && saw_scan) return position - start;
+    if (marker.code == 0x00 || marker.code == 0xd8 || marker.code == 0xd9 ||
+        IsJpegRestart(marker.code) || marker.code == 0x01) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: JPEG marker");
+    }
+    position = JpegSegmentEnd(content, position, end);
+    in_scan = marker.code == 0xda;
+    saw_scan = saw_scan || in_scan;
+  }
+  throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: JPEG end marker");
+}
+
 struct InlineHeader {
   enum class Filter : std::uint8_t {
     kNone,
@@ -226,6 +295,7 @@ struct InlineHeader {
     kRunLength,
     kFlate,
     kLzw,
+    kDct,
   };
 
   std::size_t width = 0;
@@ -233,6 +303,8 @@ struct InlineHeader {
   std::size_t channels = 0;
   std::size_t bits = 0;
   bool image_mask_seen = false;
+  bool stencil = false;
+  bool indexed_space = false;
   std::size_t indexed_base_channels = 0;
   std::size_t indexed_entries = 0;
   bool decode_seen = false;
@@ -293,6 +365,7 @@ struct InlineHeader {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
     }
     channels = 1;
+    indexed_space = true;
   }
 
   void SetIndexedBase(QPDFTokenizer::token_type_e type,
@@ -342,6 +415,7 @@ struct InlineHeader {
     if (value == "true") {
       channels = 1;
       bits = 1;
+      stencil = true;
     }
   }
 
@@ -360,6 +434,8 @@ struct InlineHeader {
       filter = Filter::kFlate;
     } else if (value == "/LZW" || value == "/LZWDecode") {
       filter = Filter::kLzw;
+    } else if (value == "/DCT" || value == "/DCTDecode") {
+      filter = Filter::kDct;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter");
     }
@@ -425,6 +501,9 @@ struct InlineHeader {
     } else if (value == "/LZW" || value == "/LZWDecode") {
       filter = Filter::kLzw;
       return true;
+    } else if (value == "/DCT" || value == "/DCTDecode") {
+      filter = Filter::kDct;
+      return true;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
     }
@@ -479,6 +558,7 @@ struct InlineHeader {
     }
     if (filter == Filter::kFlate) return FlateLength(content, start);
     if (filter == Filter::kLzw) return LzwLength(content, start);
+    if (filter == Filter::kDct) return JpegLength(content, start);
     if (width >
         (std::numeric_limits<std::size_t>::max() - 7) / (channels * bits)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image data length");
@@ -493,6 +573,7 @@ struct InlineHeader {
   void ValidateHeader() const {
     if (width == 0 || height == 0 || channels == 0 || bits == 0 ||
         (bits != 8 && channels != 1) ||
+        (filter == Filter::kDct && (bits != 8 || stencil || indexed_space)) ||
         (decode_seen && decode_values != channels * 2) ||
         (params_seen && filter == Filter::kNone)) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image header");
