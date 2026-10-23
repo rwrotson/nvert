@@ -7,11 +7,13 @@ from typing import Literal
 from pypdf.generic import (
     ArrayObject,
     BooleanObject,
+    ByteStringObject,
     DictionaryObject,
     FloatObject,
     NameObject,
     NumberObject,
     PdfObject,
+    TextStringObject,
     read_object,
 )
 
@@ -22,7 +24,7 @@ from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, decode_lzw, inline
 
 WHITESPACE = b"\x00\t\n\f\r "
 DELIMITERS = WHITESPACE + b"()<>[]{}/%"
-type InlineFamily = ColorFamily | Literal["DeviceCMYK"]
+type InlineFamily = ColorFamily | Literal["DeviceCMYK", "Indexed"]
 
 _CHANNELS: dict[str, tuple[InlineFamily, int]] = {
     "/G": ("DeviceGray", 1),
@@ -49,6 +51,8 @@ _MIN_FILTER_CHAIN_LENGTH = 1
 _MAX_FILTER_CHAIN_LENGTH = 8
 MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 _EIGHT_BITS = 8
+_INDEXED_ELEMENTS = 4
+_MAX_INDEX = 255
 _RUN_LENGTH_END = 128
 # Viewers that locate EI by searching the data stop at a delimited EI word.
 _END_WORD = re.compile(rb"[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ()<>\[\]{}/%]|\Z)")
@@ -185,6 +189,26 @@ def _parameters_present(value: PdfObject | None, filter_value: PdfObject | None)
     return True
 
 
+def _indexed_space(space: ArrayObject) -> tuple[InlineFamily, int]:
+    if (
+        len(space) != _INDEXED_ELEMENTS
+        or not isinstance(space[0], NameObject)
+        or str(space[0]) not in ("/I", "/Indexed")
+        or not isinstance(space[1], NameObject)
+        or not isinstance(space[2], NumberObject)
+        or not 0 <= space[2] <= _MAX_INDEX
+        or not isinstance(space[3], (ByteStringObject, TextStringObject))
+    ):
+        raise ValueError("inline Indexed color space is unsupported")
+    base = _CHANNELS.get(str(space[1]))
+    if base is None:
+        raise ValueError("inline Indexed base is unsupported")
+    lookup = space[3].original_bytes if isinstance(space[3], TextStringObject) else bytes(space[3])
+    if len(lookup) != (space[2] + 1) * base[1]:
+        raise ValueError("inline Indexed lookup length differs")
+    return "Indexed", 1
+
+
 def _format(
     settings: dict[str, PdfObject],
 ) -> tuple[InlineFamily, int, int, int, int, int, tuple[str, ...], bool, bool, bool]:
@@ -211,11 +235,13 @@ def _format(
         or width <= 0
         or height <= 0
         or bits not in (1, 2, 4, 8)
-        or not isinstance(space, NameObject)
+        or not isinstance(space, (NameObject, ArrayObject))
         or set(settings) - _PARAMETERS
     ):
         raise ValueError("inline image parameters are unsupported")
-    selected = _CHANNELS.get(str(space))
+    selected = (
+        _indexed_space(space) if isinstance(space, ArrayObject) else _CHANNELS.get(str(space))
+    )
     if selected is None:
         raise ValueError("inline image color space is unsupported")
     family, channels = selected

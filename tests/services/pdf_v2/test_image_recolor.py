@@ -1026,6 +1026,41 @@ def test_recolor_rejects_cmyk_inline_image(content_pdf: Build) -> None:
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
 
 
+@pytest.mark.parametrize(
+    ("space", "bits", "data"),
+    [
+        (b"[/I /G 1 <00ff>]", 1, b"\x40"),
+        (b"[/Indexed /DeviceRGB 0 (abc)]", 8, b"\x00"),
+        (b"[/Indexed /DeviceCMYK 0 <01020304>]", 8, b"\x00"),
+    ],
+)
+def test_skip_preserves_indexed_inline_image(
+    content_pdf: Build, space: bytes, bits: int, data: bytes
+) -> None:
+    image = b"BI /W 1 /H 1 /CS " + space + b" /BPC " + str(bits).encode() + b" ID " + data + b" EI"
+    source = content_pdf(image + b" 0.2 g 0 0 1 1 re f")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    parsed = scan_inline_images(content)[0]
+    assert parsed.family == "Indexed"
+    assert parsed.data == data
+    assert b"0.8 g" in content
+
+
+def test_recolor_rejects_indexed_inline_image(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS [/I /G 0 (x)] /BPC 8 ID x EI")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {blocker.code for blocker in plan.blockers}
+
+
 def test_recolor_inline_rgb_preserves_later_paint(content_pdf: Build) -> None:
     source = content_pdf(b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID xyz EI 0.5 g 0 0 1 1 re f")
 

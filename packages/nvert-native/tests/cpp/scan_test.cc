@@ -439,6 +439,46 @@ TEST(ScanTest, ScansCmykInlineImageWithEightDecodeValues) {
   }
 }
 
+TEST(ScanTest, ScansIndexedInlineImageWithDirectLookup) {
+  for (const std::string& content : {
+           "BI /W 2 /H 1 /CS [/I /G 1 <00ff>] /BPC 1 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /DeviceRGB 0 (abc)] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /DeviceCMYK 0 <01020304>] "
+           "/BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /RGB 0 (abc)] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /CMYK 0 <01020304>] "
+           "/BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /DeviceGray 0 (x)] "
+           "/BPC 8 ID x EI",
+       }) {
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end());
+    EXPECT_EQ(image->raw, "x");
+  }
+}
+
+TEST(ScanTest, RejectsMalformedIndexedInlineColorSpace) {
+  for (const std::string& content : {
+           "BI /W 1 /H 1 /CS [/Indexed /G 1 <00>] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /Lab 0 (x)] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /G 256 (x)] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /G 0 (x) /G] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed 1 0 (x)] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /G -1 (x)] /BPC 8 ID x EI",
+           "BI /W 1 /H 1 /CS [/Indexed /G 0 1] /BPC 8 ID x EI",
+           "BI /CS [/Indexed /G 0 (x)] /CS [] ID x EI",
+           "BI /W 1 /H 1 /CS [/DeviceGray /G 0 (x)] /BPC 8 ID x EI",
+       }) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos);
+  }
+}
+
 TEST(ScanTest, ScansExplicitFalseInlineImageMask) {
   const std::vector<LexicalSpan> spans =
       ScanOne("BI /W 1 /H 1 /IM false /CS /G /BPC 8 ID x EI");

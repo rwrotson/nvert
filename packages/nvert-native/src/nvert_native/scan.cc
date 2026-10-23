@@ -233,6 +233,8 @@ struct InlineHeader {
   std::size_t channels = 0;
   std::size_t bits = 0;
   bool image_mask_seen = false;
+  std::size_t indexed_base_channels = 0;
+  std::size_t indexed_entries = 0;
   bool decode_seen = false;
   std::size_t decode_values = 0;
   bool params_seen = false;
@@ -283,6 +285,49 @@ struct InlineHeader {
       channels = 4;
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
+    }
+  }
+
+  void BeginIndexed() {
+    if (channels != 0) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image color space");
+    }
+    channels = 1;
+  }
+
+  void SetIndexedBase(QPDFTokenizer::token_type_e type,
+                      const std::string& value) {
+    if (type != QPDFTokenizer::tt_name) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Indexed base");
+    }
+    if (value == "/G" || value == "/DeviceGray") {
+      indexed_base_channels = 1;
+    } else if (value == "/RGB" || value == "/DeviceRGB") {
+      indexed_base_channels = 3;
+    } else if (value == "/CMYK" || value == "/DeviceCMYK") {
+      indexed_base_channels = 4;
+    } else {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Indexed base");
+    }
+  }
+
+  void SetIndexedHigh(QPDFTokenizer::token_type_e type,
+                      const std::string& value) {
+    unsigned int high = 0;
+    const auto [end, error] =
+        std::from_chars(value.data(), value.data() + value.size(), high);
+    if (type != QPDFTokenizer::tt_integer || error != std::errc() ||
+        end != value.data() + value.size() || high > 255) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Indexed high value");
+    }
+    indexed_entries = static_cast<std::size_t>(high) + 1;
+  }
+
+  void SetIndexedLookup(QPDFTokenizer::token_type_e type,
+                        const std::string& value) const {
+    if (type != QPDFTokenizer::tt_string ||
+        value.size() != indexed_entries * indexed_base_channels) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Indexed lookup");
     }
   }
 
@@ -485,6 +530,12 @@ class InlineScanner {
       }
       return;
     }
+    if (state_ == State::kIndexedKind || state_ == State::kIndexedBase ||
+        state_ == State::kIndexedHigh || state_ == State::kIndexedLookup ||
+        state_ == State::kIndexedClose) {
+      ConsumeIndexed(token);
+      return;
+    }
     if (state_ == State::kParamsKey || state_ == State::kParamsValue) {
       ConsumeParameters(token);
       return;
@@ -522,6 +573,11 @@ class InlineScanner {
     kFilterNext,
     kFilterClose,
     kDecodeValues,
+    kIndexedKind,
+    kIndexedBase,
+    kIndexedHigh,
+    kIndexedLookup,
+    kIndexedClose,
     kParamsKey,
     kParamsValue,
     kEnd,
@@ -540,9 +596,39 @@ class InlineScanner {
                token.getType() == QPDFTokenizer::tt_dict_open) {
       header_.BeginParameters();
       state_ = State::kParamsKey;
+    } else if ((key_ == "/CS" || key_ == "/ColorSpace") &&
+               token.getType() == QPDFTokenizer::tt_array_open) {
+      header_.BeginIndexed();
+      state_ = State::kIndexedKind;
     } else {
       header_.SetValue(key_, token);
       state_ = State::kKey;
+    }
+  }
+
+  void ConsumeIndexed(const QPDFTokenizer::Token& token) {
+    const auto type = token.getType();
+    const std::string& value = token.getValue();
+    if (state_ == State::kIndexedKind) {
+      if (type != QPDFTokenizer::tt_name ||
+          (value != "/I" && value != "/Indexed")) {
+        throw std::runtime_error(
+            "UNSUPPORTED_INLINE_IMAGE: Indexed color space");
+      }
+      state_ = State::kIndexedBase;
+    } else if (state_ == State::kIndexedBase) {
+      header_.SetIndexedBase(type, value);
+      state_ = State::kIndexedHigh;
+    } else if (state_ == State::kIndexedHigh) {
+      header_.SetIndexedHigh(type, value);
+      state_ = State::kIndexedLookup;
+    } else if (state_ == State::kIndexedLookup) {
+      header_.SetIndexedLookup(type, value);
+      state_ = State::kIndexedClose;
+    } else if (type == QPDFTokenizer::tt_array_close) {
+      state_ = State::kKey;
+    } else {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: Indexed color space");
     }
   }
 

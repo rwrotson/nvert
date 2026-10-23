@@ -100,8 +100,8 @@ def recolor_inline_samples(
     max_lzw_clear_codes: int = INLINE_MAX_CLEAR_CODES,
 ) -> bytes:
     """Apply a color operation to every complete Gray or RGB pixel."""
-    if image.family == "DeviceCMYK":
-        raise ValueError("inline CMYK recoloring is unsupported")
+    if image.family not in ("DeviceGray", "DeviceRGB"):
+        raise ValueError("inline image color space recoloring is unsupported")
     samples = decode_inline_samples(image, max_lzw_clear_codes=max_lzw_clear_codes)
     updated = (
         recolor_packed_gray(samples, image.bits, image.width, operation)
