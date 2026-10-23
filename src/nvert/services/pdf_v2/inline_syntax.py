@@ -2,7 +2,7 @@ import re
 import zlib
 from dataclasses import dataclass
 from io import BytesIO
-from typing import Literal
+from typing import Literal, cast
 
 from pypdf.generic import (
     ArrayObject,
@@ -50,6 +50,7 @@ LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
 DCT_FILTERS = frozenset({"/DCT", "/DCTDecode"})
 _COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS | DCT_FILTERS
 _MIN_FILTER_CHAIN_LENGTH = 1
+_MIN_ALIGNED_FILTERS = 2
 _MAX_FILTER_CHAIN_LENGTH = 8
 MAX_INLINE_SAMPLES = 4 * 1024 * 1024
 MAX_INLINE_JPEG_BYTES = 8 * 1024 * 1024
@@ -216,6 +217,8 @@ def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bo
         ):
             raise ValueError("inline JPEG DecodeParms is unsupported")
         return True
+    if isinstance(value, ArrayObject):
+        value = _aligned_lossless_parameters(value, filters)
     if (
         not filters
         or not isinstance(value, DictionaryObject)
@@ -229,18 +232,33 @@ def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bo
     return True
 
 
+def _aligned_lossless_parameters(value: ArrayObject, filters: tuple[str, ...]) -> PdfObject:
+    if (
+        len(filters) < _MIN_ALIGNED_FILTERS
+        or filters[-1] not in FLATE_FILTERS | LZW_FILTERS
+        or len(value) != len(filters)
+        or any(not isinstance(item, NullObject) for item in value[:-1])
+    ):
+        raise ValueError("inline image DecodeParms is unsupported")
+    return cast(PdfObject, value[-1])
+
+
 def _recolor_predictor(
     value: PdfObject | None, filters: tuple[str, ...], width: int, channels: int, bits: int
 ) -> int | None:
     if value is None:
         return 1
+    if isinstance(value, ArrayObject):
+        value = value[-1]
+    elif len(filters) != 1:
+        return None
     if (
-        len(filters) != 1
-        or filters[0] not in FLATE_FILTERS | LZW_FILTERS
+        not filters
+        or filters[-1] not in FLATE_FILTERS | LZW_FILTERS
         or not isinstance(value, DictionaryObject)
     ):
         return None
-    return _qualified_predictor(value, filters[0] in LZW_FILTERS, width, channels, bits)
+    return _qualified_predictor(value, filters[-1] in LZW_FILTERS, width, channels, bits)
 
 
 def _qualified_predictor(

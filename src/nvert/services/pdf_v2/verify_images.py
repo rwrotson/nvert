@@ -270,7 +270,7 @@ def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
         or mask.get("/ColorSpace") != "/DeviceGray"
         or not isinstance(bits, int)
         or isinstance(bits, bool)
-        or bits not in (1, 2, 4, _IMAGE_BITS)
+        or bits not in (1, 2, 4, _IMAGE_BITS, 16)
         or mask.get("/Width") != source.get("/Width")
         or height != source.get("/Height")
         or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))

@@ -2753,7 +2753,7 @@ pixels. Shared uses of one image receive one stream revision.
 - Indexed images remap used indices to target colors that already exist in the palette. The
   palette stays unchanged; missing targets, indices beyond the palette, and target indices that do
   not fit the bit depth are blockers.
-- Alpha: an indirect, same-size, 1, 2, 4, or 8-bit DeviceGray `/SMask` keeps its reference and
+- Alpha: an indirect, same-size, 1, 2, 4, 8, or 16-bit DeviceGray `/SMask` keeps its reference and
   decoded samples; identity or reversed `/Decode` on the mask is accepted. A color-key `/Mask`
   array is qualified when every pixel keeps its masked or visible state. Packed bounds use the
   original sample depth before `/Decode` and exclude row padding. An indirect, same-size, 1-bit
@@ -2780,7 +2780,9 @@ pixels. Shared uses of one image receive one stream revision.
   array equals that name. Chains of up to eight stages may contain ASCII or RunLength stages, with
   Flate or LZW only as the final stage. A sole Flate or LZW filter may recolor with direct
   `/DecodeParms` for identity, 8-bit TIFF predictor 2, or PNG predictors 10–15 when the
-  dimensions and sample depth match the image; LZW requires `/EarlyChange 1`.
+  dimensions and sample depth match the image; LZW requires `/EarlyChange 1`. When ASCII or
+  RunLength stages precede Flate or LZW, an aligned `/DecodeParms` array may contain `null` for
+  each outer stage and the same qualified dictionary for the final stage.
 - Scope: direct page content and ordinary Form XObjects in both policies. Repeated Form uses share
   one stream edit; protected and non-Form invocations are blockers.
 - Limits: 4 MiB of decoded samples per image; 4 MiB of re-encoded data per filter stage; inline LZW
@@ -2892,13 +2894,23 @@ in the skip run). 47 files that publish under `skip` are rejected under `recolor
 (27 files), color spaces or bit depths (15), images inside Forms (12), and soft-mask formats (7).
 
 Expansion check (2026-10-23): a sole grayscale DCT Image XObject, packed soft masks, explicit
-1-bit image-stream masks, images in singly invoked Forms with their own resources, inline Flate/LZW
-predictors, and aligned DCT DecodeParms arrays in skip mode are qualified. `poe check` passes
+1-bit image-stream masks, 16-bit soft masks, images in singly invoked Forms with their own resources, inline Flate/LZW
+predictors (including aligned arrays on wrapped filters), and aligned DCT DecodeParms arrays in
+skip mode are qualified. `poe check` passes
 2,207 Python tests at 95.01% coverage and 160 native tests; `qa-check` passes 164 tests, and the
 strict documentation build passes. The smoke corpus with `--images recolor` publishes 82 of 300
 files, rejects 211 with explicit blockers, and records seven failures caused by crashes while
 rendering the original PDF. No published file has a failing render tier. The run is
 `2a50139770c89fd617f7fe9d19583b84f15a9052c2455de2b0e2caa12a1eb14d`.
+
+Further expansion (2026-10-23): aligned `/DecodeParms` arrays on inline ASCII/RunLength-to-Flate
+or LZW chains now recolor with qualified predictors. Unchanged 16-bit DeviceGray soft masks are
+also qualified. `poe check` passes 2,213 Python tests at 95.00% coverage and 162 native CTest
+cases; native branch coverage is 95.05%. `qa-check` passes 168 tests, including PDFium and MuPDF
+checks for both additions at 72 and 144 DPI. A repeat smoke corpus run with `images=recolor`
+and at most three pages per file (`e6df8a8d0a5ead3eca0e8aa75cca48d4fba7c18cff40bd98ddb581f0a54c4717`)
+has the same file statuses as the earlier uncapped run: 82 pass, 211 explicit rejections, and
+seven original-render crashes. No published file fails a render tier.
 
 Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
 
@@ -2910,7 +2922,7 @@ Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
 - Recolor Image XObjects in shared or nested Form XObjects, with resource isolation (12).
 - Qualify more soft-mask formats, other image-stream masks, `/Matte`, and embedded alpha with explicit
   checks that coverage and premultiplied colors remain correct (7).
-- Qualify inline stencil fill colors and additional `/DP` predictors in `images=recolor`;
+- Qualify inline stencil fill colors and remaining `/DP` predictor forms in `images=recolor`;
   qualify additional DCT DecodeParms forms in `images=skip`.
 - Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
   button colors through generated appearance streams.

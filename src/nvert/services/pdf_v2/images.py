@@ -327,7 +327,7 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
         or mask.get("/ColorSpace") != "/DeviceGray"
         or not isinstance(bits, int)
         or isinstance(bits, bool)
-        or bits not in (1, 2, 4, _BITS_PER_SAMPLE)
+        or bits not in (1, 2, 4, _BITS_PER_SAMPLE, 16)
         or mask.get("/Width") != stream.get("/Width")
         or height != stream.get("/Height")
         or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))

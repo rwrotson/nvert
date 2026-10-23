@@ -312,6 +312,7 @@ struct InlineHeader {
   bool params_array = false;
   std::uint8_t params_bits = 0;
   bool dct_final = false;
+  bool lossless_final = false;
   Filter filter = Filter::kNone;
   bool filter_seen = false;
 
@@ -529,6 +530,7 @@ struct InlineHeader {
     }
     if (value == "/Fl" || value == "/FlateDecode" || value == "/LZW" ||
         value == "/LZWDecode") {
+      lossless_final = true;
       return true;
     }
     if (value == "/DCT" || value == "/DCTDecode") {
@@ -817,7 +819,8 @@ class InlineScanner {
     const std::size_t data_start = end + 1;
     if (header_.params_array &&
         (filter_count_ < 2 || params_count_ != filter_count_ ||
-         params_dict_index_ != filter_count_ - 1 || !header_.dct_final)) {
+         params_dict_index_ != filter_count_ - 1 ||
+         (!header_.dct_final && !header_.lossless_final))) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
     }
     const std::size_t length = header_.DataLength(content_, data_start);

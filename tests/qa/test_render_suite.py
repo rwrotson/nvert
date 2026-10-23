@@ -421,6 +421,25 @@ def test_planned_inline_predictor_matches_rendered_inversion(
 
 
 @pytest.mark.parametrize("dpi", [72, 144])
+def test_planned_wrapped_inline_predictor_matches_rendered_inversion(
+    tmp_path: Path, dpi: int
+) -> None:
+    predicted = b"\x00\x00\x40\x00\x80\xff"
+    encoded = zlib.compress(predicted).hex().upper().encode() + b">"
+    content = (
+        b"q 100 0 0 100 300 300 cm "
+        b"BI /W 2 /H 2 /CS /G /BPC 8 /F [/AHx /Fl] "
+        b"/DP [null << /Predictor 15 /Columns 2 /Colors 1 /BitsPerComponent 8 >>] "
+        b"ID " + encoded + b" EI Q"
+    )
+    original = _contents(content)
+
+    inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
+
+    _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
 def test_planned_annotation_recolor_matches_rendered_inversion(
     make_pdf: Callable[..., Path], tmp_path: Path, dpi: int
 ) -> None:
@@ -803,19 +822,30 @@ def _image_variant(name: str) -> bytes:
         ColorSpace=pikepdf.Name.DeviceGray,
         Filter=pikepdf.Name.FlateDecode,
     )
-    if name in ("soft-mask", "packed-soft-mask"):
+    if name in ("soft-mask", "packed-soft-mask", "sixteen-bit-soft-mask"):
         image.write(
             zlib.compress(bytes([255, 0, 0, 0, 255, 0, 0, 0, 255, 90, 90, 90])),
             filter=pikepdf.Name.FlateDecode,
         )
         image.ColorSpace = pikepdf.Name.DeviceRGB
+        alpha = (
+            b"\xe0\x40"
+            if name == "packed-soft-mask"
+            else b"\xff\xff\x80\x00\x40\x00\x00\x00"
+            if name == "sixteen-bit-soft-mask"
+            else bytes([255, 128, 64, 0])
+        )
         image.SMask = pdf.make_stream(
-            zlib.compress(b"\xe0\x40" if name == "packed-soft-mask" else bytes([255, 128, 64, 0])),
+            zlib.compress(alpha),
             Type=pikepdf.Name.XObject,
             Subtype=pikepdf.Name.Image,
             Width=2,
             Height=2,
-            BitsPerComponent=2 if name == "packed-soft-mask" else 8,
+            BitsPerComponent=2
+            if name == "packed-soft-mask"
+            else 16
+            if name == "sixteen-bit-soft-mask"
+            else 8,
             ColorSpace=pikepdf.Name.DeviceGray,
             Filter=pikepdf.Name.FlateDecode,
         )
@@ -857,6 +887,7 @@ def _image_variant(name: str) -> bytes:
     [
         "soft-mask",
         "packed-soft-mask",
+        "sixteen-bit-soft-mask",
         "color-key",
         "explicit-mask",
         "gray-jpeg",

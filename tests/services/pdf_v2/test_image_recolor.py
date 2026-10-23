@@ -1956,6 +1956,52 @@ def test_recolor_inline_lzw_png_predictor(content_pdf: Build) -> None:
     )
 
 
+@pytest.mark.parametrize("codec", [b"/Fl", b"/LZW"])
+def test_recolor_wrapped_inline_png_predictor(content_pdf: Build, codec: bytes) -> None:
+    predicted = b"\x00\x00\x40\x00\x80\xff"
+    compressed = (
+        zlib.compress(predicted) if codec == b"/Fl" else encode_lzw(predicted, max_clear_codes=1024)
+    )
+    encoded = compressed.hex().upper().encode() + b">"
+    source = content_pdf(
+        b"BI /W 2 /H 2 /CS /G /BPC 8 /F [/AHx "
+        + codec
+        + b"] /DP [null << /Predictor 15 /Columns 2 /Colors 1 /BitsPerComponent 8 >>] "
+        + b"ID "
+        + encoded
+        + b" EI"
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    image = scan_inline_images(content)[0]
+    assert image.predictor == 15
+    assert decode_inline_samples(image, max_lzw_clear_codes=1024) == b"\xff\xbf\x7f\x00"
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        b"[<< /Predictor 1 >> null]",
+        b"[null null]",
+        b"[null << /Predictor 1 >> null]",
+    ],
+)
+def test_inline_parser_rejects_misaligned_lossless_parameters(parameters: bytes) -> None:
+    encoded = zlib.compress(b"x").hex().encode() + b">"
+    content = (
+        b"BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /Fl] /DP " + parameters + b" ID " + encoded + b" EI"
+    )
+
+    with pytest.raises(ValueError, match="DecodeParms"):
+        scan_inline_images(content)
+
+
 def test_recolor_rejects_unqualified_inline_decode_parameters(content_pdf: Build) -> None:
     source = content_pdf(
         b"BI /W 1 /H 1 /CS /G /BPC 8 /F /Fl /DP << /Predictor 9 >> ID "
@@ -3108,9 +3154,14 @@ def test_recolor_preserves_soft_mask_pixels(content_pdf: Build, decode: list[int
 
 @pytest.mark.parametrize(
     ("bits", "alpha"),
-    [(1, b"\xa0\x60"), (2, b"\x1b\xe4"), (4, b"\x12\x30\x45\x60")],
+    [
+        (1, b"\xa0\x60"),
+        (2, b"\x1b\xe4"),
+        (4, b"\x12\x30\x45\x60"),
+        (16, b"\x00\x00\x40\x00\x80\x00\xff\xff\x20\x00\xc0\x00"),
+    ],
 )
-def test_recolor_preserves_packed_soft_mask_pixels(
+def test_recolor_preserves_soft_mask_sample_depth(
     content_pdf: Build, bits: int, alpha: bytes
 ) -> None:
     samples = bytes((10, 20, 30)) * 6
@@ -3190,7 +3241,7 @@ def test_recolor_verifier_rejects_changed_soft_mask_pixels(
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("BitsPerComponent", 16),
+        ("BitsPerComponent", 12),
         ("ColorSpace", pikepdf.Name.DeviceRGB),
         ("Width", 2),
         ("Height", 2),

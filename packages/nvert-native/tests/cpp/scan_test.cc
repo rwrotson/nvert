@@ -715,6 +715,49 @@ TEST(ScanTest, RejectsMalformedInlineDecodeParameters) {
   }
 }
 
+TEST(ScanTest, ScansAlignedLosslessInlineDecodeParameterArrays) {
+  const std::string compressed = Compress("x");
+  const std::string wrapped =
+      std::string(1, static_cast<char>(compressed.size() - 1)) + compressed +
+      "\x80";
+  const std::string content =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/RL /Fl] "
+      "/DP [null << /Predictor 1 >>] ID " +
+      wrapped + " EI";
+  const std::vector<LexicalSpan> spans = ScanOne(content);
+  const auto image = std::ranges::find_if(
+      spans, [](const auto& span) { return span.kind == "inline_image"; });
+  ASSERT_NE(image, spans.end());
+  EXPECT_EQ(image->raw, wrapped);
+}
+
+TEST(ScanTest, RejectsMisalignedLosslessInlineDecodeParameterArrays) {
+  const std::string compressed = Compress("x");
+  const std::string wrapped =
+      std::string(1, static_cast<char>(compressed.size() - 1)) + compressed +
+      "\x80";
+  const std::string header = "BI /W 1 /H 1 /CS /G /BPC 8 /F [/RL /Fl] /DP ";
+  for (const std::string& parameters :
+       {"[<< /Predictor 1 >> null]", "[null null]",
+        "[null << /Predictor 1 >> null]"}) {
+    std::string content = header;
+    content += parameters;
+    content += " ID ";
+    content += wrapped;
+    content += " EI";
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(content);
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"))
+        << parameters;
+  }
+  const std::string plain_final =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/RL /AHx] "
+      "/DP [null << /Predictor 1 >>] ID x EI";
+  EXPECT_TRUE(ErrorMessage([&] {
+                ScanOne(plain_final);
+              }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+}
+
 TEST(ScanTest, ScansSingleNameInlineFilterArrays) {
   const std::string flate = Compress("x");
   const std::string lzw("\x80\x1e\x20\x20", 4);
