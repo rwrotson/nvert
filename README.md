@@ -19,52 +19,49 @@ On macOS, install the native build dependencies with
 uv tool install .
 ```
 
-The command above runs the V1 CLI. The V2 engine is currently a service API and local
-qualification harness; its CLI is planned for Stage 7.
+The command runs the V2 CLI. Release qualification is still in progress.
 
 ## Usage
 
 ```bash
-nvert input.pdf                     # writes input_inverted.pdf next to the input
-nvert input.pdf -o dark.pdf         # explicit output path
-nvert input.pdf --images pixels     # invert decoded image samples
-nvert input.pdf --images skip       # leave images unchanged
-nvert -f json input.pdf             # machine-readable result on stdout
+nvert inspect input.pdf
+nvert invert input.pdf              # writes input_inverted.pdf next to the input
+nvert invert input.pdf -o dark.pdf  # explicit output path
+nvert invert input.pdf --images recolor
+nvert invert input.pdf --canvas preserve
+nvert background input.pdf --color '#202020'
+nvert replace input.pdf --from '#FF0000' --to '#E32636'
+nvert set input.pdf --target text --color '#474A51'
+nvert -f json invert input.pdf      # machine-readable result on stdout
 ```
 
 | Flag | Short | Default | Effect |
 |------|-------|---------|--------|
-| `--output` | `-o` | `<name>_inverted.<ext>` | Output path |
-| `--images` | `-i` | `decode` | Raster image handling, see below |
+| `--output` | `-o` | Command-specific suffix | Output path |
+| `--images` | — | `skip` | Leave images unchanged or explicitly `recolor` qualified images |
+| `--dry-run` | — | off | Plan and check support without writing a PDF |
+| `--overwrite` | — | off | Replace an existing output after verification |
+| `--cmyk-profile` | — | unset | Supply a CMYK ICC profile when required |
 | `--output-format` | `-f` | `text` | `text` (Rich) or `json` (stdout) |
 | `--verbose` | `-V` | off | Sets log level to DEBUG |
 | `--version` | `-v` | — | Print version and dependency list, then exit |
 | `--authors` | `-A` | — | Print author contacts, then exit |
 
-`--images` modes:
+The old `nvert INPUT` form and `--images decode|pixels` belong to V1. The new `recolor` policy
+checks image transformations and rejects unsupported cases; it is not equivalent to either V1
+mode. There is no V1 fallback. Page selection, partial output, and versioned reports are still
+being implemented.
 
-| Mode | Effect |
-|------|--------|
-| `skip` | Images are left as-is |
-| `decode` | Flips the image `/Decode` array; metadata only, pixel data is untouched |
-| `pixels` | Decodes the image stream and inverts every sample; streams that cannot be decoded (e.g. JPEG) fall back to `decode` |
-
-Diagnostics go to stderr. Exit codes: `0` success, `1` missing or unreadable document, `2` usage error or unsupported format. With `-f json`, errors are written to stderr as `{"error": {"type": ..., "message": ...}}`.
+Diagnostics go to stderr. Exit codes currently used: `0` success, `2` invalid invocation or
+destination, `3` unsupported or malformed input, `5` verification failure, `6` I/O or worker
+failure. With `-f json`, V2 errors carry a stable `code` and `message` on stderr.
 
 Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 
 ## How It Works
 
-| Color location | PDF syntax | Strategy |
-|---|---|---|
-| Vector fill/stroke (device) | `g`, `G`, `rg`, `RG`, `k`, `K` | Replace operands with `1 − x` |
-| Vector fill/stroke (generic) | `sc`, `SC`, `scn`, `SCN` | Track the color space set by `cs`/`CS`; invert Gray/RGB/CMYK/Cal*/Lab, leave others |
-| CMYK values | `k`, `K` | CMYK → RGB → invert → CMYK; a per-component complement over-saturates blacks |
-| Raster images | Image XObjects | `--images` mode |
-| Form XObjects | Streams | Patched like page content; nested resources are visited recursively |
-| Page background | — | A black rectangle covering the media box is drawn first |
-
-Shared XObjects are inverted once. `docs/architecture.md` describes the code layout.
+V2 plans byte-level PDF changes, verifies preservation independently, and appends one incremental
+revision. Unsupported requested edits are rejected. See `docs/architecture.md` for details.
 
 ## Configuration
 
@@ -118,15 +115,16 @@ src/
 └── nvert/
     ├── main.py              # entry point
     ├── cli/
-    │   ├── app.py           # root Typer app with the single invert command
+    │   ├── app.py           # root Typer group and global options
     │   ├── context.py       # AppContext stored in ctx.obj
-    │   ├── errors.py        # ServiceError → stderr message and exit code
+    │   ├── errors.py        # V2 diagnostics → stderr message and exit code
     │   ├── callbacks/       # eager option callbacks (--version, --authors)
     │   └── commands/
-    │       └── invert.py    # `nvert INPUT` command
+    │       └── v2.py        # inspect and color commands
     ├── config/              # Settings with console and log sections
     ├── services/            # use cases; no Typer, Rich, or settings
-    │   ├── invert.py        # run_invert() use case
+    │   ├── pdf_v2/          # V2 planner, writer, and verifier
+    │   ├── invert.py        # retained V1 service, not used by the CLI
     │   ├── registry.py      # extension → DocumentProcessor
     │   ├── color.py         # inversion math, CMYK↔RGB
     │   └── pdf/             # PdfProcessor, content stream and image patching

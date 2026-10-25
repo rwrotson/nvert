@@ -6,7 +6,7 @@ This is the implementation specification for a new PDF engine. It is intended to
 an engineer or coding agent starting without the planning conversation.
 
 - Status: Stages 1, 1b, 1c, 2, 3, 4, 5, and 6 complete; Stage 5 retains the documented
-  CalGray renderer exception; Stage 7 not started.
+  CalGray renderer exception; Stage 7 is in progress.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -1056,7 +1056,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 4 | Complete | Explicit-background recognition and authorized canvas handling. |
 | 5 | Complete; CalGray renderer exception documented | Contract-qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Complete | Optional image recoloring and supported annotation/form color surfaces. |
-| 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
+| 7 | In progress | V2 CLI, migration documentation, packaging, and release qualification. |
 
 ### Stage 1: preservation infrastructure before recoloring
 
@@ -3015,6 +3015,15 @@ Stage 6 acceptance above is complete; all seven extensions remain open:
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 
 ### Stage 7: CLI and release qualification
+
+Progress (2026-10-25): The explicit `inspect`, `background`, `invert`, `replace`, and `set` CLI
+commands now use V2 without a V1 fallback. Global output/logging options moved to the root group;
+the commands expose strict whole-document planning, dry-run, overwrite, image policy, canvas policy,
+CMYK profile input, and stable V2 error codes. The old implicit V1 command was removed from the
+CLI, and user documentation describes the migration. The first CLI test expansion passed 2,348
+tests with 95.09% Python branch coverage; Ruff, MyPy, import contracts, and the strict docs build
+passed. Page selection, page-atomic partial output, versioned reports, credential sources, platform
+wheels, full corpus qualification, and the release viewer matrix remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

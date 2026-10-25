@@ -1,172 +1,180 @@
 import json
-import os
-import subprocess
-import sys
 from collections.abc import Callable
-from io import StringIO
 from pathlib import Path
 
-import pikepdf
 import pytest
-from rich.console import Console
 from typer.testing import CliRunner
 
-import nvert.cli.context as context_module
+import nvert.cli.commands.v2 as v2_commands
 from nvert.cli.app import app
-from nvert.services.invert import default_output_path
+from nvert.services.pdf_v2.errors import VerificationError
 
 runner = CliRunner()
-
 type PdfFactory = Callable[..., Path]
 
 
 @pytest.fixture
 def sample_pdf(make_pdf: PdfFactory) -> Path:
-    return make_pdf(b"0.5 g", name="sample.pdf")
+    return make_pdf(b"0.25 g 0 0 100 100 re f", name="sample.pdf")
 
 
-def test_version_output_contains_app_name() -> None:
-    result = runner.invoke(app, ["--version"])
-    assert result.exit_code == 0
-    assert "nvert" in result.output
-    assert "pikepdf" in result.output
-
-
-@pytest.mark.parametrize("flag", ["--authors", "-A"])
-def test_authors_flag_shows_author_name(flag: str) -> None:
-    result = runner.invoke(app, [flag])
-    assert result.exit_code == 0
-    assert "Igor Lashkov" in result.output
-
-
-def test_help_describes_command() -> None:
+def test_root_help_lists_v2_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
-    assert "Invert document colors" in result.output
+    for command in ("inspect", "background", "invert", "replace", "set"):
+        assert command in result.stdout
 
 
-def test_invert_writes_explicit_output(sample_pdf: Path, tmp_path: Path) -> None:
-    out = tmp_path / "out.pdf"
-    result = runner.invoke(app, [str(sample_pdf), "-o", str(out)])
+def test_version_and_authors_are_global_options() -> None:
+    assert "nvert" in runner.invoke(app, ["--version"]).stdout
+    assert "Igor Lashkov" in runner.invoke(app, ["--authors"]).stdout
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "suffix"),
+    [
+        ("invert", [], "inverted"),
+        ("background", ["--color", "#202020"], "background"),
+        ("replace", ["--from", "#808080", "--to", "#303030"], "replaced"),
+        ("set", ["--target", "paths", "--color", "#202020"], "set"),
+    ],
+)
+def test_v2_commands_publish_verified_output(
+    sample_pdf: Path, command: str, args: list[str], suffix: str
+) -> None:
+    result = runner.invoke(app, [command, str(sample_pdf), *args])
     assert result.exit_code == 0, result.output
-    assert out.is_file()
-    assert "Saved:" in result.stdout
+    output = sample_pdf.with_name(f"sample_{suffix}.pdf")
+    assert output.is_file()
+    assert output.read_bytes().startswith(sample_pdf.read_bytes())
 
 
-def test_invert_writes_default_output(sample_pdf: Path) -> None:
-    result = runner.invoke(app, [str(sample_pdf)])
+def test_inspect_reports_inventory_without_writing_output(sample_pdf: Path) -> None:
+    result = runner.invoke(app, ["--output-format", "json", "inspect", str(sample_pdf)])
     assert result.exit_code == 0, result.output
-    assert default_output_path(sample_pdf).is_file()
+    inventory = json.loads(result.stdout)
+    assert inventory["page_count"] == 1
+    assert inventory["input_sha256"]
+    assert list(sample_pdf.parent.glob("sample_*.pdf")) == []
 
 
-@pytest.mark.parametrize("mode", ["skip", "decode", "pixels"])
-def test_images_option_accepts_every_mode(sample_pdf: Path, mode: str) -> None:
-    result = runner.invoke(app, [str(sample_pdf), "--images", mode])
+def test_dry_run_does_not_publish_pdf(sample_pdf: Path) -> None:
+    result = runner.invoke(app, ["--output-format", "json", "invert", str(sample_pdf), "--dry-run"])
     assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["status"] == "planned"
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
 
-def test_images_option_rejects_unknown_mode(sample_pdf: Path) -> None:
-    result = runner.invoke(app, [str(sample_pdf), "--images", "blur"])
-    assert result.exit_code == 2
-
-
-def test_images_default_is_decode(sample_pdf: Path) -> None:
-    result = runner.invoke(app, ["-f", "json", str(sample_pdf)])
-    assert json.loads(result.stdout)["images"] == "decode"
-
-
-def test_output_format_json_produces_valid_json(sample_pdf: Path, tmp_path: Path) -> None:
-    out = tmp_path / "out.pdf"
+def test_json_result_has_verified_hashes(sample_pdf: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "dark.pdf"
     result = runner.invoke(
-        app, ["--output-format", "json", str(sample_pdf), "-o", str(out), "-i", "pixels"]
+        app,
+        [
+            "-f",
+            "json",
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--canvas",
+            "preserve",
+            "--images",
+            "recolor",
+        ],
     )
-    assert result.exit_code == 0
-    assert json.loads(result.stdout) == {
-        "source": str(sample_pdf),
-        "output": str(out),
-        "images": "pixels",
-    }
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "complete"
+    assert len(payload["input_sha256"]) == 64
+    assert len(payload["output_sha256"]) == 64
+    assert payload["images"] == "recolor"
 
 
-def test_invert_uses_console_at_invocation(
+def test_set_text_leaves_path_only_pdf_byte_identical(sample_pdf: Path) -> None:
+    result = runner.invoke(
+        app, ["-f", "json", "set", str(sample_pdf), "--target", "text", "--color", "#101010"]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["status"] == "unchanged"
+    assert sample_pdf.with_name("sample_set.pdf").read_bytes() == sample_pdf.read_bytes()
+
+
+def test_unreadable_profile_is_io_error(sample_pdf: Path, tmp_path: Path) -> None:
+    result = runner.invoke(
+        app,
+        ["invert", str(sample_pdf), "--cmyk-profile", str(tmp_path / "missing.icc")],
+    )
+    assert result.exit_code == 6
+    assert "INPUT_IO" in result.stderr
+
+
+def test_supplied_profile_is_read_for_planning(sample_pdf: Path, tmp_path: Path) -> None:
+    profile = tmp_path / "profile.icc"
+    profile.write_bytes(b"unused on a gray page")
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--cmyk-profile", str(profile)])
+    assert result.exit_code == 0, result.output
+
+
+def test_verbose_inspection_succeeds(sample_pdf: Path) -> None:
+    result = runner.invoke(app, ["--verbose", "inspect", str(sample_pdf)])
+    assert result.exit_code == 0, result.output
+
+
+def test_verification_failure_does_not_leave_output(
     sample_pdf: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    output = StringIO()
-    console = Console(file=output, force_terminal=False, width=1000)
-    monkeypatch.setattr(context_module, "get_console", lambda: console)
+    def reject(*_args: object, **_kwargs: object) -> None:
+        raise VerificationError("candidate changed protected data", check="document")
 
-    result = runner.invoke(app, [str(sample_pdf)])
-
-    assert result.exit_code == 0
-    assert "Saved:" in output.getvalue()
-
-
-@pytest.mark.parametrize("flag", ["--verbose", "-V"])
-def test_verbose_flag_exits_zero(sample_pdf: Path, flag: str) -> None:
-    result = runner.invoke(app, [flag, str(sample_pdf)])
-    assert result.exit_code == 0
+    monkeypatch.setattr(v2_commands, "apply_transform", reject)
+    result = runner.invoke(app, ["invert", str(sample_pdf)])
+    assert result.exit_code == 5
+    assert "PRESERVATION_CHECK_FAILED" in result.stderr
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
 
-def test_missing_argument_is_usage_error() -> None:
-    result = runner.invoke(app, [])
-    assert result.exit_code == 2
+def test_missing_cmyk_profile_blocks_requested_paint(make_pdf: PdfFactory) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
+    result = runner.invoke(app, ["invert", str(source)])
+    assert result.exit_code == 3
+    assert "MISSING_SOURCE_PROFILE" in result.stderr
+    assert not source.with_name("cmyk_inverted.pdf").exists()
 
 
-def test_missing_file_exits_with_one(tmp_path: Path) -> None:
-    result = runner.invoke(app, [str(tmp_path / "nonexistent.pdf")])
-    assert result.exit_code == 1
-    assert result.stdout == ""
-    assert result.stderr.startswith("Error: file not found:")
-
-
-def test_unsupported_format_exits_with_two(tmp_path: Path) -> None:
-    fake = tmp_path / "doc.docx"
-    fake.write_bytes(b"not a real docx")
-    result = runner.invoke(app, [str(fake)])
-    assert result.exit_code == 2
-    assert "unsupported format '.docx'" in result.stderr
-
-
-def test_corrupt_pdf_reports_json_error(tmp_path: Path) -> None:
-    bad = tmp_path / "bad.pdf"
-    bad.write_bytes(b"garbage")
-    result = runner.invoke(app, ["-f", "json", str(bad)])
-    assert result.exit_code == 1
-    assert result.stdout == ""
-    assert json.loads(result.stderr)["error"]["type"] == "DocumentError"
-
-
-def test_output_format_invalid_value_fails(sample_pdf: Path) -> None:
-    result = runner.invoke(app, ["--output-format", "xml", str(sample_pdf)])
-    assert result.exit_code != 0
-
-
-def test_text_output_preserves_rich_markup_in_paths(make_pdf: PdfFactory) -> None:
-    source = make_pdf(name="[bold]x.pdf")
-    result = runner.invoke(app, [str(source)])
-    assert result.exit_code == 0
-    assert "[bold]x_inverted.pdf" in result.stdout.replace("\n", "")
-
-
-def test_json_stdout_stays_clean_with_verbose_logging(sample_pdf: Path, tmp_path: Path) -> None:
-    env = {**os.environ, "NVERT_LOG__DIR": str(tmp_path / "logs")}
-    result = subprocess.run(  # noqa: S603 - fixed interpreter and a test-created path
-        [
-            sys.executable,
-            "-c",
-            "from nvert.main import main; main()",
-            "--verbose",
-            "--output-format",
-            "json",
-            str(sample_pdf),
-        ],
-        capture_output=True,
-        text=True,
-        env=env,
-        check=False,
+def test_existing_output_requires_overwrite(sample_pdf: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "out.pdf"
+    destination.write_bytes(b"existing")
+    rejected = runner.invoke(app, ["invert", str(sample_pdf), "-o", str(destination)])
+    assert rejected.exit_code == 2
+    assert destination.read_bytes() == b"existing"
+    accepted = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--overwrite"]
     )
-    assert result.returncode == 0, result.stderr
-    assert json.loads(result.stdout)["source"] == str(sample_pdf)
-    assert "document inverted" in result.stderr
-    with pikepdf.open(default_output_path(sample_pdf)) as pdf:
-        assert len(pdf.pages) == 1
+    assert accepted.exit_code == 0, accepted.output
+    assert destination.read_bytes().startswith(sample_pdf.read_bytes())
+
+
+def test_invalid_color_is_usage_error(sample_pdf: Path) -> None:
+    result = runner.invoke(app, ["set", str(sample_pdf), "--color", "red"])
+    assert result.exit_code == 2
+    assert "#RRGGBB" in result.output
+
+
+def test_invalid_hex_digits_are_usage_error(sample_pdf: Path) -> None:
+    result = runner.invoke(app, ["set", str(sample_pdf), "--color", "#ZZZZZZ"])
+    assert result.exit_code == 2
+    assert "#RRGGBB" in result.output
+
+
+def test_old_implicit_invocation_is_not_accepted(sample_pdf: Path) -> None:
+    result = runner.invoke(app, [str(sample_pdf)])
+    assert result.exit_code == 2
+
+
+def test_rejection_has_stable_json_error(tmp_path: Path) -> None:
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"broken")
+    result = runner.invoke(app, ["-f", "json", "invert", str(source)])
+    assert result.exit_code == 3
+    assert result.stdout == ""
+    assert json.loads(result.stderr)["error"]["code"] == "MALFORMED_INPUT"

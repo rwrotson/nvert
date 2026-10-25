@@ -5,9 +5,9 @@ The pages below are generated from public objects in `src/nvert/`.
 | Module | Purpose |
 |--------|---------|
 | `nvert.main` | Initialize logging and run the CLI |
-| `nvert.cli.app` | Register the root command |
+| `nvert.cli.app` | Register the V2 command group |
 | `nvert.cli.callbacks.meta` | Handle eager metadata options |
-| `nvert.cli.commands.invert` | Parse options and render the inversion result |
+| `nvert.cli.commands.v2` | Parse options and render V2 results |
 | `nvert.cli.context` | Create the invocation context |
 | `nvert.cli.errors` | Report service errors and set exit codes |
 | `nvert.services.errors` | Define expected use-case failures |

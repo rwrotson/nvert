@@ -41,13 +41,16 @@ render_output(
 
 JSON output goes to stdout; diagnostics go to stderr. In text mode, `render_output()` uses `text_render` when provided and the Rich console otherwise.
 
-## Single-Command App
+## Command Group
 
-`cli/app.py` registers one command and no callback, so Typer runs it as the root command and `nvert INPUT` needs no subcommand name. Global options such as `--version` and `--output-format` are options of that command. Adding a second command turns the app into a group, which then needs a callback for shared options and a group class that reports `ServiceError`.
+`cli/app.py` registers the explicit V2 commands. Its root callback handles shared options such as
+`--version` and `--output-format`; `PdfV2ErrorGroup` reports stable service diagnostics.
 
 ## pikepdf Content Streams
 
-`pikepdf.parse_content_stream()` returns `ContentStreamInstruction` and `ContentStreamInlineImage` objects. `patch_content_stream()` returns new `ContentStreamInstruction` objects for patched operators and the original inline images, and `pikepdf.unparse_content_stream()` serializes them. Numbers are written with five decimal places.
+The retained V1 processor uses `pikepdf.parse_content_stream()` and
+`pikepdf.unparse_content_stream()`. The V2 CLI instead applies verified byte patches and does not
+invoke this processor.
 
 ## Documentation Toolchain
 

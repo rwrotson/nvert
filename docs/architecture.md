@@ -15,42 +15,33 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 ## An invocation through the layers
 
 1. `main()` loads `Settings`. Invalid configuration is printed to stderr and exits with code 2. It then configures logging from `settings.log`.
-2. The app has a single command, so Typer runs it as the root command (`nvert INPUT`). The command calls `init_app_context()`, which stores an `AppContext` (settings, console, output format) in `ctx.obj` and applies `--verbose`.
-3. The command calls `run_invert()` in `services/invert.py`. It checks the input, picks a processor by file extension from `services/registry.py`, and computes the default output path.
-4. The processor writes the inverted document, or the use case raises a `ServiceError` subclass for an expected failure.
-5. The command renders the `InvertResult` with `render_output()`: JSON on stdout for `--output-format json`, Rich text otherwise.
+2. The root Typer callback stores an `AppContext` (settings, console, output format) in `ctx.obj` and applies `--verbose`.
+3. An explicit command calls the V2 inspector, planner, and publisher. V1 services remain available to direct callers but are not a CLI fallback.
+4. The planner returns an edit plan or blockers. The publisher checks the output independently before atomic publication.
+5. The command renders a result with `render_output()`: JSON on stdout for `--output-format json`, Rich text otherwise.
 
 ## Errors and exit codes
 
-`ServiceErrorCommand` (`cli/errors.py`) catches `ServiceError`, writes the message to stderr, and exits with the error's `exit_code`. With `--output-format json` the message is a JSON object, so stdout stays empty:
+`PdfV2ErrorGroup` (`cli/errors.py`) catches V2 errors and writes a stable diagnostic to stderr. With `--output-format json`, stdout stays empty on error:
 
 ```json
-{"error": {"type": "UnsupportedFormatError", "message": "unsupported format '.docx'; supported: .pdf"}}
+{"error": {"code": "MALFORMED_INPUT", "message": "..."}}
 ```
 
-| Error | Exit code | Raised when |
-| --- | --- | --- |
-| `InputNotFoundError` | 1 | The input path is not a file |
-| `DocumentError` | 1 | The document cannot be parsed or the output cannot be written |
-| `UnsupportedFormatError` | 2 | No processor is registered for the extension |
-| `InvalidInputError` | 2 | Base class for invalid input, the same code as Click usage errors |
+| Exit code | Meaning |
+| --- | --- |
+| 0 | Complete transformation or verified no-op |
+| 2 | Invalid invocation or destination |
+| 3 | Unsupported or malformed input; no output |
+| 5 | Verification failure; no output |
+| 6 | I/O or worker failure; no output |
 
 Unexpected exceptions are not caught and keep their traceback.
 
-## PDF inversion
-
-`PdfProcessor` (`services/pdf/processor.py`) opens the file with pikepdf, which handles parsing, cross-references, encryption, and stream compression. nvert only rewrites color data:
-
-- `pdf/content.py` patches parsed content stream instructions. Device operators (`g`, `rg`, `k` and their stroke variants) are inverted directly. `sc`/`scn` values are inverted only when the color space selected by `cs`/`CS` is Gray, RGB, CMYK, CalGray, CalRGB, or Lab; others are logged and left unchanged. Each stream starts in DeviceGray, as the PDF specification requires. Inline images pass through.
-- CMYK is inverted through RGB (`services/color.py`): a per-component complement `(1−c, 1−m, 1−y, 1−k)` turns black into over-saturated color.
-- `pdf/images.py` handles image XObjects by mode: `decode` swaps each `/Decode` range pair; `pixels` complements every bit of the decoded samples (valid for 1, 8, and 16 bits per component) and falls back to `decode` for streams qpdf cannot decode, such as JPEG. Image masks are stencils and are left alone.
-- Pages get a black rectangle covering the media box before their content, since the white paper is not drawn and would otherwise stay white.
-- Form XObjects are patched like page content, and their resources are visited recursively. Indirect XObjects are tracked by object number, so a form shared by several pages is inverted once.
-
 ## V2 color transformation
 
-The V2 engine in `services/pdf_v2/` replaces whole-document rewriting with verifiable incremental
-edits. It is a service-level API; the CLI still runs the V1 processor above.
+The V2 engine in `services/pdf_v2/` makes verifiable incremental edits. The explicit CLI commands
+use this engine. The retained V1 processor is not used by the CLI.
 
 1. `inspect_bytes` builds an inventory with independent readers (pyHanko and pypdf) and rejects
    malformed, signed-only, or oversized input.

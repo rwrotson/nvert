@@ -1,0 +1,243 @@
+from dataclasses import asdict
+from enum import StrEnum
+from pathlib import Path
+from typing import Annotated, cast
+
+from rich.markup import escape
+from typer import Argument, BadParameter, Context, Option
+
+from nvert.cli.context import AppContext
+from nvert.services.pdf_v2 import (
+    Background,
+    ColorOperation,
+    InspectionPolicy,
+    Invert,
+    PaintSelector,
+    PdfV2Error,
+    RejectionCode,
+    Replace,
+    SetColor,
+    TransformPolicy,
+    apply_transform,
+    inspect_document,
+    plan_transform,
+)
+from nvert.services.pdf_v2.publish import PublicationOptions, PublicationResult
+from nvert.utils.output import render_output
+
+
+class Images(StrEnum):
+    """Choose how V2 handles embedded images."""
+
+    skip = "skip"
+    recolor = "recolor"
+
+
+class Target(StrEnum):
+    """Choose the paint kinds assigned a color by the set command."""
+
+    all = "all"
+    text = "text"
+    paths = "paths"
+
+
+class Canvas(StrEnum):
+    """Choose whether inversion includes the implicit viewer canvas."""
+
+    invert = "invert"
+    preserve = "preserve"
+
+
+_HEX_COLOR_LENGTH = 7
+
+
+def _color(value: str) -> tuple[int, int, int]:
+    if len(value) != _HEX_COLOR_LENGTH or not value.startswith("#"):
+        raise BadParameter("color must be #RRGGBB")
+    try:
+        components = bytes.fromhex(value[1:])
+        return components[0], components[1], components[2]
+    except ValueError as error:
+        raise BadParameter("color must be #RRGGBB") from error
+
+
+def _profile(path: Path | None) -> bytes | None:
+    if path is None:
+        return None
+    try:
+        return path.read_bytes()
+    except OSError as error:
+        raise PdfV2Error(RejectionCode.INPUT_IO, f"cannot read CMYK profile: {path}") from error
+
+
+def _default_output(source: Path, suffix: str) -> Path:
+    return source.with_name(f"{source.stem}_{suffix}{source.suffix}")
+
+
+def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication choice
+    ctx: Context,
+    source: Path,
+    operation: ColorOperation,
+    suffix: str,
+    output: Path | None,
+    images: Images,
+    cmyk_profile: Path | None,
+    *,
+    dry_run: bool,
+    overwrite: bool,
+    selector: PaintSelector | None = None,
+) -> None:
+    app_context = cast(AppContext, ctx.obj)
+    destination = output or _default_output(source, suffix)
+    policy = TransformPolicy(
+        selector=selector or PaintSelector(),
+        images=images.value,
+        cmyk_profile=_profile(cmyk_profile),
+    )
+    plan = plan_transform(source, operation, policy)
+    if plan.rejected:
+        first = plan.blockers[0]
+        raise PdfV2Error(first.code, first.message)
+    result: dict[str, object] = {
+        "source": str(source),
+        "output": str(destination),
+        "status": "planned" if dry_run else "complete",
+        "changed_pages": len(plan.affected_pages),
+        "images": images.value,
+    }
+    if not dry_run:
+        published = apply_transform(
+            source,
+            plan,
+            destination,
+            options=PublicationOptions(overwrite=overwrite, policy=policy.inspection),
+        )
+        result["status"] = published.status
+        result["input_sha256"] = plan.input_sha256
+        publication = cast(PublicationResult, published.publication)
+        result["output_sha256"] = publication.output_sha256
+    render_output(
+        result,
+        app_context.output_format,
+        text_render=lambda: app_context.console.print(
+            f"{'Planned' if dry_run else 'Saved'}: [bold]{escape(str(destination))}[/bold]"
+        ),
+    )
+
+
+def inspect(
+    ctx: Context,
+    input_path: Annotated[Path, Argument(help="Path to the PDF to inspect.")],
+) -> None:
+    """Inspect PDF structure without changing the document."""
+    app_context = cast(AppContext, ctx.obj)
+    inventory = inspect_document(input_path, InspectionPolicy())
+    render_output(asdict(inventory), app_context.output_format)
+
+
+def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
+    ctx: Context,
+    input_path: Annotated[Path, Argument(help="Path to the input PDF.")],
+    *,
+    output: Annotated[Path | None, Option("--output", "-o")] = None,
+    images: Annotated[Images, Option("--images")] = Images.skip,
+    canvas: Annotated[Canvas, Option("--canvas")] = Canvas.invert,
+    cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
+    dry_run: Annotated[bool, Option("--dry-run")] = False,
+    overwrite: Annotated[bool, Option("--overwrite")] = False,
+) -> None:
+    """Invert selected PDF paint colors through the V2 engine."""
+    _run(
+        ctx,
+        input_path,
+        Invert(canvas="invert" if canvas == Canvas.invert else "preserve"),
+        "inverted",
+        output,
+        images,
+        cmyk_profile,
+        dry_run=dry_run,
+        overwrite=overwrite,
+    )
+
+
+def background(  # noqa: PLR0913 - Typer declares each command option as a parameter
+    ctx: Context,
+    input_path: Annotated[Path, Argument(help="Path to the input PDF.")],
+    *,
+    color: Annotated[str, Option("--color", help="Background color as #RRGGBB.")],
+    output: Annotated[Path | None, Option("--output", "-o")] = None,
+    dry_run: Annotated[bool, Option("--dry-run")] = False,
+    overwrite: Annotated[bool, Option("--overwrite")] = False,
+) -> None:
+    """Set a proven page background or add an authorized canvas fill."""
+    _run(
+        ctx,
+        input_path,
+        Background(_color(color)),
+        "background",
+        output,
+        Images.skip,
+        None,
+        dry_run=dry_run,
+        overwrite=overwrite,
+    )
+
+
+def replace(  # noqa: PLR0913 - Typer declares each command option as a parameter
+    ctx: Context,
+    input_path: Annotated[Path, Argument(help="Path to the input PDF.")],
+    *,
+    source_color: Annotated[str, Option("--from", help="Source color as #RRGGBB.")],
+    target_color: Annotated[str, Option("--to", help="Target color as #RRGGBB.")],
+    output: Annotated[Path | None, Option("--output", "-o")] = None,
+    tolerance: Annotated[int, Option("--tolerance", min=0, max=255)] = 0,
+    images: Annotated[Images, Option("--images")] = Images.skip,
+    cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
+    dry_run: Annotated[bool, Option("--dry-run")] = False,
+    overwrite: Annotated[bool, Option("--overwrite")] = False,
+) -> None:
+    """Replace matching PDF paint colors through the V2 engine."""
+    _run(
+        ctx,
+        input_path,
+        Replace(_color(source_color), _color(target_color), tolerance),
+        "replaced",
+        output,
+        images,
+        cmyk_profile,
+        dry_run=dry_run,
+        overwrite=overwrite,
+    )
+
+
+def set_color(  # noqa: PLR0913 - Typer declares each command option as a parameter
+    ctx: Context,
+    input_path: Annotated[Path, Argument(help="Path to the input PDF.")],
+    *,
+    target: Annotated[Target, Option("--target")] = Target.all,
+    color: Annotated[str, Option("--color", help="Target color as #RRGGBB.")],
+    output: Annotated[Path | None, Option("--output", "-o")] = None,
+    images: Annotated[Images, Option("--images")] = Images.skip,
+    cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
+    dry_run: Annotated[bool, Option("--dry-run")] = False,
+    overwrite: Annotated[bool, Option("--overwrite")] = False,
+) -> None:
+    """Assign one color to selected PDF paint kinds."""
+    selector = PaintSelector(
+        paths=target != Target.text,
+        text=target != Target.paths,
+        stencils=target != Target.text,
+        shadings=target != Target.text,
+    )
+    _run(
+        ctx,
+        input_path,
+        SetColor(_color(color)),
+        "set",
+        output,
+        images,
+        cmyk_profile,
+        dry_run=dry_run,
+        overwrite=overwrite,
+        selector=selector,
+    )
