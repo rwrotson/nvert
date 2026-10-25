@@ -82,6 +82,10 @@ use this engine. The retained V1 processor is not used by the CLI.
    sides share only syntax in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`.
    `verify_background.py` repeats the background classification independently, so a canvas is
    accepted only on pages that need one and only as an isolated MediaBox fill.
+5. `report.py` serializes inspection, dry-run, rejection, and verified publication records. The
+   publisher returns the verifier's changed-object inventory for the result report. PDF and report
+   files are published individually with temporary files; if reporting fails after PDF publication,
+   the previous output and report are restored.
 
 ## Adding a document format
 

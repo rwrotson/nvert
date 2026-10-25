@@ -30,12 +30,15 @@ Ruff and mypy run from the locked project environment (`uv run --no-sync`), so h
 ```bash
 uv run nvert --help
 uv run nvert inspect input.pdf
+uv run nvert inspect input.pdf --report inventory.json
 uv run nvert invert input.pdf
 uv run nvert invert input.pdf -o dark.pdf --images recolor
 uv run nvert background input.pdf --color '#202020'
 uv run nvert replace input.pdf --from '#FF0000' --to '#E32636'
 uv run nvert set input.pdf --target text --color '#474A51'
 uv run nvert --verbose --output-format json invert input.pdf
+uv run nvert invert input.pdf --dry-run --report plan.json
+uv run nvert invert input.pdf --report result.json
 ```
 
 Shell completion is provided by Typer:
@@ -47,8 +50,9 @@ uv run nvert --show-completion
 
 `nvert INPUT` and the V1 `--images decode|pixels` modes are no longer CLI forms. V2 uses
 `--images skip|recolor`; recoloring is verified and unsupported requested edits are rejected.
-The current CLI also supports `--dry-run`, `--overwrite`, and `--cmyk-profile` on relevant color
-commands. Page selection, partial output, and versioned reports remain in development.
+The current CLI also supports `--dry-run`, `--report`, `--overwrite`, and `--cmyk-profile` on
+relevant color commands. Reports are versioned JSON and cannot overwrite an existing file without
+`--overwrite`. Page selection and partial output remain in development.
 
 ## Development Commands
 

@@ -3022,8 +3022,14 @@ the commands expose strict whole-document planning, dry-run, overwrite, image po
 CMYK profile input, and stable V2 error codes. The old implicit V1 command was removed from the
 CLI, and user documentation describes the migration. The first CLI test expansion passed 2,348
 tests with 95.09% Python branch coverage; Ruff, MyPy, import contracts, and the strict docs build
-passed. Page selection, page-atomic partial output, versioned reports, credential sources, platform
-wheels, full corpus qualification, and the release viewer matrix remain open.
+passed. Versioned JSON reports now cover inspection, dry-run, planner rejection, and verified
+publication. They include the verifier's changed-object references, hashes, policy, dependencies,
+profile hashes, page counts, and diagnostic codes. Existing output and report files are restored
+when report publication fails. The report expansion passed 2,367 tests at 95.04% branch coverage;
+the full `poe check` and strict documentation build passed.
+Page selection, page-atomic partial output, credential sources, parser-failure reports, diagnostic
+invocation paths, platform wheels, full corpus qualification, and the release viewer matrix remain
+open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

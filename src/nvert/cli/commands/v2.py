@@ -23,6 +23,13 @@ from nvert.services.pdf_v2 import (
     plan_transform,
 )
 from nvert.services.pdf_v2.publish import PublicationOptions, PublicationResult
+from nvert.services.pdf_v2.report import (
+    check_report_destination,
+    inspection_report,
+    publish_reported_transform,
+    transform_report,
+    write_report,
+)
 from nvert.utils.output import render_output
 
 
@@ -85,17 +92,29 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     *,
     dry_run: bool,
     overwrite: bool,
+    report: Path | None = None,
     selector: PaintSelector | None = None,
 ) -> None:
     app_context = cast(AppContext, ctx.obj)
     destination = output or _default_output(source, suffix)
+    if report is not None:
+        check_report_destination(report, source, destination, overwrite=overwrite)
     policy = TransformPolicy(
         selector=selector or PaintSelector(),
         images=images.value,
         cmyk_profile=_profile(cmyk_profile),
     )
     plan = plan_transform(source, operation, policy)
+    inventory = inspect_document(source, policy.inspection) if report is not None else None
     if plan.rejected:
+        if report is not None and inventory is not None:
+            write_report(
+                report,
+                transform_report(inventory, plan, None),
+                source,
+                destination,
+                overwrite=overwrite,
+            )
         first = plan.blockers[0]
         raise PdfV2Error(first.code, first.message)
     result: dict[str, object] = {
@@ -105,17 +124,30 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         "changed_pages": len(plan.affected_pages),
         "images": images.value,
     }
+    published = None
     if not dry_run:
-        published = apply_transform(
-            source,
-            plan,
-            destination,
-            options=PublicationOptions(overwrite=overwrite, policy=policy.inspection),
+        options = PublicationOptions(overwrite=overwrite, policy=policy.inspection)
+        published = (
+            publish_reported_transform(
+                source, destination, report, inventory, plan, options=options
+            )
+            if report is not None and inventory is not None
+            else apply_transform(source, plan, destination, options=options)
         )
         result["status"] = published.status
         result["input_sha256"] = plan.input_sha256
         publication = cast(PublicationResult, published.publication)
         result["output_sha256"] = publication.output_sha256
+    if report is not None and inventory is not None:
+        if dry_run:
+            write_report(
+                report,
+                transform_report(inventory, plan, None),
+                source,
+                destination,
+                overwrite=overwrite,
+            )
+        result["report"] = str(report)
     render_output(
         result,
         app_context.output_format,
@@ -128,10 +160,15 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
 def inspect(
     ctx: Context,
     input_path: Annotated[Path, Argument(help="Path to the PDF to inspect.")],
+    *,
+    report: Annotated[Path | None, Option("--report")] = None,
+    overwrite: Annotated[bool, Option("--overwrite")] = False,
 ) -> None:
     """Inspect PDF structure without changing the document."""
     app_context = cast(AppContext, ctx.obj)
     inventory = inspect_document(input_path, InspectionPolicy())
+    if report is not None:
+        write_report(report, inspection_report(inventory), input_path, overwrite=overwrite)
     render_output(asdict(inventory), app_context.output_format)
 
 
@@ -145,6 +182,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
     cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
+    report: Annotated[Path | None, Option("--report")] = None,
 ) -> None:
     """Invert selected PDF paint colors through the V2 engine."""
     _run(
@@ -157,6 +195,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
         cmyk_profile,
         dry_run=dry_run,
         overwrite=overwrite,
+        report=report,
     )
 
 
@@ -168,6 +207,7 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
     output: Annotated[Path | None, Option("--output", "-o")] = None,
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
+    report: Annotated[Path | None, Option("--report")] = None,
 ) -> None:
     """Set a proven page background or add an authorized canvas fill."""
     _run(
@@ -180,6 +220,7 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
         None,
         dry_run=dry_run,
         overwrite=overwrite,
+        report=report,
     )
 
 
@@ -195,6 +236,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
     cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
+    report: Annotated[Path | None, Option("--report")] = None,
 ) -> None:
     """Replace matching PDF paint colors through the V2 engine."""
     _run(
@@ -207,6 +249,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
         cmyk_profile,
         dry_run=dry_run,
         overwrite=overwrite,
+        report=report,
     )
 
 
@@ -221,6 +264,7 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
     cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
+    report: Annotated[Path | None, Option("--report")] = None,
 ) -> None:
     """Assign one color to selected PDF paint kinds."""
     selector = PaintSelector(
@@ -240,4 +284,5 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
         dry_run=dry_run,
         overwrite=overwrite,
         selector=selector,
+        report=report,
     )

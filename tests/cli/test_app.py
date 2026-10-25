@@ -1,4 +1,6 @@
+import hashlib
 import json
+import os
 from collections.abc import Callable
 from pathlib import Path
 
@@ -6,8 +8,9 @@ import pytest
 from typer.testing import CliRunner
 
 import nvert.cli.commands.v2 as v2_commands
+import nvert.services.pdf_v2.report as report_module
 from nvert.cli.app import app
-from nvert.services.pdf_v2.errors import VerificationError
+from nvert.services.pdf_v2.errors import PublicationError, RejectionCode, VerificationError
 
 runner = CliRunner()
 type PdfFactory = Callable[..., Path]
@@ -178,3 +181,268 @@ def test_rejection_has_stable_json_error(tmp_path: Path) -> None:
     assert result.exit_code == 3
     assert result.stdout == ""
     assert json.loads(result.stderr)["error"]["code"] == "MALFORMED_INPUT"
+
+
+def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "inventory.json"
+    result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["schema_version"] == 1
+    assert payload["kind"] == "inspection"
+    assert payload["inventory"]["page_count"] == 1
+    assert "password" not in report.read_text()
+
+
+def test_inspect_report_requires_explicit_overwrite(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "inventory.json"
+    report.write_text("old report")
+    rejected = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
+    assert rejected.exit_code == 2
+    assert report.read_text() == "old report"
+    accepted = runner.invoke(
+        app, ["inspect", str(sample_pdf), "--report", str(report), "--overwrite"]
+    )
+    assert accepted.exit_code == 0, accepted.output
+    assert json.loads(report.read_text())["kind"] == "inspection"
+
+
+def test_dry_run_writes_plan_report_without_output(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "plan.json"
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--dry-run", "--report", str(report)])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "planned"
+    assert payload["output_sha256"] is None
+    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0}
+    assert payload["preservation"]["verified"] is False
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["schema_version"] == 1
+    assert payload["status"] == "complete"
+    assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
+    assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
+    assert payload["preservation"] == {"verified": True, "original_prefix": True}
+    assert payload["effective_versions"]["output"]
+    assert payload["changed_objects"]
+    assert all(item["reasons"] for item in payload["changed_objects"])
+    assert "password" not in report.read_text()
+
+
+def test_existing_report_blocks_pdf_publication(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "existing.json"
+    report.write_text("keep")
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
+    assert result.exit_code == 2
+    assert report.read_text() == "keep"
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize("alias", ["input", "output"])
+def test_report_cannot_alias_pdf(sample_pdf: Path, alias: str) -> None:
+    report = sample_pdf if alias == "input" else sample_pdf.with_name("sample_inverted.pdf")
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
+    assert result.exit_code == 2
+    assert "OUTPUT_COLLISION" in result.stderr
+
+
+def test_rejected_plan_reports_blocker(make_pdf: PdfFactory, tmp_path: Path) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
+    report = tmp_path / "reject.json"
+    result = runner.invoke(app, ["invert", str(source), "--report", str(report)])
+    assert result.exit_code == 3
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "rejected"
+    assert payload["diagnostics"][0]["code"] == "MISSING_SOURCE_PROFILE"
+    assert payload["output_sha256"] is None
+    assert not source.with_name("cmyk_inverted.pdf").exists()
+
+
+def test_report_failure_removes_new_pdf(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
+
+    monkeypatch.setattr(report_module, "write_report", fail)
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
+    )
+    assert result.exit_code == 6
+    assert not destination.exists()
+    assert not report.exists()
+
+
+def test_report_failure_restores_overwritten_files(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.write_bytes(b"old PDF")
+    report.write_text("old report")
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
+
+    monkeypatch.setattr(report_module, "write_report", fail)
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+    )
+    assert result.exit_code == 6
+    assert destination.read_bytes() == b"old PDF"
+    assert report.read_text() == "old report"
+    assert list(tmp_path.glob(".nvert-*.bak")) == []
+
+
+def test_report_directory_failure_removes_published_pdf(sample_pdf: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "missing" / "result.json"
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
+    )
+    assert result.exit_code == 6
+    assert not destination.exists()
+
+
+def test_overwrite_replaces_pdf_and_report(sample_pdf: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.write_bytes(b"old PDF")
+    report.write_text("old report")
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert destination.read_bytes().startswith(sample_pdf.read_bytes())
+    assert json.loads(report.read_text())["status"] == "complete"
+    assert list(tmp_path.glob(".nvert-*.bak")) == []
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "expected"),
+    [
+        (
+            "background",
+            ["--color", "#123ABC"],
+            {"name": "background", "color": "#123ABC"},
+        ),
+        (
+            "replace",
+            ["--from", "#123ABC", "--to", "#CBA321", "--tolerance", "2"],
+            {"name": "replace", "from": "#123ABC", "to": "#CBA321", "tolerance": 2},
+        ),
+        ("set", ["--color", "#102030"], {"name": "set", "color": "#102030"}),
+    ],
+)
+def test_report_records_requested_operation(
+    sample_pdf: Path, tmp_path: Path, command: str, args: list[str], expected: dict[str, object]
+) -> None:
+    report = tmp_path / "operation.json"
+    result = runner.invoke(
+        app, [command, str(sample_pdf), *args, "--dry-run", "--report", str(report)]
+    )
+    assert result.exit_code == 0, result.output
+    assert json.loads(report.read_text())["operation"] == expected
+
+
+def test_noop_report_has_no_changed_objects(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "noop.json"
+    result = runner.invoke(
+        app,
+        ["set", str(sample_pdf), "--target", "text", "--color", "#102030", "--report", str(report)],
+    )
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "unchanged"
+    assert payload["changed_objects"] == []
+    assert payload["output_sha256"] == payload["input_sha256"]
+
+
+def test_report_records_supplied_profile_hash(sample_pdf: Path, tmp_path: Path) -> None:
+    profile = tmp_path / "profile.icc"
+    profile.write_bytes(b"unused CMYK profile bytes")
+    report = tmp_path / "profile.json"
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(sample_pdf),
+            "--cmyk-profile",
+            str(profile),
+            "--dry-run",
+            "--report",
+            str(report),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert (
+        json.loads(report.read_text())["supplied_cmyk_profile_sha256"]
+        == hashlib.sha256(profile.read_bytes()).hexdigest()
+    )
+
+
+def test_report_hardlink_to_input_is_rejected(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "alias.json"
+    report.hardlink_to(sample_pdf)
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
+    assert result.exit_code == 2
+    assert "OUTPUT_COLLISION" in result.stderr
+
+
+def test_backup_failure_preserves_existing_outputs(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.write_bytes(b"old PDF")
+    report.write_text("old report")
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise OSError("hard links unavailable")
+
+    monkeypatch.setattr(os, "link", fail)
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+    )
+    assert result.exit_code == 6
+    assert destination.read_bytes() == b"old PDF"
+    assert report.read_text() == "old report"

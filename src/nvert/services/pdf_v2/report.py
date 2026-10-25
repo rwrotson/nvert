@@ -1,0 +1,260 @@
+import hashlib
+import json
+import os
+import secrets
+from contextlib import suppress
+from dataclasses import asdict
+from importlib.metadata import version
+from pathlib import Path
+from typing import Any
+
+from nvert.services.pdf_v2.errors import PublicationError, RejectionCode
+from nvert.services.pdf_v2.inspect import inspect_document
+from nvert.services.pdf_v2.operations import Background, Invert, Replace, SetColor
+from nvert.services.pdf_v2.planner import TransformPlan
+from nvert.services.pdf_v2.publish import (
+    PublicationOptions,
+    TransformResult,
+    _publish_bytes,
+    apply_transform,
+)
+from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+
+REPORT_SCHEMA_VERSION = 1
+_DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
+
+
+def _reference(ref: ObjectRef | None) -> dict[str, int] | None:
+    return None if ref is None else {"number": ref.number, "generation": ref.generation}
+
+
+def _hex(color: tuple[int, int, int]) -> str:
+    return "#" + "".join(f"{component:02X}" for component in color)
+
+
+def _operation(plan: TransformPlan) -> dict[str, object]:
+    operation = plan.operation
+    if isinstance(operation, Invert):
+        return {"name": "invert", "canvas": operation.canvas}
+    if isinstance(operation, Replace):
+        return {
+            "name": "replace",
+            "from": _hex(operation.source),
+            "to": _hex(operation.target),
+            "tolerance": operation.tolerance,
+        }
+    if isinstance(operation, SetColor):
+        return {"name": "set", "color": _hex(operation.target)}
+    if isinstance(operation, Background):
+        return {"name": "background", "color": _hex(operation.color)}
+    raise AssertionError("unknown color operation")
+
+
+def _changed_objects(
+    plan: TransformPlan, result: TransformResult | None
+) -> list[dict[str, object]]:
+    reasons: dict[ObjectRef, set[str]] = {}
+
+    def add(ref: ObjectRef, reason: str) -> None:
+        reasons.setdefault(ref, set()).add(reason)
+
+    for content_revision in plan.revisions:
+        add(content_revision.stream, "content_color")
+    for object_revision in plan.object_revisions:
+        add(object_revision.ref, "color_object")
+    for clone in plan.isolation.clones:
+        add(clone.new, "isolated_stream_clone")
+    for copy in plan.isolation.copies:
+        add(copy.new, "resource_copy")
+    for update in plan.isolation.updates:
+        add(update.page, "resource_binding")
+    for canvas in plan.canvases:
+        add(canvas.page, "canvas_binding")
+        add(canvas.stream, "canvas_fill")
+    verified = result.verification if result is not None else None
+    refs = verified.changed_objects if verified is not None else tuple(reasons)
+    return [
+        {"object": _reference(ref), "reasons": sorted(reasons.get(ref, {"revision_bookkeeping"}))}
+        for ref in sorted(refs, key=lambda item: (item.number, item.generation))
+    ]
+
+
+def transform_report(
+    inventory: DocumentInventory,
+    plan: TransformPlan,
+    result: TransformResult | None,
+    output_inventory: DocumentInventory | None = None,
+) -> dict[str, object]:
+    """Describe one V2 plan or verified publication without document payloads."""
+    verification = result.verification if result is not None else None
+    publication = result.publication if result is not None else None
+    status = "rejected" if plan.rejected else "planned" if result is None else result.status
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "kind": "transform",
+        "status": status,
+        "input_sha256": inventory.input_sha256,
+        "output_sha256": publication.output_sha256 if publication is not None else None,
+        "operation": _operation(plan),
+        "policy": {"images": plan.images, "selector": asdict(plan.selector)},
+        "assumptions": list(plan.assumptions),
+        "effective_versions": {
+            "input": inventory.effective_version,
+            "output": output_inventory.effective_version if output_inventory is not None else None,
+        },
+        "dependencies": {
+            **{name: version(name) for name in _DEPENDENCIES},
+            "libqpdf": plan.qpdf_version,
+            "little_cms": plan.lcms_version,
+        },
+        "profiles": [
+            {"object": _reference(profile.stream), "sha256": profile.sha256}
+            for profile in plan.profiles
+        ],
+        "supplied_cmyk_profile_sha256": (
+            hashlib.sha256(plan.cmyk_profile).hexdigest() if plan.cmyk_profile is not None else None
+        ),
+        "pages": {
+            "selected": inventory.page_count,
+            "changed": len(plan.affected_pages),
+            "skipped": 0,
+        },
+        "images": {"policy": plan.images, "excluded_count": plan.counts.images_skipped},
+        "changed_objects": _changed_objects(plan, result),
+        "preservation": {
+            "verified": verification is not None,
+            "original_prefix": verification.original_prefix if verification is not None else None,
+        },
+        "diagnostics": [
+            {
+                "code": blocker.code.value,
+                "page": blocker.page_index + 1 if blocker.page_index is not None else None,
+                "object": _reference(blocker.stream),
+                "offset": blocker.offset,
+                "invocation_path": None,
+                "message": blocker.message,
+            }
+            for blocker in plan.blockers
+        ],
+    }
+
+
+def inspection_report(inventory: DocumentInventory) -> dict[str, object]:
+    """Describe a read-only inventory without credentials or document payloads."""
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "kind": "inspection",
+        "input_sha256": inventory.input_sha256,
+        "inventory": asdict(inventory),
+    }
+
+
+def check_report_destination(
+    destination: Path, source: Path, output: Path | None, *, overwrite: bool
+) -> None:
+    """Reject a report path that would overwrite an input, output, or existing file."""
+    protected = (source,) if output is None else (source, output)
+    if any(destination.resolve() == path.resolve() for path in protected):
+        raise PublicationError(RejectionCode.OUTPUT_COLLISION, "report resolves to input or output")
+    if destination.exists():
+        if any(path.exists() and os.path.samefile(destination, path) for path in protected):
+            raise PublicationError(
+                RejectionCode.OUTPUT_COLLISION, "report is linked to input or output"
+            )
+        if not overwrite:
+            raise PublicationError(RejectionCode.OUTPUT_EXISTS, "report already exists")
+
+
+def write_report(
+    destination: Path,
+    payload: dict[str, Any],
+    source: Path,
+    output: Path | None = None,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """Atomically publish one JSON report on the destination filesystem."""
+    check_report_destination(destination, source, output, overwrite=overwrite)
+    encoded = (json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n").encode()
+
+    def before_publish(_directory_fd: int) -> None:
+        check_report_destination(destination, source, output, overwrite=overwrite)
+
+    try:
+        _publish_bytes(destination, encoded, overwrite, before_publish)
+    except OSError as error:
+        raise PublicationError(
+            RejectionCode.OUTPUT_IO, f"cannot publish report: {error}"
+        ) from error
+
+
+def _backup(path: Path) -> Path | None:
+    if not path.exists():
+        return None
+    for _ in range(10):
+        backup = path.with_name(f".nvert-{secrets.token_hex(16)}.bak")
+        try:
+            os.link(path, backup, follow_symlinks=False)
+        except FileExistsError:
+            continue
+        except OSError as error:
+            raise PublicationError(
+                RejectionCode.OUTPUT_IO, "cannot back up existing output"
+            ) from error
+        return backup
+    raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate output backup")
+
+
+def _restore(path: Path, backup: Path | None) -> None:
+    try:
+        if backup is not None:
+            os.replace(backup, path)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as error:
+        raise PublicationError(
+            RejectionCode.OUTPUT_IO, "cannot restore output after report failure"
+        ) from error
+
+
+def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths and plan context
+    source: Path,
+    destination: Path,
+    report_path: Path,
+    inventory: DocumentInventory,
+    plan: TransformPlan,
+    *,
+    options: PublicationOptions | None = None,
+) -> TransformResult:
+    """Publish a verified PDF and report, restoring prior files if reporting fails."""
+    selected = options or PublicationOptions()
+    check_report_destination(report_path, source, destination, overwrite=selected.overwrite)
+    output_backup: Path | None = None
+    report_backup: Path | None = None
+    published = False
+    try:
+        if selected.overwrite:
+            output_backup = _backup(destination)
+            report_backup = _backup(report_path)
+        result = apply_transform(source, plan, destination, options=selected)
+        published = True
+        output_inventory = inspect_document(destination, selected.policy)
+        write_report(
+            report_path,
+            transform_report(inventory, plan, result, output_inventory),
+            source,
+            destination,
+            overwrite=selected.overwrite,
+        )
+        return result
+    # Restore both files on ordinary failures and cancellation.
+    except BaseException:
+        if published:
+            _restore(destination, output_backup)
+            _restore(report_path, report_backup)
+        raise
+    finally:
+        for backup in (output_backup, report_backup):
+            if backup is not None:
+                with suppress(FileNotFoundError):
+                    backup.unlink()

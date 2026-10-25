@@ -24,7 +24,7 @@ The command runs the V2 CLI. Release qualification is still in progress.
 ## Usage
 
 ```bash
-nvert inspect input.pdf
+nvert inspect input.pdf --report inventory.json
 nvert invert input.pdf              # writes input_inverted.pdf next to the input
 nvert invert input.pdf -o dark.pdf  # explicit output path
 nvert invert input.pdf --images recolor
@@ -33,6 +33,8 @@ nvert background input.pdf --color '#202020'
 nvert replace input.pdf --from '#FF0000' --to '#E32636'
 nvert set input.pdf --target text --color '#474A51'
 nvert -f json invert input.pdf      # machine-readable result on stdout
+nvert invert input.pdf --dry-run --report plan.json
+nvert invert input.pdf --report result.json
 ```
 
 | Flag | Short | Default | Effect |
@@ -40,6 +42,7 @@ nvert -f json invert input.pdf      # machine-readable result on stdout
 | `--output` | `-o` | Command-specific suffix | Output path |
 | `--images` | — | `skip` | Leave images unchanged or explicitly `recolor` qualified images |
 | `--dry-run` | — | off | Plan and check support without writing a PDF |
+| `--report` | — | unset | Write a versioned JSON inventory, plan, or result report |
 | `--overwrite` | — | off | Replace an existing output after verification |
 | `--cmyk-profile` | — | unset | Supply a CMYK ICC profile when required |
 | `--output-format` | `-f` | `text` | `text` (Rich) or `json` (stdout) |
@@ -49,8 +52,11 @@ nvert -f json invert input.pdf      # machine-readable result on stdout
 
 The old `nvert INPUT` form and `--images decode|pixels` belong to V1. The new `recolor` policy
 checks image transformations and rejects unsupported cases; it is not equivalent to either V1
-mode. There is no V1 fallback. Page selection, partial output, and versioned reports are still
-being implemented.
+mode. There is no V1 fallback. Page selection and partial output are still being implemented.
+
+Reports include hashes, operation and color policy, profile hashes, changed object references,
+verification status, and diagnostic codes. `--report` refuses an existing file unless
+`--overwrite` is set. Report files contain no document text, image samples, or credentials.
 
 Diagnostics go to stderr. Exit codes currently used: `0` success, `2` invalid invocation or
 destination, `3` unsupported or malformed input, `5` verification failure, `6` I/O or worker

@@ -11,7 +11,12 @@ from typing import BinaryIO, Literal
 from nvert.services.pdf_v2.errors import PublicationError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.planner import TransformPlan
-from nvert.services.pdf_v2.types import ContentRevision, InspectionPolicy, ObjectRef
+from nvert.services.pdf_v2.types import (
+    ContentRevision,
+    InspectionPolicy,
+    ObjectRef,
+    VerificationReport,
+)
 from nvert.services.pdf_v2.verify import verify_comment_candidate, verify_content_batch_candidate
 from nvert.services.pdf_v2.verify_transform import verify_transform
 from nvert.services.pdf_v2.writer import append_comment_revision, append_content_batch_revision
@@ -289,6 +294,7 @@ class TransformResult:
     status: Literal["complete", "unchanged", "rejected"]
     plan: TransformPlan
     publication: PublicationResult | None
+    verification: VerificationReport | None = None
 
 
 def apply_transform(
@@ -303,10 +309,12 @@ def apply_transform(
         return TransformResult("rejected", plan, None)
     selected = options or PublicationOptions()
     limits = selected.policy
+    verification: VerificationReport | None = None
 
     def produce(original: bytes, digest: str) -> bytes:
+        nonlocal verification
         if plan.unchanged:
-            verify_transform(original, original, plan, policy=limits)
+            verification = verify_transform(original, original, plan, policy=limits)
             return original
         candidate = append_content_batch_revision(
             original,
@@ -317,8 +325,10 @@ def apply_transform(
             canvases=plan.canvases,
             object_revisions=plan.object_revisions,
         )
-        verify_transform(original, candidate, plan, policy=limits)
+        verification = verify_transform(original, candidate, plan, policy=limits)
         return candidate
 
     publication = _publish_verified(source, destination, plan.input_sha256, produce, selected)
-    return TransformResult("unchanged" if publication.unchanged else "complete", plan, publication)
+    return TransformResult(
+        "unchanged" if publication.unchanged else "complete", plan, publication, verification
+    )
