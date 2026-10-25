@@ -763,12 +763,15 @@ def test_planned_inversion_of_shading_pattern(tmp_path: Path, dpi: int) -> None:
 
 
 @pytest.mark.parametrize("dpi", [72, 144])
-def test_calgray_renderer_mismatch_is_visible_to_the_oracle(tmp_path: Path, dpi: int) -> None:
+@pytest.mark.parametrize("gamma", [1.0, 2.2])
+def test_calgray_renderer_mismatch_is_visible_to_the_oracle(
+    tmp_path: Path, dpi: int, gamma: float
+) -> None:
     def resources(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         space = pikepdf.Array(
             [
                 pikepdf.Name.CalGray,
-                pikepdf.Dictionary(WhitePoint=[0.9505, 1, 1.089], Gamma=2.2),
+                pikepdf.Dictionary(WhitePoint=[0.9505, 1, 1.089], Gamma=gamma),
             ]
         )
         return pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(Cg=space))
@@ -776,7 +779,7 @@ def test_calgray_renderer_mismatch_is_visible_to_the_oracle(tmp_path: Path, dpi:
     original = _page(b"/Cg cs 0.1 sc 72 72 200 100 re f", resources=resources)
     inverted = _planned_inversion(original, tmp_path)
 
-    # Both local renderers use raw CalGray components, while V2 applies its specified gamma.
+    # Both local renderers use raw components, while V2 follows the declared profile.
     for engine in ENGINES:
         result = color_tier(_render(original, engine, dpi), _render(inverted, engine, dpi))
         assert result.status == "FAIL", engine

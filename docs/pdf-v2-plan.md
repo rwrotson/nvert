@@ -5,8 +5,8 @@
 This is the implementation specification for a new PDF engine. It is intended to be sufficient for
 an engineer or coding agent starting without the planning conversation.
 
-- Status: Stages 1, 1b, 1c, 2, 3, 4, and 6 complete; Stage 5a–5e implemented with CalGray
-  renderer qualification open; Stage 7 not started.
+- Status: Stages 1, 1b, 1c, 2, 3, 4, 5, and 6 complete; Stage 5 retains the documented
+  CalGray renderer exception; Stage 7 not started.
 - Research and repository handoff date: 2026-10-10.
 - The existing V1 implementation is not an architectural foundation or a correctness oracle.
 - Preserve the repository's CLI, configuration, logging, typing, testing, and dependency conventions
@@ -38,6 +38,7 @@ These decisions were explicitly agreed during planning. They do not need to be a
 | Heavy checks | Render comparison and corpus runs, including the synthetic render suite and harness self-tests, run only locally, never in CI/CD. |
 | Render engines | PDFium (pypdfium2) and MuPDF (PyMuPDF) in a local-only `qa` dependency group that CI does not install. Renderers are never runtime or wheel dependencies. |
 | Render oracle | Layered: exact identity, geometry/coverage/text identity, per-pixel color prediction only on independently classified simple pages, and cross-engine drift (Section 9.7). Failures produce a local report and an automatic one-page minimization; synthetic fixtures are written by hand. |
+| CalGray qualification | Preserve profile-aware, screen-sRGB color semantics and independent contract verification. Treat the known PDFium/MuPDF T2 mismatch as a documented renderer exception, not a reason to change CalGray operands to match those viewers. |
 
 ### 1.2 Preservation contract
 
@@ -886,8 +887,9 @@ none of the following:
 - Type 3 fonts, optional content, or annotations whose appearance exceeds their rectangle.
 
 The map `f` is implemented in `oracle.py` without importing `nvert.services`, consistent with
-Section 9.2. Pages with ICC, CMYK, or other spaces run T2 in `observe` mode, which reports but does
-not fail, until Stage 5 qualifies them.
+Section 9.2. Pages with ICC, CMYK, or other complex spaces run T2 in `observe` mode, which reports
+but does not fail. Stage 5 contract qualification does not promote them to simple pages; the
+CalGray renderer exception remains visible in the synthetic QA suite.
 
 **Harness self-tests.** `tests/qa/` runs locally through `poe qa-test`, not in CI:
 
@@ -1052,7 +1054,7 @@ user resumes. Do not claim the full engine is complete when only a stage has pas
 | 2 | Complete | Native lexical/state engine and basic solid-color transformations. |
 | 3 | Complete | Text selection, invocation contexts, and safe shared-resource isolation. |
 | 4 | Complete | Explicit-background recognition and authorized canvas handling. |
-| 5 | Implemented; CalGray renderer qualification open | Qualified complex color spaces, patterns, functions, and gradients. |
+| 5 | Complete; CalGray renderer exception documented | Contract-qualified complex color spaces, patterns, functions, and gradients. |
 | 6 | Complete | Optional image recoloring and supported annotation/form color surfaces. |
 | 7 | Not started | V2 CLI, migration documentation, packaging, and release qualification. |
 
@@ -2678,21 +2680,20 @@ Inversion pages pass 2,176 T1, 2,176 T2, and 1,088 T3 checks, with no inversion 
 `TIMEOUT`, or `UNSTABLE`. Synthetic colored and uncolored tiling patterns pass both local renderers
 at 72 and 144 DPI.
 
-Current Stage 5 capability and qualification status:
+Stage 5 capability and qualification status:
 
-| Feature | Implemented and tested | Remaining qualification or blocker |
+| Feature | Implemented and tested | Limitation or blocker |
 | --- | --- | --- |
-| CalGray, CalRGB, Lab, ICCBased, Indexed | Operand-level inversion and contract verification | CalGray gamma display differs in the local PDFium and MuPDF renderers |
+| CalGray, CalRGB, Lab, ICCBased, Indexed | Operand-level inversion and independent contract verification | CalGray T2 rendering is not qualified in PDFium or MuPDF; no blanket viewer qualification is claimed for calibrated colors |
 | Separation and DeviceN | Tint transforms, `/None` and `/All` handling, overprint rejection | Selected colors that cannot be represented remain `UNSUPPORTED_COLOR_CHANGE` |
 | DeviceCMYK and DefaultCMYK | Explicit source profile, output intent, or DefaultCMYK; profile provenance in the plan | A selected CMYK color without a source profile remains `MISSING_SOURCE_PROFILE` |
 | Colored and uncolored tiling patterns | Cell and base-color inversion, contract verification, synthetic rendering | Selected shading patterns use the Stage 5d shading path |
 | Functions and shadings | Function types 0, 2, 3, and 4 and shading types 1–7 have affine DeviceGray/DeviceRGB rewrites, incremental object revisions, and independent contract checks | Shared selected and unselected shadings, remapped defaults, other color spaces, non-affine replacement, and unqualified rendering states are rejected |
 
-The CalGray render check deliberately records a failure of the current T1 oracle: both local
-renderers display the raw gray component for a `/CalGray` space with `/Gamma 2.2`, while the
-service converts that color using the declared gamma. The inversion and independent contract
-checks pass, but render qualification for this space remains open. Stage 5e must resolve how to
-qualify calibrated colors across the required viewers before claiming their render tier passes.
+The CalGray render check deliberately records a T2 failure for `/Gamma 1` and `/Gamma 2.2`:
+both local renderers display the raw gray component, while the service converts through the
+declared profile and screen sRGB. The inversion and independent contract checks pass. CalGray
+remains supported under that contract, but its PDFium/MuPDF pixel rendering is not qualified.
 
 Stage 5d (2026-10-18): the native interpreter records executed `sh` and shading-pattern
 uses with the shading object, invocation, and rendering state. The planner rewrites affine
@@ -2715,11 +2716,13 @@ DPIs. The full smoke rerun on 2026-10-19 (300 locked files, first 20 pages, both
 72 and 144 DPI; run `44f13965472a9dd9c07ab0b9861071fe1c98af36a42a8b031b8b73880e55a9a9`)
 publishes 129 files, rejects 164, and has the same seven MuPDF original-render failures as the
 previous full run. All inversion page checks pass: 2,260 T1, 2,260 T2, and 1,130 T3. The
-comparison report records zero new failures. The CalGray gamma case remains a known T1 oracle failure:
-both local renderers display the raw component while the service follows the declared gamma.
-Therefore calibrated color rendering is not marked qualified even though its operator-level plan
-and independent contract verify. Corpus render results must be reported separately from that calibrated-color
-limitation.
+comparison report records zero new failures. Stage 5 closes with the accepted CalGray renderer
+exception (2026-10-25): the synthetic T2 oracle exposes the mismatch while the operator-level
+plan and independent contract verify. The corpus results do not establish calibrated-color pixel
+qualification and must be reported separately from this limitation. No renderer-specific operand
+rewrite or relaxation of the T2 oracle is authorized by this exception. Closure checks pass:
+`poe check` (2,350 Python tests at 95.06% coverage and 166 native CTest cases), `qa-check`
+(256 local QA tests), and the strict documentation build.
 
 ### Stage 6: optional images and interactive surfaces
 
