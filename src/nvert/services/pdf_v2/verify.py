@@ -307,6 +307,18 @@ def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -
     return ({"/MK"} & set(original.keys())) | {"/DA"} if annotation_subtype == "/Widget" else set()
 
 
+def _allowed_image_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
+    if not isinstance(original, pikepdf.Stream) or original.get("/Subtype") != "/Image":
+        return set()
+    if original.get("/ColorSpace") == "/DeviceRGB" and _rgb_dct_filter(original.get("/Filter")):
+        return {"/Decode"}
+    if original.get("/ColorSpace") in ("/DeviceGray", "/DeviceRGB") and isinstance(
+        original.get("/Mask"), pikepdf.Array
+    ):
+        return {"/Mask"}
+    return set()
+
+
 def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
     annotation_allowed = _allowed_annotation_entries(original)
     if annotation_allowed:
@@ -320,7 +332,19 @@ def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> 
         return {"/C0", "/C1", "/Range"}
     if function_type in (_STITCHING_FUNCTION, _CALCULATOR_FUNCTION):
         return {"/Range"}
-    return set()
+    return _allowed_image_entries(original)
+
+
+def _rgb_dct_filter(value: object) -> bool:
+    names = (
+        tuple(str(item) for item in value) if isinstance(value, pikepdf.Array) else (str(value),)
+    )
+    return (len(names) == 1 and names[0] in ("/DCTDecode", "/DCT")) or (
+        len(names) == 2  # noqa: PLR2004 - one outer filter and one DCT filter
+        and names[0]
+        in ("/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx", "/RunLengthDecode", "/RL")
+        and names[1] in ("/DCTDecode", "/DCT")
+    )
 
 
 def _check_widget_characteristics(
@@ -391,6 +415,42 @@ def _check_revision_entries(
             )
 
 
+def _check_revised_stream(
+    original: pikepdf.Stream,
+    updated: pikepdf.Stream,
+    ref: ObjectRef,
+    revision: ObjectRevision,
+    known: _KnownObjects,
+) -> None:
+    expected_bytes = revision.decoded
+    if (
+        expected_bytes is not None
+        and {name for name, _ in revision.entries} == {"/Decode"}
+        and original.get("/Subtype") == "/Image"
+        and _rgb_dct_filter(original.get("/Filter"))
+    ):
+        raise VerificationError("JPEG encoded bytes changed", check="existing_objects")
+    if expected_bytes is None:
+        if (
+            {name for name, _ in revision.entries} != {"/Decode"}
+            or original.read_raw_bytes() != updated.read_raw_bytes()
+            or not _same_value(original.get("/Filter"), updated.get("/Filter"), known)
+            or not _same_value(original.get("/DecodeParms"), updated.get("/DecodeParms"), known)
+        ):
+            raise VerificationError(f"revised stream data differs: {ref}", check="existing_objects")
+        return
+    decoded = updated.read_bytes()
+    if decoded != expected_bytes:
+        raise VerificationError(f"revised stream data differs: {ref}", check="existing_objects")
+    if (
+        original.get("/FunctionType") != _CALCULATOR_FUNCTION
+        and original.get("/Subtype") != "/Image"
+        and original.get("/Subtype") != "/Form"
+        and decoded != original.read_bytes()
+    ):
+        raise VerificationError("mesh or sampled data changed", check="existing_objects")
+
+
 def _check_revised_object(
     original: object,
     updated: object,
@@ -410,18 +470,8 @@ def _check_revised_object(
     _check_revision_entries(original, updated, ref, revision, known)
     if isinstance(original, pikepdf.Stream) != isinstance(updated, pikepdf.Stream):
         raise VerificationError(f"revised object type differs: {ref}", check="existing_objects")
-    if isinstance(updated, pikepdf.Stream):
-        decoded = updated.read_bytes()
-        expected_bytes = revision.decoded
-        if expected_bytes is None or decoded != expected_bytes:
-            raise VerificationError(f"revised stream data differs: {ref}", check="existing_objects")
-        if (
-            original.get("/FunctionType") != _CALCULATOR_FUNCTION
-            and original.get("/Subtype") != "/Image"
-            and original.get("/Subtype") != "/Form"
-            and decoded != original.read_bytes()
-        ):
-            raise VerificationError("mesh or sampled data changed", check="existing_objects")
+    if isinstance(original, pikepdf.Stream) and isinstance(updated, pikepdf.Stream):
+        _check_revised_stream(original, updated, ref, revision, known)
 
 
 def _effective_resources(pdf: pikepdf.Pdf, owner: ObjectRef) -> pikepdf.Dictionary:

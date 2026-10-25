@@ -9,6 +9,7 @@ from io import BytesIO
 from pypdf import PdfReader
 from pypdf.generic import (
     ArrayObject,
+    BooleanObject,
     ByteStringObject,
     ContentStream,
     DictionaryObject,
@@ -559,23 +560,32 @@ class _PageModel:
         elif operator == b"Do":
             self._xobject(scope, state, operands)
         elif operator == b"INLINE IMAGE":
-            self._inline_image(scope, state)
+            self._inline_image(scope, state, operands)
         else:
             self._show_or_shade(scope, state, operands, operator)
 
-    def _inline_image(self, scope: _Scope, state: _State) -> None:
+    def _inline_image(self, scope: _Scope, state: _State, operands: object) -> None:
         if scope.uncolored:
             raise fail("image inside an uncolored glyph")
         if not scope.protected:
             square = unit_square(state.ctm) if state.known else None
-            self._mark(
-                scope,
-                state,
-                None,
-                "image",
-                square,
-                opaque=state.fill_alpha >= 1 and not state.soft_mask,
+            settings = operands.get("settings") if isinstance(operands, dict) else None
+            mask = (
+                settings.get("/IM", settings.get("/ImageMask"))
+                if isinstance(settings, DictionaryObject)
+                else None
             )
+            if isinstance(mask, BooleanObject) and mask.value:
+                self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
+            else:
+                self._mark(
+                    scope,
+                    state,
+                    None,
+                    "image",
+                    square,
+                    opaque=state.fill_alpha >= 1 and not state.soft_mask,
+                )
 
     def _show_or_shade(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes

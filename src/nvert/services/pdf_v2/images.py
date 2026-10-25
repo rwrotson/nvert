@@ -21,7 +21,9 @@ from nvert.services.pdf_v2.native import NativeImage, NativePage
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
+    Invert,
     PaintOperation,
+    SetColor,
     TransformPolicy,
 )
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
@@ -37,6 +39,7 @@ _ASCII_FILTERS = frozenset({"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"}
 _PLAIN_FILTERS = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
 _DCT_FILTERS = frozenset({"/DCTDecode", "/DCT"})
 _BITS_PER_SAMPLE = 8
+_WIDE_MASK_BITS = 16
 _TIFF_PREDICTOR = 2
 _PNG_PREDICTORS = range(10, 16)
 _MAX_SAMPLE = 255
@@ -74,9 +77,7 @@ class _Context:
     decoder: IndependentContentDecoder
     protected: set[ObjectRef]
     resource_roles: dict[ObjectRef, tuple[ObjectRef, ...]]
-    image_uses: dict[ObjectRef, int]
-    form_uses: dict[ObjectRef, int]
-    appearance_refs: set[ObjectRef]
+    safe_form_owners: frozenset[ObjectRef]
     operation: ColorOperation
 
 
@@ -158,9 +159,11 @@ def _flate_parameters(
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise ValueError("image predictor is not qualified")
     if predictor == 1:
-        if any(
-            str(key) not in ({"/Predictor", "/EarlyChange"} if lzw else {"/Predictor"})
-            for key in value
+        if (
+            any(str(key) not in allowed for key in value)
+            or not _integer_parameter_is(value, "/Columns", width, width)
+            or not _integer_parameter_is(value, "/Colors", channels, channels)
+            or not _integer_parameter_is(value, "/BitsPerComponent", bits, bits)
         ):
             raise ValueError("image filter parameters are not qualified")
         return
@@ -198,7 +201,7 @@ def _filter_parameters(name: str, raw: object, width: int, channels: int, bits: 
 
 
 def _dct_parameters(value: DictionaryObject) -> None:
-    if set(value) != {"/ColorTransform"} or value.get("/ColorTransform") != 0:
+    if value and (set(value) != {"/ColorTransform"} or value.get("/ColorTransform") != 0):
         raise ValueError("JPEG filter parameters are not qualified")
 
 
@@ -220,7 +223,9 @@ def _qualified_filters(
         names[0] in _BASE_FILTERS | _PLAIN_FILTERS or (jpeg_gray and names[0] in _DCT_FILTERS)
     )
     chained = (
-        len(names) == _CHAIN_LENGTH and names[0] in _PLAIN_FILTERS and names[1] in _BASE_FILTERS
+        len(names) == _CHAIN_LENGTH
+        and names[0] in _PLAIN_FILTERS
+        and (names[1] in _BASE_FILTERS or (jpeg_gray and names[1] in _DCT_FILTERS))
     )
     if not (single or chained):
         raise ValueError("image filter chain is not qualified")
@@ -298,11 +303,44 @@ def _decode_map(
     return tuple(pair == (1, 0) for pair in pairs)
 
 
-def _soft_mask_decode(mask: StreamObject) -> None:
+def _soft_mask_decode(mask: StreamObject) -> tuple[bool, ...]:
     try:
-        _decode_map(mask, indexed=False, channels=1)
+        return _decode_map(mask, indexed=False, channels=1)
     except ValueError as error:
         raise ValueError("image soft mask Decode mapping is not qualified") from error
+
+
+def _matte_channels(stream: StreamObject, mask: StreamObject) -> bool:
+    if "/Matte" not in mask:
+        return False
+    space = stream.get("/ColorSpace")
+    channels = 1 if space == "/DeviceGray" else 3 if space == "/DeviceRGB" else 0
+    matte = mask.raw_get("/Matte")
+    if (
+        not isinstance(matte, ArrayObject)
+        or len(matte) != channels
+        or not channels
+        or any(
+            not isinstance(value, (int, float)) or isinstance(value, bool) or not 0 <= value <= 1
+            for value in matte
+        )
+    ):
+        raise ValueError("image soft mask Matte is not qualified")
+    return True
+
+
+def _opaque_matte_samples(
+    matte: bool, reversals: tuple[bool, ...], decoded: bytes, bits: int, width: int
+) -> None:
+    if not matte:
+        return
+    opaque = (
+        all(value == _MAX_SAMPLE for value in decoded)
+        if bits == _WIDE_MASK_BITS
+        else all(value == (1 << bits) - 1 for value in unpack_codes(decoded, bits, width))
+    )
+    if any(reversals) or not opaque:
+        raise ValueError("image soft mask Matte requires full opacity")
 
 
 def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels: int) -> None:
@@ -330,14 +368,16 @@ def _soft_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels:
         or bits not in (1, 2, 4, _BITS_PER_SAMPLE, 16)
         or mask.get("/Width") != stream.get("/Width")
         or height != stream.get("/Height")
-        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
+        or any(key in mask for key in ("/Mask", "/SMask", "/SMaskInData"))
     ):
         raise ValueError("image soft mask format is not qualified")
-    _soft_mask_decode(mask)
+    reversals = _soft_mask_decode(mask)
+    matte = _matte_channels(stream, mask)
     _qualified_filters(mask, width, 1, bits)
     decoded = decoder.decode_stream(ObjectRef(raw.idnum, raw.generation))
     if width * height != pixels or len(decoded) != ((width * bits + 7) // 8) * height:
         raise ValueError("image soft mask sample count differs from its dimensions")
+    _opaque_matte_samples(matte, reversals, decoded, bits, width)
 
 
 def _explicit_mask(stream: StreamObject, decoder: IndependentContentDecoder, pixels: int) -> None:
@@ -550,6 +590,36 @@ def _preserve_color_key(
         raise ValueError("image color key transparency would change")
 
 
+def _color_key_revision(
+    stream: StreamObject,
+    before: Sequence[int],
+    after: Sequence[int],
+    channels: int,
+    operation: ColorOperation,
+) -> bytes | None:
+    bits = stream.get("/BitsPerComponent")
+    if not isinstance(bits, int) or isinstance(bits, bool):
+        raise ValueError("image color key sample depth is invalid")
+    max_code = (1 << bits) - 1
+    ranges = _color_key_ranges(stream, channels, max_code)
+    if ranges is None or color_key_preserved(before, after, channels, ranges):
+        return None
+    if not isinstance(operation, Invert):
+        raise ValueError("image color key transparency would change")
+    updated = tuple((max_code - high, max_code - low) for low, high in ranges)
+    for offset in range(0, len(before), channels):
+        was_masked = all(
+            low <= before[offset + index] <= high for index, (low, high) in enumerate(ranges)
+        )
+        is_masked = all(
+            low <= after[offset + index] <= high for index, (low, high) in enumerate(updated)
+        )
+        if was_masked != is_masked:
+            raise ValueError("image color key transparency would change")
+    values = (str(item).encode("ascii") for pair in updated for item in pair)
+    return b"[" + b" ".join(values) + b"]"
+
+
 def _mask_roles(decoder: IndependentContentDecoder, inventory: DocumentInventory) -> set[ObjectRef]:
     roles: set[ObjectRef] = set()
     for ref in inventory.reachable_refs:
@@ -569,47 +639,71 @@ def _updated_image_samples(
     family: ColorFamily | _IndexedPalette | _PackedImage,
     operation: ColorOperation,
     reversals: tuple[bool, ...],
-) -> bytes:
+) -> tuple[bytes, bytes | None]:
     if isinstance(family, _PackedImage):
         updated = _recolor_packed(decoded, family, operation, reversals)
-        _preserve_color_key(stream, decoded, updated, 1, family)
-        return updated
+        if family.palette is not None:
+            _preserve_color_key(stream, decoded, updated, 1, family)
+            return updated, None
+        mask = _color_key_revision(
+            stream,
+            unpack_codes(decoded, family.bits, family.width),
+            unpack_codes(updated, family.bits, family.width),
+            1,
+            operation,
+        )
+        return updated, mask
     if isinstance(family, _IndexedPalette):
         updated = _recolor_indices(decoded, family, operation)
-    else:
-        updated = recolor_samples(decoded, family, operation, reversals)
-    channels = 1 if isinstance(family, _IndexedPalette) or family == "DeviceGray" else 3
-    _preserve_color_key(stream, decoded, updated, channels)
-    return updated
+        _preserve_color_key(stream, decoded, updated, 1)
+        return updated, None
+    updated = recolor_samples(decoded, family, operation, reversals)
+    channels = 1 if family == "DeviceGray" else 3
+    mask = _color_key_revision(stream, decoded, updated, channels, operation)
+    return updated, mask
 
 
 def _scope_resources(
     image: NativeImage, page: NativePage, ref: ObjectRef, context: _Context
 ) -> tuple[ResourceBinding, ...]:
     if not image.invocation:
-        if ref in context.resource_roles:
+        if any(
+            role not in context.safe_form_owners for role in context.resource_roles.get(ref, ())
+        ):
             raise ValueError("image use is not an isolated resource")
         return context.inventory.page_resources[page.page_index].bindings
-    owner = page.invocations[image.invocation]
-    owner_ref = ObjectRef(owner.object_number, owner.generation)
-    scope = next(
-        (item for item in context.inventory.resource_streams if item.stream == owner_ref),
-        None,
-    )
-    if (
-        owner.kind != "form"
-        or owner.parent != 0
-        or owner.protected
-        or scope is None
-        or scope.kind != "form"
-        or not scope.resources_present
-        or context.resource_roles.get(ref) != (owner_ref,)
-        or context.image_uses.get(ref) != 1
-        or context.form_uses.get(owner_ref) != 1
-        or owner_ref in context.appearance_refs
-    ):
+    return _form_resources(page, image.invocation, ref, context)
+
+
+def _form_resources(
+    page: NativePage, invocation_index: int, ref: ObjectRef, context: _Context
+) -> tuple[ResourceBinding, ...]:
+    owner = page.invocations[invocation_index]
+    if owner.kind != "form" or owner.protected:
         raise ValueError("image in a shared or protected Form is unsupported")
-    return scope.bindings
+    current = owner
+    while True:
+        owner_ref = ObjectRef(current.object_number, current.generation)
+        scope = next(
+            (item for item in context.inventory.resource_streams if item.stream == owner_ref),
+            None,
+        )
+        if scope is None or scope.kind != "form":
+            raise ValueError("image Form resources are not inventoried")
+        if scope.resources_present:
+            roles = context.resource_roles.get(ref, ())
+            if owner_ref not in roles or any(
+                role not in context.safe_form_owners for role in roles
+            ):
+                raise ValueError("image in a shared or protected Form is unsupported")
+            return scope.bindings
+        if current.parent == 0:
+            if any(
+                role not in context.safe_form_owners for role in context.resource_roles.get(ref, ())
+            ):
+                raise ValueError("image has a mixed resource role")
+            return context.inventory.page_resources[page.page_index].bindings
+        current = page.invocations[current.parent]
 
 
 def _recolor_use(
@@ -643,11 +737,132 @@ def _recolor_use(
     if _stencil(value):
         # A stencil mask paints the current fill color, which content edits already handle.
         return None
+    dct_revision = _rgb_dct_revision(value, context.decoder, ref, context.operation)
+    if dct_revision is not None:
+        return dct_revision
     decoded, family, reversals = _samples(value, context.decoder, ref)
-    updated = _updated_image_samples(value, decoded, family, context.operation, reversals)
+    updated, mask = _updated_image_samples(value, decoded, family, context.operation, reversals)
     if updated == decoded:
         return None
-    return ObjectRevision(ref, (), hashlib.sha256(decoded).hexdigest(), updated)
+    entries = (("/Mask", mask),) if mask is not None else ()
+    return ObjectRevision(ref, entries, hashlib.sha256(decoded).hexdigest(), updated)
+
+
+def _opaque_rgb_jpeg_soft_mask(
+    stream: StreamObject, decoder: IndependentContentDecoder, pixels: int
+) -> None:
+    if "/SMask" not in stream:
+        return
+    _soft_mask(stream, decoder, pixels)
+    raw_mask = stream.raw_get("/SMask")
+    if not isinstance(raw_mask, IndirectObject):
+        raise ValueError("RGB JPEG soft mask is not qualified")
+    mask = raw_mask.get_object()
+    if not isinstance(mask, StreamObject) or any(_soft_mask_decode(mask)):
+        raise ValueError("RGB JPEG soft mask requires full opacity")
+    bits = mask.get("/BitsPerComponent")
+    width = mask.get("/Width")
+    if not isinstance(bits, int) or not isinstance(width, int):
+        raise ValueError("RGB JPEG soft mask format is not qualified")
+    decoded = decoder.decode_stream(ObjectRef(raw_mask.idnum, raw_mask.generation))
+    opaque = (
+        all(value == _MAX_SAMPLE for value in decoded)
+        if bits == _WIDE_MASK_BITS
+        else all(value == (1 << bits) - 1 for value in unpack_codes(decoded, bits, width))
+    )
+    if not opaque:
+        raise ValueError("RGB JPEG soft mask requires full opacity")
+
+
+def _rgb_dct_revision(
+    stream: StreamObject,
+    decoder: IndependentContentDecoder,
+    ref: ObjectRef,
+    operation: ColorOperation,
+) -> ObjectRevision | None:
+    raw_filter = stream.get("/Filter")
+    names = (
+        tuple(str(item) for item in raw_filter)
+        if isinstance(raw_filter, ArrayObject)
+        else (str(raw_filter),)
+    )
+    if not names or names[-1] not in _DCT_FILTERS or stream.get("/ColorSpace") != "/DeviceRGB":
+        return None
+    if not (len(names) == 1 or (len(names) == _CHAIN_LENGTH and names[0] in _PLAIN_FILTERS)):
+        raise ValueError("RGB JPEG filter chain is not qualified")
+    if not isinstance(operation, (Invert, SetColor)):
+        raise ValueError("RGB JPEG supports only inversion or a constant color")
+    width, height = stream.get("/Width"), stream.get("/Height")
+    if (
+        stream.get("/Subtype") != "/Image"
+        or not _sampled(stream)
+        or stream.get("/BitsPerComponent") != _BITS_PER_SAMPLE
+        or not isinstance(width, int)
+        or isinstance(width, bool)
+        or not isinstance(height, int)
+        or isinstance(height, bool)
+        or width <= 0
+        or height <= 0
+        or any(key in stream for key in ("/Matte", "/SMaskInData", "/Alternates", "/OPI"))
+    ):
+        raise ValueError("RGB JPEG image format is not qualified")
+    _rgb_dct_parameters(stream, names)
+    reversals = _decode_map(stream, indexed=False, channels=3)
+    samples = decoder.decode_stream(ref)
+    if len(samples) != width * height * 3:
+        raise ValueError("RGB JPEG sample count differs from its dimensions")
+    _check_rgb_dct_mask(stream, decoder, width * height)
+    _opaque_rgb_jpeg_soft_mask(stream, decoder, width * height)
+    pairs = _rgb_dct_decode_pairs(operation, reversals)
+    return ObjectRevision(ref, (("/Decode", b"[" + pairs + b"]"),))
+
+
+def _rgb_dct_parameters(stream: StreamObject, names: tuple[str, ...]) -> None:
+    parameters = stream.get("/DecodeParms")
+    if parameters is not None:
+        values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
+        if len(values) != len(names):
+            raise ValueError("RGB JPEG parameters are not qualified")
+        if len(names) == _CHAIN_LENGTH:
+            outer = values[0].get_object() if isinstance(values[0], IndirectObject) else values[0]
+            if not isinstance(outer, NullObject) and not (
+                isinstance(outer, DictionaryObject) and not outer
+            ):
+                raise ValueError("RGB JPEG outer filter parameters are not qualified")
+        value = values[-1].get_object() if isinstance(values[-1], IndirectObject) else values[-1]
+        if not isinstance(value, NullObject) and (
+            not isinstance(value, DictionaryObject)
+            or (
+                value
+                and (
+                    set(value) != {"/ColorTransform"} or value.get("/ColorTransform") not in (0, 1)
+                )
+            )
+        ):
+            raise ValueError("RGB JPEG parameters are not qualified")
+
+
+def _check_rgb_dct_mask(
+    stream: StreamObject, decoder: IndependentContentDecoder, pixels: int
+) -> None:
+    if "/Mask" not in stream:
+        return
+    raw = stream.raw_get("/Mask")
+    if isinstance(raw, ArrayObject):
+        _color_key_ranges(stream, 3)
+    elif isinstance(raw, IndirectObject):
+        _explicit_mask(stream, decoder, pixels)
+    else:
+        raise ValueError("RGB JPEG mask is not qualified")
+
+
+def _rgb_dct_decode_pairs(operation: Invert | SetColor, reversals: tuple[bool, ...]) -> bytes:
+    if isinstance(operation, SetColor):
+        return b" ".join(
+            f"{component / _MAX_SAMPLE:.8f} {component / _MAX_SAMPLE:.8f}".encode("ascii")
+            for component in operation.target
+        )
+    return b" ".join(b"0 1" if flag else b"1 0" for flag in (reversals or (False,) * 3))
 
 
 def _image_context(
@@ -661,28 +876,36 @@ def _image_context(
         for binding in resource.bindings:
             if binding.category == "/XObject" and binding.target is not None:
                 roles[binding.target].append(resource.stream)
-    image_uses: dict[ObjectRef, int] = defaultdict(int)
-    form_uses: dict[ObjectRef, int] = defaultdict(int)
-    for page in pages:
-        for image in page.images:
-            if image.object_number:
-                image_uses[ObjectRef(image.object_number, image.generation)] += 1
-        for invocation in page.invocations[1:]:
-            form_uses[ObjectRef(invocation.object_number, invocation.generation)] += 1
     appearance_refs = {
         use.stream
         for page in inventory.page_annotations
         for annotation in page.annotations
         for use in annotation.appearances
     }
+    invoked_forms: set[ObjectRef] = set()
+    protected_forms: set[ObjectRef] = set()
+    for page in pages:
+        for invocation in page.invocations[1:]:
+            if invocation.kind == "form":
+                form_ref = ObjectRef(invocation.object_number, invocation.generation)
+                invoked_forms.add(form_ref)
+                if invocation.protected:
+                    protected_forms.add(form_ref)
+    safe_form_owners = frozenset(
+        scope.stream
+        for scope in inventory.resource_streams
+        if scope.kind == "form"
+        and scope.resources_present
+        and scope.stream in invoked_forms
+        and scope.stream not in protected_forms
+        and scope.stream not in appearance_refs
+    )
     return _Context(
         inventory,
         decoder,
         _mask_roles(decoder, inventory),
         {ref: tuple(owners) for ref, owners in roles.items()},
-        image_uses,
-        form_uses,
-        appearance_refs,
+        safe_form_owners,
         operation,
     )
 

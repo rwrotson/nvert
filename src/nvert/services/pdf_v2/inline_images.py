@@ -171,7 +171,7 @@ def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext)
     if image.data != raw:
         raise ValueError("inline image parsers disagree on pixel bytes")
     if image.stencil:
-        raise ValueError("inline stencil recoloring is unsupported")
+        return raw
     if image.params_present and image.predictor is None:
         raise ValueError("inline image DecodeParms recoloring is unsupported")
     return recolor_inline_samples(

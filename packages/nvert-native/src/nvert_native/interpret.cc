@@ -523,6 +523,20 @@ class ContentInterpreter {
     return start;
   }
 
+  [[nodiscard]] bool InlineStencil(std::size_t start, std::size_t end) const {
+    for (std::size_t index = start + 1; index < end; ++index) {
+      const LexicalSpan& span = result_->spans[index];
+      if (span.kind == "inline_image") break;
+      if (span.raw != "/IM" && span.raw != "/ImageMask") continue;
+      for (++index; index < end; ++index) {
+        const LexicalSpan& value = result_->spans[index];
+        if (value.kind == "space" || value.kind == "comment") continue;
+        return value.raw == "true";
+      }
+    }
+    return false;
+  }
+
   static const std::unordered_map<std::string, Handler>& Handlers() {
     static const auto* const kHandlers =
         new std::unordered_map<std::string, Handler>{
@@ -1486,16 +1500,28 @@ class ContentInterpreter {
     ++result_->images_skipped;
     const Box bbox = UnitSquare(current_.ctm);
     const bool has_bbox = current_.geometry_known && AllFinite(bbox);
-    result_->images.push_back(
-        {.instruction = instruction_,
-         .operator_span = operator_span,
-         .invocation = invocation_,
-         .object_number = 0,
-         .generation = 0,
-         .resource = "",
-         .has_bbox = has_bbox,
-         .bbox = has_bbox ? bbox : Box{},
-         .opaque = current_.fill_alpha >= 1.0 && !current_.soft_mask});
+    const bool stencil = InlineStencil(
+        operator_span, result_->invocations[invocation_].first_span +
+                           result_->invocations[invocation_].span_count);
+    if (stencil) {
+      if (current_.fill.family == "Pattern") {
+        Block("UNSUPPORTED_PATTERN", operator_span, "pattern inline stencil");
+      } else {
+        RecordPaint("stencil_mask", true, false, FirstSpan(operator_span),
+                    operator_span, has_bbox, bbox);
+      }
+    }
+    result_->images.push_back({.instruction = instruction_,
+                               .operator_span = operator_span,
+                               .invocation = invocation_,
+                               .object_number = 0,
+                               .generation = 0,
+                               .resource = "",
+                               .has_bbox = has_bbox,
+                               .bbox = has_bbox ? bbox : Box{},
+                               .opaque = !stencil &&
+                                         current_.fill_alpha >= 1.0 &&
+                                         !current_.soft_mask});
     RecordCandidate(false, -1);
   }
 

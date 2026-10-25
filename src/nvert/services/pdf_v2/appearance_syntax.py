@@ -235,7 +235,7 @@ def qualified_appearance(
     normal_states = tuple(use.state for use in annotation.appearances if use.kind == "/N")
     state_maps = any(use.state is not None for use in annotation.appearances)
     if (
-        annotation.subtype not in ("/Link", "/Square", "/Circle")
+        annotation.subtype not in ("/Link", "/Square", "/Circle", "/Widget")
         or "/N" not in kinds
         or annotation.appearance_entries != kinds
         or not any(use.stream == stream_ref for use in annotation.appearances)
@@ -281,6 +281,13 @@ def qualified_appearance(
         or any(key in stream for key in ("/Resources", "/Group", "/Matrix", "/OC"))
     ):
         raise ValueError("appearance has dynamic or unsupported resources")
+    if annotation.subtype == "/Widget" and (
+        node.get("/FT") != "/Btn"
+        or any(key in node for key in ("/Parent", "/MK", "/DA", "/BS", "/Border", "/A"))
+        or (state_maps and node.get("/V") != node.get("/AS"))
+        or (not state_maps and "/V" in node)
+    ):
+        raise ValueError("widget appearance is not a static button")
     return parse_appearance(decoder.decode_stream(stream_ref))
 
 

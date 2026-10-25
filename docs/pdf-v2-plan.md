@@ -2741,11 +2741,22 @@ pixels. Shared uses of one image receive one stream revision.
 - Filters: none, or FlateDecode, LZWDecode, RunLengthDecode, ASCII85Decode, or ASCIIHexDecode; a
   single ASCII or RunLength filter may precede Flate or LZW. Flate and LZW may use PNG predictors
   10–15, and 8-bit images also TIFF predictor 2, when Columns, Colors, and BitsPerComponent match
-  the image. Packed rows that the two decoders reconstruct differently are blocked. Output streams
+  the image. Predictor 1 also accepts explicit matching Columns, Colors, and BitsPerComponent.
+  Packed rows that the two decoders reconstruct differently are blocked. Output streams
   drop the source DecodeParms before Flate recompression. Unfiltered images cannot carry
   DecodeParms; other predictors and LZW EarlyChange other than 1 are blockers. A sole DCT filter
-  is qualified for 8-bit DeviceGray JPEG with no parameters or `/ColorTransform 0`; decoded
-  samples are written through Flate without JPEG recompression.
+  is qualified for 8-bit DeviceGray JPEG with no parameters, an empty parameter dictionary, or
+  `/ColorTransform 0`. One ASCII85, ASCIIHex, or RunLength filter may precede DCT with aligned
+  parameters; decoded
+  samples are written through Flate without JPEG recompression. An 8-bit DeviceRGB JPEG with absent
+  or null parameters, an empty parameter dictionary, or `/ColorTransform 0|1` qualifies for
+  `Invert` by complementing its `/Decode` pairs, or for `SetColor` by assigning constant target
+  `/Decode` pairs. Its encoded stream bytes remain unchanged. An attached soft mask qualifies only
+  when it has identity Decode and every alpha sample is opaque at 1, 2, 4, 8, or 16 bits.
+  A direct numeric color-key `/Mask` or qualified explicit ImageMask stream may stay unchanged
+  because the JPEG samples remain unchanged.
+  A single ASCII85, ASCIIHex, or RunLength filter may wrap the RGB JPEG when its outer parameters
+  are absent, null, or empty and its DCT parameters are qualified.
 - `/Decode`: identity or reversed per-channel pairs for DeviceGray and DeviceRGB; Indexed images
   accept only their default identity mapping. Other mappings are blockers.
 - Packed DeviceGray targets must be exactly representable at the original bit depth. Packed rows
@@ -2755,19 +2766,26 @@ pixels. Shared uses of one image receive one stream revision.
   not fit the bit depth are blockers.
 - Alpha: an indirect, same-size, 1, 2, 4, 8, or 16-bit DeviceGray `/SMask` keeps its reference and
   decoded samples; identity or reversed `/Decode` on the mask is accepted. A color-key `/Mask`
-  array is qualified when every pixel keeps its masked or visible state. Packed bounds use the
-  original sample depth before `/Decode` and exclude row padding. An indirect, same-size, 1-bit
-  `/ImageMask true` `/Mask` stream is qualified when its coverage samples remain unchanged.
+  array is qualified when every pixel keeps its masked or visible state. For 8-bit DeviceGray
+  and DeviceRGB `Invert`, its ranges may be complemented with the samples to preserve that state.
+  Packed DeviceGray uses the maximum code at its bit depth for the same range transform. Packed
+  bounds use the original sample depth before `/Decode` and exclude row padding. An indirect, same-size, 1-bit
+  `/ImageMask true` `/Mask` stream is qualified when its coverage samples remain unchanged. A
+  soft-mask `/Matte` qualifies only with identity-Decode alpha samples that are all opaque at
+  1, 2, 4, 8, or 16 bits per component;
+  the matte has no effect at full opacity under the pre-blending rule in
+  [PDF 32000-1, 11.6.5.2](https://developer.adobe.com/document-services/docs/assets/35e4369068f86065372c18787171a17e/PDF_ISO_32000-1.pdf).
 - Stencil masks (`/ImageMask true`) keep their samples, because the content fill color that paints
   them is already recolored. An explicit `/ImageMask false` image is an ordinary sampled image.
 - Placement: images bound directly in page resources and drawn from page content are recolored.
-  An image in a Form is also qualified when the Form has its own resources, is invoked once
-  directly from a page, is not an annotation appearance, and the image has one resource binding
-  and one paint use. Shared or nested Forms, image mask roles, and protected invocations remain
-  blockers. Output intents and `/DefaultGray` or `/DefaultRGB` spaces may remap device colors and
-  also block.
-- Blockers: color DCT, JPX, CCITT, and JBIG2 data; other image-stream masks, conflicting masks,
-  color-key collisions, `/Matte`, and `/SMaskInData`; `/Alternates` and `/OPI` proxy versions;
+  An image in a Form is also qualified when its binding resolves from that Form, an ancestor Form,
+  or the page, and every Form resource owner is invoked in an unprotected page context and is not
+  an annotation appearance. Repeated, nested, separate, resource-inheriting, and mixed page/Form
+  uses share the same image revision when every resource owner is safe. Image mask roles and
+  protected invocations remain blockers. Output
+  intents and `/DefaultGray` or `/DefaultRGB` spaces may remap device colors and also block.
+- Blockers: other color DCT operations, JPX, CCITT, and JBIG2 data; other image-stream masks, conflicting masks,
+  color-key collisions, nonopaque `/Matte`, and `/SMaskInData`; `/Alternates` and `/OPI` proxy versions;
   other color spaces and bit depths.
 
 #### Inline images
@@ -2780,9 +2798,11 @@ pixels. Shared uses of one image receive one stream revision.
   array equals that name. Chains of up to eight stages may contain ASCII or RunLength stages, with
   Flate or LZW only as the final stage. A sole Flate or LZW filter may recolor with direct
   `/DecodeParms` for identity, 8-bit TIFF predictor 2, or PNG predictors 10–15 when the
-  dimensions and sample depth match the image; LZW requires `/EarlyChange 1`. When ASCII or
+  dimensions and sample depth match the image; Predictor 1 may also state those matching dimensions,
+  and LZW requires `/EarlyChange 1`. When ASCII or
   RunLength stages precede Flate or LZW, an aligned `/DecodeParms` array may contain `null` for
-  each outer stage and the same qualified dictionary for the final stage.
+  each outer stage and the same qualified dictionary or `null` for the final stage. A direct
+  `/DecodeParms null` also preserves the default predictor.
 - Scope: direct page content and ordinary Form XObjects in both policies. Repeated Form uses share
   one stream edit; protected and non-Form invocations are blockers.
 - Limits: 4 MiB of decoded samples per image; 4 MiB of re-encoded data per filter stage; inline LZW
@@ -2793,7 +2813,8 @@ pixels. Shared uses of one image receive one stream revision.
   data would end the image there.
 - With `images=skip`, a stencil inline image with `/IM true` (or `/ImageMask true`), no `/CS` or
   `/BPC`, and a qualified fixed-length or lossless filter keeps its data unchanged. Recolor mode
-  rejects it until its fill-color semantics are qualified.
+  also keeps coverage unchanged and recolors the current fill color through its paint use. A
+  pattern-colored inline stencil remains blocked.
 - With `images=skip`, `/D` (or `/Decode`) may contain a direct numeric array with two entries per
   channel. The original header and samples stay unchanged. Recolor mode accepts identity or
   reversed per-channel pairs for DeviceGray and DeviceRGB and applies the color operation in the
@@ -2810,7 +2831,9 @@ pixels. Shared uses of one image receive one stream revision.
   encoded data unchanged. The JPEG may be the sole `/DCT` or `/DCTDecode` filter or the final
   filter after qualified ASCII or RunLength stages. Direct `/DP << /ColorTransform 0|1 >>` is
   accepted for a sole DCT filter. A wrapped DCT accepts an aligned `/DP` array with `null` entries
-  for outer filters and a final `<< /ColorTransform 0|1 >>` dictionary. A sole DCT scan follows
+  for outer filters and a final `<< /ColorTransform 0|1 >>` dictionary or `null`. A sole DCT also
+  accepts direct `/DP null` or an empty dictionary; the final entry of an aligned wrapped-DCT
+  `/DP` array may also be empty. A sole DCT scan follows
   JPEG segments and entropy markers to the first end-of-image marker, up to 8 MiB. Wrapped JPEG
   data is checked after outer decoding; recolor mode rejects the image.
 - The native scanner rejects every other inline header in both policies.
@@ -2844,8 +2867,11 @@ pixels. Shared uses of one image receive one stream revision.
   independent canonical DeviceGray or DeviceRGB path paints per stream (rectangles, lines, cubic
   curves, closed paths, even-odd fills, and closing strokes), optionally wrapped in `q` and `Q`.
   Named state maps with the same states and a selected `/AS` recolor each stream and keep the
-  state. Direct `/C` and `/IC` entries change in the same revision.
-- Blockers: dynamic actions; Widgets with `/AP`; indirect or CMYK `/MK` colors; XFA and
+  state. Direct `/C` and `/IC` entries change in the same revision. A direct Button Widget with no
+  field parent, stored value, appearance characteristics, or default appearance may also recolor
+  direct `/N`, `/R`, and `/D` Form streams of the same path grammar, including complete named
+  state maps when `/V` and `/AS` select the same state.
+- Blockers: dynamic actions; other Widgets with `/AP`; indirect or CMYK `/MK` colors; XFA and
   `NeedAppearances`; other `/DA` programs; appearance programs with text, graphics-state operators,
   resources, or shared streams. Stage 6 never flattens these cases.
 
@@ -2912,22 +2938,76 @@ and at most three pages per file (`e6df8a8d0a5ead3eca0e8aa75cca48d4fba7c18cff40b
 has the same file statuses as the earlier uncapped run: 82 pass, 211 explicit rejections, and
 seven original-render crashes. No published file fails a render tier.
 
-Potential Stage 6 expansion, ordered by smoke-corpus impact where measured:
+The follow-up smoke run with `images=recolor`, three pages per file, and the expanded JPEG,
+Form, inline, and Widget support (`da6e44a9480f85ae667e75af5af4a201aad929a623669dca181a8281b0f1b1b8`)
+publishes 90 files, rejects 203, and has the same seven original MuPDF render failures. All
+published inversion checks pass: 2,264 T1, 580 T2, and 1,128 T3. The run exits unsuccessfully
+because the seven original-render failures count as file failures; no published inversion tier
+fails. Comparison with the preceding run reports zero new failures.
 
-- Qualify color DCT, JPX, CCITT, and JBIG2 image data where pixel recoloring can preserve the required
-  color and coverage semantics (unqualified filter chains block 27 smoke files). A Pillow-decoded
-  DeviceRGB JPEG trial differed from MuPDF's rendering by up to 13 component levels; color DCT
-  remains blocked until its decoder semantics match the rendered source.
-- Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
-- Recolor Image XObjects in shared or nested Form XObjects, with resource isolation (12).
-- Qualify more soft-mask formats, other image-stream masks, `/Matte`, and embedded alpha with explicit
-  checks that coverage and premultiplied colors remain correct (7).
-- Qualify inline stencil fill colors and remaining `/DP` predictor forms in `images=recolor`;
-  qualify additional DCT DecodeParms forms in `images=skip`.
-- Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
+Expansion in progress (2026-10-24): RGB DCT XObjects, including `/ColorTransform 0`, now invert or take a constant color through
+`/Decode` while preserving JPEG bytes. Repeated and nested Form invocations, inherited resources,
+and images shared by page and separate Form owners qualify when all owners are safe. Inline stencils use
+the current fill color, and inline
+lossless or DCT images accept explicit null decoder parameters where the filter semantics permit
+them, and DCT skip mode accepts empty decoder dictionaries. Synthetic PDFium and MuPDF checks cover the new image, Form, and inline cases. The remaining
+scope is tracked below.
+
+Opaque `/Matte` masks now qualify at every supported soft-mask depth, including packed rows with
+nonzero padding bits. The verifier checks decoded opacity independently and confirms unchanged
+mask samples. Empty JPEG parameter dictionaries now qualify for grayscale and RGB Image XObjects.
+RGB JPEG Decode edits also preserve fully opaque soft masks at 1, 2, 4, 8, or 16 bits,
+with or without `/Matte`.
+Direct RGB JPEG color-key `/Mask` ranges also remain unchanged with the encoded samples.
+Qualified explicit ImageMask streams on RGB JPEG likewise remain unchanged.
+ASCII85, ASCIIHex, and RunLength wrappers on RGB JPEG also qualify through `/Decode` edits,
+without rewriting the encoded stream.
+The same wrappers on DeviceGray JPEG qualify through sample decoding and Flate output.
+Partially transparent JPEG soft masks remain blockers after a synthetic case showed PDFium/MuPDF
+render drift. Color-key ranges on 8-bit Gray/RGB images may now move with `Invert` when the
+transparent pixels remain the same. Packed Gray uses the same rule at 1, 2, or 4 bits per
+component, preserving row padding.
+`poe check` passes 2,350 Python tests at 95.06% coverage and all 166 native sanitizer tests;
+`qa-check` passes 254 tests, including PDFium and MuPDF rendering at 72 and 144 DPI. The strict
+documentation build passes. The follow-up smoke corpus run with `images=recolor` and three pages
+per file (`0db186f17008610751debcc2d23cdd347f61536a99dc0bd0de39f9b81ed4eedd`) publishes
+92 files, rejects 201, and records seven original-render failures. It has 2,280 T1, 596 T2,
+and 1,136 T3 passes, with zero new failures against the preceding run.
+
+Remaining Stage 6 expansion work, ordered by smoke-corpus impact where measured. The qualified
+Stage 6 acceptance above is complete; all seven extensions remain open:
+
+- [ ] Qualify remaining color DCT operations, JPX, CCITT, and JBIG2 image data where pixel
+  recoloring can preserve the required color and coverage semantics (unqualified filter chains
+  block 27 smoke files). A Pillow-decoded DeviceRGB JPEG trial differed from MuPDF's rendering by
+  up to 13 component levels; `Invert` instead complements `/Decode` without decoding or rewriting
+  JPEG samples. ASCII85, ASCIIHex, and RunLength wrappers around qualified RGB JPEGs also preserve
+  the encoded bytes; DeviceGray wrappers decode to Flate. `/ColorTransform 0` qualifies only for edits through `/Decode`, which preserve the
+  JPEG samples; other color DCT operations remain blocked until their decoder semantics match the
+  rendered source.
+- [ ] Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
+- [ ] Recolor Image XObjects in shared or nested Form XObjects, with resource isolation (12).
+  Repeated and nested invocations, inherited resources, and multiple safe Form owners now qualify.
+  Appearance or protected roles still need isolation.
+- [ ] Qualify more soft-mask formats, other image-stream masks, `/Matte`, and embedded alpha with explicit
+  checks that coverage and premultiplied colors remain correct (7). Fully opaque soft masks
+  with `/Matte` now qualify at 1, 2, 4, 8, or 16 bits per component; nonopaque matte still blocks
+  recoloring. RGB JPEG Decode edits also qualify with fully opaque soft masks at supported depths,
+  direct color-key arrays, or qualified explicit ImageMask streams. Direct Gray/RGB color-key ranges
+  may move with an inverted image when coverage is preserved, including
+  packed Gray at 1, 2, or 4 bits per component.
+- [ ] Qualify remaining `/DP` predictor forms in `images=recolor`;
+  qualify additional DCT DecodeParms forms in `images=skip`. Explicit matching dimensions with
+  identity Predictor 1 now qualify for Image XObjects and inline images. Empty DCT parameter
+  dictionaries now qualify for grayscale and RGB JPEG XObjects in `images=recolor`.
+  LZW `/EarlyChange 0` remains blocked: a long encoded stream decodes differently in pypdf and
+  the independent LZW decoder, so it fails the decoder-agreement requirement.
+- [ ] Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
   button colors through generated appearance streams.
-- Extend annotation appearance handling to programs with text, graphics-state operators,
-  resources, or shared streams, and to Widgets with `/AP` or indirect or CMYK `/MK` colors.
+- [ ] Extend annotation appearance handling to programs with text, graphics-state operators,
+  resources, or shared streams, and to Widgets with `/AP` or indirect or CMYK `/MK` colors. A
+  direct static Button Widget with simple path appearances and consistent named states now
+  qualifies.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 

@@ -456,6 +456,14 @@ TEST(ScanTest, ScansCmykInlineImageWithEightDecodeValues) {
   }
 }
 
+TEST(ScanTest, InlineColorSpaceLongNamesAndUnknownName) {
+  EXPECT_NO_THROW(ScanOne("BI /W 1 /H 1 /CS /DeviceRGB /BPC 8 ID abc EI"));
+  EXPECT_NO_THROW(ScanOne("BI /W 1 /H 1 /CS /DeviceCMYK /BPC 8 ID abcd EI"));
+  EXPECT_TRUE(ErrorMessage([] {
+                ScanOne("BI /W 1 /H 1 /CS /Unknown /BPC 8 ID x EI");
+              }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+}
+
 TEST(ScanTest, ScansIndexedInlineImageWithDirectLookup) {
   for (const std::string& content : {
            "BI /W 2 /H 1 /CS [/I /G 1 <00ff>] /BPC 1 ID x EI",
@@ -475,6 +483,19 @@ TEST(ScanTest, ScansIndexedInlineImageWithDirectLookup) {
     ASSERT_NE(image, spans.end());
     EXPECT_EQ(image->raw, "x");
   }
+}
+
+TEST(ScanTest, RejectsIndexedInlineHighValueOutsideByteRange) {
+  EXPECT_TRUE(ErrorMessage([] {
+                ScanOne(
+                    "BI /W 1 /H 1 /CS [/Indexed /G 256 (x)] "
+                    "/BPC 8 ID x EI");
+              }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+  EXPECT_TRUE(ErrorMessage([] {
+                ScanOne(
+                    "BI /W 1 /H 1 /CS [/Indexed /G 1.5 (x)] "
+                    "/BPC 8 ID x EI");
+              }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
 }
 
 TEST(ScanTest, ScansDctInlineImageThroughJpegEndMarker) {
@@ -520,12 +541,32 @@ TEST(ScanTest, ScansWrappedDctInlineImageAndColorTransform) {
   const std::string wrapped_hex =
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
       "ID ffd8ffda0002ffd9> EI";
+  const std::string wrapped_null_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [null null] ID ffd8ffda0002ffd9> EI";
+  const std::string sole_null_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT /DP null ID " + JpegEnvelope() +
+      " EI";
+  const std::string sole_empty_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT /DP << >> ID " + JpegEnvelope() +
+      " EI";
+  const std::string wrapped_empty_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] "
+      "/DP [null << >>] ID ffd8ffda0002ffd9> EI";
   const std::string wrapped_hex_run_length =
       "BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /RL /DCT] "
       "ID 07ffd8ffda0002ffd980> EI";
   const std::vector<std::string> contents = {
-      wrapped_hex,        wrapped_hex_run_length, with_parameters,
-      with_transform_one, wrapped_parameters,     early_parameters,
+      wrapped_hex,
+      wrapped_hex_run_length,
+      with_parameters,
+      with_transform_one,
+      wrapped_parameters,
+      early_parameters,
+      wrapped_null_parameters,
+      sole_null_parameters,
+      sole_empty_parameters,
+      wrapped_empty_parameters,
   };
   for (const std::string& content : contents) {
     const std::vector<LexicalSpan> spans = ScanOne(content);
@@ -586,7 +627,9 @@ TEST(ScanTest, RejectsMalformedDctInlineData) {
       "/DP << /Predictor 1 >> ID " +
           jpeg + " EI",
       chain_parameters,
-      "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT /DP << >> ID " + jpeg + " EI",
+      std::string("BI /W 1 /H 1 /CS /G /BPC 8 /F [/AHx /DCT] ") +
+          "/DP null ID ffd8ffda0002ffd9> EI",
+      "BI /W 1 /H 1 /CS /G /BPC 8 /DP null ID x EI",
       "BI /W 1 /H 1 /CS /G /BPC 8 /F /DCT "
       "/DP << /ColorTransform 0 /Predictor 1 >> ID " +
           jpeg + " EI",
@@ -604,7 +647,8 @@ TEST(ScanTest, RejectsMalformedDctInlineData) {
     EXPECT_NE(ErrorMessage([&content] {
                 ScanOne(content);
               }).find("UNSUPPORTED_INLINE_IMAGE"),
-              std::string::npos);
+              std::string::npos)
+        << content;
   }
   const std::vector<std::string> malformed = {
       std::string{'\xFF'},
@@ -729,6 +773,10 @@ TEST(ScanTest, ScansAlignedLosslessInlineDecodeParameterArrays) {
       spans, [](const auto& span) { return span.kind == "inline_image"; });
   ASSERT_NE(image, spans.end());
   EXPECT_EQ(image->raw, wrapped);
+  const std::string null_parameters =
+      "BI /W 1 /H 1 /CS /G /BPC 8 /F [/RL /Fl] /DP [null null] ID " + wrapped +
+      " EI";
+  EXPECT_NO_THROW(ScanOne(null_parameters));
 }
 
 TEST(ScanTest, RejectsMisalignedLosslessInlineDecodeParameterArrays) {
@@ -738,8 +786,7 @@ TEST(ScanTest, RejectsMisalignedLosslessInlineDecodeParameterArrays) {
       "\x80";
   const std::string header = "BI /W 1 /H 1 /CS /G /BPC 8 /F [/RL /Fl] /DP ";
   for (const std::string& parameters :
-       {"[<< /Predictor 1 >> null]", "[null null]",
-        "[null << /Predictor 1 >> null]"}) {
+       {"[<< /Predictor 1 >> null]", "[null << /Predictor 1 >> null]"}) {
     std::string content = header;
     content += parameters;
     content += " ID ";

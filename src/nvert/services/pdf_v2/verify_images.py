@@ -14,7 +14,7 @@ from pypdf.generic import (
 
 from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
-from nvert.services.pdf_v2.operations import Background, PaintOperation
+from nvert.services.pdf_v2.operations import Background, Invert, PaintOperation, SetColor
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.types import (
@@ -31,6 +31,8 @@ from nvert.services.pdf_v2.verify_common import (
 
 _MAX_CODE = 255
 _IMAGE_BITS = 8
+_WIDE_MASK_BITS = 16
+_DECODE_PAIR_TOLERANCE = 0.00000001
 _TIFF_PREDICTOR = 2
 _PNG_PREDICTORS = range(10, 16)
 _INDEXED_SPACE_LENGTH = 4
@@ -65,9 +67,11 @@ def _check_flate_image_parameters(
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise fail("revised image predictor is unqualified")
     if predictor == 1:
-        if any(
-            str(key) not in ({"/Predictor", "/EarlyChange"} if lzw else {"/Predictor"})
-            for key in entry
+        if (
+            any(str(key) not in allowed for key in entry)
+            or not _image_integer_parameter_is(entry, "/Columns", width, width)
+            or not _image_integer_parameter_is(entry, "/Colors", channels, channels)
+            or not _image_integer_parameter_is(entry, "/BitsPerComponent", bits, bits)
         ):
             raise fail("revised image filter parameters are unqualified")
         return
@@ -107,7 +111,7 @@ def _check_image_filter_parameters(
 
 
 def _check_dct_parameters(entry: DictionaryObject) -> None:
-    if set(entry) != {"/ColorTransform"} or entry.get("/ColorTransform") != 0:
+    if entry and (set(entry) != {"/ColorTransform"} or entry.get("/ColorTransform") != 0):
         raise fail("revised JPEG parameters are unqualified")
 
 
@@ -132,7 +136,7 @@ def _qualified_image_filter(
     chained = (
         len(names) == _IMAGE_CHAIN_LENGTH
         and names[0] in _IMAGE_PLAIN_FILTERS
-        and names[1] in _IMAGE_BASE_FILTERS
+        and (names[1] in _IMAGE_BASE_FILTERS or (jpeg_gray and names[1] in _IMAGE_DCT_FILTERS))
     )
     if not (single or chained):
         raise fail("revised image has an unqualified filter chain")
@@ -248,6 +252,33 @@ def _image_decode(
     return tuple(pair == (1, 0) for pair in pairs)
 
 
+def _check_matte_metadata(
+    source: StreamObject, mask: StreamObject, reversals: tuple[bool, ...]
+) -> None:
+    if "/Matte" in mask:
+        channels = (
+            1
+            if source.get("/ColorSpace") == "/DeviceGray"
+            else 3
+            if source.get("/ColorSpace") == "/DeviceRGB"
+            else 0
+        )
+        matte = mask.raw_get("/Matte")
+        if (
+            not isinstance(matte, ArrayObject)
+            or len(matte) != channels
+            or not channels
+            or any(
+                not isinstance(value, (int, float))
+                or isinstance(value, bool)
+                or not 0 <= value <= 1
+                for value in matte
+            )
+            or any(reversals)
+        ):
+            raise fail("revised image soft mask Matte is unqualified")
+
+
 def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
     if "/SMask" not in source:
         return None
@@ -273,10 +304,11 @@ def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
         or bits not in (1, 2, 4, _IMAGE_BITS, 16)
         or mask.get("/Width") != source.get("/Width")
         or height != source.get("/Height")
-        or any(key in mask for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
+        or any(key in mask for key in ("/Mask", "/SMask", "/SMaskInData"))
     ):
         raise fail("revised image soft mask format is unqualified")
-    _image_decode(mask, indexed=False, channels=1)
+    reversals = _image_decode(mask, indexed=False, channels=1)
+    _check_matte_metadata(source, mask, reversals)
     _qualified_image_filter(mask, width, 1, bits)
     return ObjectRef(raw.idnum, raw.generation)
 
@@ -441,6 +473,14 @@ def _check_image_mask_pixels(
         raise fail("revised image soft mask sample count differs")
     if mask_after != mask_before:
         raise fail("revised image soft mask pixels differ")
+    if "/Matte" in mask:
+        opaque = (
+            all(value == _MAX_CODE for value in mask_before)
+            if bits == _WIDE_MASK_BITS
+            else all(value == (1 << bits) - 1 for value in unpack_codes(mask_before, bits, width))
+        )
+        if not opaque:
+            raise fail("revised image soft mask Matte requires full opacity")
 
 
 def _check_explicit_mask_pixels(
@@ -488,25 +528,6 @@ def _image_color_key(
     return ranges
 
 
-def _check_image_color_key(
-    source: StreamObject, before: bytes, after: bytes, channels: int
-) -> None:
-    ranges = _image_color_key(source, channels)
-    if ranges is not None and not color_key_preserved(before, after, channels, ranges):
-        raise fail("revised image color key transparency differs")
-
-
-def _check_packed_image_color_key(
-    source: StreamObject, before: bytes, after: bytes, packed: tuple[int, int]
-) -> None:
-    bits, width = packed
-    ranges = _image_color_key(source, 1, (1 << bits) - 1)
-    if ranges is not None and not color_key_preserved(
-        unpack_codes(before, bits, width), unpack_codes(after, bits, width), 1, ranges
-    ):
-        raise fail("revised image color key transparency differs")
-
-
 @dataclass(frozen=True, slots=True)
 class _ImageExpectation:
     source: StreamObject
@@ -514,6 +535,76 @@ class _ImageExpectation:
     expected: bytes
     channels: int
     packed: tuple[int, int] | None
+
+
+def _check_image_color_key(
+    image: _ImageExpectation, candidate: StreamObject, after: bytes, operation: PaintOperation
+) -> None:
+    ranges = _image_color_key(image.source, image.channels)
+    revised = _image_color_key(candidate, image.channels)
+    if ranges is None:
+        if revised is not None:
+            raise fail("revised image color key differs")
+        return
+    if color_key_preserved(image.before, after, image.channels, ranges):
+        if revised != ranges:
+            raise fail("revised image color key differs")
+        return
+    expected = tuple((_MAX_CODE - high, _MAX_CODE - low) for low, high in ranges)
+    if (
+        not isinstance(operation, Invert)
+        or image.source.get("/ColorSpace") not in ("/DeviceGray", "/DeviceRGB")
+        or revised != expected
+    ):
+        raise fail("revised image color key transparency differs")
+    for offset in range(0, len(image.before), image.channels):
+        was_masked = all(
+            low <= image.before[offset + index] <= high for index, (low, high) in enumerate(ranges)
+        )
+        is_masked = all(
+            low <= after[offset + index] <= high for index, (low, high) in enumerate(expected)
+        )
+        if was_masked != is_masked:
+            raise fail("revised image color key transparency differs")
+
+
+def _check_packed_image_color_key(
+    image: _ImageExpectation, candidate: StreamObject, after: bytes, operation: PaintOperation
+) -> None:
+    if image.packed is None:
+        raise fail("revised image has no packed samples")
+    bits, width = image.packed
+    max_code = (1 << bits) - 1
+    ranges = _image_color_key(image.source, 1, max_code)
+    revised = _image_color_key(candidate, 1, max_code)
+    if ranges is None:
+        if revised is not None:
+            raise fail("revised image color key differs")
+        return
+    before_codes = unpack_codes(image.before, bits, width)
+    after_codes = unpack_codes(after, bits, width)
+    if color_key_preserved(before_codes, after_codes, 1, ranges):
+        if revised != ranges:
+            raise fail("revised image color key differs")
+        return
+    expected = tuple((max_code - high, max_code - low) for low, high in ranges)
+    if (
+        not isinstance(operation, Invert)
+        or image.source.get("/ColorSpace") != "/DeviceGray"
+        or revised != expected
+    ):
+        raise fail("revised image color key transparency differs")
+    _check_packed_key_coverage(before_codes, after_codes, ranges[0], expected[0])
+
+
+def _check_packed_key_coverage(
+    before: list[int], after: list[int], source: tuple[int, int], revised: tuple[int, int]
+) -> None:
+    for original, updated in zip(before, after, strict=True):
+        was_masked = source[0] <= original <= source[1]
+        is_masked = revised[0] <= updated <= revised[1]
+        if was_masked != is_masked:
+            raise fail("revised image color key transparency differs")
 
 
 def _image_expectation(
@@ -541,23 +632,165 @@ def _check_image_pixels(
     operation: PaintOperation,
 ) -> None:
     """Check an image's decoded samples against the requested color operation."""
+    if _check_rgb_dct_decode(decoders, ref, operation):
+        return
     image = _image_expectation(decoders[0], ref, operation)
     mask_ref = _image_soft_mask(image.source)
     explicit_ref = _image_explicit_mask(image.source)
     after = decoders[1].decode_stream(ref)
     if after != image.expected:
         raise fail("revised image pixels differ from the requested operation")
+    candidate = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
+    if not isinstance(candidate, StreamObject):
+        raise fail("revised image is not a stream")
     if image.packed is None:
-        _check_image_color_key(image.source, image.before, after, image.channels)
+        _check_image_color_key(image, candidate, after, operation)
         pixels = len(image.before) // image.channels
     else:
-        _check_packed_image_color_key(image.source, image.before, after, image.packed)
+        _check_packed_image_color_key(image, candidate, after, operation)
         bits, width = image.packed
         pixels = width * (len(image.before) // ((width * bits + 7) // 8))
     if mask_ref is not None:
         _check_image_mask_pixels(decoders, ref, mask_ref, pixels)
     if explicit_ref is not None:
         _check_explicit_mask_pixels(decoders, ref, explicit_ref, pixels)
+
+
+def _rgb_dct(source: StreamObject) -> bool:
+    raw = source.get("/Filter")
+    names = tuple(str(item) for item in raw) if isinstance(raw, ArrayObject) else (str(raw),)
+    return (
+        source.get("/ColorSpace") == "/DeviceRGB"
+        and bool(names)
+        and names[-1] in _IMAGE_DCT_FILTERS
+        and (
+            len(names) == 1
+            or (len(names) == _IMAGE_CHAIN_LENGTH and names[0] in _IMAGE_PLAIN_FILTERS)
+        )
+    )
+
+
+def _rgb_dct_size(source: StreamObject) -> tuple[int, int]:
+    width, height = source.get("/Width"), source.get("/Height")
+    valid = all(
+        (
+            source.get("/Subtype") == "/Image",
+            source.get("/BitsPerComponent") == _IMAGE_BITS,
+            isinstance(width, int) and not isinstance(width, bool) and width > 0,
+            isinstance(height, int) and not isinstance(height, bool) and height > 0,
+            not any(key in source for key in ("/Matte", "/SMaskInData", "/Alternates", "/OPI")),
+        )
+    )
+    if not valid:
+        raise fail("RGB JPEG image format is unqualified")
+    if not isinstance(width, int) or not isinstance(height, int):
+        raise fail("RGB JPEG image dimensions are invalid")
+    return width, height
+
+
+def _check_rgb_dct_parameters(source: StreamObject) -> None:
+    raw_filter = source.get("/Filter")
+    names = (
+        tuple(str(item) for item in raw_filter)
+        if isinstance(raw_filter, ArrayObject)
+        else (str(raw_filter),)
+    )
+    parameters = source.get("/DecodeParms")
+    if parameters is None:
+        return
+    values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
+    if len(values) != len(names):
+        raise fail("RGB JPEG parameters are unqualified")
+    if len(names) == _IMAGE_CHAIN_LENGTH:
+        outer = values[0].get_object() if isinstance(values[0], IndirectObject) else values[0]
+        if not isinstance(outer, NullObject) and not (
+            isinstance(outer, DictionaryObject) and not outer
+        ):
+            raise fail("RGB JPEG outer filter parameters are unqualified")
+    item = values[-1].get_object() if isinstance(values[-1], IndirectObject) else values[-1]
+    if not isinstance(item, NullObject) and (
+        not isinstance(item, DictionaryObject)
+        or (
+            item and (set(item) != {"/ColorTransform"} or item.get("/ColorTransform") not in (0, 1))
+        )
+    ):
+        raise fail("RGB JPEG parameters are unqualified")
+
+
+def _check_rgb_dct_decode(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    operation: PaintOperation,
+) -> bool:
+    original = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+    if not isinstance(original, StreamObject) or not _rgb_dct(original):
+        return False
+    updated = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
+    if not isinstance(updated, StreamObject) or not isinstance(operation, (Invert, SetColor)):
+        raise fail("RGB JPEG image revision is unqualified")
+    width, height = _rgb_dct_size(original)
+    _check_rgb_dct_parameters(original)
+    before = _image_decode(original, indexed=False, channels=3) or (False,) * 3
+    if isinstance(operation, SetColor):
+        _check_rgb_dct_constant_decode(updated, operation)
+    else:
+        after = _image_decode(updated, indexed=False, channels=3)
+        if after != tuple(not flag for flag in before):
+            raise fail("RGB JPEG Decode mapping does not invert every component")
+    source_samples, candidate_samples = (decoder.decode_stream(ref) for decoder in decoders)
+    if len(source_samples) != width * height * 3 or candidate_samples != source_samples:
+        raise fail("RGB JPEG encoded samples changed")
+    _check_rgb_dct_color_key(original, updated)
+    explicit_ref = _image_explicit_mask(original)
+    if explicit_ref is not None:
+        _check_explicit_mask_pixels(decoders, ref, explicit_ref, width * height)
+    mask_ref = _image_soft_mask(original)
+    if mask_ref is not None:
+        _check_image_mask_pixels(decoders, ref, mask_ref, width * height)
+        _check_rgb_dct_opaque_mask(decoders[0], mask_ref)
+    return True
+
+
+def _check_rgb_dct_opaque_mask(decoder: IndependentContentDecoder, ref: ObjectRef) -> None:
+    mask = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
+    if not isinstance(mask, StreamObject) or any(_image_decode(mask, indexed=False, channels=1)):
+        raise fail("RGB JPEG soft mask requires full opacity")
+    bits, width = mask.get("/BitsPerComponent"), mask.get("/Width")
+    if not isinstance(bits, int) or not isinstance(width, int):
+        raise fail("RGB JPEG soft mask format is unqualified")
+    decoded = decoder.decode_stream(ref)
+    opaque = (
+        all(value == _MAX_CODE for value in decoded)
+        if bits == _WIDE_MASK_BITS
+        else all(value == (1 << bits) - 1 for value in unpack_codes(decoded, bits, width))
+    )
+    if not opaque:
+        raise fail("RGB JPEG soft mask requires full opacity")
+
+
+def _check_rgb_dct_color_key(original: StreamObject, updated: StreamObject) -> None:
+    if "/Mask" in original and not isinstance(
+        original.raw_get("/Mask"), (ArrayObject, IndirectObject)
+    ):
+        raise fail("RGB JPEG mask is unqualified")
+    if _image_color_key(updated, 3) != _image_color_key(original, 3):
+        raise fail("RGB JPEG color key mask changed")
+
+
+def _check_rgb_dct_constant_decode(source: StreamObject, operation: SetColor) -> None:
+    raw = source.raw_get("/Decode") if "/Decode" in source else None
+    if not isinstance(raw, ArrayObject) or len(raw) != 6:  # noqa: PLR2004 - three pairs
+        raise fail("RGB JPEG constant Decode mapping is invalid")
+    for index, component in enumerate(operation.target):
+        pair = raw[index * 2 : index * 2 + 2]
+        expected = component / _MAX_CODE
+        if any(
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or abs(float(value) - expected) > _DECODE_PAIR_TOLERANCE
+            for value in pair
+        ):
+            raise fail("RGB JPEG constant Decode mapping differs from the target")
 
 
 def check_image_revisions(
@@ -602,6 +835,8 @@ def _check_unrevised_image(
     value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
     if isinstance(value, StreamObject) and stencil_mask(value):
         return
+    if isinstance(value, StreamObject) and _rgb_dct(value):
+        raise fail("page image was not recolored")
     image = _image_expectation(decoder, ref, operation)
     if image.expected != image.before:
         raise fail("page image was not recolored")

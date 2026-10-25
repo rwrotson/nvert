@@ -322,7 +322,7 @@ def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> b
 
 def _decode_jpeg(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
     if parameters and (
-        set(parameters) != {"/ColorTransform"} or parameters.get("/ColorTransform") != 0
+        set(parameters) != {"/ColorTransform"} or parameters.get("/ColorTransform") not in (0, 1)
     ):
         raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "JPEG parameters are not qualified")
     if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
@@ -331,12 +331,18 @@ def _decode_jpeg(data: bytes, parameters: DictionaryObject, budget: _Budget) -> 
         with warnings.catch_warnings():
             warnings.simplefilter("error", Image.DecompressionBombWarning)
             with Image.open(BytesIO(data)) as image:
-                if image.format != "JPEG" or image.mode != "L":
+                if image.format != "JPEG" or image.mode not in ("L", "RGB"):
                     raise InspectionError(
                         RejectionCode.UNSUPPORTED_FILTER, "JPEG sample format is not qualified"
                     )
+                transform = parameters.get("/ColorTransform")
+                if image.mode == "L" and transform == 1:
+                    raise InspectionError(
+                        RejectionCode.UNSUPPORTED_FILTER, "JPEG color transform is not qualified"
+                    )
                 width, height = image.size
-                if width * height > budget.output:
+                channels = 1 if image.mode == "L" else 3
+                if width * height * channels > budget.output:
                     raise InspectionError(
                         RejectionCode.RESOURCE_LIMIT, "JPEG exceeds decoder byte limit"
                     )
@@ -373,13 +379,18 @@ def _decode_filter_chain(
     budget: _Budget,
 ) -> bytes:
     if len(names) == _DOUBLE_FILTER_CHAIN:
-        if names[1] not in ("/FlateDecode", "/Fl", "/LZWDecode", "/LZW") or parameters[0]:
+        if (
+            names[1] not in ("/FlateDecode", "/Fl", "/LZWDecode", "/LZW", "/DCTDecode", "/DCT")
+            or parameters[0]
+        ):
             raise InspectionError(
                 RejectionCode.UNSUPPORTED_FILTER, "content filter chain is not qualified"
             )
         intermediate = decode_plain_filter(names[0], raw, budget.work)
         if names[1] in ("/LZWDecode", "/LZW"):
             return _decode_lzw(intermediate, parameters[1], budget)
+        if names[1] in ("/DCTDecode", "/DCT"):
+            return _decode_jpeg(intermediate, parameters[1], budget)
         return _decode_flate(intermediate, parameters[1], budget)
     if len(names) != 1:
         raise InspectionError(
@@ -434,7 +445,12 @@ def _is_jpeg_stream(stream: StreamObject) -> bool:
         if isinstance(filters, ArrayObject)
         else (str(filters),)
     )
-    return len(names) == 1 and names[0] in ("/DCTDecode", "/DCT")
+    return (len(names) == 1 and names[0] in ("/DCTDecode", "/DCT")) or (
+        len(names) == _DOUBLE_FILTER_CHAIN
+        and names[0]
+        in ("/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx", "/RunLengthDecode", "/RL")
+        and names[1] in ("/DCTDecode", "/DCT")
+    )
 
 
 def _open_reader(source: bytes, password: str) -> PdfReader:

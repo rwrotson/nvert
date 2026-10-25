@@ -473,6 +473,8 @@ struct InlineHeader {
     params_array = array;
   }
 
+  void SetNullParameters() { BeginParameters(false); }
+
   void AddParameter(const std::string& key, QPDFTokenizer::token_type_e type,
                     const std::string& value) {
     std::uint8_t bit = 0;
@@ -588,7 +590,8 @@ struct InlineHeader {
         (bits != 8 && channels != 1) ||
         (dct_final && (bits != 8 || indexed_space)) ||
         (dct_final && params_seen &&
-         (params_bits != 32U || (params_array && filter == Filter::kDct) ||
+         ((params_bits != 32U && params_bits != 0) ||
+          (params_array && filter == Filter::kDct) ||
           (!params_array && filter != Filter::kDct))) ||
         (!dct_final && (params_bits & 32U) != 0) ||
         (decode_seen && decode_values != channels * 2) ||
@@ -703,6 +706,10 @@ class InlineScanner {
                token.getType() == QPDFTokenizer::tt_array_open) {
       header_.BeginParameters(true);
       state_ = State::kParamsArrayItem;
+    } else if ((key_ == "/DP" || key_ == "/DecodeParms") &&
+               token.getType() == QPDFTokenizer::tt_null) {
+      header_.SetNullParameters();
+      state_ = State::kKey;
     } else if ((key_ == "/CS" || key_ == "/ColorSpace") &&
                token.getType() == QPDFTokenizer::tt_array_open) {
       header_.BeginIndexed();
@@ -819,7 +826,8 @@ class InlineScanner {
     const std::size_t data_start = end + 1;
     if (header_.params_array &&
         (filter_count_ < 2 || params_count_ != filter_count_ ||
-         params_dict_index_ != filter_count_ - 1 ||
+         (params_dict_index_ != filter_count_ - 1 &&
+          params_dict_index_ != kMaxInlineFilterChain) ||
          (!header_.dct_final && !header_.lossless_final))) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image DecodeParms");
     }

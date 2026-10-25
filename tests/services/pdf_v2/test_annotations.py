@@ -75,13 +75,18 @@ def _appearance_only(
         Rect=pikepdf.Array([0, 0, 1, 1]),
         AP=appearance,
     )
-    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(annotation)])
+    if subtype == "Widget":
+        annotation.FT = pikepdf.Name.Btn
+    annotation = pdf.make_indirect(annotation)
+    pdf.pages[0].obj.Annots = pikepdf.Array([annotation])
+    if subtype == "Widget":
+        pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([annotation]))
     output = BytesIO()
     pdf.save(output)
     return output.getvalue()
 
 
-def _stateful_appearance(content_pdf: Build) -> bytes:
+def _stateful_appearance(content_pdf: Build, *, widget: bool = False) -> bytes:
     pdf = pikepdf.open(BytesIO(content_pdf(b"")))
 
     def form(color: bytes) -> pikepdf.Stream:
@@ -99,12 +104,18 @@ def _stateful_appearance(content_pdf: Build) -> bytes:
     )
     annotation = pikepdf.Dictionary(
         Type=pikepdf.Name.Annot,
-        Subtype=pikepdf.Name.Link,
+        Subtype=pikepdf.Name.Widget if widget else pikepdf.Name.Link,
         Rect=pikepdf.Array([0, 0, 1, 1]),
         AP=appearance,
         AS=pikepdf.Name.On,
     )
-    pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(annotation)])
+    if widget:
+        annotation.FT = pikepdf.Name.Btn
+        annotation.V = pikepdf.Name.On
+    annotation = pdf.make_indirect(annotation)
+    pdf.pages[0].obj.Annots = pikepdf.Array([annotation])
+    if widget:
+        pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([annotation]))
     output = BytesIO()
     pdf.save(output)
     return output.getvalue()
@@ -192,8 +203,11 @@ def test_nonpainting_normal_and_painted_rollover_are_supported(content_pdf: Buil
         assert pdf.pages[0].Annots[0].AP.R.read_bytes() == b"0.8 G 0 0 1 1 re S"
 
 
-def test_named_appearance_states_recolor_and_keep_selection(content_pdf: Build) -> None:
-    source = _stateful_appearance(content_pdf)
+@pytest.mark.parametrize("widget", [False, True])
+def test_named_appearance_states_recolor_and_keep_selection(
+    content_pdf: Build, widget: bool
+) -> None:
+    source = _stateful_appearance(content_pdf, widget=widget)
     with pikepdf.open(BytesIO(source)) as pdf:
         original_refs = {
             (kind, state): pdf.pages[0].Annots[0].AP[kind][state].objgen
@@ -213,6 +227,8 @@ def test_named_appearance_states_recolor_and_keep_selection(content_pdf: Build) 
     with pikepdf.open(BytesIO(candidate)) as pdf:
         annotation = pdf.pages[0].Annots[0]
         assert str(annotation.AS) == "/On"
+        if widget:
+            assert str(annotation.V) == "/On"
         for kind, colors in (
             ("/N", (b"0.9", b"0.8")),
             ("/R", (b"0.7", b"0.6")),
@@ -221,6 +237,18 @@ def test_named_appearance_states_recolor_and_keep_selection(content_pdf: Build) 
             for state, color in zip(("/Off", "/On"), colors, strict=True):
                 assert annotation.AP[kind][state].objgen == original_refs[(kind, state)]
                 assert annotation.AP[kind][state].read_bytes() == color + b" G 0 0 1 1 re S"
+
+
+def test_widget_stateful_appearance_rejects_mismatched_value(content_pdf: Build) -> None:
+    source = _stateful_appearance(content_pdf, widget=True)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.pages[0].Annots[0].V = pikepdf.Name.Off
+        output = BytesIO()
+        pdf.save(output)
+
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+
+    assert plan.rejected
 
 
 @pytest.mark.parametrize("case", ["missing_state", "mixed_kinds", "shared_stream"])
@@ -266,7 +294,7 @@ def test_static_link_appearance_is_recolored_and_verified(
         assert pdf.pages[0].Annots[0].AP.N.read_bytes() == expected
 
 
-@pytest.mark.parametrize("subtype", ["Square", "Circle"])
+@pytest.mark.parametrize("subtype", ["Square", "Circle", "Widget"])
 def test_static_shape_appearance_is_recolored(content_pdf: Build, subtype: str) -> None:
     source = _appearance_only(content_pdf, b"0.2 0.4 0.6 rg 0 0 1 1 re f", subtype=subtype)
     plan = plan_bytes(source, Invert(canvas="preserve"))
@@ -278,6 +306,41 @@ def test_static_shape_appearance_is_recolored(content_pdf: Build, subtype: str) 
     verify_transform(source, candidate, plan)
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert pdf.pages[0].Annots[0].AP.N.read_bytes() == b"0.8 0.6 0.4 rg 0 0 1 1 re f"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "text_field",
+        "appearance_characteristics",
+        "default_appearance",
+        "border_style",
+        "parent_field",
+        "stored_value",
+    ],
+)
+def test_other_widget_appearances_remain_blocked(content_pdf: Build, case: str) -> None:
+    source = _appearance_only(content_pdf, b"0.2 g 0 0 1 1 re f", subtype="Widget")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        if case == "text_field":
+            widget.FT = pikepdf.Name.Tx
+        elif case == "appearance_characteristics":
+            widget.MK = pikepdf.Dictionary(BG=pikepdf.Array([0.2]))
+        elif case == "default_appearance":
+            widget.DA = pikepdf.String("0.2 g")
+        elif case == "border_style":
+            widget.BS = pikepdf.Dictionary(W=1)
+        elif case == "parent_field":
+            widget.Parent = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Btn))
+        else:
+            widget.V = pikepdf.Name.Off
+        output = BytesIO()
+        pdf.save(output)
+
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+
+    assert plan.rejected
 
 
 def test_saved_graphics_state_appearance_recolors_line(content_pdf: Build) -> None:

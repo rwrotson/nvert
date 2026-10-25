@@ -56,6 +56,20 @@ TEST(InterpretTest, PaintWithoutColorOperatorsUsesInitialBlack) {
   EXPECT_EQ(page.blocker_count, 0);
 }
 
+TEST(InterpretTest, InlineStencilUsesTheCurrentFillColor) {
+  const std::string content =
+      "0.2 g BI /W 3 /H 2 /IM true ID " + std::string("\xA5\x5F", 2) + " EI";
+  const PageInterpretation page = InterpretContent(content);
+
+  EXPECT_TRUE(BlockerCodes(page).empty());
+  ASSERT_EQ(page.paints.size(), 1);
+  EXPECT_EQ(page.paints[0].kind, "stencil_mask");
+  EXPECT_TRUE(page.paints[0].uses_fill);
+  EXPECT_EQ(page.paints[0].fill_source, 0);
+  ASSERT_EQ(page.images.size(), 1);
+  EXPECT_FALSE(page.images[0].opaque);
+}
+
 TEST(InterpretTest, RgbFillRecordsOperandsAndPathStart) {
   const PageInterpretation page =
       InterpretContent("1 0.5 .25 rg 0 0 10 10 re f");

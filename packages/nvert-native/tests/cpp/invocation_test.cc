@@ -317,6 +317,16 @@ TEST(InvocationTest, ColoredPatternsRunTheirCellOncePerInvocation) {
   EXPECT_EQ(page.background.kind, "other");
 }
 
+TEST(InvocationTest, PatternInlineStencilIsBlocked) {
+  InvocationPdf pdf;
+  Pattern(pdf, "/P0", "1 0 0 rg 0 0 1 1 re f", 1);
+
+  const PageInterpretation page =
+      pdf.Interpret("/Pattern cs /P0 scn BI /W 1 /H 1 /IM true ID x EI");
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_PATTERN"}));
+}
+
 TEST(InvocationTest, UncoloredPatternsRunProtectedWithBaseComponents) {
   InvocationPdf pdf;
   Pattern(pdf, "/P1", "0 0 1 1 re f", 2);

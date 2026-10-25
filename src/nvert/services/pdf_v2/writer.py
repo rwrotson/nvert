@@ -412,14 +412,18 @@ def _reference(ref: ObjectRef) -> _RawValue:
 
 
 def _raw_dictionary(
-    entries: _RawEntries, replaced: Mapping[str, generic.PdfObject] | None = None
+    entries: _RawEntries,
+    replaced: Mapping[str, generic.PdfObject] | None = None,
+    *,
+    preserve_encoding: bool = False,
 ) -> generic.DictionaryObject:
     """Copy raw entries, replacing or adding the named ones."""
     replaced = replaced or {}
+    excluded = {b"/Length"} if preserve_encoding else _ENCODING_KEYS
     result: dict[generic.NameObject, generic.PdfObject] = {
         _raw_name(key): replaced.get(_name_text(key), _RawValue(value))
         for key, value in entries
-        if _name_text(key).encode("latin-1") not in _ENCODING_KEYS
+        if _name_text(key).encode("latin-1") not in excluded
     }
     present = {_name_text(key) for key, _ in entries}
     for name, value in replaced.items():
@@ -620,6 +624,29 @@ def _new_objects(
     return [(ref, created[ref]) for ref in refs], _page_updates(snapshot, isolation, canvases)
 
 
+def _revised_stream(
+    snapshot: _SourceSnapshot,
+    revision: ObjectRevision,
+    original: StreamObject,
+    entries: _RawEntries,
+    replacement: Mapping[str, generic.PdfObject],
+) -> generic.StreamObject:
+    if revision.decoded is None and revision.decoded_sha256 is None:
+        if original.get("/Subtype") != "/Image" or set(replacement) != {"/Decode"}:
+            raise WriterError(RejectionCode.INVALID_PLAN, "unsupported stream dictionary revision")
+        return generic.StreamObject(
+            dict_data=_raw_dictionary(entries, replacement, preserve_encoding=True),
+            encoded_data=original._data,
+        )
+    try:
+        decoded = snapshot.decoder.decode_stream(revision.ref)
+    except InspectionError as error:
+        raise WriterError(error.code, str(error)) from error
+    if revision.decoded_sha256 != hashlib.sha256(decoded).hexdigest():
+        raise WriterError(RejectionCode.SOURCE_CHANGED, "object stream hash differs")
+    return _replacement_stream(entries, revision.decoded or decoded, replacement)
+
+
 def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> generic.PdfObject:
     """Build a qualified shading or function object from its untouched raw entries."""
     if revision.ref not in snapshot.reachable:
@@ -640,13 +667,7 @@ def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> gene
         IndirectObject(revision.ref.number, revision.ref.generation, snapshot.decoder.reader)
     )
     if isinstance(original, StreamObject):
-        try:
-            decoded = snapshot.decoder.decode_stream(revision.ref)
-        except InspectionError as error:
-            raise WriterError(error.code, str(error)) from error
-        if revision.decoded_sha256 != hashlib.sha256(decoded).hexdigest():
-            raise WriterError(RejectionCode.SOURCE_CHANGED, "object stream hash differs")
-        return _replacement_stream(entries, revision.decoded or decoded, replacement)
+        return _revised_stream(snapshot, revision, original, entries, replacement)
     if revision.decoded is not None or revision.decoded_sha256 is not None:
         raise WriterError(RejectionCode.INVALID_PLAN, "dictionary revision has stream data")
     return _raw_dictionary(entries, replacement)

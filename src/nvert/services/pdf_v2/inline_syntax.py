@@ -200,25 +200,16 @@ def _decode_reversals(value: ArrayObject, channels: int) -> tuple[bool, ...] | N
 def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bool:
     if value is None:
         return False
+    if not filters:
+        raise ValueError("inline image DecodeParms is unsupported")
+    if isinstance(value, NullObject):
+        return _null_parameters_present(filters)
     if filters and filters[-1] in DCT_FILTERS:
-        if len(filters) > 1:
-            if (
-                not isinstance(value, ArrayObject)
-                or len(value) != len(filters)
-                or any(not isinstance(item, NullObject) for item in value[:-1])
-            ):
-                raise ValueError("inline JPEG DecodeParms is unsupported")
-            value = value[-1]
-        if (
-            not isinstance(value, DictionaryObject)
-            or set(value) != {NameObject("/ColorTransform")}
-            or not isinstance(value["/ColorTransform"], NumberObject)
-            or value["/ColorTransform"] not in (0, 1)
-        ):
-            raise ValueError("inline JPEG DecodeParms is unsupported")
-        return True
+        return _dct_parameters_present(value, filters)
     if isinstance(value, ArrayObject):
         value = _aligned_lossless_parameters(value, filters)
+    if isinstance(value, NullObject):
+        return False
     if (
         not filters
         or not isinstance(value, DictionaryObject)
@@ -229,6 +220,35 @@ def _parameters_present(value: PdfObject | None, filters: tuple[str, ...]) -> bo
         )
     ):
         raise ValueError("inline image DecodeParms is unsupported")
+    return True
+
+
+def _null_parameters_present(filters: tuple[str, ...]) -> bool:
+    if len(filters) > 1 and filters[-1] in DCT_FILTERS:
+        raise ValueError("inline JPEG DecodeParms is unsupported")
+    return False
+
+
+def _dct_parameters_present(value: PdfObject, filters: tuple[str, ...]) -> bool:
+    if len(filters) > 1:
+        if (
+            not isinstance(value, ArrayObject)
+            or len(value) != len(filters)
+            or any(not isinstance(item, NullObject) for item in value[:-1])
+        ):
+            raise ValueError("inline JPEG DecodeParms is unsupported")
+        value = cast(PdfObject, value[-1])
+    if isinstance(value, NullObject):
+        return False
+    if isinstance(value, DictionaryObject) and not value:
+        return False
+    if (
+        not isinstance(value, DictionaryObject)
+        or set(value) != {NameObject("/ColorTransform")}
+        or not isinstance(value["/ColorTransform"], NumberObject)
+        or value["/ColorTransform"] not in (0, 1)
+    ):
+        raise ValueError("inline JPEG DecodeParms is unsupported")
     return True
 
 
@@ -246,12 +266,14 @@ def _aligned_lossless_parameters(value: ArrayObject, filters: tuple[str, ...]) -
 def _recolor_predictor(
     value: PdfObject | None, filters: tuple[str, ...], width: int, channels: int, bits: int
 ) -> int | None:
-    if value is None:
+    if value is None or isinstance(value, NullObject):
         return 1
     if isinstance(value, ArrayObject):
         value = value[-1]
     elif len(filters) != 1:
         return None
+    if isinstance(value, NullObject):
+        return 1
     if (
         not filters
         or filters[-1] not in FLATE_FILTERS | LZW_FILTERS
@@ -275,7 +297,13 @@ def _qualified_predictor(
     ):
         return None
     if predictor == 1:
-        return 1 if set(value) <= {NameObject("/Predictor"), NameObject("/EarlyChange")} else None
+        return (
+            1
+            if value.get("/Columns", width) == width
+            and value.get("/Colors", channels) == channels
+            and value.get("/BitsPerComponent", bits) == bits
+            else None
+        )
     if (
         (predictor != _TIFF_PREDICTOR and predictor not in _PNG_PREDICTORS)
         or (predictor == _TIFF_PREDICTOR and bits != _EIGHT_BITS)

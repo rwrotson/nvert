@@ -1,3 +1,5 @@
+from dataclasses import replace
+
 from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.inline_syntax import (
@@ -7,7 +9,7 @@ from nvert.services.pdf_v2.inline_syntax import (
     has_end_word,
     scan_inline_images,
 )
-from nvert.services.pdf_v2.operations import Background
+from nvert.services.pdf_v2.operations import Background, PaintOperation
 from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.types import (
     DocumentInventory,
@@ -37,27 +39,23 @@ def _check_inline_pair(
     *,
     selected: bool,
 ) -> None:
-    if (
-        before.header != after.header
-        or before.trailer != after.trailer
-        or before.family != after.family
-        or before.channels != after.channels
-        or before.bits != after.bits
-        or before.width != after.width
-        or before.height != after.height
-        or before.filters != after.filters
-        or before.samples != after.samples
-        or before.stencil != after.stencil
-        or before.decode_present != after.decode_present
-        or before.decode_reversals != after.decode_reversals
-        or before.params_present != after.params_present
-        or before.predictor != after.predictor
-    ):
+    if replace(before, offset=after.offset, data=after.data) != after:
         raise fail("inline image parameters changed")
-    if plan.images != "recolor" or not selected or isinstance(plan.operation, Background):
+    operation = plan.operation
+    if plan.images != "recolor" or not selected or isinstance(operation, Background):
         if after.data != before.data:
             raise fail("inline image pixels differ from operation")
         return
+    if before.stencil:
+        if after.data != before.data:
+            raise fail("inline stencil coverage differs from operation")
+        return
+    _check_recolored_pair(before, after, operation, clear_codes)
+
+
+def _check_recolored_pair(
+    before: InlineImage, after: InlineImage, operation: PaintOperation, clear_codes: int
+) -> None:
     family = _check_recolor_format(before)
     if before.decode_reversals is None:
         raise fail("inline image Decode recoloring is unsupported")
@@ -68,10 +66,10 @@ def _check_inline_pair(
         raise fail("inline image data is unsupported") from error
     expected = (
         expected_packed_bytes(
-            original, (before.bits, before.width), plan.operation, before.decode_reversals
+            original, (before.bits, before.width), operation, before.decode_reversals
         )
         if before.bits != _IMAGE_BITS
-        else expected_image_bytes(original, family, plan.operation, before.decode_reversals)
+        else expected_image_bytes(original, family, operation, before.decode_reversals)
     )
     if updated != expected or (expected == original and after.data != before.data):
         raise fail("inline image pixels differ from operation")
