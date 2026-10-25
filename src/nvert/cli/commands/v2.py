@@ -7,6 +7,7 @@ from rich.markup import escape
 from typer import Argument, BadParameter, Context, Option
 
 from nvert.cli.context import AppContext
+from nvert.cli.credentials import load_pdf_password
 from nvert.services.pdf_v2 import (
     Background,
     ColorOperation,
@@ -94,12 +95,16 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     overwrite: bool,
     report: Path | None = None,
     selector: PaintSelector | None = None,
+    password_file: Path | None = None,
+    password_prompt: bool = False,
 ) -> None:
     app_context = cast(AppContext, ctx.obj)
     destination = output or _default_output(source, suffix)
     if report is not None:
         check_report_destination(report, source, destination, overwrite=overwrite)
+    inspection = InspectionPolicy(password=load_pdf_password(password_file, prompt=password_prompt))
     policy = TransformPolicy(
+        inspection=inspection,
         selector=selector or PaintSelector(),
         images=images.value,
         cmyk_profile=_profile(cmyk_profile),
@@ -157,16 +162,19 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     )
 
 
-def inspect(
+def inspect(  # noqa: PLR0913 - Typer declares each command option as a parameter
     ctx: Context,
     input_path: Annotated[Path, Argument(help="Path to the PDF to inspect.")],
     *,
     report: Annotated[Path | None, Option("--report")] = None,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
+    password_file: Annotated[Path | None, Option("--password-file")] = None,
+    password_prompt: Annotated[bool, Option("--password-prompt")] = False,
 ) -> None:
     """Inspect PDF structure without changing the document."""
     app_context = cast(AppContext, ctx.obj)
-    inventory = inspect_document(input_path, InspectionPolicy())
+    inspection = InspectionPolicy(password=load_pdf_password(password_file, prompt=password_prompt))
+    inventory = inspect_document(input_path, inspection)
     if report is not None:
         write_report(report, inspection_report(inventory), input_path, overwrite=overwrite)
     render_output(asdict(inventory), app_context.output_format)
@@ -183,6 +191,8 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
+    password_file: Annotated[Path | None, Option("--password-file")] = None,
+    password_prompt: Annotated[bool, Option("--password-prompt")] = False,
 ) -> None:
     """Invert selected PDF paint colors through the V2 engine."""
     _run(
@@ -196,6 +206,8 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
         dry_run=dry_run,
         overwrite=overwrite,
         report=report,
+        password_file=password_file,
+        password_prompt=password_prompt,
     )
 
 
@@ -208,6 +220,8 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
+    password_file: Annotated[Path | None, Option("--password-file")] = None,
+    password_prompt: Annotated[bool, Option("--password-prompt")] = False,
 ) -> None:
     """Set a proven page background or add an authorized canvas fill."""
     _run(
@@ -221,6 +235,8 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
         dry_run=dry_run,
         overwrite=overwrite,
         report=report,
+        password_file=password_file,
+        password_prompt=password_prompt,
     )
 
 
@@ -237,6 +253,8 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
+    password_file: Annotated[Path | None, Option("--password-file")] = None,
+    password_prompt: Annotated[bool, Option("--password-prompt")] = False,
 ) -> None:
     """Replace matching PDF paint colors through the V2 engine."""
     _run(
@@ -250,6 +268,8 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
         dry_run=dry_run,
         overwrite=overwrite,
         report=report,
+        password_file=password_file,
+        password_prompt=password_prompt,
     )
 
 
@@ -265,6 +285,8 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
+    password_file: Annotated[Path | None, Option("--password-file")] = None,
+    password_prompt: Annotated[bool, Option("--password-prompt")] = False,
 ) -> None:
     """Assign one color to selected PDF paint kinds."""
     selector = PaintSelector(
@@ -285,4 +307,6 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
         overwrite=overwrite,
         selector=selector,
         report=report,
+        password_file=password_file,
+        password_prompt=password_prompt,
     )

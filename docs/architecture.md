@@ -17,6 +17,8 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 1. `main()` loads `Settings`. Invalid configuration is printed to stderr and exits with code 2. It then configures logging from `settings.log`.
 2. The root Typer callback stores an `AppContext` (settings, console, output format) in `ctx.obj` and applies `--verbose`.
 3. An explicit command calls the V2 inspector, planner, and publisher. V1 services remain available to direct callers but are not a CLI fallback.
+   `cli/credentials.py` reads an optional password file or terminal prompt and passes the value
+   only through `InspectionPolicy`.
 4. The planner returns an edit plan or blockers. The publisher checks the output independently before atomic publication.
 5. The command renders a result with `render_output()`: JSON on stdout for `--output-format json`, Rich text otherwise.
 

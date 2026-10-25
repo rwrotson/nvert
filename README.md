@@ -25,6 +25,8 @@ The command runs the V2 CLI. Release qualification is still in progress.
 
 ```bash
 nvert inspect input.pdf --report inventory.json
+nvert inspect locked.pdf --password-file ./pdf-password.txt
+nvert inspect locked.pdf --password-prompt
 nvert invert input.pdf              # writes input_inverted.pdf next to the input
 nvert invert input.pdf -o dark.pdf  # explicit output path
 nvert invert input.pdf --images recolor
@@ -45,6 +47,8 @@ nvert invert input.pdf --report result.json
 | `--report` | — | unset | Write a versioned JSON inventory, plan, or result report |
 | `--overwrite` | — | off | Replace an existing output after verification |
 | `--cmyk-profile` | — | unset | Supply a CMYK ICC profile when required |
+| `--password-file` | — | unset | Read a UTF-8 PDF password from a file |
+| `--password-prompt` | — | off | Read a PDF password from an interactive terminal |
 | `--output-format` | `-f` | `text` | `text` (Rich) or `json` (stdout) |
 | `--verbose` | `-V` | off | Sets log level to DEBUG |
 | `--version` | `-v` | — | Print version and dependency list, then exit |
@@ -57,6 +61,11 @@ mode. There is no V1 fallback. Page selection and partial output are still being
 Reports include hashes, operation and color policy, profile hashes, changed object references,
 verification status, and diagnostic codes. `--report` refuses an existing file unless
 `--overwrite` is set. Report files contain no document text, image samples, or credentials.
+
+The password options are mutually exclusive and never take a password value on the command line.
+The file may end with one newline. V2 can inspect qualified encrypted PDFs with credentials;
+transforming a PDF that requires a nonempty password currently returns
+`UNSUPPORTED_ENCRYPTION` without an output file.
 
 Diagnostics go to stderr. Exit codes currently used: `0` success, `2` invalid invocation or
 destination, `3` unsupported or malformed input, `5` verification failure, `6` I/O or worker

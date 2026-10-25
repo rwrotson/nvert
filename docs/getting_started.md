@@ -31,6 +31,8 @@ Ruff and mypy run from the locked project environment (`uv run --no-sync`), so h
 uv run nvert --help
 uv run nvert inspect input.pdf
 uv run nvert inspect input.pdf --report inventory.json
+uv run nvert inspect locked.pdf --password-file ./pdf-password.txt
+uv run nvert inspect locked.pdf --password-prompt
 uv run nvert invert input.pdf
 uv run nvert invert input.pdf -o dark.pdf --images recolor
 uv run nvert background input.pdf --color '#202020'
@@ -53,6 +55,11 @@ uv run nvert --show-completion
 The current CLI also supports `--dry-run`, `--report`, `--overwrite`, and `--cmyk-profile` on
 relevant color commands. Reports are versioned JSON and cannot overwrite an existing file without
 `--overwrite`. Page selection and partial output remain in development.
+
+`--password-file` reads a UTF-8 password, removing one trailing newline;
+`--password-prompt` reads from an interactive terminal. These options are mutually exclusive.
+Passwords are never accepted as command-line values. Qualified encrypted PDFs can be inspected,
+but V2 currently rejects transformation when the input needs a nonempty password.
 
 ## Development Commands
 

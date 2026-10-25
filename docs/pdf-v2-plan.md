@@ -3027,9 +3027,12 @@ publication. They include the verifier's changed-object references, hashes, poli
 profile hashes, page counts, and diagnostic codes. Existing output and report files are restored
 when report publication fails. The report expansion passed 2,367 tests at 95.04% branch coverage;
 the full `poe check` and strict documentation build passed.
-Page selection, page-atomic partial output, credential sources, parser-failure reports, diagnostic
-invocation paths, platform wheels, full corpus qualification, and the release viewer matrix remain
-open.
+CLI credential sources now read bounded UTF-8 password files or prompt on an interactive terminal;
+password values never enter arguments, reports, or diagnostics. Qualified encrypted inputs can be
+inspected, while a nonempty password still blocks native transformation explicitly. This increment
+passed 2,376 tests at 95.01% branch coverage. Page selection, page-atomic partial output,
+parser-failure reports, diagnostic invocation paths, platform wheels, full corpus qualification,
+and the release viewer matrix remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
