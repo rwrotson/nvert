@@ -29,7 +29,8 @@ def plan_appearances(
     revisions = []
     qualified = set()
     affected = []
-    for page_index, page in enumerate(inventory.page_annotations):
+    for page_index in policy.pages or range(len(inventory.page_annotations)):
+        page = inventory.page_annotations[page_index]
         for annotation in page.annotations:
             for use in annotation.appearances:
                 try:

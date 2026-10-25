@@ -117,6 +117,7 @@ class TransformPolicy:
     inspection: InspectionPolicy = field(default_factory=InspectionPolicy)
     selector: PaintSelector = field(default_factory=PaintSelector)
     images: ImagePolicy = "skip"
+    pages: tuple[int, ...] | None = None
     max_pages_per_worker: int = 32
     # A CMYK ICC profile for DeviceCMYK colors without DefaultCMYK or an output intent.
     cmyk_profile: bytes | None = field(default=None, repr=False)
@@ -124,6 +125,12 @@ class TransformPolicy:
     def __post_init__(self) -> None:
         if self.images not in ("skip", "recolor"):
             raise ValueError("image policy must be 'skip' or 'recolor'")
+        if self.pages is not None and (
+            not self.pages
+            or any(type(page) is not int or page < 0 for page in self.pages)
+            or tuple(sorted(set(self.pages))) != self.pages
+        ):
+            raise ValueError("pages must be sorted unique zero-based indexes")
         if self.cmyk_profile is not None and type(self.cmyk_profile) is not bytes:
             raise ValueError("CMYK profile must be bytes")
         if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:

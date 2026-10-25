@@ -3746,6 +3746,101 @@ def test_shared_image_is_recolored_once_for_both_pages(content_pdf: Build) -> No
     assert plan.affected_pages == (0, 1)
 
 
+def test_page_selection_rejects_shared_image_recolor(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=_image(pdf, b"\x00", gray=True)))
+
+    source = content_pdf(pages=((b"/Im Do",), (b"/Im Do",)), resources=resources)
+    plan = plan_bytes(
+        source, Invert(canvas="preserve"), TransformPolicy(images="recolor", pages=(0,))
+    )
+
+    assert plan.rejected
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in [item.code for item in plan.blockers]
+    assert plan.object_revisions == ()
+
+
+def test_page_selection_recolors_only_image_on_selected_page(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(content_pdf(pages=((b"",), (b"",)))))
+    for page in pdf.pages:
+        image = _image(pdf, b"\x00", gray=True)
+        page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+        page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(
+        source, Invert(canvas="preserve"), TransformPolicy(images="recolor", pages=(0,))
+    )
+
+    assert not plan.rejected, plan.blockers
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pytest.raises(VerificationError):
+        verify_transform(source, candidate, replace(plan, selected_pages=(1,)))
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        assert updated.pages[0].Resources.XObject.Im.read_bytes() == b"\xff"
+        assert updated.pages[1].Resources.XObject.Im.read_bytes() == b"\x00"
+
+
+def test_page_selection_clones_form_with_inline_image(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(content_pdf(pages=((b"",), (b"",)))))
+    form = pdf.make_stream(
+        b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=pikepdf.Array([0, 0, 1, 1]),
+    )
+    for page in pdf.pages:
+        page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+        page.obj.Contents = pdf.make_stream(b"/Fm Do")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(
+        source, Invert(canvas="preserve"), TransformPolicy(images="recolor", pages=(0,))
+    )
+
+    assert not plan.rejected, plan.blockers
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(
+        source,
+        plan.input_sha256,
+        plan.revisions,
+        isolation=plan.isolation,
+        object_revisions=plan.object_revisions,
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        first = updated.pages[0].Resources.XObject.Fm.read_bytes()
+        second = updated.pages[1].Resources.XObject.Fm.read_bytes()
+        assert scan_inline_images(first)[0].data == b"\x87"
+        assert scan_inline_images(second)[0].data == b"x"
+
+
+def test_page_selection_preserves_inline_image_on_unselected_page(content_pdf: Build) -> None:
+    source = content_pdf(
+        pages=(
+            (b"0.2 g 0 0 1 1 re f",),
+            (b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",),
+        )
+    )
+    plan = plan_bytes(
+        source, Invert(canvas="preserve"), TransformPolicy(images="recolor", pages=(0,))
+    )
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[1].Contents)
+        assert scan_inline_images(content)[0].data == b"x"
+
+
 @pytest.mark.parametrize(
     ("palette", "samples", "expected"),
     [

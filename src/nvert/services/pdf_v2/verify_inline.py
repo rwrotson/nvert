@@ -86,7 +86,9 @@ def check_inline_images(
 ) -> None:
     """Check every inline image; each one in an unprotected executed stream must be recolored."""
     direct_refs = {ref for page in inventory.page_contents for ref in page.streams}
-    selected = executed | {revision.stream for revision in plan.revisions}
+    revised = {revision.stream for revision in plan.revisions}
+    cloned_sources = {clone.source for clone in plan.isolation.clones}
+    selected = (executed - cloned_sources) | revised
     refs = (
         direct_refs
         | {item.stream for item in inventory.resource_streams}

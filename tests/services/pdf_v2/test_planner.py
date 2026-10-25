@@ -81,6 +81,23 @@ def test_invert_edits_operands_and_supplies_initial_colors(content_pdf: Build) -
     assert plan_bytes(source, Invert()) == plan
 
 
+def test_page_policy_rejects_unsorted_and_out_of_range_indexes(content_pdf: Build) -> None:
+    with pytest.raises(ValueError, match="sorted unique"):
+        TransformPolicy(pages=(1, 0))
+    with pytest.raises(InspectionError, match="page count"):
+        plan_bytes(content_pdf(b"0.2 g"), Invert(), TransformPolicy(pages=(1,)))
+
+
+def test_page_selection_ignores_unsupported_paint_on_unselected_page(content_pdf: Build) -> None:
+    source = content_pdf(pages=((b"0.2 g 0 0 1 1 re f",), (b"0 0 0 1 k 0 0 1 1 re f",)))
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected
+    assert plan.affected_pages == (0,)
+    assert len(plan.revisions) == 1
+
+
 def test_one_setter_controlling_text_and_paths_is_edited_once(content_pdf: Build) -> None:
     source = content_pdf(b"0.25 g BT /F1 12 Tf (x) Tj ET 0 0 10 10 re f")
 

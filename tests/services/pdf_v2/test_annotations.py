@@ -47,6 +47,57 @@ def _annotated(
     return output.getvalue()
 
 
+def test_page_selection_recolors_only_selected_annotation(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(_annotated(content_pdf)))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    second.obj.Contents = pdf.make_stream(b"")
+    second.obj.Annots = pikepdf.Array(
+        [
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Type=pikepdf.Name.Annot,
+                    Subtype=pikepdf.Name.Link,
+                    Rect=pikepdf.Array([0, 0, 10, 10]),
+                    C=pikepdf.Array([0.2, 0.4, 0.6]),
+                    A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.org"),
+                )
+            )
+        ]
+    )
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pytest.raises(VerificationError):
+        verify_transform(source, candidate, replace(plan, selected_pages=(1,)))
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        assert [float(value) for value in updated.pages[0].obj.Annots[0].C] != [0.2, 0.4, 0.6]
+        assert [float(value) for value in updated.pages[1].obj.Annots[0].C] == [0.2, 0.4, 0.6]
+
+
+def test_page_selection_rejects_annotation_shared_with_unselected_page(
+    content_pdf: Build,
+) -> None:
+    pdf = pikepdf.open(BytesIO(_annotated(content_pdf)))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    second.obj.Annots = pikepdf.Array([pdf.pages[0].obj.Annots[0]])
+    output = BytesIO()
+    pdf.save(output)
+
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert plan.rejected
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in [item.code for item in plan.blockers]
+
+
 def _appearance_only(
     content_pdf: Build,
     normal: bytes,
@@ -84,6 +135,43 @@ def _appearance_only(
     output = BytesIO()
     pdf.save(output)
     return output.getvalue()
+
+
+def test_page_selection_skips_unsupported_appearance_on_unselected_page(
+    content_pdf: Build,
+) -> None:
+    pdf = pikepdf.open(BytesIO(_appearance_only(content_pdf, b"0.2 0.4 0.6 RG 0 0 m 1 1 l S")))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    unsupported = pdf.make_stream(b"0.1 g 0 0 1 1 re f q")
+    unsupported.Type = pikepdf.Name.XObject
+    unsupported.Subtype = pikepdf.Name.Form
+    unsupported.BBox = pikepdf.Array([0, 0, 1, 1])
+    second.obj.Annots = pikepdf.Array(
+        [
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Type=pikepdf.Name.Annot,
+                    Subtype=pikepdf.Name.Link,
+                    Rect=pikepdf.Array([0, 0, 1, 1]),
+                    AP=pikepdf.Dictionary(N=unsupported),
+                )
+            )
+        ]
+    )
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.affected_pages == (0,)
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pytest.raises(VerificationError):
+        verify_transform(source, candidate, replace(plan, selected_pages=(1,)))
 
 
 def _stateful_appearance(content_pdf: Build, *, widget: bool = False) -> bytes:

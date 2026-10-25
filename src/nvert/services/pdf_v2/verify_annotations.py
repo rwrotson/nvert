@@ -476,6 +476,10 @@ def check_annotation_revisions(
     affected: set[int] = set()
     for page_index, page in enumerate(inventory.page_annotations):
         for annotation in page.annotations:
+            if page_index not in plan.selected_pages:
+                if annotation.ref in revised:
+                    raise fail("unselected page annotation was revised")
+                continue
             if _check_annotation(decoders, annotation, plan, revised):
                 changed.add(annotation.ref)
                 affected.add(page_index)
@@ -503,6 +507,20 @@ def _check_appearance_program(
         raise fail("annotation appearance color differs from operation")
 
 
+def _check_unselected_appearances(
+    inventory: DocumentInventory, plan: TransformPlan, revised: dict[ObjectRef, ObjectRevision]
+) -> None:
+    for page_index, page in enumerate(inventory.page_annotations):
+        if page_index in plan.selected_pages:
+            continue
+        if any(
+            use.stream in revised
+            for annotation in page.annotations
+            for use in annotation.appearances
+        ):
+            raise fail("unselected page appearance was revised")
+
+
 def check_appearance_revisions(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     inventory: DocumentInventory,
@@ -515,7 +533,9 @@ def check_appearance_revisions(
     if isinstance(plan.operation, Background) or not plan.selector.paths:
         return changed, affected
     roles = appearance_ref_roles(inventory)
-    for page_index, page in enumerate(inventory.page_annotations):
+    _check_unselected_appearances(inventory, plan, revised)
+    for page_index in plan.selected_pages:
+        page = inventory.page_annotations[page_index]
         for annotation in page.annotations:
             for use in annotation.appearances:
                 try:

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 from zlib import compress
 
@@ -96,6 +97,31 @@ def test_shading_types_plan_and_verify(content_pdf: Build, kind: int) -> None:
     assert plan.object_revisions
     assert plan.affected_pages == (0,)
     verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_page_selection_rejects_direct_shading_object_changes(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(_source(content_pdf, 2)))
+    pdf.add_blank_page(page_size=(100, 100))
+    output = BytesIO()
+    pdf.save(output)
+
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert plan.rejected
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in [item.code for item in plan.blockers]
+
+
+def test_verifier_rejects_shading_reassigned_to_unselected_page(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(_source(content_pdf, 2)))
+    pdf.add_blank_page(page_size=(100, 100))
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+
+    with pytest.raises(VerificationError):
+        verify_transform(source, _candidate(source, plan), replace(plan, selected_pages=(1,)))
 
 
 @pytest.mark.parametrize("kind", range(4, 8))

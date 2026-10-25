@@ -3030,7 +3030,10 @@ the full `poe check` and strict documentation build passed.
 CLI credential sources now read bounded UTF-8 password files or prompt on an interactive terminal;
 password values never enter arguments, reports, or diagnostics. Qualified encrypted inputs can be
 inspected, while a nonempty password still blocks native transformation explicitly. This increment
-passed 2,376 tests at 95.01% branch coverage. Page selection, page-atomic partial output,
+passed 2,376 tests at 95.01% branch coverage. Strict `--pages` selection now accepts one-based
+inclusive ranges, routes shared content with unselected pages retained, checks direct object
+sharing, verifies unselected paint uses, and records selected page counts. Shading object edits are
+conservatively rejected when page selection excludes any page. Page-atomic partial output,
 parser-failure reports, diagnostic invocation paths, platform wheels, full corpus qualification,
 and the release viewer matrix remain open.
 

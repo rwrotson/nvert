@@ -965,6 +965,8 @@ def _compare_page(
     plan: TransformPlan,
     background: int | None,
     screens: _Screens,
+    *,
+    selected: bool = True,
 ) -> None:
     """Compare paints; the background operation changes only the proven background paint."""
     original, candidate = models
@@ -975,9 +977,9 @@ def _compare_page(
     for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):
         # Unselected paints keep their exact color, so they need no screen conversion.
         kept = (
-            index != background
+            not selected or index != background
             if isinstance(operation, Background)
-            else not plan.selector.selects(before.kind)
+            else not selected or not plan.selector.selects(before.kind)
         )
         for raw_source, raw_actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
             if raw_source is not None and raw_source.pattern in original.shading_patterns:
@@ -1426,15 +1428,21 @@ def _check_page_shadings(
     plan: TransformPlan,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     refs: tuple[set[ObjectRef], set[ObjectRef]],
+    *,
+    selected_page: bool = True,
 ) -> bool:
     original, updated = models
     selected_refs, changed_refs = refs
     if len(original.shadings) != len(updated.shadings):
         raise fail("shading uses differ")
     for before, after in zip(original.shadings, updated.shadings, strict=True):
-        _compare_shading(before, after, plan, decoders)
+        if selected_page:
+            _compare_shading(before, after, plan, decoders)
+        elif changed_refs & _shading_refs(before):
+            raise fail("unselected page shading was revised")
         selected = (
-            not isinstance(plan.operation, Background)
+            selected_page
+            and not isinstance(plan.operation, Background)
             and plan.selector.shadings
             and plan.selector.selects(before.kind)
         )
@@ -1541,7 +1549,7 @@ def _check_contract(
                 page_index,
                 canvas,
                 geometry,
-                _canvas_color(plan, kind),
+                _canvas_color(plan, kind) if page_index in plan.selected_pages else None,
                 tagged=tagged,
             )
         )
@@ -1553,7 +1561,11 @@ def _check_contract(
         backgrounds.append(background)
         streams = original.streams | original.protected
         shading_changed = _check_page_shadings(
-            (original, updated), plan, decoders, (selected_shading_refs, changed_objects)
+            (original, updated),
+            plan,
+            decoders,
+            (selected_shading_refs, changed_objects),
+            selected_page=page_index in plan.selected_pages,
         )
         if (
             page in rebound
@@ -1577,13 +1589,21 @@ def _check_contract(
             shown, PaintColor("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
         ):
             raise fail("a default color space remaps the canvas color")
-    for original, updated, background in zip(originals, updates, backgrounds, strict=True):
-        _compare_page((original, updated), plan, background, screens)
+    for page_index, (original, updated, background) in enumerate(
+        zip(originals, updates, backgrounds, strict=True)
+    ):
+        _compare_page(
+            (original, updated),
+            plan,
+            background,
+            screens,
+            selected=page_index in plan.selected_pages,
+        )
     check_inline_images(
         decoders,
         inventories[0],
         plan,
-        set().union(*(model.streams for model in originals)),
+        set().union(*(originals[index].streams for index in plan.selected_pages)),
         inline_clear_codes(policy.max_lzw_clear_codes),
     )
     check_image_revisions(
@@ -1592,7 +1612,7 @@ def _check_contract(
         plan,
         image_revisions,
         (
-            set().union(*(model.images for model in originals)),
+            set().union(*(originals[index].images for index in plan.selected_pages)),
             set().union(*(model.protected_images for model in originals)),
         ),
     )

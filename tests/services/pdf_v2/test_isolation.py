@@ -151,6 +151,41 @@ def test_shared_form_is_cloned_for_one_page_and_left_unchanged_for_another(
         )
 
 
+def test_page_selection_isolates_shared_form_from_unselected_page() -> None:
+    source, form = _shared_form_book(b"0.2 g", b"0.2 g")
+    policy = TransformPolicy(pages=(0,), selector=PaintSelector(paths=False, stencils=False))
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), policy)
+
+    assert plan.selected_pages == (0,)
+    assert plan.affected_pages == (0,)
+    assert plan.counts.clones == 1
+    candidate = _verified(source, plan)
+    with pytest.raises(VerificationError):
+        verify_transform(source, candidate, replace(plan, selected_pages=(1,)))
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert _xobject(pdf, 0, "/Fm") != (form.number, form.generation)
+        assert _xobject(pdf, 1, "/Fm") == (form.number, form.generation)
+        assert pdf.get_object(form.number, form.generation).read_bytes() == _TEXT
+
+
+def test_page_selection_adds_canvas_only_to_selected_page() -> None:
+    book = _Book()
+    for color in (b"0.2 g", b"0.4 g"):
+        book.page(color + b" 0 0 1 1 re f")
+    source = book.save()
+
+    plan = plan_bytes(source, Invert(), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    assert len(plan.canvases) == 1
+    assert plan.affected_pages == (0,)
+    candidate = _verified(source, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert len(pdf.pages[0].Contents) == 2
+        assert pdf.pages[1].Contents.read_bytes() == b"0.4 g 0 0 1 1 re f"
+
+
 def test_shared_form_is_edited_in_place_for_the_first_variant() -> None:
     source, form = _shared_form_book(b"0.2 g", b"0.4 g")
 

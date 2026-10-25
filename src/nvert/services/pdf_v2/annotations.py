@@ -457,7 +457,8 @@ def plan_annotations(
     revisions: dict[ObjectRef, ObjectRevision] = {}
     affected: set[int] = set()
     failures: list[AnnotationFailure] = []
-    for page_index, page in enumerate(inventory.page_annotations):
+    for page_index in policy.pages or range(len(inventory.page_annotations)):
+        page = inventory.page_annotations[page_index]
         for annotation in page.annotations:
             selected = _annotation_entries(reader, annotation, policy)
             if not selected:

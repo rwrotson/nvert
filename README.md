@@ -31,6 +31,7 @@ nvert invert input.pdf              # writes input_inverted.pdf next to the inpu
 nvert invert input.pdf -o dark.pdf  # explicit output path
 nvert invert input.pdf --images recolor
 nvert invert input.pdf --canvas preserve
+nvert invert input.pdf --pages 1,3-5
 nvert background input.pdf --color '#202020'
 nvert replace input.pdf --from '#FF0000' --to '#E32636'
 nvert set input.pdf --target text --color '#474A51'
@@ -43,6 +44,7 @@ nvert invert input.pdf --report result.json
 |------|-------|---------|--------|
 | `--output` | `-o` | Command-specific suffix | Output path |
 | `--images` | — | `skip` | Leave images unchanged or explicitly `recolor` qualified images |
+| `--pages` | — | all | Transform one-based page numbers and inclusive ranges |
 | `--dry-run` | — | off | Plan and check support without writing a PDF |
 | `--report` | — | unset | Write a versioned JSON inventory, plan, or result report |
 | `--overwrite` | — | off | Replace an existing output after verification |
@@ -56,7 +58,13 @@ nvert invert input.pdf --report result.json
 
 The old `nvert INPUT` form and `--images decode|pixels` belong to V1. The new `recolor` policy
 checks image transformations and rejects unsupported cases; it is not equivalent to either V1
-mode. There is no V1 fallback. Page selection and partial output are still being implemented.
+mode. There is no V1 fallback. Partial output is still being implemented.
+
+`--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner
+checks the entire document for shared resources, then transforms only the requested pages.
+If a direct color object is shared with an unselected page, the request is rejected.
+Unselected pages remain unchanged.
+Shading object edits currently require selecting every page.
 
 Reports include hashes, operation and color policy, profile hashes, changed object references,
 verification status, and diagnostic codes. `--report` refuses an existing file unless

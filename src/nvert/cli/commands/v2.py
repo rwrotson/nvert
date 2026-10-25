@@ -78,6 +78,37 @@ def _profile(path: Path | None) -> bytes | None:
         raise PdfV2Error(RejectionCode.INPUT_IO, f"cannot read CMYK profile: {path}") from error
 
 
+def _pages(value: str | None, page_count: int) -> tuple[int, ...] | None:
+    if value is None:
+        return None
+    selected: set[int] = set()
+    try:
+        for part in value.split(","):
+            bounds = part.split("-")
+            if len(bounds) not in (1, 2) or any(
+                not bound.isascii() or not bound.isdecimal() for bound in bounds
+            ):
+                raise ValueError
+            first, last = int(bounds[0]), int(bounds[-1])
+            if first < 1 or last < first:
+                raise ValueError
+            if last > page_count:
+                raise BadParameter(
+                    "selected page exceeds document page count", param_hint="--pages"
+                )
+            selected.update(range(first - 1, last))
+    except ValueError as error:
+        raise BadParameter("pages must be one-based numbers or inclusive ranges") from error
+    return tuple(sorted(selected))
+
+
+def _selected_pages(
+    source: Path, inspection: InspectionPolicy, value: str | None
+) -> tuple[int, ...] | None:
+    """Validate page ranges against the document before planning."""
+    return None if value is None else _pages(value, inspect_document(source, inspection).page_count)
+
+
 def _default_output(source: Path, suffix: str) -> Path:
     return source.with_name(f"{source.stem}_{suffix}{source.suffix}")
 
@@ -97,16 +128,19 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     selector: PaintSelector | None = None,
     password_file: Path | None = None,
     password_prompt: bool = False,
+    pages: str | None = None,
 ) -> None:
     app_context = cast(AppContext, ctx.obj)
     destination = output or _default_output(source, suffix)
     if report is not None:
         check_report_destination(report, source, destination, overwrite=overwrite)
     inspection = InspectionPolicy(password=load_pdf_password(password_file, prompt=password_prompt))
+    selected_pages = _selected_pages(source, inspection, pages)
     policy = TransformPolicy(
         inspection=inspection,
         selector=selector or PaintSelector(),
         images=images.value,
+        pages=selected_pages,
         cmyk_profile=_profile(cmyk_profile),
     )
     plan = plan_transform(source, operation, policy)
@@ -193,6 +227,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
     report: Annotated[Path | None, Option("--report")] = None,
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
+    pages: Annotated[str | None, Option("--pages")] = None,
 ) -> None:
     """Invert selected PDF paint colors through the V2 engine."""
     _run(
@@ -208,6 +243,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
         report=report,
         password_file=password_file,
         password_prompt=password_prompt,
+        pages=pages,
     )
 
 
@@ -222,6 +258,7 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
     report: Annotated[Path | None, Option("--report")] = None,
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
+    pages: Annotated[str | None, Option("--pages")] = None,
 ) -> None:
     """Set a proven page background or add an authorized canvas fill."""
     _run(
@@ -237,6 +274,7 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
         report=report,
         password_file=password_file,
         password_prompt=password_prompt,
+        pages=pages,
     )
 
 
@@ -255,6 +293,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
     report: Annotated[Path | None, Option("--report")] = None,
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
+    pages: Annotated[str | None, Option("--pages")] = None,
 ) -> None:
     """Replace matching PDF paint colors through the V2 engine."""
     _run(
@@ -270,6 +309,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
         report=report,
         password_file=password_file,
         password_prompt=password_prompt,
+        pages=pages,
     )
 
 
@@ -287,6 +327,7 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
     report: Annotated[Path | None, Option("--report")] = None,
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
+    pages: Annotated[str | None, Option("--pages")] = None,
 ) -> None:
     """Assign one color to selected PDF paint kinds."""
     selector = PaintSelector(
@@ -309,4 +350,5 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
         report=report,
         password_file=password_file,
         password_prompt=password_prompt,
+        pages=pages,
     )

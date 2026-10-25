@@ -96,7 +96,11 @@ def transform_report(
         "input_sha256": inventory.input_sha256,
         "output_sha256": publication.output_sha256 if publication is not None else None,
         "operation": _operation(plan),
-        "policy": {"images": plan.images, "selector": asdict(plan.selector)},
+        "policy": {
+            "images": plan.images,
+            "selector": asdict(plan.selector),
+            "pages": [page + 1 for page in plan.selected_pages],
+        },
         "assumptions": list(plan.assumptions),
         "effective_versions": {
             "input": inventory.effective_version,
@@ -115,7 +119,7 @@ def transform_report(
             hashlib.sha256(plan.cmyk_profile).hexdigest() if plan.cmyk_profile is not None else None
         ),
         "pages": {
-            "selected": inventory.page_count,
+            "selected": len(plan.selected_pages),
             "changed": len(plan.affected_pages),
             "skipped": 0,
         },

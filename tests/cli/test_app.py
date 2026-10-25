@@ -4,6 +4,7 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 
+import pikepdf
 import pytest
 from typer.testing import CliRunner
 
@@ -65,6 +66,98 @@ def test_dry_run_does_not_publish_pdf(sample_pdf: Path) -> None:
     result = runner.invoke(app, ["--output-format", "json", "invert", str(sample_pdf), "--dry-run"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["status"] == "planned"
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+def test_page_range_publishes_only_selected_page_with_report(tmp_path: Path) -> None:
+    source = tmp_path / "two.pdf"
+    with pikepdf.new() as pdf:
+        for shade in (b"0.2 g", b"0.4 g"):
+            page = pdf.add_blank_page(page_size=(10, 10))
+            page.obj.Contents = pdf.make_stream(shade + b" 0 0 10 10 re f")
+        pdf.save(source)
+    report = tmp_path / "selection.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(source),
+            "--pages",
+            "1,1-1",
+            "--canvas",
+            "preserve",
+            "--report",
+            str(report),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["policy"]["pages"] == [1]
+    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0}
+    with pikepdf.open(tmp_path / "two_inverted.pdf") as pdf:
+        assert b"0.8 g" in pdf.pages[0].Contents.read_bytes()
+        assert pdf.pages[1].Contents.read_bytes() == b"0.4 g 0 0 10 10 re f"
+
+
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [
+        ("invert", ["--canvas", "preserve"]),
+        ("background", ["--color", "#202020"]),
+        ("replace", ["--from", "#666666", "--to", "#202020"]),
+        ("set", ["--color", "#202020"]),
+    ],
+)
+def test_page_selection_applies_to_each_color_command(
+    tmp_path: Path, command: str, options: list[str]
+) -> None:
+    source = tmp_path / "pages.pdf"
+    with pikepdf.new() as pdf:
+        for shade in (b"0.2 g", b"0.4 g"):
+            page = pdf.add_blank_page(page_size=(10, 10))
+            page.obj.Contents = pdf.make_stream(shade + b" 0 0 10 10 re f")
+        pdf.save(source)
+
+    result = runner.invoke(app, [command, str(source), *options, "--pages", "2"])
+
+    assert result.exit_code == 0, result.output
+    output = source.with_name(f"pages_{command if command != 'invert' else 'inverted'}.pdf")
+    if command == "background":
+        output = source.with_name("pages_background.pdf")
+    elif command == "replace":
+        output = source.with_name("pages_replaced.pdf")
+    with pikepdf.open(output) as pdf:
+        assert pdf.pages[0].Contents.read_bytes() == b"0.2 g 0 0 10 10 re f"
+        assert pdf.pages[1].Contents.read_bytes() != b"0.4 g 0 0 10 10 re f"
+
+
+def test_page_selection_dry_run_reports_selected_count_without_output(tmp_path: Path) -> None:
+    source = tmp_path / "two.pdf"
+    with pikepdf.new() as pdf:
+        for shade in (b"0.2 g", b"0.4 g"):
+            page = pdf.add_blank_page(page_size=(10, 10))
+            page.obj.Contents = pdf.make_stream(shade + b" 0 0 10 10 re f")
+        pdf.save(source)
+    report = tmp_path / "dry.json"
+
+    result = runner.invoke(
+        app,
+        ["invert", str(source), "--pages", "2", "--dry-run", "--report", str(report)],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "planned"
+    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0}
+    assert not (tmp_path / "two_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize("pages", ["", "0", "2-1", "1,a", "1-2-3", "3", "1-999999999999999999999"])
+def test_invalid_page_range_is_usage_error(sample_pdf: Path, pages: str) -> None:
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--pages", pages])
+    assert result.exit_code == 2, result.output
     assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
 

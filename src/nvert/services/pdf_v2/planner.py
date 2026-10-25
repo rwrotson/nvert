@@ -53,7 +53,7 @@ from nvert.services.pdf_v2.types import (
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 6
+PLAN_SCHEMA_VERSION = 7
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -127,6 +127,7 @@ class TransformPlan:
     operation: ColorOperation
     selector: PaintSelector
     images: ImagePolicy
+    selected_pages: tuple[int, ...]
     assumptions: tuple[str, ...]
     qpdf_version: str
     lcms_version: int
@@ -713,6 +714,59 @@ def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> li
     return blockers
 
 
+def _unselected_uses(
+    inventory: DocumentInventory,
+    pages: tuple[NativePage, ...],
+    selected: frozenset[int],
+) -> set[ObjectRef]:
+    unselected_uses: set[ObjectRef] = set()
+    for page in pages:
+        if page.page_index in selected:
+            continue
+        unselected_uses.update(
+            ObjectRef(image.object_number, image.generation)
+            for image in page.images
+            if image.object_number
+        )
+        for use in page.shadings:
+            unselected_uses.add(ObjectRef(*use.shading))
+    for page_index, annotations in enumerate(inventory.page_annotations):
+        if page_index in selected:
+            continue
+        for annotation in annotations.annotations:
+            unselected_uses.add(annotation.ref)
+            unselected_uses.update(use.stream for use in annotation.appearances)
+    return unselected_uses
+
+
+def _selection_blockers(
+    inventory: DocumentInventory,
+    pages: tuple[NativePage, ...],
+    selected: frozenset[int],
+    revisions: tuple[ObjectRevision, ...],
+    shading_revisions: tuple[ObjectRevision, ...],
+) -> list[PlanBlocker]:
+    """Reject direct object edits with uses outside the selected pages."""
+    if len(selected) == inventory.page_count or not revisions:
+        return []
+    revised = {item.ref for item in revisions}
+    unselected_uses = _unselected_uses(inventory, pages, selected)
+    # Function objects can also be reached through color spaces outside shading uses.
+    unselected_uses.update(item.ref for item in shading_revisions)
+    return [
+        PlanBlocker(
+            RejectionCode.UNSAFE_RESOURCE_ISOLATION,
+            None,
+            ref,
+            None,
+            "revised object may affect an unselected page",
+        )
+        for ref in sorted(
+            revised & unselected_uses, key=lambda item: (item.number, item.generation)
+        )
+    ]
+
+
 def _merge(edits: list[_Edit]) -> tuple[PatchKey, ...]:
     """Combine insertions and a replacement that share an offset into one patch."""
     by_offset: dict[int, list[_Edit]] = defaultdict(list)
@@ -923,12 +977,55 @@ def _profiles(specs: set[CieSpec]) -> tuple[ColorProfile, ...]:
     return tuple(sorted(profiles, key=lambda item: (item.stream.number, item.stream.generation)))
 
 
+def _selected_pages(
+    inventory: DocumentInventory, policy: TransformPolicy
+) -> tuple[tuple[int, ...], frozenset[int]]:
+    """Return validated zero-based pages for one input snapshot."""
+    selected = policy.pages or tuple(range(inventory.page_count))
+    if selected and selected[-1] >= inventory.page_count:
+        raise InspectionError(
+            RejectionCode.INVALID_PLAN, "selected page exceeds document page count"
+        )
+    return selected, frozenset(selected)
+
+
+def _selected_native_pages(
+    pages: tuple[NativePage, ...], selected: frozenset[int]
+) -> tuple[NativePage, ...]:
+    return tuple(page for page in pages if page.page_index in selected)
+
+
+def _plan_selected_pages(
+    pages: _Pages, native_pages: tuple[NativePage, ...], selected: frozenset[int]
+) -> None:
+    for page in native_pages:
+        if page.page_index in selected:
+            pages.add(page)
+        else:
+            pages.routed.append(_routed_page(page, []))
+
+
+def _append_appearance_blockers(
+    blockers: list[PlanBlocker],
+    decoder: IndependentContentDecoder,
+    inventory: DocumentInventory,
+    qualified_refs: frozenset[ObjectRef],
+    selected: frozenset[int],
+) -> None:
+    blockers.extend(
+        item
+        for item in _appearance_blockers(decoder, inventory, qualified_refs)
+        if item.page_index in selected
+    )
+
+
 def plan_bytes(
     source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
 ) -> TransformPlan:
     """Plan a color transformation of an immutable PDF snapshot."""
     policy = policy or TransformPolicy()
     inventory = inspect_bytes(source, policy.inspection)
+    selected_pages, selected = _selected_pages(inventory, policy)
     tally = _Tally()
     blockers = _input_blockers(inventory, policy)
     qpdf_version, lcms_version = "", 0
@@ -942,9 +1039,10 @@ def plan_bytes(
     pages = _Pages(inventory, operation, policy, tally, ColorResolver(None, policy.inspection))
     if not blockers:
         native = interpret_document(source, inventory, policy)
+        chosen = _selected_native_pages(native.pages, selected)
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
         shading_result, shading_failures = plan_shadings(
-            source, inventory, operation, policy, native.pages
+            source, inventory, operation, policy, chosen
         )
         for page_index, span_index, failure in shading_failures:
             span = native.pages[page_index].spans[span_index]
@@ -959,9 +1057,9 @@ def plan_bytes(
             )
         # One independent reader serves every planning stage; the verifier opens its own.
         decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
-        pages.colors = _color_resolver(decoder, policy, native.pages, operation)
-        image_result = plan_images(decoder, inventory, native.pages, operation, policy)
-        inline_result = plan_inline_images(decoder, inventory, native.pages, operation, policy)
+        pages.colors = _color_resolver(decoder, policy, chosen, operation)
+        image_result = plan_images(decoder, inventory, chosen, operation, policy)
+        inline_result = plan_inline_images(decoder, inventory, chosen, operation, policy)
         grouped_inline: dict[int, list[InlineEdit]] = defaultdict(list)
         for edit in inline_result.edits:
             grouped_inline[edit.page_index].append(edit)
@@ -990,7 +1088,9 @@ def plan_bytes(
             )
             for item in inline_result.failures
         )
-        blockers.extend(_appearance_blockers(decoder, inventory, appearance_result.qualified_refs))
+        _append_appearance_blockers(
+            blockers, decoder, inventory, appearance_result.qualified_refs, selected
+        )
         blockers.extend(
             PlanBlocker(
                 RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
@@ -1001,8 +1101,21 @@ def plan_bytes(
             )
             for item in annotation_result.failures
         )
-        for page in native.pages:
-            pages.add(page)
+        _plan_selected_pages(pages, native.pages, selected)
+        blockers.extend(
+            _selection_blockers(
+                inventory,
+                native.pages,
+                selected,
+                (
+                    *shading_result.revisions,
+                    *image_result.revisions,
+                    *annotation_result.revisions,
+                    *appearance_result.revisions,
+                ),
+                shading_result.revisions,
+            )
+        )
         blockers.extend(pages.blockers)
         if not blockers:
             routing = route_streams(pages.routed, inventory)
@@ -1045,6 +1158,7 @@ def plan_bytes(
         operation=operation,
         selector=policy.selector,
         images=policy.images,
+        selected_pages=selected_pages,
         assumptions=(
             *(_ASSUMPTIONS[family] for family in sorted(tally.families)),
             *(
