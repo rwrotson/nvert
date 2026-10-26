@@ -93,7 +93,9 @@ use this engine. The retained V1 processor is not used by the CLI.
    files are published individually with temporary files; if reporting fails after PDF publication,
    the previous output and report are restored. An inspection error before planning produces a
    rejection report with unverified input facts set to `null` and no parser payload. Span-local
-   planner blockers carry invocation frames from validated native page records.
+   planner blockers carry invocation frames from validated native page records. A failed planned
+   publication writes a redacted rejection report only when it cannot replace a previous report;
+   a report-write failure keeps the original transform error and rolls back published files.
 
 ## Adding a document format
 

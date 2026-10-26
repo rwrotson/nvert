@@ -81,7 +81,8 @@ with object references and caller offsets. `--report` refuses an existing file u
 `--overwrite` is set. If inspection fails before a plan exists, the rejection report contains a
 stable diagnostic code and leaves unverified hashes and page counts as `null`. Report files
 contain no document text, image samples, or credentials; early rejection reports also omit parser
-error payloads.
+error payloads. A writer or verifier failure after planning writes a redacted rejection report
+when the report path was unused; an existing report is retained on failed `--overwrite` requests.
 
 The password options are mutually exclusive and never take a password value on the command line.
 The file may end with one newline. V2 can inspect qualified encrypted PDFs with credentials;

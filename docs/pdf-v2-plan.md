@@ -3048,6 +3048,9 @@ The native qualification artifact now includes license-file hashes for the insta
 Little CMS libraries, verifies the package license in both archives, and records that there are no
 bundled ICC profiles. End-to-end CLI fixtures for invert, background, replace, and set now check
 incremental publication, report hashes, and independently parsed text, links, and metadata.
+Report schema 5 also records redacted writer and verifier failures after planning, including the
+verification check name. If `--overwrite` targets an existing report, a failed transform retains
+the previous report. A failed report write leaves the original failure code intact.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

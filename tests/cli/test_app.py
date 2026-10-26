@@ -13,9 +13,11 @@ import nvert.services.pdf_v2.report as report_module
 from nvert.cli.app import app
 from nvert.services.pdf_v2.errors import (
     InspectionError,
+    PdfV2Error,
     PublicationError,
     RejectionCode,
     VerificationError,
+    WriterError,
 )
 
 runner = CliRunner()
@@ -423,7 +425,7 @@ def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> No
     result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 4
+    assert payload["schema_version"] == 5
     assert payload["kind"] == "inspection"
     assert payload["inventory"]["page_count"] == 1
     assert "password" not in report.read_text()
@@ -462,7 +464,7 @@ def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Pa
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 4
+    assert payload["schema_version"] == 5
     assert payload["status"] == "complete"
     assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
     assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
@@ -521,7 +523,7 @@ def test_parser_failure_writes_redacted_report(
     assert result.exit_code == 3, result.output
     assert not result.stdout
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 4
+    assert payload["schema_version"] == 5
     assert payload["kind"] == ("inspection" if command == "inspect" else "transform")
     assert payload["status"] == "rejected"
     assert payload["input_sha256"] is None
@@ -541,6 +543,19 @@ def test_inspection_failure_does_not_replace_existing_report(tmp_path: Path) -> 
     result = runner.invoke(app, ["inspect", str(source), "--report", str(report)])
 
     assert result.exit_code == 2
+    assert report.read_text() == "existing report"
+
+
+@pytest.mark.parametrize("command", ["inspect", "invert"])
+def test_early_failure_preserves_overwritten_report(tmp_path: Path, command: str) -> None:
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"private-content-not-a-pdf")
+    report = tmp_path / "failure.json"
+    report.write_text("existing report")
+
+    result = runner.invoke(app, [command, str(source), "--report", str(report), "--overwrite"])
+
+    assert result.exit_code == 3
     assert report.read_text() == "existing report"
 
 
@@ -611,6 +626,115 @@ def test_early_failure_report_hashes_supplied_profile(
         payload["supplied_cmyk_profile_sha256"] == hashlib.sha256(profile.read_bytes()).hexdigest()
     )
     assert "private profile bytes" not in report.read_text()
+
+
+@pytest.mark.parametrize(
+    ("error", "exit_code"),
+    [
+        (VerificationError("private candidate bytes", check="paint_contract"), 5),
+        (WriterError(RejectionCode.UNSUPPORTED_SERIALIZATION, "private candidate bytes"), 3),
+        (PublicationError(RejectionCode.OUTPUT_IO, "private candidate bytes"), 6),
+    ],
+)
+def test_publication_failure_writes_redacted_report(
+    sample_pdf: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    error: PdfV2Error,
+    exit_code: int,
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "failure.json"
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise error
+
+    monkeypatch.setattr(report_module, "apply_transform", fail)
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
+    )
+
+    assert result.exit_code == exit_code
+    assert not destination.exists()
+    payload = json.loads(report.read_text())
+    assert payload["schema_version"] == 5
+    assert payload["status"] == "rejected"
+    assert payload["output_sha256"] is None
+    assert payload["preservation"]["verified"] is False
+    assert payload["diagnostics"][0]["code"] == error.code.value
+    assert payload["diagnostics"][0]["verification_check"] == (
+        "paint_contract" if isinstance(error, VerificationError) else None
+    )
+    assert "private candidate bytes" not in report.read_text()
+
+
+def test_publication_failure_preserves_previous_report(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.write_bytes(b"old PDF")
+    report.write_text("old report")
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        raise VerificationError("candidate rejected", check="paint_contract")
+
+    monkeypatch.setattr(report_module, "apply_transform", fail)
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+    )
+
+    assert result.exit_code == 5
+    assert destination.read_bytes() == b"old PDF"
+    assert report.read_text() == "old report"
+
+
+def test_failed_rejection_report_does_not_mask_verifier_error(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = tmp_path / "failure.json"
+
+    def fail_transform(*_args: object, **_kwargs: object) -> None:
+        raise VerificationError("candidate rejected", check="paint_contract")
+
+    def fail_report(*_args: object, **_kwargs: object) -> None:
+        raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
+
+    monkeypatch.setattr(report_module, "apply_transform", fail_transform)
+    monkeypatch.setattr(v2_commands, "write_report", fail_report)
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
+
+    assert result.exit_code == 5
+    assert "PRESERVATION_CHECK_FAILED" in result.output
+    assert not report.exists()
+
+
+def test_inventory_failure_after_planning_writes_early_report(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    report = tmp_path / "failure.json"
+
+    def fail_inspection(*_args: object, **_kwargs: object) -> None:
+        raise InspectionError(RejectionCode.SOURCE_CHANGED, "private input detail")
+
+    monkeypatch.setattr(v2_commands, "inspect_document", fail_inspection)
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
+
+    assert result.exit_code == 6
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "rejected"
+    assert payload["diagnostics"][0]["code"] == "SOURCE_CHANGED"
+    assert "private input detail" not in report.read_text()
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
 
 def test_report_failure_removes_new_pdf(

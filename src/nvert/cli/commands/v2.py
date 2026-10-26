@@ -1,3 +1,4 @@
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -11,6 +12,7 @@ from nvert.cli.credentials import load_pdf_password
 from nvert.services.pdf_v2 import (
     Background,
     ColorOperation,
+    DocumentInventory,
     InspectionPolicy,
     Invert,
     PaintSelector,
@@ -18,16 +20,20 @@ from nvert.services.pdf_v2 import (
     RejectionCode,
     Replace,
     SetColor,
+    TransformPlan,
     TransformPolicy,
     apply_transform,
     inspect_document,
     plan_transform,
 )
+from nvert.services.pdf_v2.errors import PublicationError
 from nvert.services.pdf_v2.publish import PublicationOptions, PublicationResult, TransformResult
 from nvert.services.pdf_v2.report import (
+    ReportPublicationError,
     check_report_destination,
     failure_report,
     inspection_report,
+    publication_failure_report,
     publish_reported_transform,
     transform_report,
     write_report,
@@ -135,14 +141,77 @@ class _FailureContext:
 
 
 def _record_early_failure(context: _FailureContext, error: PdfV2Error) -> None:
-    if context.report is not None:
+    if context.report is not None and not context.report.exists():
         write_report(
             context.report,
             failure_report(error, operation=context.operation, policy=context.policy),
             context.source,
             context.destination,
-            overwrite=context.overwrite,
         )
+
+
+def _record_publication_failure(
+    context: _FailureContext,
+    inventory: DocumentInventory | None,
+    plan: TransformPlan,
+    error: PdfV2Error,
+    *,
+    report_existed: bool,
+) -> None:
+    report = context.report
+    destination = context.destination
+    if (
+        report is None
+        or destination is None
+        or inventory is None
+        or report_existed
+        or report.exists()
+        or isinstance(error, ReportPublicationError)
+    ):
+        return
+    # Reporting is secondary to the original transformation error.
+    with suppress(PublicationError):
+        write_report(
+            report,
+            publication_failure_report(inventory, plan, error),
+            context.source,
+            destination,
+        )
+
+
+def _publish_or_report(
+    context: _FailureContext,
+    inventory: DocumentInventory | None,
+    plan: TransformPlan,
+    inspection: InspectionPolicy,
+    *,
+    report_existed: bool,
+) -> TransformResult:
+    destination = context.destination
+    if destination is None:
+        raise AssertionError("transformation requires an output destination")
+    options = PublicationOptions(overwrite=context.overwrite, policy=inspection)
+    try:
+        if context.report is not None and inventory is not None:
+            return publish_reported_transform(
+                context.source, destination, context.report, inventory, plan, options=options
+            )
+        return apply_transform(context.source, plan, destination, options=options)
+    except PdfV2Error as error:
+        _record_publication_failure(context, inventory, plan, error, report_existed=report_existed)
+        raise
+
+
+def _inventory_for_report(
+    context: _FailureContext, policy: TransformPolicy
+) -> DocumentInventory | None:
+    if context.report is None:
+        return None
+    try:
+        return inspect_document(context.source, policy.inspection)
+    except PdfV2Error as error:
+        _record_early_failure(context, error)
+        raise
 
 
 def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication choice
@@ -166,6 +235,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     app_context = cast(AppContext, ctx.obj)
     destination = output or _default_output(source, suffix)
     _require_partial_report(allow_partial, report)
+    report_existed = report is not None and report.exists()
     if report is not None:
         check_report_destination(report, source, destination, overwrite=overwrite)
     policy = None
@@ -188,7 +258,8 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
             _FailureContext(report, source, destination, operation, policy, overwrite), error
         )
         raise
-    inventory = inspect_document(source, policy.inspection) if report is not None else None
+    context = _FailureContext(report, source, destination, operation, policy, overwrite)
+    inventory = _inventory_for_report(context, policy)
     if plan.rejected:
         if report is not None and inventory is not None:
             write_report(
@@ -212,13 +283,12 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     }
     published = None
     if not dry_run:
-        options = PublicationOptions(overwrite=overwrite, policy=policy.inspection)
-        published = (
-            publish_reported_transform(
-                source, destination, report, inventory, plan, options=options
-            )
-            if report is not None and inventory is not None
-            else apply_transform(source, plan, destination, options=options)
+        published = _publish_or_report(
+            context,
+            inventory,
+            plan,
+            policy.inspection,
+            report_existed=report_existed,
         )
         result["status"] = published.status
         result["input_sha256"] = plan.input_sha256

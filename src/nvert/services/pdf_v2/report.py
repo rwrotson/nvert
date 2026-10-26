@@ -8,7 +8,12 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from nvert.services.pdf_v2.errors import PdfV2Error, PublicationError, RejectionCode
+from nvert.services.pdf_v2.errors import (
+    PdfV2Error,
+    PublicationError,
+    RejectionCode,
+    VerificationError,
+)
 from nvert.services.pdf_v2.inspect import inspect_document
 from nvert.services.pdf_v2.operations import (
     Background,
@@ -27,8 +32,12 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 4
+REPORT_SCHEMA_VERSION = 5
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
+
+
+class ReportPublicationError(PublicationError):
+    """Identify a failed report write after the PDF publication attempt."""
 
 
 def _reference(ref: ObjectRef | None) -> dict[str, int] | None:
@@ -184,6 +193,27 @@ def inspection_report(inventory: DocumentInventory) -> dict[str, object]:
     }
 
 
+def publication_failure_report(
+    inventory: DocumentInventory, plan: TransformPlan, error: PdfV2Error
+) -> dict[str, object]:
+    """Describe a failed planned edit without exposing rejected candidate bytes."""
+    report = transform_report(inventory, plan, None)
+    report["status"] = "rejected"
+    report["diagnostics"] = [
+        {
+            "code": error.code.value,
+            "page": None,
+            "object": None,
+            "offset": None,
+            "invocation_path": None,
+            "message": "PDF transformation failed before verified publication",
+            "disposition": "rejected",
+            "verification_check": error.check if isinstance(error, VerificationError) else None,
+        }
+    ]
+    return report
+
+
 def failure_report(
     error: PdfV2Error,
     *,
@@ -329,13 +359,16 @@ def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths 
         result = apply_transform(source, plan, destination, options=selected)
         published = True
         output_inventory = inspect_document(destination, selected.policy)
-        write_report(
-            report_path,
-            transform_report(inventory, plan, result, output_inventory),
-            source,
-            destination,
-            overwrite=selected.overwrite,
-        )
+        try:
+            write_report(
+                report_path,
+                transform_report(inventory, plan, result, output_inventory),
+                source,
+                destination,
+                overwrite=selected.overwrite,
+            )
+        except PublicationError as error:
+            raise ReportPublicationError(error.code, str(error)) from error
         return result
     # Restore both files on ordinary failures and cancellation.
     except BaseException:
