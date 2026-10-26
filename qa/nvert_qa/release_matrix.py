@@ -53,6 +53,21 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _pdfjs_fingerprint() -> dict[str, str]:
+    root = Path(__file__).resolve().parents[1] / "pdfjs"
+    binaries = list((root / "node_modules").rglob("*.node"))
+    node = shutil.which("node")
+    if node is None or len(binaries) != 1:
+        raise RuntimeError("PDF.js requires one installed Canvas binary and Node.js")
+    return {
+        "pdfjs_bundle": _sha256(root / "node_modules/pdfjs-dist/legacy/build/pdf.mjs"),
+        "canvas_binary": _sha256(binaries[0]),
+        "node_binary": _sha256(Path(node).resolve(strict=True)),
+        "npm_lock": _sha256(root / "package-lock.json"),
+        "render_script": _sha256(root / "render.mjs"),
+    }
+
+
 def _document(path: Path, background: bytes, foreground: bytes) -> None:
     with pikepdf.new() as pdf:
         page = pdf.add_blank_page(page_size=(612, 792))
@@ -153,6 +168,9 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
                 entries.extend(
                     _entry(source, transformed, expected, scenario, (engine, dpi)) for dpi in _DPIS
                 )
+        fingerprint = environment_fingerprint()
+        if "pdfjs" in engines:
+            fingerprint.update(_pdfjs_fingerprint())
         result: dict[str, object] = {
             "schema_version": 1,
             "platform": platform.platform(),
@@ -160,7 +178,7 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
             "nvert": importlib.metadata.version("nvert"),
             "nvert_native": importlib.metadata.version("nvert-native"),
             "source_sha256": _sha256(source),
-            "engines": environment_fingerprint(),
+            "engines": fingerprint,
             "selected_engines": engines,
             "entries": entries,
         }
@@ -174,10 +192,20 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--output", type=Path, default=Path("qa-reports/release-matrix.json"))
     parser.add_argument("--with-poppler", action="store_true")
+    parser.add_argument("--with-pdfjs", action="store_true")
     arguments = parser.parse_args()
     if arguments.with_poppler and shutil.which("pdftocairo") is None:
         parser.error("--with-poppler requires pdftocairo on PATH")
-    engines = (*_ENGINES, "poppler") if arguments.with_poppler else _ENGINES
+    pdfjs_bundle = (
+        Path(__file__).resolve().parents[1] / "pdfjs/node_modules/pdfjs-dist/legacy/build/pdf.mjs"
+    )
+    if arguments.with_pdfjs and (shutil.which("node") is None or not pdfjs_bundle.is_file()):
+        parser.error("--with-pdfjs requires Node.js and npm ci --prefix qa/pdfjs")
+    engines = (
+        *_ENGINES,
+        *(("poppler",) if arguments.with_poppler else ()),
+        *(("pdfjs",) if arguments.with_pdfjs else ()),
+    )
     entries = run_matrix(arguments.output, engines)
     failures = [
         entry

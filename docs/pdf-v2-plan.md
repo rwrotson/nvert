@@ -733,12 +733,13 @@ Render at 72, 144, and 300 DPI where relevant. Compare original and output withi
 - Check text extraction and glyph positioning separately; raster similarity alone misses changes.
 
 Sources: [MuPDF rendering tool](https://mupdf.readthedocs.io/en/latest/tools/mutool-draw.html),
-[pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html), and
-[PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs), and the
-[Poppler `pdftocairo` manual](https://manpages.debian.org/unstable/poppler-utils/pdftocairo.1.en.html).
+[pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html),
+[PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs),
+[Poppler `pdftocairo` manual](https://manpages.debian.org/unstable/poppler-utils/pdftocairo.1.en.html),
+and [PDF.js Node rendering example](https://github.com/mozilla/pdf.js/blob/master/examples/node/pdf2png/pdf2png.mjs).
 
-Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler uses the same isolated
-render interface for release fixtures; PDF.js and four-engine corpus integration remain open. All
+Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler and PDF.js use the same
+isolated render interface for release fixtures; four-engine corpus integration remains open. All
 renderer runs are local (Section 9.6).
 
 ### 9.4 Standards and conformance
@@ -848,6 +849,10 @@ text characters, vector boxes, and engine identity:
 - `PopplerEngine`: `pdftocairo -png -transp -cropbox -antialias gray` for small release fixtures.
   Its executable version and hash are recorded. Text extraction and external-corpus T3 integration
   are not yet qualified.
+- `PdfjsEngine`: the pinned Node `pdfjs-dist` display layer renders a transparent PNG through
+  `@napi-rs/canvas`. Its bundle, canvas binary, Node binary, lock file, and render script hashes
+  are recorded for release fixtures. Browser UI behavior and external-corpus T3 integration remain
+  unqualified.
 
 **Reliability rules.**
 
@@ -3067,15 +3072,16 @@ geometry, verified reports, and incremental output. It also exercises dry-run, p
 publication, and strict rejection with their documented exit codes. Both archive types passed the
 local offline run; CI resolution remains pending.
 The executable release viewer matrix (2026-10-26) uses the installed CLI and independently
-drawn solid-color expected PDFs. All 24 scenarios pass: invert, background, replace, and set at
-72 and 144 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, and Poppler 26.10.0, with T1 geometry,
-exact expected pixels, and a T2 inversion check. The ignored local JSON artifact records renderer
-settings, binary and font hashes, package versions, and per-case results. `docs/qualification.md`
-publishes the tested feature and viewer subset. The Poppler adapter is limited to release fixtures;
-the corpus runner still uses PDFium and MuPDF. PDF.js, manual viewers, complex-feature release
+drawn solid-color expected PDFs. All 32 scenarios pass: invert, background, replace, and set at
+72 and 144 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, Poppler 26.10.0, and PDF.js 6.4.299,
+with T1 geometry, exact expected pixels, and a T2 inversion check. The ignored local JSON artifact
+records renderer settings, binary and font hashes, package versions, and per-case results.
+`docs/qualification.md`
+publishes the tested feature and viewer subset. Poppler and PDF.js are limited to release fixtures;
+the corpus runner still uses PDFium and MuPDF. Browser and manual viewers, complex-feature release
 fixtures, and four-engine corpus integration remain open. The local `release-matrix` task passes
-24/24 cases, `qa-check` passes 257 tests, `poe check` passes 2,433 Python tests at 95.04%
-coverage and 166 native sanitizer cases, and the strict documentation build passes.
+32/32 cases. `qa-check` passed 258 tests and `poe check` passed 2,433 Python tests
+at 95.04% coverage and 166 native sanitizer cases; the strict documentation build also passed.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

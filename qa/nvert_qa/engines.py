@@ -1,6 +1,7 @@
 import functools
 import hashlib
 import importlib.metadata
+import json
 import shutil
 import subprocess
 import tempfile
@@ -341,12 +342,90 @@ class PopplerEngine:
         return _PopplerDocument(pdf_bytes)
 
 
-_ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine | PopplerEngine]] = {
+class _PdfjsDocument:
+    def __init__(self, pdf_bytes: bytes) -> None:
+        executable = shutil.which("node")
+        package = Path(__file__).resolve().parents[1] / "pdfjs"
+        bundle = package / "node_modules/pdfjs-dist/legacy/build/pdf.mjs"
+        if executable is None or not bundle.is_file():
+            raise RuntimeError("Node.js and npm ci --prefix qa/pdfjs are required for PDF.js")
+        self._node = str(Path(executable).resolve(strict=True))
+        self._script = package / "render.mjs"
+        self._bundle_hash = _file_hash(bundle)
+        self._temporary = tempfile.TemporaryDirectory(prefix="nvert-pdfjs-")
+        self._root = Path(self._temporary.name)
+        self._source = self._root / "source.pdf"
+        self._source.write_bytes(pdf_bytes)
+        with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+            self._sizes = tuple(_PopplerDocument._page_size(page) for page in pdf.pages)
+        self.page_count = len(self._sizes)
+
+    def page_size(self, page: int) -> tuple[float, float]:
+        return self._sizes[page]
+
+    def render(self, page: int, dpi: int) -> RenderedPage:
+        stem = self._root / f"page-{page + 1}-{dpi}"
+        image_path = stem.with_suffix(".png")
+        metadata_path = stem.with_suffix(".json")
+        result = subprocess.run(  # noqa: S603 - resolved Node executable and fixed script
+            [
+                self._node,
+                str(self._script),
+                str(self._source),
+                str(page + 1),
+                str(dpi),
+                str(image_path),
+                str(metadata_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=55,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"PDF.js render failed: {result.stderr[-1000:]}")
+        metadata = json.loads(metadata_path.read_text())
+        if metadata["pageCount"] != self.page_count:
+            raise RuntimeError("PDF.js page count differs from the fixture")
+        with Image.open(image_path) as image:
+            rgba = np.asarray(image.convert("RGBA")).copy()
+        identity = EngineIdentity(
+            name=PdfjsEngine.name,
+            version=(
+                f"PDF.js {metadata['pdfjsVersion']} / Canvas {metadata['canvasVersion']} / "
+                f"Node {metadata['nodeVersion']}"
+            ),
+            library_sha256=self._bundle_hash,
+            dpi=dpi,
+            antialiasing="napi-canvas-default",
+            icc=True,
+            annotations=True,
+            forms=True,
+            font_list_sha256=_font_hash(),
+        )
+        return RenderedPage(rgba, identity, (), ())
+
+    def close(self) -> None:
+        self._temporary.cleanup()
+
+
+class PdfjsEngine:
+    """Render local release fixtures through the locked PDF.js Node package."""
+
+    name = "pdfjs"
+
+    def open(self, pdf_bytes: bytes) -> OpenDocument:
+        """Open a PDF for PDF.js release fixture rendering."""
+        return _PdfjsDocument(pdf_bytes)
+
+
+_ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine | PopplerEngine | PdfjsEngine]] = {
     "pdfium": PdfiumEngine,
     "mupdf": MupdfEngine,
     "poppler": PopplerEngine,
+    "pdfjs": PdfjsEngine,
 }
-# Corpus T3 compares PDFium with MuPDF; release fixtures can opt into Poppler separately.
+# Corpus T3 compares PDFium with MuPDF; release fixtures can opt into the other engines.
 ENGINE_NAMES = ("pdfium", "mupdf")
 # A rendered page array is height x width x channels.
 IMAGE_DIMENSIONS = 3

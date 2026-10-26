@@ -117,6 +117,7 @@ venv.bak/
 # mkdocs documentation
 /site
 qa-reports/
+qa/pdfjs/node_modules/
 .corpus/
 
 # mypy

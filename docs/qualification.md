@@ -33,24 +33,34 @@ color commands at 72 and 144 DPI in each available engine.
 | PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix |
 | MuPDF 1.28.2 | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix, ICC disabled for the screen-sRGB oracle |
 | Poppler 26.10.0 (`pdftocairo`) | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix with transparent Cairo PNG output |
-| PDF.js | Pending | Pending | Adapter and release fixture run pending |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 4/4 pass | 4/4 pass | Local Node display-layer render of solid-color CLI fixtures |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Manual release checks pending |
 
 The automated result above was recorded on macOS arm64 on 2026-10-26. It covers simple solid
 colors only. The broader local synthetic suite covers images, annotations, patterns, shadings,
-and other supported cases in PDFium and MuPDF; it is separate from this release matrix. The Poppler
-adapter currently serves the release matrix; the external corpus still uses PDFium and MuPDF for
-its T3 checks. No universal viewer equivalence is claimed.
+and other supported cases in PDFium and MuPDF; it is separate from this release matrix. Poppler
+and PDF.js currently serve the release matrix; the external corpus still uses PDFium and MuPDF for
+its T3 checks. The PDF.js result uses the Node display layer, not a browser's viewer interface.
+No universal viewer equivalence is claimed.
 
 Run the matrix locally with the optional QA dependencies:
 
 ```bash
 uv run --group qa poe release-matrix
 uv run --group qa poe release-matrix --with-poppler
+uv run --group qa poe release-matrix --with-poppler --with-pdfjs
 ```
 
 The JSON artifact stays in the ignored `qa-reports/release-matrix.json`. It records the operating
 system, Python and package versions, input/output/expected hashes, renderer binary and font hashes,
 render settings, and each check result. Renderer runs are local only; CI does not install the QA
 group or execute this task. The Poppler run requires `pdftocairo` on `PATH`; on macOS it can be
-installed with `brew install poppler`.
+installed with `brew install poppler`. The PDF.js run requires Node.js and its locked local
+packages:
+
+```bash
+npm ci --prefix qa/pdfjs --ignore-scripts
+```
+
+The Node dependencies stay under ignored `qa/pdfjs/node_modules/`. Their exact versions and
+integrity hashes are in `qa/pdfjs/package-lock.json`.
