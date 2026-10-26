@@ -11,7 +11,12 @@ from typer.testing import CliRunner
 import nvert.cli.commands.v2 as v2_commands
 import nvert.services.pdf_v2.report as report_module
 from nvert.cli.app import app
-from nvert.services.pdf_v2.errors import PublicationError, RejectionCode, VerificationError
+from nvert.services.pdf_v2.errors import (
+    InspectionError,
+    PublicationError,
+    RejectionCode,
+    VerificationError,
+)
 
 runner = CliRunner()
 type PdfFactory = Callable[..., Path]
@@ -418,7 +423,7 @@ def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> No
     result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["kind"] == "inspection"
     assert payload["inventory"]["page_count"] == 1
     assert "password" not in report.read_text()
@@ -457,7 +462,7 @@ def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Pa
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 2
+    assert payload["schema_version"] == 3
     assert payload["status"] == "complete"
     assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
     assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
@@ -495,6 +500,117 @@ def test_rejected_plan_reports_blocker(make_pdf: PdfFactory, tmp_path: Path) -> 
     assert payload["diagnostics"][0]["code"] == "MISSING_SOURCE_PROFILE"
     assert payload["output_sha256"] is None
     assert not source.with_name("cmyk_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize(
+    ("command", "options"),
+    [("inspect", []), ("invert", []), ("invert", ["--pages", "1"])],
+)
+def test_parser_failure_writes_redacted_report(
+    tmp_path: Path, command: str, options: list[str]
+) -> None:
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"%PDF-1.7\nprivate-content-not-a-pdf\n")
+    report = tmp_path / "failure.json"
+
+    result = runner.invoke(
+        app,
+        ["-f", "json", command, str(source), *options, "--report", str(report)],
+    )
+
+    assert result.exit_code == 3, result.output
+    assert not result.stdout
+    payload = json.loads(report.read_text())
+    assert payload["schema_version"] == 3
+    assert payload["kind"] == ("inspection" if command == "inspect" else "transform")
+    assert payload["status"] == "rejected"
+    assert payload["input_sha256"] is None
+    assert payload["output_sha256"] is None
+    assert payload["pages"]["selected"] is None
+    assert payload["diagnostics"][0]["code"] == "MALFORMED_INPUT"
+    assert "private-content-not-a-pdf" not in report.read_text()
+    assert not source.with_name("broken_inverted.pdf").exists()
+
+
+def test_inspection_failure_does_not_replace_existing_report(tmp_path: Path) -> None:
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"%PDF-1.7\nbroken")
+    report = tmp_path / "failure.json"
+    report.write_text("existing report")
+
+    result = runner.invoke(app, ["inspect", str(source), "--report", str(report)])
+
+    assert result.exit_code == 2
+    assert report.read_text() == "existing report"
+
+
+def test_missing_input_writes_failure_report(tmp_path: Path) -> None:
+    source = tmp_path / "missing.pdf"
+    report = tmp_path / "failure.json"
+
+    result = runner.invoke(app, ["inspect", str(source), "--report", str(report)])
+
+    assert result.exit_code == 6, result.output
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "rejected"
+    assert payload["input_sha256"] is None
+    assert payload["diagnostics"][0]["code"] == "INPUT_IO"
+
+
+@pytest.mark.parametrize(("options", "expected_pages"), [([], None), (["--pages", "1"], [1])])
+def test_early_worker_failure_report_omits_error_payload(
+    sample_pdf: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    options: list[str],
+    expected_pages: list[int] | None,
+) -> None:
+    def reject(*_args: object, **_kwargs: object) -> None:
+        raise InspectionError(RejectionCode.NATIVE_WORKER_FAILED, "private parser payload")
+
+    monkeypatch.setattr(v2_commands, "plan_transform", reject)
+    report = tmp_path / "failure.json"
+    result = runner.invoke(app, ["invert", str(sample_pdf), *options, "--report", str(report)])
+
+    assert result.exit_code == 6
+    payload = json.loads(report.read_text())
+    assert payload["operation"] == {"name": "invert", "canvas": "invert"}
+    assert payload["policy"]["images"] == "skip"
+    assert payload["policy"]["pages"] == expected_pages
+    assert payload["diagnostics"][0]["code"] == "NATIVE_WORKER_FAILED"
+    assert "private parser payload" not in report.read_text()
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+def test_early_failure_report_hashes_supplied_profile(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def reject(*_args: object, **_kwargs: object) -> None:
+        raise InspectionError(RejectionCode.NATIVE_WORKER_FAILED, "worker failed")
+
+    monkeypatch.setattr(v2_commands, "plan_transform", reject)
+    profile = tmp_path / "profile.icc"
+    profile.write_bytes(b"private profile bytes")
+    report = tmp_path / "failure.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(sample_pdf),
+            "--cmyk-profile",
+            str(profile),
+            "--report",
+            str(report),
+        ],
+    )
+
+    assert result.exit_code == 6
+    payload = json.loads(report.read_text())
+    assert (
+        payload["supplied_cmyk_profile_sha256"] == hashlib.sha256(profile.read_bytes()).hexdigest()
+    )
+    assert "private profile bytes" not in report.read_text()
 
 
 def test_report_failure_removes_new_pdf(

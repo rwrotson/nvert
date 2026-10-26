@@ -8,9 +8,16 @@ from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from nvert.services.pdf_v2.errors import PublicationError, RejectionCode
+from nvert.services.pdf_v2.errors import PdfV2Error, PublicationError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_document
-from nvert.services.pdf_v2.operations import Background, Invert, Replace, SetColor
+from nvert.services.pdf_v2.operations import (
+    Background,
+    ColorOperation,
+    Invert,
+    Replace,
+    SetColor,
+    TransformPolicy,
+)
 from nvert.services.pdf_v2.planner import TransformPlan
 from nvert.services.pdf_v2.publish import (
     PublicationOptions,
@@ -20,7 +27,7 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 2
+REPORT_SCHEMA_VERSION = 3
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -32,8 +39,7 @@ def _hex(color: tuple[int, int, int]) -> str:
     return "#" + "".join(f"{component:02X}" for component in color)
 
 
-def _operation(plan: TransformPlan) -> dict[str, object]:
-    operation = plan.operation
+def _operation(operation: ColorOperation) -> dict[str, object]:
     if isinstance(operation, Invert):
         return {"name": "invert", "canvas": operation.canvas}
     if isinstance(operation, Replace):
@@ -103,7 +109,7 @@ def transform_report(
         "status": status,
         "input_sha256": inventory.input_sha256,
         "output_sha256": publication.output_sha256 if publication is not None else None,
-        "operation": _operation(plan),
+        "operation": _operation(plan.operation),
         "policy": {
             "images": plan.images,
             "selector": asdict(plan.selector),
@@ -164,6 +170,61 @@ def inspection_report(inventory: DocumentInventory) -> dict[str, object]:
         "kind": "inspection",
         "input_sha256": inventory.input_sha256,
         "inventory": asdict(inventory),
+    }
+
+
+def failure_report(
+    error: PdfV2Error,
+    *,
+    operation: ColorOperation | None = None,
+    policy: TransformPolicy | None = None,
+) -> dict[str, object]:
+    """Describe a failure before inventory or planning without document payloads."""
+    return {
+        "schema_version": REPORT_SCHEMA_VERSION,
+        "kind": "inspection" if operation is None else "transform",
+        "status": "rejected",
+        "input_sha256": None,
+        "output_sha256": None,
+        "operation": _operation(operation) if operation is not None else None,
+        "policy": (
+            {
+                "images": policy.images,
+                "selector": asdict(policy.selector),
+                "pages": [page + 1 for page in policy.pages] if policy.pages is not None else None,
+                "allow_partial": policy.allow_partial,
+            }
+            if policy is not None
+            else None
+        ),
+        "assumptions": [],
+        "effective_versions": {"input": None, "output": None},
+        "dependencies": {
+            **{name: version(name) for name in _DEPENDENCIES},
+            "libqpdf": None,
+            "little_cms": None,
+        },
+        "profiles": [],
+        "supplied_cmyk_profile_sha256": (
+            hashlib.sha256(policy.cmyk_profile).hexdigest()
+            if policy is not None and policy.cmyk_profile is not None
+            else None
+        ),
+        "pages": {"selected": None, "changed": 0, "skipped": 0, "skipped_pages": []},
+        "images": {"policy": policy.images if policy is not None else None, "excluded_count": 0},
+        "changed_objects": [],
+        "preservation": {"verified": False, "original_prefix": None},
+        "diagnostics": [
+            {
+                "code": error.code.value,
+                "page": None,
+                "object": None,
+                "offset": None,
+                "invocation_path": None,
+                "message": "PDF inspection failed before a plan was available",
+                "disposition": "rejected",
+            }
+        ],
     }
 
 

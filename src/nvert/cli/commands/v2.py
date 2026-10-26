@@ -1,4 +1,4 @@
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, cast
@@ -26,6 +26,7 @@ from nvert.services.pdf_v2 import (
 from nvert.services.pdf_v2.publish import PublicationOptions, PublicationResult, TransformResult
 from nvert.services.pdf_v2.report import (
     check_report_destination,
+    failure_report,
     inspection_report,
     publish_reported_transform,
     transform_report,
@@ -123,6 +124,27 @@ def _exit_if_partial(result: TransformResult | None) -> None:
         raise Exit(4)
 
 
+@dataclass(frozen=True, slots=True)
+class _FailureContext:
+    report: Path | None
+    source: Path
+    destination: Path | None
+    operation: ColorOperation | None
+    policy: TransformPolicy | None
+    overwrite: bool
+
+
+def _record_early_failure(context: _FailureContext, error: PdfV2Error) -> None:
+    if context.report is not None:
+        write_report(
+            context.report,
+            failure_report(error, operation=context.operation, policy=context.policy),
+            context.source,
+            context.destination,
+            overwrite=context.overwrite,
+        )
+
+
 def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication choice
     ctx: Context,
     source: Path,
@@ -146,17 +168,26 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     _require_partial_report(allow_partial, report)
     if report is not None:
         check_report_destination(report, source, destination, overwrite=overwrite)
-    inspection = InspectionPolicy(password=load_pdf_password(password_file, prompt=password_prompt))
-    selected_pages = _selected_pages(source, inspection, pages)
-    policy = TransformPolicy(
-        inspection=inspection,
-        selector=selector or PaintSelector(),
-        images=images.value,
-        pages=selected_pages,
-        allow_partial=allow_partial,
-        cmyk_profile=_profile(cmyk_profile),
-    )
-    plan = plan_transform(source, operation, policy)
+    policy = None
+    try:
+        inspection = InspectionPolicy(
+            password=load_pdf_password(password_file, prompt=password_prompt)
+        )
+        selected_pages = _selected_pages(source, inspection, pages)
+        policy = TransformPolicy(
+            inspection=inspection,
+            selector=selector or PaintSelector(),
+            images=images.value,
+            pages=selected_pages,
+            allow_partial=allow_partial,
+            cmyk_profile=_profile(cmyk_profile),
+        )
+        plan = plan_transform(source, operation, policy)
+    except PdfV2Error as error:
+        _record_early_failure(
+            _FailureContext(report, source, destination, operation, policy, overwrite), error
+        )
+        raise
     inventory = inspect_document(source, policy.inspection) if report is not None else None
     if plan.rejected:
         if report is not None and inventory is not None:
@@ -225,8 +256,18 @@ def inspect(  # noqa: PLR0913 - Typer declares each command option as a paramete
 ) -> None:
     """Inspect PDF structure without changing the document."""
     app_context = cast(AppContext, ctx.obj)
-    inspection = InspectionPolicy(password=load_pdf_password(password_file, prompt=password_prompt))
-    inventory = inspect_document(input_path, inspection)
+    if report is not None:
+        check_report_destination(report, input_path, None, overwrite=overwrite)
+    try:
+        inspection = InspectionPolicy(
+            password=load_pdf_password(password_file, prompt=password_prompt)
+        )
+        inventory = inspect_document(input_path, inspection)
+    except PdfV2Error as error:
+        _record_early_failure(
+            _FailureContext(report, input_path, None, None, None, overwrite), error
+        )
+        raise
     if report is not None:
         write_report(report, inspection_report(inventory), input_path, overwrite=overwrite)
     render_output(asdict(inventory), app_context.output_format)

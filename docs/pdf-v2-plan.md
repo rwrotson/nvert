@@ -3036,8 +3036,9 @@ sharing, verifies unselected paint uses, and records selected page counts. Shadi
 conservatively rejected when page selection excludes any page. Page-atomic partial output with
 `--allow-partial --report` now skips pages with local blockers, replans the remaining pages,
 and publishes a verified PDF and report with exit code 4. An unisolatable shared dependency still
-rejects the request. Parser-failure reports, diagnostic invocation paths, platform wheels, full
-corpus qualification, and the release viewer matrix remain open.
+rejects the request. Parser and early worker failures now publish redacted reports before a plan
+exists, with unverified hashes and page counts marked `null`. Diagnostic invocation paths,
+platform wheels, full corpus qualification, and the release viewer matrix remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
