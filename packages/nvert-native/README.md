@@ -68,6 +68,7 @@ From the repository root, build and test with:
 
 ```bash
 uv build --package nvert-native
+uv run --no-sync python packages/nvert-native/tools/archive_qualification.py
 uv run --package nvert-native --reinstall-package nvert-native --with pytest pytest -q -n 0 packages/nvert-native/tests
 uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py
 ```
@@ -77,6 +78,12 @@ default `ScanPolicy` and `WorkerPolicy` resource limits, and SHA-256 hashes for 
 extension, the libqpdf and Little CMS shared libraries selected by `pkg-config`, and the sdist and
 wheel in `dist/`. It also verifies that the wheel contains the tested extension. CI saves the JSON
 record and distribution archives as a run artifact.
+
+The archive qualification command creates separate temporary environments for the wheel and
+source archive, installs each archive, and checks that the installed extension can inspect a
+minimal PDF outside the source checkout. It records archive hashes and runtime library versions.
+The source archive needs its pinned build requirements available to uv. For an offline local run,
+`--no-build-isolation` uses build requirements supplied through the environment.
 
 To measure an optional local PDF corpus without committing documents or content, run:
 

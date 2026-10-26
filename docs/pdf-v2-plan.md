@@ -3039,8 +3039,9 @@ and publishes a verified PDF and report with exit code 4. An unisolatable shared
 rejects the request. Parser and early worker failures now publish redacted reports before a plan
 exists, with unverified hashes and page counts marked `null`. Span-local planner diagnostics now
 include validated nested invocation paths; document-level and object-level diagnostics have no
-invocation path. Platform wheels, full corpus qualification, and the release viewer matrix remain
-open.
+invocation path. CI now installs the macOS wheel and source archive in separate temporary
+environments outside the checkout and probes the installed native extension. Other platform wheels,
+full corpus qualification, and the release viewer matrix remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

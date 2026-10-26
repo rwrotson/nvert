@@ -52,16 +52,19 @@ jobs:
       - run: brew install qpdf little-cms2 pkgconf cmake ninja
       - run: uv sync --locked --all-groups --no-group qa
       - run: uv build --package nvert-native
+      - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
       - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
       - run: uv run --no-sync poe cpp-coverage
       - run: uv run --no-sync poe cpp-sanitize
       - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
       - run: cat dist/native-qualification.json
+      - run: cat dist/native-archive-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-qualification-macos
           path: |
             dist/native-qualification.json
+            dist/native-archive-qualification.json
             dist/nvert_native-*.whl
             dist/nvert_native-*.tar.gz
           if-no-files-found: error
