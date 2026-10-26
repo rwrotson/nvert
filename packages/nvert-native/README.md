@@ -71,7 +71,9 @@ From the repository root, build and test with:
 
 ```bash
 uv build --package nvert-native
+uv build --package nvert
 uv run --no-sync python packages/nvert-native/tools/archive_qualification.py
+uv run --no-sync python packages/nvert-native/tools/application_qualification.py
 uv run --package nvert-native --reinstall-package nvert-native --with pytest pytest -q -n 0 packages/nvert-native/tests
 uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py
 ```
@@ -91,6 +93,13 @@ outside the source checkout. It records archive hashes, runtime library versions
 limit results.
 The source archive needs its pinned build requirements available to uv. For an offline local run,
 `--no-build-isolation` uses build requirements supplied through the environment.
+
+The application qualification installs the native wheel with each `nvert` archive in a fresh
+environment outside the checkout. It verifies that both imported packages came from those
+archives, then runs the installed CLI's `inspect` and `invert` commands and checks the verified
+report and incremental output. CI resolves the application's runtime dependencies in each
+environment. For an offline local run, `--reuse-current-dependencies --no-build-isolation` uses
+dependencies and build requirements already available to the invoking environment.
 
 To measure an optional local PDF corpus without committing documents or content, run:
 

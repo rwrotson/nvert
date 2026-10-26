@@ -3051,6 +3051,11 @@ incremental publication, report hashes, and independently parsed text, links, an
 Report schema 5 also records redacted writer and verifier failures after planning, including the
 verification check name. If `--overwrite` targets an existing report, a failed transform retains
 the previous report. A failed report write leaves the original failure code intact.
+The macOS native CI lane is configured to build both distribution packages and install each
+application archive with the native wheel in a fresh environment outside the checkout. Its artifact
+records archive hashes, installed-CLI inspection, and verified inversion. The local offline run
+passed for both application archives using the current environment's dependencies; the CI dependency
+resolution and Linux and Windows native wheels remain unqualified.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

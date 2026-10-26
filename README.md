@@ -132,6 +132,8 @@ uv run poe fmt
 uv run poe test-fast
 uv run poe docs
 uv run poe audit
+uv build --package nvert-native && uv build --package nvert
+uv run --no-sync python packages/nvert-native/tools/application_qualification.py
 ```
 
 Or run the tools directly:
