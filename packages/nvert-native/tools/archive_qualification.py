@@ -16,17 +16,54 @@ import sys
 
 import nvert_native
 from nvert_native import _core, inspect_file, scan_page
+from nvert_native.isolated import (
+    NativeWorkerError,
+    WorkerPolicy,
+    _run_worker,
+    open_isolated_document,
+)
 
 document = Path(sys.argv[1])
 summary = inspect_file(str(document))
 if summary.page_count != 1 or scan_page(str(document), 0):
     raise RuntimeError('installed native package failed the PDF probe')
+with open_isolated_document(document.read_bytes()) as worker:
+    if worker.inspect().page_count != 1 or worker.scan_page(0):
+        raise RuntimeError('installed isolated worker failed the PDF probe')
+try:
+    _run_worker(
+        [
+            sys.executable,
+            '-I',
+            '-c',
+            'data = bytearray(128 * 1024 * 1024); import time; time.sleep(1)',
+        ],
+        WorkerPolicy(timeout_seconds=5, max_rss_bytes=32 * 1024 * 1024),
+    )
+except NativeWorkerError as error:
+    if error.code != 'WORKER_RSS_LIMIT':
+        raise RuntimeError('installed worker did not enforce the RSS limit') from error
+else:
+    raise RuntimeError('installed worker did not enforce the RSS limit')
+try:
+    with open_isolated_document(
+        document.read_bytes(), WorkerPolicy(max_memory_bytes=512 * 1024 * 1024)
+    ) as worker:
+        worker.inspect()
+except NativeWorkerError as error:
+    if error.code != 'WORKER_LIMIT_UNAVAILABLE':
+        raise RuntimeError('installed worker rejected the hard limit unexpectedly') from error
+    hard_memory_limit = 'unavailable'
+else:
+    hard_memory_limit = 'enforced'
 print(json.dumps({
     'package_version': version('nvert-native'),
     'package_path': str(Path(nvert_native.__file__).resolve()),
     'extension_path': str(Path(_core.__file__).resolve()),
     'qpdf_version': summary.qpdf_version,
     'lcms_version': summary.lcms_version,
+    'rss_limit': 'enforced',
+    'hard_memory_limit': hard_memory_limit,
 }))
 """
 _LCMS_VERSION = 2190
@@ -99,6 +136,8 @@ def _check_archive(
         "package_version": record["package_version"],
         "qpdf_version": record["qpdf_version"],
         "lcms_version": record["lcms_version"],
+        "rss_limit": record["rss_limit"],
+        "hard_memory_limit": record["hard_memory_limit"],
     }
 
 

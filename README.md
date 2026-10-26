@@ -93,6 +93,10 @@ Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or des
 `5` verification failure, and `6` I/O or worker failure. With `-f json`, V2 errors carry a stable
 `code` and `message` on stderr.
 
+Native PDF work runs in bounded child processes. On macOS, the default 512 MiB RSS limit is
+monitored and checked after exit; it can reject an over-limit worker but does not prevent a brief
+memory peak. A hard address-space limit is unavailable on the tested macOS host.
+
 Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 
 ## How It Works

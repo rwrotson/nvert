@@ -48,6 +48,9 @@ On macOS and Linux, the parent also checks each completed worker's peak RSS from
 short-lived peaks missed by live RSS sampling. This is a post-exit rejection, not a hard allocation
 limit. Live RSS sampling uses `proc_pidinfo` on macOS and `/proc/<pid>/status` on Linux; it does not
 require the `ps` executable.
+The installed-archive qualification runs a child that exceeds a 32 MiB RSS limit and requires
+`WORKER_RSS_LIMIT`; it also records whether a 512 MiB address-space limit can be applied. On the
+tested macOS host, RSS rejection works and the hard address-space limit is unavailable.
 
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
 pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`
@@ -80,8 +83,9 @@ wheel in `dist/`. It also verifies that the wheel contains the tested extension.
 record and distribution archives as a run artifact.
 
 The archive qualification command creates separate temporary environments for the wheel and
-source archive, installs each archive, and checks that the installed extension can inspect a
-minimal PDF outside the source checkout. It records archive hashes and runtime library versions.
+source archive, installs each archive, and checks direct and isolated inspection of a minimal PDF
+outside the source checkout. It records archive hashes, runtime library versions, and worker memory
+limit results.
 The source archive needs its pinned build requirements available to uv. For an offline local run,
 `--no-build-isolation` uses build requirements supplied through the environment.
 

@@ -3040,7 +3040,9 @@ rejects the request. Parser and early worker failures now publish redacted repor
 exists, with unverified hashes and page counts marked `null`. Span-local planner diagnostics now
 include validated nested invocation paths; document-level and object-level diagnostics have no
 invocation path. CI now installs the macOS wheel and source archive in separate temporary
-environments outside the checkout and probes the installed native extension. Other platform wheels,
+environments outside the checkout and probes the installed native extension. The installed-package
+probe also confirms RSS rejection and records that a hard `RLIMIT_AS` cap is unavailable on the
+tested macOS host; the 512 MiB default remains a monitored soft RSS limit. Other platform wheels,
 full corpus qualification, and the release viewer matrix remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
