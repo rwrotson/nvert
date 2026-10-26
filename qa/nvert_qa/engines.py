@@ -1,11 +1,17 @@
 import functools
 import hashlib
 import importlib.metadata
+import shutil
+import subprocess
+import tempfile
 from dataclasses import asdict, dataclass
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Protocol
 
 import numpy as np
+import pikepdf
+from PIL import Image
 
 
 @dataclass(frozen=True, slots=True)
@@ -250,11 +256,98 @@ class MupdfEngine:
         return _MupdfDocument(pdf_bytes)
 
 
-_ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine]] = {
+class _PopplerDocument:
+    def __init__(self, pdf_bytes: bytes) -> None:
+        executable = shutil.which("pdftocairo")
+        if executable is None:
+            raise RuntimeError("pdftocairo is required for Poppler rendering")
+        self._executable = Path(executable).resolve(strict=True)
+        self._temporary = tempfile.TemporaryDirectory(prefix="nvert-poppler-")
+        self._root = Path(self._temporary.name)
+        self._source = self._root / "source.pdf"
+        self._source.write_bytes(pdf_bytes)
+        with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+            self._sizes = tuple(self._page_size(page) for page in pdf.pages)
+        self.page_count = len(self._sizes)
+        version = subprocess.run(  # noqa: S603 - resolved Poppler executable
+            [str(self._executable), "-v"], capture_output=True, text=True, check=False, timeout=10
+        )
+        if version.returncode != 0:
+            raise RuntimeError("cannot identify the installed Poppler renderer")
+        self._version = (version.stderr or version.stdout).splitlines()[0]
+        self._binary_hash = _file_hash(self._executable)
+
+    @staticmethod
+    def _page_size(page: pikepdf.Page) -> tuple[float, float]:
+        box = page.cropbox
+        width, height = float(box[2]) - float(box[0]), float(box[3]) - float(box[1])
+        if int(page.obj.get("/Rotate", 0)) % 180:
+            return height, width
+        return width, height
+
+    def page_size(self, page: int) -> tuple[float, float]:
+        return self._sizes[page]
+
+    def render(self, page: int, dpi: int) -> RenderedPage:
+        prefix = self._root / f"page-{page + 1}-{dpi}"
+        command = [
+            str(self._executable),
+            "-png",
+            "-transp",
+            "-cropbox",
+            "-antialias",
+            "gray",
+            "-singlefile",
+            "-f",
+            str(page + 1),
+            "-l",
+            str(page + 1),
+            "-r",
+            str(dpi),
+            str(self._source),
+            str(prefix),
+        ]
+        result = subprocess.run(  # noqa: S603 - resolved Poppler executable and fixed flags
+            command, capture_output=True, text=True, check=False, timeout=55
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"Poppler render failed: {result.stderr[-1000:]}")
+        with Image.open(prefix.with_suffix(".png")) as image:
+            rgba = np.asarray(image.convert("RGBA")).copy()
+        identity = EngineIdentity(
+            name=PopplerEngine.name,
+            version=self._version,
+            library_sha256=self._binary_hash,
+            dpi=dpi,
+            antialiasing="cairo-gray",
+            icc=True,
+            annotations=True,
+            forms=True,
+            font_list_sha256=_font_hash(),
+        )
+        return RenderedPage(rgba, identity, (), ())
+
+    def close(self) -> None:
+        self._temporary.cleanup()
+
+
+class PopplerEngine:
+    """Render local release fixtures through the Poppler Cairo command-line tool."""
+
+    name = "poppler"
+
+    def open(self, pdf_bytes: bytes) -> OpenDocument:
+        """Open a PDF for Poppler release fixture rendering."""
+        return _PopplerDocument(pdf_bytes)
+
+
+_ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine | PopplerEngine]] = {
     "pdfium": PdfiumEngine,
     "mupdf": MupdfEngine,
+    "poppler": PopplerEngine,
 }
-ENGINE_NAMES = tuple(_ENGINE_TYPES)
+# Corpus T3 compares PDFium with MuPDF; release fixtures can opt into Poppler separately.
+ENGINE_NAMES = ("pdfium", "mupdf")
 # A rendered page array is height x width x channels.
 IMAGE_DIMENSIONS = 3
 

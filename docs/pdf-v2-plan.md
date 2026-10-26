@@ -734,10 +734,12 @@ Render at 72, 144, and 300 DPI where relevant. Compare original and output withi
 
 Sources: [MuPDF rendering tool](https://mupdf.readthedocs.io/en/latest/tools/mutool-draw.html),
 [pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html), and
-[PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs).
+[PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs), and the
+[Poppler `pdftocairo` manual](https://manpages.debian.org/unstable/poppler-utils/pdftocairo.1.en.html).
 
-Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler and PDF.js plug into the
-same engine adapter later. All renderer runs are local (Section 9.6).
+Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler uses the same isolated
+render interface for release fixtures; PDF.js and four-engine corpus integration remain open. All
+renderer runs are local (Section 9.6).
 
 ### 9.4 Standards and conformance
 
@@ -843,6 +845,9 @@ text characters, vector boxes, and engine identity:
   maps DeviceGray through a gray profile whose curve differs from sRGB, which contradicts the
   screen policy of Section 6.1 and makes inversion non-affine in that engine alone. Viewer color
   management is qualified by the Stage 7 viewer matrix, not by the oracle.
+- `PopplerEngine`: `pdftocairo -png -transp -cropbox -antialias gray` for small release fixtures.
+  Its executable version and hash are recorded. Text extraction and external-corpus T3 integration
+  are not yet qualified.
 
 **Reliability rules.**
 
@@ -3061,15 +3066,16 @@ text, a link, and metadata. An independent pypdf read checks those protected pro
 geometry, verified reports, and incremental output. It also exercises dry-run, page-atomic partial
 publication, and strict rejection with their documented exit codes. Both archive types passed the
 local offline run; CI resolution remains pending.
-The first executable release viewer matrix (2026-10-26) uses the installed CLI and independently
-drawn solid-color expected PDFs. All 16 scenarios pass: invert, background, replace, and set at
-72 and 144 DPI in PDFium 156.0.8076.0 and MuPDF 1.28.2, with T1 geometry, exact expected pixels,
-and a T2 inversion check. The ignored local JSON artifact records renderer settings, binary and
-font hashes, package versions, and per-case results. `docs/qualification.md` publishes the tested
-feature and viewer subset. Poppler, PDF.js, manual viewers, and complex-feature release fixtures
-remain open. The local `release-matrix` task passes 16/16 cases, `qa-check` passes 256 tests,
-`poe check` passes 2,433 Python tests at 95.04% coverage and 166 native sanitizer cases, and the
-strict documentation build passes.
+The executable release viewer matrix (2026-10-26) uses the installed CLI and independently
+drawn solid-color expected PDFs. All 24 scenarios pass: invert, background, replace, and set at
+72 and 144 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, and Poppler 26.10.0, with T1 geometry,
+exact expected pixels, and a T2 inversion check. The ignored local JSON artifact records renderer
+settings, binary and font hashes, package versions, and per-case results. `docs/qualification.md`
+publishes the tested feature and viewer subset. The Poppler adapter is limited to release fixtures;
+the corpus runner still uses PDFium and MuPDF. PDF.js, manual viewers, complex-feature release
+fixtures, and four-engine corpus integration remain open. The local `release-matrix` task passes
+24/24 cases, `qa-check` passes 257 tests, `poe check` passes 2,433 Python tests at 95.04%
+coverage and 166 native sanitizer cases, and the strict documentation build passes.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

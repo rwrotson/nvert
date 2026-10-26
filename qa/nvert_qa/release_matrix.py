@@ -135,8 +135,8 @@ def _entry(
     return entry
 
 
-def run_matrix(output: Path) -> list[dict[str, object]]:
-    """Qualify installed CLI colors against independent PDFium and MuPDF renders."""
+def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[str, object]]:
+    """Qualify installed CLI colors against independently rendered fixtures."""
     executable = shutil.which("nvert")
     if executable is None:
         raise RuntimeError("installed nvert CLI is required")
@@ -149,7 +149,7 @@ def run_matrix(output: Path) -> list[dict[str, object]]:
             transformed = _run_cli(executable, source, scenario, root)
             expected = root / f"{scenario.name}-expected.pdf"
             _document(expected, scenario.background, scenario.foreground)
-            for engine in _ENGINES:
+            for engine in engines:
                 entries.extend(
                     _entry(source, transformed, expected, scenario, (engine, dpi)) for dpi in _DPIS
                 )
@@ -161,6 +161,7 @@ def run_matrix(output: Path) -> list[dict[str, object]]:
             "nvert_native": importlib.metadata.version("nvert-native"),
             "source_sha256": _sha256(source),
             "engines": environment_fingerprint(),
+            "selected_engines": engines,
             "entries": entries,
         }
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -172,8 +173,12 @@ def main() -> None:
     """Write the local release viewer matrix and fail when a scenario diverges."""
     parser = argparse.ArgumentParser(description=main.__doc__)
     parser.add_argument("--output", type=Path, default=Path("qa-reports/release-matrix.json"))
+    parser.add_argument("--with-poppler", action="store_true")
     arguments = parser.parse_args()
-    entries = run_matrix(arguments.output)
+    if arguments.with_poppler and shutil.which("pdftocairo") is None:
+        parser.error("--with-poppler requires pdftocairo on PATH")
+    engines = (*_ENGINES, "poppler") if arguments.with_poppler else _ENGINES
+    entries = run_matrix(arguments.output, engines)
     failures = [
         entry
         for entry in entries
