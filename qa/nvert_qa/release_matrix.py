@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pikepdf
 
-from nvert_qa.engines import RenderedPage, environment_fingerprint
+from nvert_qa.engines import RenderedPage, selected_environment_fingerprint
 from nvert_qa.oracle import TierResult, color_tier, geometry_tier, identity_tier
 from nvert_qa.render import render_isolated
 
@@ -51,21 +51,6 @@ _DPIS = (72, 144)
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _pdfjs_fingerprint() -> dict[str, str]:
-    root = Path(__file__).resolve().parents[1] / "pdfjs"
-    binaries = list((root / "node_modules").rglob("*.node"))
-    node = shutil.which("node")
-    if node is None or len(binaries) != 1:
-        raise RuntimeError("PDF.js requires one installed Canvas binary and Node.js")
-    return {
-        "pdfjs_bundle": _sha256(root / "node_modules/pdfjs-dist/legacy/build/pdf.mjs"),
-        "canvas_binary": _sha256(binaries[0]),
-        "node_binary": _sha256(Path(node).resolve(strict=True)),
-        "npm_lock": _sha256(root / "package-lock.json"),
-        "render_script": _sha256(root / "render.mjs"),
-    }
 
 
 def _document(path: Path, background: bytes, foreground: bytes) -> None:
@@ -168,9 +153,6 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
                 entries.extend(
                     _entry(source, transformed, expected, scenario, (engine, dpi)) for dpi in _DPIS
                 )
-        fingerprint = environment_fingerprint()
-        if "pdfjs" in engines:
-            fingerprint.update(_pdfjs_fingerprint())
         result: dict[str, object] = {
             "schema_version": 1,
             "platform": platform.platform(),
@@ -178,7 +160,7 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
             "nvert": importlib.metadata.version("nvert"),
             "nvert_native": importlib.metadata.version("nvert-native"),
             "source_sha256": _sha256(source),
-            "engines": fingerprint,
+            "engines": selected_environment_fingerprint(engines),
             "selected_engines": engines,
             "entries": entries,
         }

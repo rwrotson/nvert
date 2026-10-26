@@ -132,6 +132,40 @@ def environment_fingerprint() -> dict[str, str]:
     }
 
 
+def selected_environment_fingerprint(engines: tuple[str, ...]) -> dict[str, str]:
+    """Identify every selected renderer binary for a resumable QA run."""
+    identity = environment_fingerprint()
+    if "poppler" in engines:
+        executable = shutil.which("pdftocairo")
+        if executable is None:
+            raise ValueError("Poppler requires pdftocairo on PATH")
+        path = Path(executable).resolve(strict=True)
+        version = subprocess.run(  # noqa: S603 - resolved renderer and read-only version flag
+            [str(path), "-v"], capture_output=True, text=True, check=False, timeout=10
+        )
+        if version.returncode != 0:
+            raise ValueError("cannot identify the installed Poppler renderer")
+        identity["poppler_version"] = (version.stderr or version.stdout).splitlines()[0]
+        identity["poppler_binary"] = _file_hash(path)
+    if "pdfjs" in engines:
+        root = Path(__file__).resolve().parents[1] / "pdfjs"
+        binaries = list((root / "node_modules").rglob("*.node"))
+        node = shutil.which("node")
+        if node is None or len(binaries) != 1:
+            raise ValueError("PDF.js requires Node.js and npm ci --prefix qa/pdfjs")
+        for name, path in {
+            "pdfjs_bundle": root / "node_modules/pdfjs-dist/legacy/build/pdf.mjs",
+            "canvas_binary": binaries[0],
+            "node_binary": Path(node).resolve(strict=True),
+            "npm_lock": root / "package-lock.json",
+            "render_script": root / "render.mjs",
+        }.items():
+            if not path.is_file():
+                raise ValueError(f"PDF.js dependency is missing: {name}")
+            identity[name] = _file_hash(path)
+    return identity
+
+
 class _PdfiumDocument:
     def __init__(self, pdf_bytes: bytes) -> None:
         import pypdfium2 as pdfium  # type: ignore[import-untyped]  # noqa: PLC0415 - untyped native worker library
@@ -425,8 +459,9 @@ _ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine | PopplerEngine | Pdfjs
     "poppler": PopplerEngine,
     "pdfjs": PdfjsEngine,
 }
-# Corpus T3 compares PDFium with MuPDF; release fixtures can opt into the other engines.
+# Corpus runs default to PDFium and MuPDF; other engines require explicit selection.
 ENGINE_NAMES = ("pdfium", "mupdf")
+OPTIONAL_ENGINE_NAMES = ("poppler", "pdfjs")
 # A rendered page array is height x width x channels.
 IMAGE_DIMENSIONS = 3
 

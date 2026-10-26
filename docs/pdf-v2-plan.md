@@ -739,8 +739,8 @@ Sources: [MuPDF rendering tool](https://mupdf.readthedocs.io/en/latest/tools/mut
 and [PDF.js Node rendering example](https://github.com/mozilla/pdf.js/blob/master/examples/node/pdf2png/pdf2png.mjs).
 
 Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler and PDF.js use the same
-isolated render interface for release fixtures; four-engine corpus integration remains open. All
-renderer runs are local (Section 9.6).
+isolated render interface for release fixtures and opt-in corpus runs. Corpus T3 checks every
+selected engine pair. All renderer runs are local (Section 9.6).
 
 ### 9.4 Standards and conformance
 
@@ -3078,9 +3078,12 @@ with T1 geometry, exact expected pixels, and a T2 inversion check. The ignored l
 records renderer settings, binary and font hashes, package versions, and per-case results.
 `docs/qualification.md`
 publishes the tested feature and viewer subset. Poppler and PDF.js are limited to release fixtures;
-the corpus runner still uses PDFium and MuPDF. Browser and manual viewers, complex-feature release
-fixtures, and four-engine corpus integration remain open. The local `release-matrix` task passes
-32/32 cases. `qa-check` passed 258 tests and `poe check` passed 2,433 Python tests
+the published external corpus result still uses PDFium and MuPDF. The corpus runner now accepts
+Poppler and PDF.js through `--engines`, hashes their binaries and lock files into its run identity,
+and applies T3 to every selected pair. A local synthetic end-to-end corpus run passed with all four
+engines, including 24 pairwise T3 records. A full external four-engine run, browser and manual
+viewers, and complex-feature release fixtures remain open. The local `release-matrix` task passes
+32/32 cases. `qa-check` passed 261 tests and `poe check` passed 2,433 Python tests
 at 95.04% coverage and 166 native sanitizer cases; the strict documentation build also passed.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,

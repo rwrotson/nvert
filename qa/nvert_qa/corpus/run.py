@@ -15,6 +15,7 @@ from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from dataclasses import dataclass
 from io import BytesIO
+from itertools import combinations
 from pathlib import Path
 
 import pikepdf
@@ -36,7 +37,12 @@ from nvert_qa.corpus.store import (
     canonical_json,
     load_pool,
 )
-from nvert_qa.engines import ENGINE_NAMES, RenderedPage, environment_fingerprint
+from nvert_qa.engines import (
+    ENGINE_NAMES,
+    OPTIONAL_ENGINE_NAMES,
+    RenderedPage,
+    selected_environment_fingerprint,
+)
 from nvert_qa.oracle import TierResult, color_tier, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, RenderPolicy, RenderResult, render_batch
 from nvert_qa.report import artifact_key, save_images
@@ -53,6 +59,7 @@ class RunOptions:
     lock_sha256: str
     artifacts: Path
     images: ImagePolicy = "skip"
+    engines: tuple[str, ...] = ENGINE_NAMES
 
 
 def _error_code(error: Exception) -> str:
@@ -321,19 +328,36 @@ def _compare_output(
             result = color_tier(*pair, canvas=canvas, exclude_edges=True, observe=observe)
             records.append(run.compared(check, engine, result, pair))
     if "T3" in tiers:
-        if set(outputs) == set(ENGINE_NAMES):
+        records.extend(_drift_records(run, check, originals, outputs))
+    return records
+
+
+def _drift_records(
+    run: _PageRun,
+    check: str,
+    originals: dict[str, RenderedPage],
+    outputs: dict[str, RenderedPage],
+) -> list[dict[str, object]]:
+    records = []
+    for first, second in combinations(run.options.engines, 2):
+        pair_name = f"{first}+{second}"
+        if first in outputs and second in outputs:
             result = drift_tier(
-                originals["pdfium"], outputs["pdfium"], originals["mupdf"], outputs["mupdf"]
+                originals[first], outputs[first], originals[second], outputs[second]
             )
             records.append(
-                run.compared(
-                    check, "pdfium+mupdf", result, (originals["pdfium"], outputs["pdfium"])
-                )
+                run.compared(check, pair_name, result, (originals[first], outputs[first]))
             )
         else:
-            missing = ",".join(sorted(set(ENGINE_NAMES) - set(outputs)))
+            missing = ",".join(sorted({first, second} - set(outputs)))
             records.append(
-                run.record(check=check, tier="T3", status="SKIPPED", code=f"NO_RENDER:{missing}")
+                run.record(
+                    check=check,
+                    tier="T3",
+                    status="SKIPPED",
+                    engine=pair_name,
+                    code=f"NO_RENDER:{missing}",
+                )
             )
     return records
 
@@ -345,9 +369,11 @@ def _page_flags(page_class: PageClass | None) -> tuple[str, ...]:
     return (*flags, "FONT_SUBSTITUTION") if page_class.font_substitution else flags
 
 
-def _render_all(source: Path, requests: list[tuple[int, int]]) -> _Renders:
+def _render_all(
+    source: Path, requests: list[tuple[int, int]], engines: tuple[str, ...]
+) -> _Renders:
     renders: _Renders = {}
-    for engine in ENGINE_NAMES:
+    for engine in engines:
         try:
             renders[engine] = render_batch(source, engine, requests)
         except RenderError as error:
@@ -383,8 +409,11 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
 ) -> list[dict[str, object]]:
     requests = [(page, dpi) for page in pages for dpi in options.dpis]
     # The repeat runs in separate worker processes, so stability covers process-level state.
-    originals, repeats = _render_all(source, requests), _render_all(source, requests)
-    rendered_outputs = {check: _render_all(path, requests) for check, path in outputs.items()}
+    originals = _render_all(source, requests, options.engines)
+    repeats = _render_all(source, requests, options.engines)
+    rendered_outputs = {
+        check: _render_all(path, requests, options.engines) for check, path in outputs.items()
+    }
     original_bytes = source.read_bytes()
     canvases = {
         check: canvas_pages(original_bytes, path.read_bytes()) for check, path in outputs.items()
@@ -393,7 +422,7 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
     for index, (page, dpi) in enumerate(requests):
         run = _PageRun(candidate, options, page, dpi, _page_flags(classes[page]))
         stable: dict[str, RenderedPage] = {}
-        for engine in ENGINE_NAMES:
+        for engine in options.engines:
             original, record = _stable_original(
                 run, engine, originals[engine][index], repeats[engine][index]
             )
@@ -401,7 +430,7 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
             if original is not None:
                 stable[engine] = original
         for check, renders in rendered_outputs.items():
-            current = {engine: renders[engine][index] for engine in ENGINE_NAMES}
+            current = {engine: renders[engine][index] for engine in options.engines}
             canvas = page in canvases[check]
             records.extend(_compare_output(run, check, current, stable, canvas=canvas))
     return records
@@ -754,21 +783,17 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
     jobs: int = DEFAULT_JOBS,
     max_pages_per_file: int | None = None,
     images: ImagePolicy = "skip",
+    engines: tuple[str, ...] = ENGINE_NAMES,
 ) -> Path:
     """Run resumable structural and render checks on a selected corpus."""
-    if not checks or set(checks) - {"structure", "render"} or jobs <= 0:
-        raise ValueError("invalid checks or worker count")
-    if max_pages_per_file is not None and max_pages_per_file <= 0:
-        raise ValueError("page limit must be positive")
-    if images not in ("skip", "recolor"):
-        raise ValueError("image policy must be skip or recolor")
+    _validate_run_options(checks, jobs, max_pages_per_file, images, engines)
     lock, entries = _load_lock(root, tier)
     lock_sha256 = hashlib.sha256(lock).hexdigest()
     dpis = (72, 144) if tier == "smoke" else (144,)
-    identity = {
+    identity: dict[str, object] = {
         "lock_sha256": lock_sha256,
         "code": _code_identity(),
-        "renderers": environment_fingerprint() if "render" in checks else {},
+        "renderers": selected_environment_fingerprint(engines) if "render" in checks else {},
         "checks": sorted(set(checks)),
         "dpis": dpis if "render" in checks else (),
         "max_pages_per_file": max_pages_per_file,
@@ -776,10 +801,12 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
     # Skip runs keep their earlier identity, so they resume and compare as before.
     if images != "skip":
         identity["images"] = images
+    if engines != ENGINE_NAMES:
+        identity["engines"] = engines
     run_sha256 = hashlib.sha256(canonical_json(identity)).hexdigest()
     path = root / "runs" / f"{run_sha256}.jsonl"
     options = RunOptions(
-        checks, dpis, max_pages_per_file, run_sha256, lock_sha256, path.parent, images
+        checks, dpis, max_pages_per_file, run_sha256, lock_sha256, path.parent, images, engines
     )
     completed = _existing_records(path, run_sha256)
     # Largest files first, so a huge file does not start last and form the tail of the run.
@@ -795,6 +822,24 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
         for retried in _run_pool([candidate], root, options, path, 1):
             _append_records(path, _crash_records(retried, options, "BrokenProcessPool"))
     return path
+
+
+def _validate_run_options(
+    checks: tuple[str, ...],
+    jobs: int,
+    max_pages_per_file: int | None,
+    images: ImagePolicy,
+    engines: tuple[str, ...],
+) -> None:
+    if not checks or set(checks) - {"structure", "render"} or jobs <= 0:
+        raise ValueError("invalid checks or worker count")
+    if max_pages_per_file is not None and max_pages_per_file <= 0:
+        raise ValueError("page limit must be positive")
+    if images not in ("skip", "recolor"):
+        raise ValueError("image policy must be skip or recolor")
+    supported = {*ENGINE_NAMES, *OPTIONAL_ENGINE_NAMES}
+    if not engines or len(set(engines)) != len(engines) or set(engines) - supported:
+        raise ValueError("engines must be distinct supported renderer names")
 
 
 def _run_failed(path: Path) -> bool:
@@ -814,6 +859,7 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=DEFAULT_JOBS)
     parser.add_argument("--max-pages-per-file", type=int)
     parser.add_argument("--images", choices=("skip", "recolor"), default="skip")
+    parser.add_argument("--engines", default=",".join(ENGINE_NAMES))
     args = parser.parse_args()
     try:
         path = run_corpus(
@@ -823,6 +869,7 @@ def main() -> None:
             jobs=args.jobs,
             max_pages_per_file=args.max_pages_per_file,
             images=args.images,
+            engines=tuple(args.engines.split(",")),
         )
     except (CorpusError, ValueError) as error:
         code = error.code if isinstance(error, CorpusError) else "RUN_INVALID"

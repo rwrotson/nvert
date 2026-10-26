@@ -1,5 +1,6 @@
 import hashlib
 import json
+import shutil
 import sqlite3
 import sys
 from collections.abc import Callable
@@ -26,6 +27,10 @@ from nvert_qa.corpus.store import Candidate, ObjectStore, canonical_json, save_p
 from nvert_qa.engines import EngineIdentity, RenderedPage
 from nvert_qa.render import RenderError, RenderResult, render_batch
 from nvert_qa.report import build_report, save_images
+
+_PDFJS_BUNDLE = (
+    Path(__file__).resolve().parents[2] / "qa/pdfjs/node_modules/pdfjs-dist/legacy/build/pdf.mjs"
+)
 
 
 def _lock_fixture(root: Path, source: Path) -> Candidate:
@@ -117,6 +122,20 @@ def test_run_identity_tracks_native_binary(tmp_path: Path, monkeypatch: pytest.M
     changed = run._code_identity()
     assert original["native_extension_sha256"] != changed["native_extension_sha256"]
     assert original["code_sha256"] == changed["code_sha256"]
+
+
+def test_run_identity_tracks_selected_engines(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    root = tmp_path / "corpus"
+    _lock_fixture(root, make_pdf(b"0 0 10 10 re f\n"))
+    default = run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+    selected = run_corpus(
+        root, tier="smoke", checks=("structure",), jobs=1, engines=("pdfium", "poppler")
+    )
+
+    assert selected != default
+    assert selected.is_file()
 
 
 @pytest.mark.parametrize("status", ["UNSTABLE", "RENDER_UNAVAILABLE", "TIMEOUT"])
@@ -249,8 +268,102 @@ def test_drift_is_skipped_without_both_engines(
     statuses = {(item["check"], item["tier"], item["engine"]): item["status"] for item in records}
     assert statuses[("stability", "T0", "mupdf")] == "RENDER_UNAVAILABLE"
     assert statuses[("comment", "T0", "pdfium")] == "PASS"
-    assert statuses[("comment", "T3", "")] == "SKIPPED"
+    assert statuses[("comment", "T3", "pdfium+mupdf")] == "SKIPPED"
     assert all(item["flags"] == ("class:unreadable",) for item in records)
+
+
+@pytest.mark.skipif(
+    shutil.which("pdftocairo") is None
+    or shutil.which("node") is None
+    or not _PDFJS_BUNDLE.is_file(),
+    reason="optional corpus renderers are absent",
+)
+def test_corpus_render_chunk_compares_all_four_engines(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    source = make_pdf(b"1 0 0 rg 0 0 20 20 re f\n")
+    candidate = _lock_fixture(tmp_path / "corpus", source)
+    options = run.RunOptions(
+        ("render",),
+        (72,),
+        1,
+        "r" * 64,
+        "l" * 64,
+        tmp_path / "runs",
+        engines=("pdfium", "mupdf", "poppler", "pdfjs"),
+    )
+
+    records = run._render_chunk(
+        candidate,
+        options,
+        source=source,
+        outputs={"comment": source},
+        classes={0: None},
+        pages=[0],
+    )
+
+    stability = [item for item in records if item["check"] == "stability"]
+    drift = [item for item in records if item["tier"] == "T3"]
+    assert {item["engine"] for item in stability} == set(options.engines)
+    assert {item["engine"] for item in drift} == {
+        "pdfium+mupdf",
+        "pdfium+poppler",
+        "pdfium+pdfjs",
+        "mupdf+poppler",
+        "mupdf+pdfjs",
+        "poppler+pdfjs",
+    }
+    assert all(item["status"] == "PASS" for item in records)
+
+
+@pytest.mark.skipif(
+    shutil.which("pdftocairo") is None
+    or shutil.which("node") is None
+    or not _PDFJS_BUNDLE.is_file(),
+    reason="optional corpus renderers are absent",
+)
+def test_corpus_run_records_optional_engine_identity(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    source = make_pdf(b"1 0 0 rg 0 0 20 20 re f\n")
+    root = tmp_path / "corpus"
+    _lock_fixture(root, source)
+
+    path = run_corpus(
+        root,
+        tier="smoke",
+        checks=("structure", "render"),
+        jobs=1,
+        max_pages_per_file=1,
+        engines=("pdfium", "mupdf", "poppler", "pdfjs"),
+    )
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    pages = [item for item in records if item["kind"] == "page"]
+    assert records[-1]["status"] == "PASS"
+    assert {item["engine"] for item in pages if item["check"] == "stability"} == {
+        "pdfium",
+        "mupdf",
+        "poppler",
+        "pdfjs",
+    }
+    assert len([item for item in pages if item["tier"] == "T3"]) == 24
+    assert {item["engine_identity"]["name"] for item in pages if "engine_identity" in item} == {
+        "pdfium",
+        "mupdf",
+        "poppler",
+        "pdfjs",
+    }
+    assert (
+        run_corpus(
+            root,
+            tier="smoke",
+            checks=("structure", "render"),
+            jobs=1,
+            max_pages_per_file=1,
+            engines=("pdfium", "mupdf", "poppler", "pdfjs"),
+        )
+        == path
+    )
 
 
 def test_chunks_cover_every_page_once(

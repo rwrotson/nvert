@@ -39,8 +39,8 @@ color commands at 72 and 144 DPI in each available engine.
 The automated result above was recorded on macOS arm64 on 2026-10-26. It covers simple solid
 colors only. The broader local synthetic suite covers images, annotations, patterns, shadings,
 and other supported cases in PDFium and MuPDF; it is separate from this release matrix. Poppler
-and PDF.js currently serve the release matrix; the external corpus still uses PDFium and MuPDF for
-its T3 checks. The PDF.js result uses the Node display layer, not a browser's viewer interface.
+and PDF.js can also join local corpus runs with `--engines`; the published external corpus result
+still covers PDFium and MuPDF. The PDF.js result uses the Node display layer, not a browser's viewer interface.
 No universal viewer equivalence is claimed.
 
 Run the matrix locally with the optional QA dependencies:
@@ -64,3 +64,16 @@ npm ci --prefix qa/pdfjs --ignore-scripts
 
 The Node dependencies stay under ignored `qa/pdfjs/node_modules/`. Their exact versions and
 integrity hashes are in `qa/pdfjs/package-lock.json`.
+
+For a selected corpus, opt into all four renderers with:
+
+```bash
+uv run --group qa poe corpus-run --tier smoke --checks structure,render \
+  --engines pdfium,mupdf,poppler,pdfjs
+```
+
+The corpus runner repeats each original in separate workers and compares every available engine
+with its own output. T3 drift checks every pair of selected engines; a failed render skips only
+the affected pairs. Engine selection and binary hashes are part of the run identity, so changing
+the selection starts a separate resumable JSONL run. The four-engine path has a local synthetic
+end-to-end test; no full external four-engine corpus result has been published.
