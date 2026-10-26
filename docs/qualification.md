@@ -22,25 +22,29 @@ when it cannot prove the requested edit safe.
 
 ## Automated viewer matrix
 
-The local `release-matrix` task invokes the installed CLI on a synthetic page and compares each
+The local `release-matrix` task invokes the installed CLI on two synthetic PDFs and compares each
 result against an independently drawn expected PDF. It checks incremental publication, the
-verified report, geometry and coverage (T1), exact expected pixels, and the inversion oracle (T2).
-The fixture has a full-page gray fill and a white foreground rectangle. It covers the four V2
-color commands at 72 and 144 DPI in each available engine.
+verified report, geometry and coverage (T1), and exact expected pixels. The solid fixture has a
+full-page gray fill and a white foreground rectangle; its inversion also runs the T2 oracle. The
+mixed fixture adds text, a Form XObject, an RGB image, and a URI link. Its inversion recolors image
+samples. An independent pypdf read checks text, page geometry, link URI, and title preservation.
+T2 is marked skipped for mixed-image inversion because viewer color conversion makes direct sample
+inversion an unsuitable oracle. Both fixtures cover all four V2 color commands at 72 and
+144 DPI in each available engine.
 
 | Viewer engine | 72 DPI | 144 DPI | Scope |
 | --- | --- | --- | --- |
-| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix |
-| MuPDF 1.28.2 | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix, ICC disabled for the screen-sRGB oracle |
-| Poppler 26.10.0 (`pdftocairo`) | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix with transparent Cairo PNG output |
-| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 4/4 pass | 4/4 pass | Local Node display-layer render of solid-color CLI fixtures |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures |
+| MuPDF 1.28.2 | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures, ICC disabled |
+| Poppler 26.10.0 (`pdftocairo`) | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures with transparent Cairo PNG output |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 8/8 pass | 8/8 pass | Local Node display-layer render of solid and mixed CLI fixtures |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Manual release checks pending |
 
-The automated result above was recorded on macOS arm64 on 2026-10-26. It covers simple solid
-colors only. The broader local synthetic suite covers images, annotations, patterns, shadings,
-and other supported cases in PDFium and MuPDF; it is separate from this release matrix. Poppler
-and PDF.js can also join local corpus runs with `--engines`; the published external corpus result
-still covers PDFium and MuPDF. The PDF.js result uses the Node display layer, not a browser's viewer interface.
+The automated result above was recorded on macOS arm64 on 2026-10-27. The broader local synthetic
+suite covers other image types, annotations, patterns, shadings, and supported cases in PDFium and
+MuPDF; it is separate from this release matrix. Poppler and PDF.js can join local corpus runs with
+`--engines`; the published external corpus result still covers PDFium and MuPDF. The PDF.js result
+uses the Node display layer, not a browser's viewer interface.
 No universal viewer equivalence is claimed.
 
 Run the matrix locally with the optional QA dependencies:
@@ -53,7 +57,8 @@ uv run --group qa poe release-matrix --with-poppler --with-pdfjs
 
 The JSON artifact stays in the ignored `qa-reports/release-matrix.json`. It records the operating
 system, Python and package versions, input/output/expected hashes, renderer binary and font hashes,
-render settings, and each check result. Renderer runs are local only; CI does not install the QA
+render settings, protected-property readings, and each check result. Renderer runs are local only;
+CI does not install the QA
 group or execute this task. The Poppler run requires `pdftocairo` on `PATH`; on macOS it can be
 installed with `brew install poppler`. The PDF.js run requires Node.js and its locked local
 packages:

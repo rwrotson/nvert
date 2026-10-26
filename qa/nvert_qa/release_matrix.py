@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import pikepdf
+from pypdf import PdfReader
 
 from nvert_qa.engines import RenderedPage, selected_environment_fingerprint
 from nvert_qa.oracle import TierResult, color_tier, geometry_tier, identity_tier
@@ -26,6 +27,15 @@ class Scenario:
     options: tuple[str, ...]
     background: bytes
     foreground: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class Case:
+    """Pair one fixture with a color operation."""
+
+    fixture: str
+    scenario: Scenario
+    preservation: dict[str, object]
 
 
 _SCENARIOS = (
@@ -46,6 +56,8 @@ _SCENARIOS = (
 )
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
+_FIXTURES = ("solid", "mixed")
+_IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
 
 def _sha256(path: Path) -> str:
@@ -53,18 +65,73 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def _document(path: Path, background: bytes, foreground: bytes) -> None:
+def _document(
+    path: Path,
+    background: bytes,
+    foreground: bytes,
+    *,
+    fixture: str,
+    invert_image: bool = False,
+) -> None:
     with pikepdf.new() as pdf:
         page = pdf.add_blank_page(page_size=(612, 792))
-        page.obj.Contents = pdf.make_stream(
-            background + b" 0 0 612 792 re f\n" + foreground + b" 72 72 200 100 re f\n"
-        )
+        content = background + b" 0 0 612 792 re f\n" + foreground + b" 72 72 200 100 re f\n"
+        if fixture == "mixed":
+            form = pdf.make_stream(foreground + b" 0 0 100 100 re f\n")
+            form.Type = pikepdf.Name.XObject
+            form.Subtype = pikepdf.Name.Form
+            form.BBox = pikepdf.Array([0, 0, 100, 100])
+            form.Resources = pikepdf.Dictionary()
+            samples = (
+                bytes(255 - component for component in _IMAGE_SAMPLES)
+                if invert_image
+                else _IMAGE_SAMPLES
+            )
+            image = pdf.make_stream(samples)
+            image.Type = pikepdf.Name.XObject
+            image.Subtype = pikepdf.Name.Image
+            image.Width = 2
+            image.Height = 2
+            image.BitsPerComponent = 8
+            image.ColorSpace = pikepdf.Name.DeviceRGB
+            page.obj.Resources = pikepdf.Dictionary(
+                XObject=pikepdf.Dictionary(Fm1=form, Im1=image),
+                Font=pikepdf.Dictionary(
+                    F1=pikepdf.Dictionary(
+                        Type=pikepdf.Name.Font,
+                        Subtype=pikepdf.Name.Type1,
+                        BaseFont=pikepdf.Name.Helvetica,
+                    )
+                ),
+            )
+            text_color = b"0 g" if invert_image else b"1 g"
+            content += (
+                b"q 1 0 0 1 320 300 cm /Fm1 Do Q\n"
+                b"q 128 0 0 128 320 100 cm /Im1 Do Q\n"
+                + text_color
+                + b" BT /F1 32 Tf 72 380 Td (nvert) Tj ET\n"
+            )
+            page.obj.Annots = pikepdf.Array(
+                [
+                    pdf.make_indirect(
+                        pikepdf.Dictionary(
+                            Type=pikepdf.Name.Annot,
+                            Subtype=pikepdf.Name.Link,
+                            Rect=pikepdf.Array([72, 72, 272, 172]),
+                            Border=pikepdf.Array([0, 0, 0]),
+                            A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.test/"),
+                        )
+                    )
+                ]
+            )
+            pdf.docinfo["/Title"] = "Release viewer fixture"
+        page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
 
 
-def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path) -> Path:
-    output = root / f"{scenario.name}.pdf"
-    report = root / f"{scenario.name}.json"
+def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path, fixture: str) -> Path:
+    output = root / f"{fixture}-{scenario.name}.pdf"
+    report = root / f"{fixture}-{scenario.name}.json"
     environment = {key: value for key, value in os.environ.items() if not key.startswith("NVERT_")}
     environment["NVERT_LOG__DIR"] = str(root / "logs")
     environment["NVERT_LOG__LEVEL"] = "ERROR"
@@ -75,6 +142,7 @@ def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path) -> P
         scenario.name,
         str(source),
         *scenario.options,
+        *(("--images", "recolor") if fixture == "mixed" and scenario.name == "invert" else ()),
         "-o",
         str(output),
         "--report",
@@ -98,6 +166,35 @@ def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path) -> P
     return output
 
 
+def _structure(path: Path) -> dict[str, object]:
+    reader = PdfReader(path)
+    page = reader.pages[0]
+    links = tuple(
+        str(annotation.get_object()["/A"]["/URI"]) for annotation in page.get("/Annots", ())
+    )
+    return {
+        "pages": len(reader.pages),
+        "media_box": tuple(str(value) for value in page.mediabox),
+        "text": page.extract_text(),
+        "links": links,
+        "title": reader.metadata.title if reader.metadata is not None else None,
+    }
+
+
+def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]:
+    original = _structure(source)
+    transformed = _structure(output)
+    if original != transformed:
+        raise RuntimeError(f"{fixture} failed independent structure preservation")
+    if fixture == "mixed" and (
+        original["text"] != "nvert"
+        or original["links"] != ("https://example.test/",)
+        or original["title"] != "Release viewer fixture"
+    ):
+        raise RuntimeError("mixed fixture lacks its required protected properties")
+    return {"status": "PASS", **transformed}
+
+
 def _result(result: TierResult) -> dict[str, object]:
     return {
         "status": result.status,
@@ -111,7 +208,7 @@ def _entry(
     source: Path,
     output: Path,
     expected: Path,
-    scenario: Scenario,
+    case: Case,
     setting: tuple[str, int],
 ) -> dict[str, object]:
     engine, dpi = setting
@@ -121,17 +218,23 @@ def _entry(
     geometry = geometry_tier(original, transformed)
     pixels = identity_tier(reference, transformed)
     entry: dict[str, object] = {
-        "scenario": scenario.name,
+        "scenario": case.scenario.name,
+        "fixture": case.fixture,
         "engine": engine,
         "dpi": dpi,
         "output_sha256": _sha256(output),
         "expected_sha256": _sha256(expected),
         "identity": transformed.identity.as_dict(),
+        "preservation": case.preservation,
         "geometry": _result(geometry),
         "expected_color": _result(pixels),
     }
-    if scenario.name == "invert":
+    if case.scenario.name == "invert" and case.fixture == "solid":
         entry["inversion_oracle"] = _result(color_tier(original, transformed, canvas=False))
+    elif case.scenario.name == "invert":
+        entry["inversion_oracle"] = _result(
+            TierResult("T2", "SKIPPED", reason="image samples use renderer color conversion")
+        )
     return entry
 
 
@@ -142,24 +245,34 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
         raise RuntimeError("installed nvert CLI is required")
     with tempfile.TemporaryDirectory(prefix="nvert-release-matrix-") as directory:
         root = Path(directory)
-        source = root / "source.pdf"
-        _document(source, b"0.2 g", b"1 g")
         entries: list[dict[str, object]] = []
-        for scenario in _SCENARIOS:
-            transformed = _run_cli(executable, source, scenario, root)
-            expected = root / f"{scenario.name}-expected.pdf"
-            _document(expected, scenario.background, scenario.foreground)
-            for engine in engines:
-                entries.extend(
-                    _entry(source, transformed, expected, scenario, (engine, dpi)) for dpi in _DPIS
+        sources: dict[str, str] = {}
+        for fixture in _FIXTURES:
+            source = root / f"{fixture}-source.pdf"
+            _document(source, b"0.2 g", b"1 g", fixture=fixture)
+            sources[fixture] = _sha256(source)
+            for scenario in _SCENARIOS:
+                transformed = _run_cli(executable, source, scenario, root, fixture)
+                case = Case(fixture, scenario, _preservation(source, transformed, fixture))
+                expected = root / f"{fixture}-{scenario.name}-expected.pdf"
+                _document(
+                    expected,
+                    scenario.background,
+                    scenario.foreground,
+                    fixture=fixture,
+                    invert_image=scenario.name == "invert",
                 )
+                for engine in engines:
+                    entries.extend(
+                        _entry(source, transformed, expected, case, (engine, dpi)) for dpi in _DPIS
+                    )
         result: dict[str, object] = {
-            "schema_version": 1,
+            "schema_version": 2,
             "platform": platform.platform(),
             "python": platform.python_version(),
             "nvert": importlib.metadata.version("nvert"),
             "nvert_native": importlib.metadata.version("nvert-native"),
-            "source_sha256": _sha256(source),
+            "source_sha256": sources,
             "engines": selected_environment_fingerprint(engines),
             "selected_engines": engines,
             "entries": entries,
@@ -193,7 +306,7 @@ def main() -> None:
         entry
         for entry in entries
         if any(
-            isinstance(check, dict) and check["status"] != "PASS"
+            isinstance(check, dict) and check["status"] not in {"PASS", "SKIPPED"}
             for check in (entry["geometry"], entry["expected_color"], entry.get("inversion_oracle"))
         )
     ]

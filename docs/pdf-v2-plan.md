@@ -3071,19 +3071,23 @@ text, a link, and metadata. An independent pypdf read checks those protected pro
 geometry, verified reports, and incremental output. It also exercises dry-run, page-atomic partial
 publication, and strict rejection with their documented exit codes. Both archive types passed the
 local offline run; CI resolution remains pending.
-The executable release viewer matrix (2026-10-26) uses the installed CLI and independently
-drawn solid-color expected PDFs. All 32 scenarios pass: invert, background, replace, and set at
+The executable release viewer matrix (2026-10-27) uses the installed CLI and independently
+drawn solid and mixed-feature expected PDFs. All 64 viewer cases pass: invert, background,
+replace, and set at
 72 and 144 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, Poppler 26.10.0, and PDF.js 6.4.299,
-with T1 geometry, exact expected pixels, and a T2 inversion check. The ignored local JSON artifact
-records renderer settings, binary and font hashes, package versions, and per-case results.
-`docs/qualification.md`
-publishes the tested feature and viewer subset. Poppler and PDF.js are limited to release fixtures;
-the published external corpus result still uses PDFium and MuPDF. The corpus runner now accepts
-Poppler and PDF.js through `--engines`, hashes their binaries and lock files into its run identity,
+with T1 geometry and exact expected pixels. The solid cases also pass T2; mixed-image inversion
+marks T2 skipped because viewer color conversion makes direct sample inversion an unsuitable oracle.
+The mixed fixture
+checks text, a Form XObject, RGB image recoloring, and a URI link, with independent text, link,
+page box, and title preservation checks. The ignored local JSON artifact records renderer settings,
+binary and font hashes, package versions, and per-case results. `docs/qualification.md` publishes
+the tested feature and viewer subset. The published external corpus result still uses PDFium and
+MuPDF. The corpus runner accepts Poppler and PDF.js through `--engines`, hashes their binaries and
+lock files into its run identity,
 and applies T3 to every selected pair. A local synthetic end-to-end corpus run passed with all four
 engines, including 24 pairwise T3 records. A full external four-engine run, browser and manual
-viewers, and complex-feature release fixtures remain open. The local `release-matrix` task passes
-32/32 cases. `qa-check` passed 261 tests and `poe check` passed 2,433 Python tests
+viewers, and broader complex-feature release fixtures remain open. The local `release-matrix` task
+passes 64/64 cases. `qa-check` passed 262 tests and `poe check` passed 2,433 Python tests
 at 95.04% coverage and 166 native sanitizer cases; the strict documentation build also passed.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
