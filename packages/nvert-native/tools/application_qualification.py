@@ -10,8 +10,11 @@ import tempfile
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
+from typing import cast
 
 import pikepdf
+from pypdf import PdfReader
+from pypdf.generic import ArrayObject
 
 _LOCATION_PROBE = """
 import json
@@ -54,27 +57,88 @@ def _archive(pattern: str) -> Path:
 
 def _sample_pdf(path: Path) -> None:
     with pikepdf.new() as pdf:
-        page = pdf.add_blank_page(page_size=(10, 10))
-        page.obj.Contents = pdf.make_stream(b"0.25 g 0 0 10 10 re f")
+        page = pdf.add_blank_page(page_size=(612, 792))
+        page.obj.Contents = pdf.make_stream(
+            b"0.2 g 0 0 612 792 re f 1 g BT /F1 12 Tf 10 10 Td (keep) Tj ET"
+        )
+        page.obj.Resources = pikepdf.Dictionary(
+            Font=pikepdf.Dictionary(
+                F1=pikepdf.Dictionary(
+                    Type=pikepdf.Name.Font,
+                    Subtype=pikepdf.Name.Type1,
+                    BaseFont=pikepdf.Name.Helvetica,
+                )
+            )
+        )
+        page.obj.Annots = pikepdf.Array(
+            [
+                pdf.make_indirect(
+                    pikepdf.Dictionary(
+                        Type=pikepdf.Name.Annot,
+                        Subtype=pikepdf.Name.Link,
+                        Rect=pikepdf.Array([0, 0, 20, 20]),
+                        A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI="https://example.test/"),
+                    )
+                )
+            ]
+        )
+        pdf.docinfo["/Title"] = "Preserved scenario"
         pdf.save(path)
 
 
 def _run(
-    command: list[str], root: Path, environment: dict[str, str]
+    command: list[str], root: Path, environment: dict[str, str], *, expected_code: int = 0
 ) -> subprocess.CompletedProcess[str]:
-    try:
-        return subprocess.run(  # noqa: S603 - resolved executables and fixed arguments
-            command,
-            cwd=root,
-            env=environment,
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    except subprocess.CalledProcessError as error:
+    result = subprocess.run(  # noqa: S603 - resolved executables and fixed arguments
+        command,
+        cwd=root,
+        env=environment,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != expected_code:
         raise RuntimeError(
-            f"archive qualification command failed: {error.stderr[-1000:]}"
-        ) from error
+            f"archive qualification command returned {result.returncode}, expected "
+            f"{expected_code}: {result.stderr[-1000:]}"
+        )
+    return result
+
+
+def _verify_publication(source: Path, output: Path, report: Path) -> None:
+    original_bytes = source.read_bytes()
+    output_bytes = output.read_bytes()
+    result = json.loads(report.read_text())
+    if (
+        not output_bytes.startswith(original_bytes)
+        or output_bytes == original_bytes
+        or result["status"] != "complete"
+        or result["preservation"]["verified"] is not True
+        or result["input_sha256"] != _sha256(source)
+        or result["output_sha256"] != _sha256(output)
+    ):
+        raise RuntimeError("installed CLI failed verified incremental publication")
+    original, transformed = PdfReader(source), PdfReader(output)
+    if (
+        len(original.pages) != len(transformed.pages)
+        or original.pages[0].mediabox != transformed.pages[0].mediabox
+        or original.pages[0].extract_text() != transformed.pages[0].extract_text()
+        or original.metadata != transformed.metadata
+        or cast(ArrayObject, original.pages[0]["/Annots"])[0].get_object()
+        != cast(ArrayObject, transformed.pages[0]["/Annots"])[0].get_object()
+    ):
+        raise RuntimeError("installed CLI changed protected document properties")
+
+
+def _partial_pdf(path: Path) -> None:
+    with pikepdf.new() as pdf:
+        for content in (
+            b"0.2 g 0 0 10 10 re f",
+            b"0.4 g 0 0 10 10 re f 0 0 0 1 k 1 1 1 1 re f",
+        ):
+            page = pdf.add_blank_page(page_size=(10, 10))
+            page.obj.Contents = pdf.make_stream(content)
+        pdf.save(path)
 
 
 def _site_packages(environment: Path) -> Path:
@@ -88,6 +152,148 @@ def _site_packages(environment: Path) -> Path:
     )
 
 
+def _qualify_inspection(console: Path, root: Path, variables: dict[str, str]) -> Path:
+    sample = root / "sample.pdf"
+    _sample_pdf(sample)
+    inspection = json.loads(
+        _run([str(console), "-f", "json", "inspect", str(sample)], root, variables).stdout
+    )
+    if inspection["page_count"] != 1 or inspection["input_sha256"] != _sha256(sample):
+        raise RuntimeError("installed CLI failed PDF inspection")
+    return sample
+
+
+def _qualify_commands(
+    console: Path, root: Path, variables: dict[str, str], sample: Path
+) -> list[str]:
+    commands = (
+        ("invert", ("--canvas", "preserve")),
+        ("background", ("--color", "#202020")),
+        ("replace", ("--from", "#333333", "--to", "#404040")),
+        ("set", ("--target", "paths", "--color", "#202020")),
+    )
+    for name, arguments in commands:
+        output = root / f"{name}.pdf"
+        report = root / f"{name}.json"
+        response = _run(
+            [
+                str(console),
+                "-f",
+                "json",
+                name,
+                str(sample),
+                *arguments,
+                "-o",
+                str(output),
+                "--report",
+                str(report),
+            ],
+            root,
+            variables,
+        )
+        if json.loads(response.stdout)["status"] != "complete":
+            raise RuntimeError(f"installed {name} command did not complete")
+        _verify_publication(sample, output, report)
+    return [name for name, _ in commands]
+
+
+def _qualify_dry_run(console: Path, root: Path, variables: dict[str, str], sample: Path) -> None:
+    dry_output = root / "dry.pdf"
+    dry_report = root / "dry.json"
+    dry = _run(
+        [
+            str(console),
+            "-f",
+            "json",
+            "invert",
+            str(sample),
+            "--dry-run",
+            "-o",
+            str(dry_output),
+            "--report",
+            str(dry_report),
+        ],
+        root,
+        variables,
+    )
+    if (
+        dry_output.exists()
+        or json.loads(dry.stdout)["status"] != "planned"
+        or json.loads(dry_report.read_text())["status"] != "planned"
+    ):
+        raise RuntimeError("installed CLI dry run published output")
+
+
+def _qualify_partial(console: Path, root: Path, variables: dict[str, str]) -> Path:
+    partial = root / "partial.pdf"
+    partial_output = root / "partial-output.pdf"
+    partial_report = root / "partial.json"
+    _partial_pdf(partial)
+    response = _run(
+        [
+            str(console),
+            "-f",
+            "json",
+            "invert",
+            str(partial),
+            "--allow-partial",
+            "-o",
+            str(partial_output),
+            "--report",
+            str(partial_report),
+        ],
+        root,
+        variables,
+        expected_code=4,
+    )
+    partial_result = json.loads(partial_report.read_text())
+    if (
+        json.loads(response.stdout)["status"] != "partial"
+        or partial_result["status"] != "partial"
+        or partial_result["pages"]["skipped_pages"] != [2]
+        or partial_result["preservation"]["verified"] is not True
+        or not partial_output.read_bytes().startswith(partial.read_bytes())
+        or partial_result["output_sha256"] != _sha256(partial_output)
+    ):
+        raise RuntimeError("installed CLI failed verified partial publication")
+    with pikepdf.open(partial) as original, pikepdf.open(partial_output) as transformed:
+        if (
+            original.pages[0].Contents.read_bytes() == transformed.pages[0].Contents.read_bytes()
+            or original.pages[1].Contents.read_bytes() != transformed.pages[1].Contents.read_bytes()
+        ):
+            raise RuntimeError("installed CLI changed the wrong page in partial mode")
+    return partial
+
+
+def _qualify_rejection(console: Path, root: Path, variables: dict[str, str], partial: Path) -> None:
+    rejected_output = root / "rejected.pdf"
+    rejected_report = root / "rejected.json"
+    response = _run(
+        [
+            str(console),
+            "-f",
+            "json",
+            "invert",
+            str(partial),
+            "-o",
+            str(rejected_output),
+            "--report",
+            str(rejected_report),
+        ],
+        root,
+        variables,
+        expected_code=3,
+    )
+    rejected = json.loads(rejected_report.read_text())
+    if (
+        rejected_output.exists()
+        or json.loads(response.stderr)["error"]["code"] != "MISSING_SOURCE_PROFILE"
+        or rejected["status"] != "rejected"
+        or rejected["diagnostics"][0]["code"] != "MISSING_SOURCE_PROFILE"
+    ):
+        raise RuntimeError("installed CLI failed strict rejection")
+
+
 def _qualify(
     uv: str, application: Path, native: Path, root: Path, options: QualificationOptions
 ) -> dict[str, object]:
@@ -97,6 +303,7 @@ def _qualify(
     console = environment / ("Scripts/nvert.exe" if os.name == "nt" else "bin/nvert")
     variables = {key: value for key, value in os.environ.items() if not key.startswith("NVERT_")}
     variables["NVERT_LOG__DIR"] = str(root / "logs")
+    variables["NVERT_LOG__LEVEL"] = "ERROR"
     _run([uv, "venv", "--python", sys.executable, str(environment)], root, variables)
     if options.reuse_dependencies:
         (_site_packages(environment) / "nvert-qualification-dependencies.pth").write_text(
@@ -115,40 +322,11 @@ def _qualify(
     ):
         raise RuntimeError("application or native package was imported from outside the archives")
 
-    sample = root / "sample.pdf"
-    output = root / "inverted.pdf"
-    report = root / "result.json"
-    _sample_pdf(sample)
-    inspection = json.loads(
-        _run([str(console), "-f", "json", "inspect", str(sample)], root, variables).stdout
-    )
-    if inspection["page_count"] != 1 or inspection["input_sha256"] != _sha256(sample):
-        raise RuntimeError("installed CLI failed PDF inspection")
-    _run(
-        [
-            str(console),
-            "-f",
-            "json",
-            "invert",
-            str(sample),
-            "--canvas",
-            "preserve",
-            "-o",
-            str(output),
-            "--report",
-            str(report),
-        ],
-        root,
-        variables,
-    )
-    result = json.loads(report.read_text())
-    if (
-        not output.read_bytes().startswith(sample.read_bytes())
-        or result["status"] != "complete"
-        or result["preservation"]["verified"] is not True
-        or result["output_sha256"] != _sha256(output)
-    ):
-        raise RuntimeError("installed CLI failed verified inversion")
+    sample = _qualify_inspection(console, root, variables)
+    verified_commands = _qualify_commands(console, root, variables, sample)
+    _qualify_dry_run(console, root, variables, sample)
+    partial = _qualify_partial(console, root, variables)
+    _qualify_rejection(console, root, variables, partial)
     return {
         "application_archive": application.name,
         "application_sha256": _sha256(application),
@@ -157,7 +335,10 @@ def _qualify(
         "application_version": locations["application_version"],
         "native_version": locations["native_version"],
         "inspect": "passed",
-        "verified_inversion": "passed",
+        "verified_commands": verified_commands,
+        "dry_run": "passed",
+        "partial_publication": "passed",
+        "strict_rejection": "passed",
     }
 
 

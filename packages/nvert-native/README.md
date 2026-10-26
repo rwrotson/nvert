@@ -96,8 +96,10 @@ The source archive needs its pinned build requirements available to uv. For an o
 
 The application qualification installs the native wheel with each `nvert` archive in a fresh
 environment outside the checkout. It verifies that both imported packages came from those
-archives, then runs the installed CLI's `inspect` and `invert` commands and checks the verified
-report and incremental output. CI resolves the application's runtime dependencies in each
+archives, then runs the installed CLI's `inspect`, `invert`, `background`, `replace`, and `set`
+commands. It checks verified incremental output and independently reads preserved text, links,
+metadata, and page geometry. It also checks dry-run, page-atomic partial publication, and strict
+rejection exit codes and reports. CI resolves the application's runtime dependencies in each
 environment. For an offline local run, `--reuse-current-dependencies --no-build-isolation` uses
 dependencies and build requirements already available to the invoking environment.
 

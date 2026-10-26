@@ -3056,6 +3056,11 @@ application archive with the native wheel in a fresh environment outside the che
 records archive hashes, installed-CLI inspection, and verified inversion. The local offline run
 passed for both application archives using the current environment's dependencies; the CI dependency
 resolution and Linux and Windows native wheels remain unqualified.
+The installed-archive qualification now executes all four V2 color commands against a PDF with
+text, a link, and metadata. An independent pypdf read checks those protected properties, page
+geometry, verified reports, and incremental output. It also exercises dry-run, page-atomic partial
+publication, and strict rejection with their documented exit codes. Both archive types passed the
+local offline run; CI resolution remains pending.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
