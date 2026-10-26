@@ -289,9 +289,9 @@ def publish_content_batch_revision(
 
 @dataclass(frozen=True, slots=True)
 class TransformResult:
-    """Report whether a plan was published, unchanged, or rejected without output."""
+    """Report whether a plan was published, partial, unchanged, or rejected."""
 
-    status: Literal["complete", "unchanged", "rejected"]
+    status: Literal["complete", "unchanged", "partial", "rejected"]
     plan: TransformPlan
     publication: PublicationResult | None
     verification: VerificationReport | None = None
@@ -330,5 +330,8 @@ def apply_transform(
 
     publication = _publish_verified(source, destination, plan.input_sha256, produce, selected)
     return TransformResult(
-        "unchanged" if publication.unchanged else "complete", plan, publication, verification
+        "partial" if plan.partial else "unchanged" if publication.unchanged else "complete",
+        plan,
+        publication,
+        verification,
     )

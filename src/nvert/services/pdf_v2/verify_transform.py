@@ -1639,6 +1639,12 @@ def verify_transform(
     digest = hashlib.sha256(source).hexdigest()
     if plan.input_sha256 != digest:
         raise VerificationError("plan input hash differs from source", check="plan")
+    if (
+        tuple(sorted((*plan.selected_pages, *plan.skipped_pages))) != plan.requested_pages
+        or (plan.skipped_pages and not plan.allow_partial)
+        or {item.page_index for item in plan.skipped_blockers} != set(plan.skipped_pages)
+    ):
+        raise VerificationError("plan page selection metadata is inconsistent", check="plan")
     if plan.unchanged:
         if candidate != source:
             raise VerificationError("an unchanged plan requires identical bytes", check="plan")

@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Annotated, cast
 
 from rich.markup import escape
-from typer import Argument, BadParameter, Context, Option
+from typer import Argument, BadParameter, Context, Exit, Option
 
 from nvert.cli.context import AppContext
 from nvert.cli.credentials import load_pdf_password
@@ -23,7 +23,7 @@ from nvert.services.pdf_v2 import (
     inspect_document,
     plan_transform,
 )
-from nvert.services.pdf_v2.publish import PublicationOptions, PublicationResult
+from nvert.services.pdf_v2.publish import PublicationOptions, PublicationResult, TransformResult
 from nvert.services.pdf_v2.report import (
     check_report_destination,
     inspection_report,
@@ -113,6 +113,16 @@ def _default_output(source: Path, suffix: str) -> Path:
     return source.with_name(f"{source.stem}_{suffix}{source.suffix}")
 
 
+def _require_partial_report(allow_partial: bool, report: Path | None) -> None:
+    if allow_partial and report is None:
+        raise BadParameter("--allow-partial requires --report", param_hint="--allow-partial")
+
+
+def _exit_if_partial(result: TransformResult | None) -> None:
+    if result is not None and result.status == "partial":
+        raise Exit(4)
+
+
 def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication choice
     ctx: Context,
     source: Path,
@@ -129,9 +139,11 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     password_file: Path | None = None,
     password_prompt: bool = False,
     pages: str | None = None,
+    allow_partial: bool = False,
 ) -> None:
     app_context = cast(AppContext, ctx.obj)
     destination = output or _default_output(source, suffix)
+    _require_partial_report(allow_partial, report)
     if report is not None:
         check_report_destination(report, source, destination, overwrite=overwrite)
     inspection = InspectionPolicy(password=load_pdf_password(password_file, prompt=password_prompt))
@@ -141,6 +153,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         selector=selector or PaintSelector(),
         images=images.value,
         pages=selected_pages,
+        allow_partial=allow_partial,
         cmyk_profile=_profile(cmyk_profile),
     )
     plan = plan_transform(source, operation, policy)
@@ -159,8 +172,11 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     result: dict[str, object] = {
         "source": str(source),
         "output": str(destination),
-        "status": "planned" if dry_run else "complete",
+        "status": (
+            "planned_partial" if dry_run and plan.partial else "planned" if dry_run else "complete"
+        ),
         "changed_pages": len(plan.affected_pages),
+        "skipped_pages": len(plan.skipped_pages),
         "images": images.value,
     }
     published = None
@@ -191,9 +207,11 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         result,
         app_context.output_format,
         text_render=lambda: app_context.console.print(
-            f"{'Planned' if dry_run else 'Saved'}: [bold]{escape(str(destination))}[/bold]"
+            f"{'Planned' if dry_run else 'Saved'}"
+            f"{' partial' if plan.partial else ''}: [bold]{escape(str(destination))}[/bold]"
         ),
     )
+    _exit_if_partial(published)
 
 
 def inspect(  # noqa: PLR0913 - Typer declares each command option as a parameter
@@ -228,6 +246,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
     pages: Annotated[str | None, Option("--pages")] = None,
+    allow_partial: Annotated[bool, Option("--allow-partial")] = False,
 ) -> None:
     """Invert selected PDF paint colors through the V2 engine."""
     _run(
@@ -244,6 +263,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
         password_file=password_file,
         password_prompt=password_prompt,
         pages=pages,
+        allow_partial=allow_partial,
     )
 
 
@@ -259,6 +279,7 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
     pages: Annotated[str | None, Option("--pages")] = None,
+    allow_partial: Annotated[bool, Option("--allow-partial")] = False,
 ) -> None:
     """Set a proven page background or add an authorized canvas fill."""
     _run(
@@ -275,6 +296,7 @@ def background(  # noqa: PLR0913 - Typer declares each command option as a param
         password_file=password_file,
         password_prompt=password_prompt,
         pages=pages,
+        allow_partial=allow_partial,
     )
 
 
@@ -294,6 +316,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
     pages: Annotated[str | None, Option("--pages")] = None,
+    allow_partial: Annotated[bool, Option("--allow-partial")] = False,
 ) -> None:
     """Replace matching PDF paint colors through the V2 engine."""
     _run(
@@ -310,6 +333,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
         password_file=password_file,
         password_prompt=password_prompt,
         pages=pages,
+        allow_partial=allow_partial,
     )
 
 
@@ -328,6 +352,7 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
     password_file: Annotated[Path | None, Option("--password-file")] = None,
     password_prompt: Annotated[bool, Option("--password-prompt")] = False,
     pages: Annotated[str | None, Option("--pages")] = None,
+    allow_partial: Annotated[bool, Option("--allow-partial")] = False,
 ) -> None:
     """Assign one color to selected PDF paint kinds."""
     selector = PaintSelector(
@@ -351,4 +376,5 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
         password_file=password_file,
         password_prompt=password_prompt,
         pages=pages,
+        allow_partial=allow_partial,
     )

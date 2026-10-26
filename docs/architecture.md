@@ -21,7 +21,9 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
    only through `InspectionPolicy`.
 4. The planner returns an edit plan or blockers. The publisher checks the output independently before atomic publication.
    With `--pages`, the planner keeps every page in shared-resource routing and edits only selected
-   pages; the verifier checks unselected pages against their original colors.
+   pages; the verifier checks unselected pages against their original colors. With
+   `--allow-partial`, page-local blockers remove entire pages before replanning; global resource
+   blockers still reject the request.
 5. The command renders a result with `render_output()`: JSON on stdout for `--output-format json`, Rich text otherwise.
 
 ## Errors and exit codes

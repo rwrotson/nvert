@@ -3758,6 +3758,34 @@ def test_page_selection_rejects_shared_image_recolor(content_pdf: Build) -> None
     assert plan.rejected
     assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in [item.code for item in plan.blockers]
     assert plan.object_revisions == ()
+    partial = plan_bytes(
+        source,
+        Invert(canvas="preserve"),
+        TransformPolicy(images="recolor", pages=(0,), allow_partial=True),
+    )
+    assert partial.rejected
+    assert not partial.partial
+
+
+def test_partial_mode_rejects_image_shared_with_skipped_page(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=_image(pdf, b"\x00", gray=True)))
+
+    source = content_pdf(
+        pages=((b"/Im Do",), (b"/Im Do 0 0 0 1 k 0 0 1 1 re f",)),
+        resources=resources,
+    )
+    plan = plan_bytes(
+        source,
+        Invert(canvas="preserve"),
+        TransformPolicy(images="recolor", allow_partial=True),
+    )
+
+    assert plan.rejected
+    assert not plan.partial
+    assert plan.requested_pages == (0, 1)
+    assert plan.skipped_pages == (1,)
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in [item.code for item in plan.blockers]
 
 
 def test_page_selection_recolors_only_image_on_selected_page(content_pdf: Build) -> None:

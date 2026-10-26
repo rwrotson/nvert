@@ -118,6 +118,7 @@ class TransformPolicy:
     selector: PaintSelector = field(default_factory=PaintSelector)
     images: ImagePolicy = "skip"
     pages: tuple[int, ...] | None = None
+    allow_partial: bool = False
     max_pages_per_worker: int = 32
     # A CMYK ICC profile for DeviceCMYK colors without DefaultCMYK or an output intent.
     cmyk_profile: bytes | None = field(default=None, repr=False)
@@ -131,6 +132,8 @@ class TransformPolicy:
             or tuple(sorted(set(self.pages))) != self.pages
         ):
             raise ValueError("pages must be sorted unique zero-based indexes")
+        if type(self.allow_partial) is not bool:
+            raise ValueError("partial mode must be a boolean")
         if self.cmyk_profile is not None and type(self.cmyk_profile) is not bytes:
             raise ValueError("CMYK profile must be bytes")
         if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:

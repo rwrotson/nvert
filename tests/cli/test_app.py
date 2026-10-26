@@ -95,7 +95,7 @@ def test_page_range_publishes_only_selected_page_with_report(tmp_path: Path) -> 
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
     assert payload["policy"]["pages"] == [1]
-    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0}
+    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0, "skipped_pages": []}
     with pikepdf.open(tmp_path / "two_inverted.pdf") as pdf:
         assert b"0.8 g" in pdf.pages[0].Contents.read_bytes()
         assert pdf.pages[1].Contents.read_bytes() == b"0.4 g 0 0 10 10 re f"
@@ -150,7 +150,7 @@ def test_page_selection_dry_run_reports_selected_count_without_output(tmp_path: 
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
     assert payload["status"] == "planned"
-    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0}
+    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0, "skipped_pages": []}
     assert not (tmp_path / "two_inverted.pdf").exists()
 
 
@@ -159,6 +159,143 @@ def test_invalid_page_range_is_usage_error(sample_pdf: Path, pages: str) -> None
     result = runner.invoke(app, ["invert", str(sample_pdf), "--pages", pages])
     assert result.exit_code == 2, result.output
     assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+def test_partial_mode_publishes_verified_pages_and_report(tmp_path: Path) -> None:
+    source = tmp_path / "mixed.pdf"
+    with pikepdf.new() as pdf:
+        for content in (
+            b"0.2 g 0 0 10 10 re f",
+            b"0.4 g 0 0 10 10 re f 0 0 0 1 k 1 1 1 1 re f",
+        ):
+            page = pdf.add_blank_page(page_size=(10, 10))
+            page.obj.Contents = pdf.make_stream(content)
+        pdf.save(source)
+    report = tmp_path / "partial.json"
+
+    result = runner.invoke(
+        app,
+        ["-f", "json", "invert", str(source), "--allow-partial", "--report", str(report)],
+    )
+
+    assert result.exit_code == 4, result.output
+    assert json.loads(result.stdout)["status"] == "partial"
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "partial"
+    assert payload["pages"] == {
+        "selected": 2,
+        "changed": 1,
+        "skipped": 1,
+        "skipped_pages": [2],
+    }
+    assert payload["diagnostics"][0]["disposition"] == "skipped"
+    assert payload["diagnostics"][0]["code"] == "MISSING_SOURCE_PROFILE"
+    with pikepdf.open(tmp_path / "mixed_inverted.pdf") as pdf:
+        assert b"0.8 g" in pdf.pages[0].Contents.read_bytes()
+        assert pdf.pages[1].Contents.read_bytes() == (
+            b"0.4 g 0 0 10 10 re f 0 0 0 1 k 1 1 1 1 re f"
+        )
+
+
+def test_partial_mode_requires_report(sample_pdf: Path) -> None:
+    result = runner.invoke(app, ["invert", str(sample_pdf), "--allow-partial"])
+    assert result.exit_code == 2
+    assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+def test_partial_option_with_supported_pages_finishes_complete(
+    sample_pdf: Path, tmp_path: Path
+) -> None:
+    report = tmp_path / "complete.json"
+    result = runner.invoke(
+        app,
+        ["invert", str(sample_pdf), "--allow-partial", "--report", str(report)],
+    )
+
+    assert result.exit_code == 0, result.output
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "complete"
+    assert payload["policy"]["allow_partial"] is True
+    assert payload["pages"]["skipped"] == 0
+
+
+def test_partial_mode_all_pages_skipped_keeps_input_bytes(
+    make_pdf: PdfFactory, tmp_path: Path
+) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 10 10 re f", name="unsupported.pdf")
+    report = tmp_path / "partial.json"
+    result = runner.invoke(
+        app,
+        ["invert", str(source), "--allow-partial", "--report", str(report)],
+    )
+
+    assert result.exit_code == 4, result.output
+    assert source.with_name("unsupported_inverted.pdf").read_bytes() == source.read_bytes()
+    assert json.loads(report.read_text())["pages"]["skipped_pages"] == [1]
+
+
+def test_partial_dry_run_reports_skipped_pages_without_publication(
+    make_pdf: PdfFactory, tmp_path: Path
+) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 10 10 re f", name="unsupported.pdf")
+    report = tmp_path / "dry.json"
+    result = runner.invoke(
+        app,
+        [
+            "-f",
+            "json",
+            "invert",
+            str(source),
+            "--allow-partial",
+            "--dry-run",
+            "--report",
+            str(report),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["status"] == "planned_partial"
+    assert json.loads(report.read_text())["status"] == "planned_partial"
+    assert not source.with_name("unsupported_inverted.pdf").exists()
+
+
+def test_partial_mode_rejects_shared_image_without_output(tmp_path: Path) -> None:
+    source = tmp_path / "shared.pdf"
+    with pikepdf.new() as pdf:
+        image = pdf.make_stream(b"\x00")
+        image.Type = pikepdf.Name.XObject
+        image.Subtype = pikepdf.Name.Image
+        image.Width = image.Height = 1
+        image.BitsPerComponent = 8
+        image.ColorSpace = pikepdf.Name.DeviceGray
+        resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+        for _ in range(2):
+            page = pdf.add_blank_page(page_size=(10, 10))
+            page.obj.Resources = resources
+            page.obj.Contents = pdf.make_stream(b"/Im Do")
+        pdf.save(source)
+    report = tmp_path / "rejected.json"
+
+    result = runner.invoke(
+        app,
+        [
+            "invert",
+            str(source),
+            "--pages",
+            "1",
+            "--images",
+            "recolor",
+            "--allow-partial",
+            "--report",
+            str(report),
+        ],
+    )
+
+    assert result.exit_code == 3, result.output
+    assert not source.with_name("shared_inverted.pdf").exists()
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "rejected"
+    assert payload["diagnostics"][0]["code"] == "UNSAFE_RESOURCE_ISOLATION"
 
 
 def test_json_result_has_verified_hashes(sample_pdf: Path, tmp_path: Path) -> None:
@@ -281,7 +418,7 @@ def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> No
     result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["kind"] == "inspection"
     assert payload["inventory"]["page_count"] == 1
     assert "password" not in report.read_text()
@@ -307,7 +444,7 @@ def test_dry_run_writes_plan_report_without_output(sample_pdf: Path, tmp_path: P
     payload = json.loads(report.read_text())
     assert payload["status"] == "planned"
     assert payload["output_sha256"] is None
-    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0}
+    assert payload["pages"] == {"selected": 1, "changed": 1, "skipped": 0, "skipped_pages": []}
     assert payload["preservation"]["verified"] is False
     assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
@@ -320,7 +457,7 @@ def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Pa
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 1
+    assert payload["schema_version"] == 2
     assert payload["status"] == "complete"
     assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
     assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()

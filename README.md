@@ -38,6 +38,7 @@ nvert set input.pdf --target text --color '#474A51'
 nvert -f json invert input.pdf      # machine-readable result on stdout
 nvert invert input.pdf --dry-run --report plan.json
 nvert invert input.pdf --report result.json
+nvert invert input.pdf --allow-partial --report partial.json
 ```
 
 | Flag | Short | Default | Effect |
@@ -45,6 +46,7 @@ nvert invert input.pdf --report result.json
 | `--output` | `-o` | Command-specific suffix | Output path |
 | `--images` | — | `skip` | Leave images unchanged or explicitly `recolor` qualified images |
 | `--pages` | — | all | Transform one-based page numbers and inclusive ranges |
+| `--allow-partial` | — | off | Skip unsupported pages and publish a report with the partial result |
 | `--dry-run` | — | off | Plan and check support without writing a PDF |
 | `--report` | — | unset | Write a versioned JSON inventory, plan, or result report |
 | `--overwrite` | — | off | Replace an existing output after verification |
@@ -58,13 +60,20 @@ nvert invert input.pdf --report result.json
 
 The old `nvert INPUT` form and `--images decode|pixels` belong to V1. The new `recolor` policy
 checks image transformations and rejects unsupported cases; it is not equivalent to either V1
-mode. There is no V1 fallback. Partial output is still being implemented.
+mode. There is no V1 fallback.
 
 `--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner
 checks the entire document for shared resources, then transforms only the requested pages.
 If a direct color object is shared with an unselected page, the request is rejected.
 Unselected pages remain unchanged.
 Shading object edits currently require selecting every page.
+
+`--allow-partial` requires `--report`. An unsupported requested edit skips its entire page,
+including content, canvas, image, and annotation edits. The planner then replans the remaining
+pages and verifies the result. Shared objects that would change a skipped page cause rejection
+without an output PDF. A published partial result exits with code `4`; the report lists skipped
+pages and diagnostic codes. If every requested page is skipped, the published PDF is byte-identical
+to the input.
 
 Reports include hashes, operation and color policy, profile hashes, changed object references,
 verification status, and diagnostic codes. `--report` refuses an existing file unless
@@ -75,9 +84,10 @@ The file may end with one newline. V2 can inspect qualified encrypted PDFs with 
 transforming a PDF that requires a nonempty password currently returns
 `UNSUPPORTED_ENCRYPTION` without an output file.
 
-Diagnostics go to stderr. Exit codes currently used: `0` success, `2` invalid invocation or
-destination, `3` unsupported or malformed input, `5` verification failure, `6` I/O or worker
-failure. With `-f json`, V2 errors carry a stable `code` and `message` on stderr.
+Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or destination,
+`3` unsupported or malformed input, `4` verified partial output published with a report,
+`5` verification failure, and `6` I/O or worker failure. With `-f json`, V2 errors carry a stable
+`code` and `message` on stderr.
 
 Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 

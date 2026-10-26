@@ -20,7 +20,7 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 1
+REPORT_SCHEMA_VERSION = 2
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -88,7 +88,15 @@ def transform_report(
     """Describe one V2 plan or verified publication without document payloads."""
     verification = result.verification if result is not None else None
     publication = result.publication if result is not None else None
-    status = "rejected" if plan.rejected else "planned" if result is None else result.status
+    status = (
+        "rejected"
+        if plan.rejected
+        else "planned_partial"
+        if result is None and plan.partial
+        else "planned"
+        if result is None
+        else result.status
+    )
     return {
         "schema_version": REPORT_SCHEMA_VERSION,
         "kind": "transform",
@@ -99,7 +107,8 @@ def transform_report(
         "policy": {
             "images": plan.images,
             "selector": asdict(plan.selector),
-            "pages": [page + 1 for page in plan.selected_pages],
+            "pages": [page + 1 for page in plan.requested_pages],
+            "allow_partial": plan.allow_partial,
         },
         "assumptions": list(plan.assumptions),
         "effective_versions": {
@@ -119,9 +128,10 @@ def transform_report(
             hashlib.sha256(plan.cmyk_profile).hexdigest() if plan.cmyk_profile is not None else None
         ),
         "pages": {
-            "selected": len(plan.selected_pages),
+            "selected": len(plan.requested_pages),
             "changed": len(plan.affected_pages),
-            "skipped": 0,
+            "skipped": len(plan.skipped_pages),
+            "skipped_pages": [page + 1 for page in plan.skipped_pages],
         },
         "images": {"policy": plan.images, "excluded_count": plan.counts.images_skipped},
         "changed_objects": _changed_objects(plan, result),
@@ -137,8 +147,12 @@ def transform_report(
                 "offset": blocker.offset,
                 "invocation_path": None,
                 "message": blocker.message,
+                "disposition": disposition,
             }
-            for blocker in plan.blockers
+            for blocker, disposition in (
+                *((item, "rejected") for item in plan.blockers),
+                *((item, "skipped") for item in plan.skipped_blockers),
+            )
         ],
     }
 

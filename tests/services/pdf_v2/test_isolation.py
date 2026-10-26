@@ -3,6 +3,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from typing import cast
 
 import pikepdf
 import pytest
@@ -26,6 +27,7 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2 import writer as writer_module
 from nvert.services.pdf_v2.errors import VerificationError, WriterError
+from nvert.services.pdf_v2.report import transform_report
 from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef, PageCanvas
 from nvert.services.pdf_v2.verify import _effective_resources, verify_content_batch_candidate
 from nvert.services.pdf_v2.verify_transform import _check_contract
@@ -184,6 +186,63 @@ def test_page_selection_adds_canvas_only_to_selected_page() -> None:
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert len(pdf.pages[0].Contents) == 2
         assert pdf.pages[1].Contents.read_bytes() == b"0.4 g 0 0 1 1 re f"
+
+
+def test_partial_mode_isolates_shared_form_from_skipped_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source, form = _shared_form_book(b"0.2 g", b"0.4 g")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.get_object(form.number, form.generation).write(b"1 0 0 rg " + _TEXT)
+        original = pdf.pages[1].Contents.read_bytes()
+        pdf.pages[1].Contents = pdf.make_stream(original + b" 0 0 0 1 k 0 0 1 1 re f")
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(allow_partial=True))
+
+    assert plan.partial
+    assert plan.skipped_pages == (1,)
+    assert plan.affected_pages == (0,)
+    assert plan.counts.clones == 1
+    candidate = _verified(source, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert _xobject(pdf, 0, "/Fm") != (form.number, form.generation)
+        assert _xobject(pdf, 1, "/Fm") == (form.number, form.generation)
+        assert pdf.pages[1].Contents.read_bytes() == (original + b" 0 0 0 1 k 0 0 1 1 re f")
+
+    source_path = tmp_path / "input.pdf"
+    source_path.write_bytes(source)
+    result = apply_transform(source_path, plan, tmp_path / "output.pdf")
+    changed = cast(
+        list[dict[str, object]],
+        transform_report(inspect_bytes(source), plan, result)["changed_objects"],
+    )
+    reasons = {reason for item in changed for reason in cast(list[str], item["reasons"])}
+    assert {"isolated_stream_clone", "resource_copy", "resource_binding"} <= reasons
+
+    original_updates = writer_module._page_updates
+    skipped_stream = inspect_bytes(source).page_contents[1].streams[0]
+
+    def swapped_contents(
+        snapshot: writer_module._SourceSnapshot,
+        isolation: ResourceIsolation,
+        canvases: Sequence[PageCanvas],
+    ) -> list[tuple[ObjectRef, generic.PdfObject]]:
+        ((page, _),) = original_updates(snapshot, isolation, canvases)
+        entries = writer_module._object_entries(snapshot, page)
+        replacement = writer_module._raw_dictionary(
+            entries,
+            {
+                "/Resources": writer_module._reference(plan.isolation.updates[0].resources),
+                "/Contents": writer_module._reference(skipped_stream),
+            },
+        )
+        return [(page, replacement)]
+
+    monkeypatch.setattr(writer_module, "_page_updates", swapped_contents)
+    error = _byte_failure(source, _candidate(source, plan), plan)
+    assert "Contents references changed" in str(error)
 
 
 def test_shared_form_is_edited_in_place_for_the_first_variant() -> None:

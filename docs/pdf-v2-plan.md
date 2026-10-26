@@ -3033,9 +3033,11 @@ inspected, while a nonempty password still blocks native transformation explicit
 passed 2,376 tests at 95.01% branch coverage. Strict `--pages` selection now accepts one-based
 inclusive ranges, routes shared content with unselected pages retained, checks direct object
 sharing, verifies unselected paint uses, and records selected page counts. Shading object edits are
-conservatively rejected when page selection excludes any page. Page-atomic partial output,
-parser-failure reports, diagnostic invocation paths, platform wheels, full corpus qualification,
-and the release viewer matrix remain open.
+conservatively rejected when page selection excludes any page. Page-atomic partial output with
+`--allow-partial --report` now skips pages with local blockers, replans the remaining pages,
+and publishes a verified PDF and report with exit code 4. An unisolatable shared dependency still
+rejects the request. Parser-failure reports, diagnostic invocation paths, platform wheels, full
+corpus qualification, and the release viewer matrix remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

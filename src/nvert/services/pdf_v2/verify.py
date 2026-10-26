@@ -210,6 +210,27 @@ def _original_streams(contents: object, ref: ObjectRef) -> list[ObjectRef]:
     return refs
 
 
+def _check_contents_refs(
+    original: pikepdf.Dictionary, updated: pikepdf.Dictionary, ref: ObjectRef
+) -> None:
+    """Require a resource update to keep the page's content stream references."""
+    before = original.get("/Contents")
+    after = updated.get("/Contents")
+    if (before is None) != (after is None) or (
+        before is not None and _original_streams(before, ref) != _original_streams(after, ref)
+    ):
+        raise VerificationError(
+            f"page Contents references changed: {ref}", check="existing_objects"
+        )
+
+
+def _allowed_page_entries(change: _PageChange) -> set[str]:
+    allowed = {"/Resources"} if change.resources is not None else set()
+    if change.resources is not None or change.canvas is not None:
+        allowed.add("/Contents")
+    return allowed
+
+
 def _check_canvas_contents(
     original: object, updated: object, ref: ObjectRef, canvas: ObjectRef
 ) -> None:
@@ -237,9 +258,7 @@ def _check_updated_page(
         raise VerificationError(
             f"updated page is not a dictionary: {ref}", check="existing_objects"
         )
-    allowed = {"/Resources"} if change.resources is not None else set()
-    if change.canvas is not None:
-        allowed.add("/Contents")
+    allowed = _allowed_page_entries(change)
     if set(original.keys()) - allowed != set(updated.keys()) - allowed:
         raise VerificationError(f"updated page entries changed: {ref}", check="existing_objects")
     for key in sorted(original.keys()):
@@ -251,6 +270,8 @@ def _check_updated_page(
         raise VerificationError(
             f"page does not reference its planned resources: {ref}", check="existing_objects"
         )
+    if change.canvas is None:
+        _check_contents_refs(original, updated, ref)
     if change.canvas is not None:
         _check_canvas_contents(
             original.get("/Contents"), updated.get("/Contents"), ref, change.canvas

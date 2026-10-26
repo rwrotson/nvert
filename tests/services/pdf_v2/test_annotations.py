@@ -173,6 +173,21 @@ def test_page_selection_skips_unsupported_appearance_on_unselected_page(
     with pytest.raises(VerificationError):
         verify_transform(source, candidate, replace(plan, selected_pages=(1,)))
 
+    partial = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(allow_partial=True))
+    assert partial.partial
+    assert partial.skipped_pages == (1,)
+    assert partial.affected_pages == (0,)
+    verify_transform(
+        source,
+        append_content_batch_revision(
+            source,
+            partial.input_sha256,
+            partial.revisions,
+            object_revisions=partial.object_revisions,
+        ),
+        partial,
+    )
+
 
 def _stateful_appearance(content_pdf: Build, *, widget: bool = False) -> bytes:
     pdf = pikepdf.open(BytesIO(content_pdf(b"")))

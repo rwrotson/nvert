@@ -1,7 +1,7 @@
 import hashlib
 import logging
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
@@ -53,7 +53,7 @@ from nvert.services.pdf_v2.types import (
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 7
+PLAN_SCHEMA_VERSION = 8
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -127,7 +127,11 @@ class TransformPlan:
     operation: ColorOperation
     selector: PaintSelector
     images: ImagePolicy
+    allow_partial: bool
     selected_pages: tuple[int, ...]
+    requested_pages: tuple[int, ...]
+    skipped_pages: tuple[int, ...]
+    skipped_blockers: tuple[PlanBlocker, ...]
     assumptions: tuple[str, ...]
     qpdf_version: str
     lcms_version: int
@@ -150,6 +154,11 @@ class TransformPlan:
     def rejected(self) -> bool:
         """Report whether a blocker prevents applying the plan."""
         return bool(self.blockers)
+
+    @property
+    def partial(self) -> bool:
+        """Report whether a verified plan skips requested pages."""
+        return bool(self.skipped_pages) and not self.rejected
 
     @property
     def unchanged(self) -> bool:
@@ -1019,7 +1028,7 @@ def _append_appearance_blockers(
     )
 
 
-def plan_bytes(
+def _plan_strict_bytes(
     source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
 ) -> TransformPlan:
     """Plan a color transformation of an immutable PDF snapshot."""
@@ -1158,7 +1167,11 @@ def plan_bytes(
         operation=operation,
         selector=policy.selector,
         images=policy.images,
+        allow_partial=policy.allow_partial,
         selected_pages=selected_pages,
+        requested_pages=selected_pages,
+        skipped_pages=(),
+        skipped_blockers=(),
         assumptions=(
             *(_ASSUMPTIONS[family] for family in sorted(tally.families)),
             *(
@@ -1193,4 +1206,61 @@ def plan_bytes(
             opaque_image_pages=sum(item.opaque_image for item in pages.backgrounds),
         ),
         blockers=tuple(blockers),
+    )
+
+
+def plan_bytes(
+    source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
+) -> TransformPlan:
+    """Plan strict or page-atomic partial edits for an immutable PDF snapshot."""
+    selected = policy or TransformPolicy()
+    strict_policy = replace(selected, allow_partial=False)
+    plan = _plan_strict_bytes(source, operation, strict_policy)
+    if not selected.allow_partial:
+        return plan
+    if not plan.rejected:
+        return replace(plan, allow_partial=True)
+    requested = plan.requested_pages
+    skipped: set[int] = set()
+    diagnostics: list[PlanBlocker] = []
+    while plan.rejected:
+        if any(blocker.page_index is None for blocker in plan.blockers):
+            return replace(
+                plan,
+                allow_partial=True,
+                requested_pages=requested,
+                skipped_pages=tuple(sorted(skipped)),
+                skipped_blockers=tuple(diagnostics),
+            )
+        diagnostics.extend(plan.blockers)
+        skipped.update(
+            blocker.page_index for blocker in plan.blockers if blocker.page_index is not None
+        )
+        remaining = tuple(page for page in requested if page not in skipped)
+        if not remaining:
+            return replace(
+                plan,
+                allow_partial=True,
+                selected_pages=(),
+                requested_pages=requested,
+                skipped_pages=tuple(sorted(skipped)),
+                skipped_blockers=tuple(diagnostics),
+                assumptions=(),
+                profiles=(),
+                revisions=(),
+                object_revisions=(),
+                isolation=ResourceIsolation(),
+                canvases=(),
+                backgrounds=(),
+                affected_pages=(),
+                counts=PlanCounts(),
+                blockers=(),
+            )
+        plan = _plan_strict_bytes(source, operation, replace(strict_policy, pages=remaining))
+    return replace(
+        plan,
+        allow_partial=True,
+        requested_pages=requested,
+        skipped_pages=tuple(sorted(skipped)),
+        skipped_blockers=tuple(diagnostics),
     )
