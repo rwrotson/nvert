@@ -76,7 +76,8 @@ pages and diagnostic codes. If every requested page is skipped, the published PD
 to the input.
 
 Reports include hashes, operation and color policy, profile hashes, changed object references,
-verification status, and diagnostic codes. `--report` refuses an existing file unless
+verification status, and diagnostic codes. Span-local diagnostics include nested invocation paths
+with object references and caller offsets. `--report` refuses an existing file unless
 `--overwrite` is set. If inspection fails before a plan exists, the rejection report contains a
 stable diagnostic code and leaves unverified hashes and page counts as `null`. Report files
 contain no document text, image samples, or credentials; early rejection reports also omit parser

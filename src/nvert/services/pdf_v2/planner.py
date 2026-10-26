@@ -53,7 +53,7 @@ from nvert.services.pdf_v2.types import (
 
 logger = logging.getLogger(__name__)
 
-PLAN_SCHEMA_VERSION = 8
+PLAN_SCHEMA_VERSION = 9
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -87,6 +87,15 @@ type _UseKey = tuple[Channel, int]
 
 
 @dataclass(frozen=True, slots=True)
+class InvocationFrame:
+    """Identify one nested content invocation and its call site."""
+
+    kind: str
+    stream: ObjectRef
+    caller_offset: int
+
+
+@dataclass(frozen=True, slots=True)
 class PlanBlocker:
     """Identify a feature that prevents the requested transformation."""
 
@@ -95,6 +104,7 @@ class PlanBlocker:
     stream: ObjectRef | None
     offset: int | None
     message: str
+    invocation_path: tuple[InvocationFrame, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -210,6 +220,35 @@ def _ref(span: NativeSpan) -> ObjectRef:
     return ObjectRef(span.object_number, span.generation)
 
 
+def _invocation_path(
+    page: NativePage, span_index: int | None
+) -> tuple[InvocationFrame, ...] | None:
+    if span_index is None or span_index < 0:
+        return None
+    owner = next(
+        (
+            index
+            for index in range(len(page.invocations) - 1, -1, -1)
+            if page.invocations[index].owns(span_index)
+        ),
+        None,
+    )
+    if owner is None:
+        return None
+    frames: list[InvocationFrame] = []
+    while owner:
+        invocation = page.invocations[owner]
+        frames.append(
+            InvocationFrame(
+                invocation.kind,
+                ObjectRef(invocation.object_number, invocation.generation),
+                page.spans[invocation.caller_span].offset,
+            )
+        )
+        owner = invocation.parent
+    return tuple(reversed(frames))
+
+
 def _operand_components(page: NativePage, op: NativeColorOp) -> Components | None:
     try:
         return tuple(parse_number(page.spans[index].raw) for index in numeric_spans(op))
@@ -280,6 +319,7 @@ class _PagePlanner:
                 _ref(location) if location is not None else None,
                 location.offset if location is not None else None,
                 message,
+                _invocation_path(self._page, span),
             )
         )
 
@@ -647,6 +687,7 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
                 _ref(span) if span is not None else None,
                 span.offset if span is not None else None,
                 blocker.message,
+                _invocation_path(page, blocker.span),
             )
         )
     return blockers
@@ -903,6 +944,7 @@ def _background_blocker(page: NativePage, background: PageBackground, message: s
         _ref(span) if span is not None else None,
         span.offset if span is not None else None,
         message,
+        _invocation_path(page, background.span),
     )
 
 
@@ -1062,6 +1104,7 @@ def _plan_strict_bytes(
                     _ref(span),
                     span.offset,
                     str(failure),
+                    _invocation_path(native.pages[page_index], span_index),
                 )
             )
         # One independent reader serves every planning stage; the verifier opens its own.

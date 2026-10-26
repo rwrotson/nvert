@@ -92,7 +92,8 @@ use this engine. The retained V1 processor is not used by the CLI.
    publisher returns the verifier's changed-object inventory for the result report. PDF and report
    files are published individually with temporary files; if reporting fails after PDF publication,
    the previous output and report are restored. An inspection error before planning produces a
-   rejection report with unverified input facts set to `null` and no parser payload.
+   rejection report with unverified input facts set to `null` and no parser payload. Span-local
+   planner blockers carry invocation frames from validated native page records.
 
 ## Adding a document format
 

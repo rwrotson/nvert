@@ -21,6 +21,7 @@ from nvert.services.pdf_v2 import (
 )
 from nvert.services.pdf_v2.errors import PdfV2Error, VerificationError
 from nvert.services.pdf_v2.patches import apply_content_patches
+from nvert.services.pdf_v2.report import transform_report
 from nvert.services.pdf_v2.resolve import SpaceBuilder
 from nvert.services.pdf_v2.types import (
     ContentPatch,
@@ -208,6 +209,48 @@ def test_nested_forms_take_the_outer_form_color() -> None:
 
     assert _edits(source, plan) == {outer.read_bytes(): b"0.75 G /In Do"}
     _verified(source, plan)
+
+
+def test_report_locates_repeated_nested_form_blockers() -> None:
+    document = _Document()
+    inner = document.pdf.make_stream(
+        b"0 0 0 1 k 0 0 1 1 re f",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=pikepdf.Array([0, 0, 10, 10]),
+    )
+    document.form("/Out", b"/In Do /In Do", Resources=pikepdf.Dictionary(XObject={"/In": inner}))
+    document.page(b"/Out Do")
+    source = document.save()
+
+    plan = plan_bytes(source, _PRESERVE)
+    report = transform_report(inspect_bytes(source), plan, None)
+    diagnostics = report["diagnostics"]
+
+    assert plan.rejected
+    assert isinstance(diagnostics, list)
+    assert [item["code"] for item in diagnostics] == [
+        "MISSING_SOURCE_PROFILE",
+        "MISSING_SOURCE_PROFILE",
+    ]
+    with pikepdf.open(BytesIO(source)) as pdf:
+        saved_outer = pdf.pages[0].Resources.XObject.Out
+        saved_inner = saved_outer.Resources.XObject.In
+        assert [item["invocation_path"] for item in diagnostics] == [
+            [
+                {
+                    "kind": "form",
+                    "object": {"number": saved_outer.objgen[0], "generation": 0},
+                    "caller_offset": 5,
+                },
+                {
+                    "kind": "form",
+                    "object": {"number": saved_inner.objgen[0], "generation": 0},
+                    "caller_offset": offset,
+                },
+            ]
+            for offset in (4, 11)
+        ]
 
 
 @pytest.mark.parametrize("mode", range(8))

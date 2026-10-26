@@ -122,6 +122,7 @@ def test_partial_mode_skips_entire_unsupported_page(content_pdf: Build, tmp_path
     assert [blocker.code for blocker in plan.skipped_blockers] == [
         RejectionCode.MISSING_SOURCE_PROFILE
     ]
+    assert plan.skipped_blockers[0].invocation_path == ()
     assert len(plan.canvases) == 1
     source_path = tmp_path / "input.pdf"
     output_path = tmp_path / "output.pdf"

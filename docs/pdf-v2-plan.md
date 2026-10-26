@@ -3037,8 +3037,10 @@ conservatively rejected when page selection excludes any page. Page-atomic parti
 `--allow-partial --report` now skips pages with local blockers, replans the remaining pages,
 and publishes a verified PDF and report with exit code 4. An unisolatable shared dependency still
 rejects the request. Parser and early worker failures now publish redacted reports before a plan
-exists, with unverified hashes and page counts marked `null`. Diagnostic invocation paths,
-platform wheels, full corpus qualification, and the release viewer matrix remain open.
+exists, with unverified hashes and page counts marked `null`. Span-local planner diagnostics now
+include validated nested invocation paths; document-level and object-level diagnostics have no
+invocation path. Platform wheels, full corpus qualification, and the release viewer matrix remain
+open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

@@ -27,7 +27,7 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 3
+REPORT_SCHEMA_VERSION = 4
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -151,7 +151,18 @@ def transform_report(
                 "page": blocker.page_index + 1 if blocker.page_index is not None else None,
                 "object": _reference(blocker.stream),
                 "offset": blocker.offset,
-                "invocation_path": None,
+                "invocation_path": (
+                    [
+                        {
+                            "kind": frame.kind,
+                            "object": _reference(frame.stream),
+                            "caller_offset": frame.caller_offset,
+                        }
+                        for frame in blocker.invocation_path
+                    ]
+                    if blocker.invocation_path is not None
+                    else None
+                ),
                 "message": blocker.message,
                 "disposition": disposition,
             }
