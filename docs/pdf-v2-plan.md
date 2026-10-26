@@ -3044,6 +3044,10 @@ environments outside the checkout and probes the installed native extension. The
 probe also confirms RSS rejection and records that a hard `RLIMIT_AS` cap is unavailable on the
 tested macOS host; the 512 MiB default remains a monitored soft RSS limit. Other platform wheels,
 full corpus qualification, and the release viewer matrix remain open.
+The native qualification artifact now includes license-file hashes for the installed qpdf and
+Little CMS libraries, verifies the package license in both archives, and records that there are no
+bundled ICC profiles. End-to-end CLI fixtures for invert, background, replace, and set now check
+incremental publication, report hashes, and independently parsed text, links, and metadata.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

@@ -79,8 +79,11 @@ uv run --locked --package nvert-native python packages/nvert-native/tools/qualif
 The qualification command prints the native package version, pinned Python build requirements,
 default `ScanPolicy` and `WorkerPolicy` resource limits, and SHA-256 hashes for the installed
 extension, the libqpdf and Little CMS shared libraries selected by `pkg-config`, and the sdist and
-wheel in `dist/`. It also verifies that the wheel contains the tested extension. CI saves the JSON
-record and distribution archives as a run artifact.
+wheel in `dist/`. It records the installed libraries' license-file hashes and declared SPDX IDs,
+verifies that both archives contain the package's MIT license, and records that no ICC profiles are
+bundled. Embedded and user-supplied profiles are identified by hash in transformation reports.
+It also verifies that the wheel contains the tested extension. CI saves the JSON record and
+distribution archives as a run artifact.
 
 The archive qualification command creates separate temporary environments for the wheel and
 source archive, installs each archive, and checks direct and isolated inspection of a minimal PDF
