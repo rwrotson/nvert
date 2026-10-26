@@ -56,6 +56,7 @@ _SCENARIOS = (
 )
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
+_HIGH_DPI = 300
 _FIXTURES = ("solid", "mixed")
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
@@ -238,11 +239,82 @@ def _entry(
     return entry
 
 
-def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[str, object]]:
+def _failures(entries: list[dict[str, object]]) -> list[dict[str, object]]:
+    return [
+        entry
+        for entry in entries
+        if any(
+            isinstance(check, dict) and check["status"] not in {"PASS", "SKIPPED"}
+            for check in (entry["geometry"], entry["expected_color"], entry.get("inversion_oracle"))
+        )
+    ]
+
+
+def _manual_checklist() -> str:
+    rows = [
+        "# Manual viewer qualification",
+        "",
+        "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
+        "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
+        "and the link where present. Record the viewer version, device, date, and any difference.",
+        "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
+        "",
+        "| Fixture | Command | Source | Output | Expected | Report | Preview | Acrobat | Mobile |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+    ]
+    for fixture in _FIXTURES:
+        for scenario in _SCENARIOS:
+            stem = f"{fixture}-{scenario.name}"
+            rows.append(
+                f"| {fixture} | {scenario.name} | [{fixture}-source.pdf]({fixture}-source.pdf) "
+                f"| [{stem}.pdf]({stem}.pdf) | [{stem}-expected.pdf]({stem}-expected.pdf) "
+                f"| [{stem}.json]({stem}.json) | ☐ | ☐ | ☐ |"
+            )
+    return "\n".join((*rows, ""))
+
+
+def _export_package(root: Path, destination: Path, matrix: bytes) -> None:
+    """Publish synthetic viewer fixtures without replacing earlier manual notes."""
+    if destination.exists():
+        raise FileExistsError(f"manual viewer package already exists: {destination}")
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=".nvert-viewer-", dir=destination.parent))
+    try:
+        filenames = {"matrix.json"}
+        for fixture in _FIXTURES:
+            filenames.add(f"{fixture}-source.pdf")
+            for scenario in _SCENARIOS:
+                stem = f"{fixture}-{scenario.name}"
+                filenames.update((f"{stem}.pdf", f"{stem}-expected.pdf", f"{stem}.json"))
+        (stage / "matrix.json").write_bytes(matrix)
+        for name in sorted(filenames - {"matrix.json"}):
+            shutil.copyfile(root / name, stage / name)
+        hashes = {name: _sha256(stage / name) for name in sorted(filenames)}
+        (stage / "manifest.json").write_text(
+            json.dumps({"schema_version": 1, "files": hashes}, indent=2) + "\n"
+        )
+        (stage / "SHA256SUMS").write_text(
+            "".join(f"{digest}  {name}\n" for name, digest in hashes.items())
+        )
+        (stage / "README.md").write_text(_manual_checklist())
+        stage.rename(destination)
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def run_matrix(
+    output: Path,
+    engines: tuple[str, ...] = _ENGINES,
+    *,
+    dpis: tuple[int, ...] = _DPIS,
+    export_dir: Path | None = None,
+) -> list[dict[str, object]]:
     """Qualify installed CLI colors against independently rendered fixtures."""
     executable = shutil.which("nvert")
     if executable is None:
         raise RuntimeError("installed nvert CLI is required")
+    if export_dir is not None and export_dir.exists():
+        raise FileExistsError(f"manual viewer package already exists: {export_dir}")
     with tempfile.TemporaryDirectory(prefix="nvert-release-matrix-") as directory:
         root = Path(directory)
         entries: list[dict[str, object]] = []
@@ -264,7 +336,7 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
                 )
                 for engine in engines:
                     entries.extend(
-                        _entry(source, transformed, expected, case, (engine, dpi)) for dpi in _DPIS
+                        _entry(source, transformed, expected, case, (engine, dpi)) for dpi in dpis
                     )
         result: dict[str, object] = {
             "schema_version": 2,
@@ -275,10 +347,14 @@ def run_matrix(output: Path, engines: tuple[str, ...] = _ENGINES) -> list[dict[s
             "source_sha256": sources,
             "engines": selected_environment_fingerprint(engines),
             "selected_engines": engines,
+            "dpis": dpis,
             "entries": entries,
         }
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(result, indent=2) + "\n")
+        matrix = (json.dumps(result, indent=2) + "\n").encode()
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_bytes(matrix)
+        if export_dir is not None and not _failures(entries):
+            _export_package(root, export_dir, matrix)
     return entries
 
 
@@ -288,6 +364,8 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("qa-reports/release-matrix.json"))
     parser.add_argument("--with-poppler", action="store_true")
     parser.add_argument("--with-pdfjs", action="store_true")
+    parser.add_argument("--with-300-dpi", action="store_true")
+    parser.add_argument("--export-dir", type=Path)
     arguments = parser.parse_args()
     if arguments.with_poppler and shutil.which("pdftocairo") is None:
         parser.error("--with-poppler requires pdftocairo on PATH")
@@ -301,15 +379,12 @@ def main() -> None:
         *(("poppler",) if arguments.with_poppler else ()),
         *(("pdfjs",) if arguments.with_pdfjs else ()),
     )
-    entries = run_matrix(arguments.output, engines)
-    failures = [
-        entry
-        for entry in entries
-        if any(
-            isinstance(check, dict) and check["status"] not in {"PASS", "SKIPPED"}
-            for check in (entry["geometry"], entry["expected_color"], entry.get("inversion_oracle"))
-        )
-    ]
+    dpis = (*_DPIS, _HIGH_DPI) if arguments.with_300_dpi else _DPIS
+    try:
+        entries = run_matrix(arguments.output, engines, dpis=dpis, export_dir=arguments.export_dir)
+    except FileExistsError as error:
+        parser.error(str(error))
+    failures = _failures(entries)
     sys.stdout.write(f"{len(entries) - len(failures)}/{len(entries)} viewer cases passed\n")
     sys.stdout.write(f"{arguments.output}\n")
     if failures:

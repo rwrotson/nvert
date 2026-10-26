@@ -44,6 +44,7 @@ uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check # local renderer checks; never in CI
+uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-300-dpi # --export-dir qa-reports/viewer-fixtures-YYYY-MM-DD
 uv run --group qa poe corpus-fetch --tier smoke --seed 0 --local-dir test_files # add --max-gib N to cap
 uv run --group qa poe corpus-select --tier smoke --seed 0
 uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6), --images recolor, --engines pdfium,mupdf,poppler,pdfjs

@@ -3074,7 +3074,7 @@ local offline run; CI resolution remains pending.
 The executable release viewer matrix (2026-10-27) uses the installed CLI and independently
 drawn solid and mixed-feature expected PDFs. All 64 viewer cases pass: invert, background,
 replace, and set at
-72 and 144 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, Poppler 26.10.0, and PDF.js 6.4.299,
+72, 144, and 300 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, Poppler 26.10.0, and PDF.js 6.4.299,
 with T1 geometry and exact expected pixels. The solid cases also pass T2; mixed-image inversion
 marks T2 skipped because viewer color conversion makes direct sample inversion an unsuitable oracle.
 The mixed fixture
@@ -3087,8 +3087,10 @@ lock files into its run identity,
 and applies T3 to every selected pair. A local synthetic end-to-end corpus run passed with all four
 engines, including 24 pairwise T3 records. A full external four-engine run, browser and manual
 viewers, and broader complex-feature release fixtures remain open. The local `release-matrix` task
-passes 64/64 cases. `qa-check` passed 262 tests and `poe check` passed 2,433 Python tests
-at 95.04% coverage and 166 native sanitizer cases; the strict documentation build also passed.
+passes 96/96 cases. An opt-in export packages the synthetic PDFs, CLI reports, automated results,
+checksums, and an unfilled checklist for Preview, Acrobat Reader, and mobile viewers. Manual viewer
+results remain pending. `qa-check` passed 263 tests and `poe check` passed 2,433 Python tests
+at 95.05% coverage and 166 native sanitizer cases; the strict documentation build also passed.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

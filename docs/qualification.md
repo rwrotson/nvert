@@ -29,16 +29,16 @@ full-page gray fill and a white foreground rectangle; its inversion also runs th
 mixed fixture adds text, a Form XObject, an RGB image, and a URI link. Its inversion recolors image
 samples. An independent pypdf read checks text, page geometry, link URI, and title preservation.
 T2 is marked skipped for mixed-image inversion because viewer color conversion makes direct sample
-inversion an unsuitable oracle. Both fixtures cover all four V2 color commands at 72 and
-144 DPI in each available engine.
+inversion an unsuitable oracle. Both fixtures cover all four V2 color commands at 72, 144, and
+300 DPI in each available engine.
 
-| Viewer engine | 72 DPI | 144 DPI | Scope |
-| --- | --- | --- | --- |
-| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures |
-| MuPDF 1.28.2 | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures, ICC disabled |
-| Poppler 26.10.0 (`pdftocairo`) | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures with transparent Cairo PNG output |
-| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 8/8 pass | 8/8 pass | Local Node display-layer render of solid and mixed CLI fixtures |
-| macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Manual release checks pending |
+| Viewer engine | 72 DPI | 144 DPI | 300 DPI | Scope |
+| --- | --- | --- | --- | --- |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures |
+| MuPDF 1.28.2 | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures, ICC disabled |
+| Poppler 26.10.0 (`pdftocairo`) | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures with transparent Cairo PNG output |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 8/8 pass | 8/8 pass | 8/8 pass | Local Node display-layer render of solid and mixed CLI fixtures |
+| macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Pending | Manual release checks pending |
 
 The automated result above was recorded on macOS arm64 on 2026-10-27. The broader local synthetic
 suite covers other image types, annotations, patterns, shadings, and supported cases in PDFium and
@@ -53,6 +53,7 @@ Run the matrix locally with the optional QA dependencies:
 uv run --group qa poe release-matrix
 uv run --group qa poe release-matrix --with-poppler
 uv run --group qa poe release-matrix --with-poppler --with-pdfjs
+uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-300-dpi
 ```
 
 The JSON artifact stays in the ignored `qa-reports/release-matrix.json`. It records the operating
@@ -69,6 +70,13 @@ npm ci --prefix qa/pdfjs --ignore-scripts
 
 The Node dependencies stay under ignored `qa/pdfjs/node_modules/`. Their exact versions and
 integrity hashes are in `qa/pdfjs/package-lock.json`.
+
+For manual viewer checks, add `--export-dir qa-reports/viewer-fixtures-YYYY-MM-DD` to the matrix
+command. The new directory contains the source, transformed, and independently drawn expected PDFs;
+the CLI reports; the automated matrix; `manifest.json` and `SHA256SUMS` for integrity; and a blank
+`README.md` checklist for Preview, Acrobat Reader, and a representative mobile viewer. Choose a
+new directory for each run: an existing package is never overwritten. The package records no
+manual result until a reviewer opens the files and fills the checklist.
 
 For a selected corpus, opt into all four renderers with:
 
