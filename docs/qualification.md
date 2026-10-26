@@ -1,0 +1,53 @@
+# V2 qualification and viewer coverage
+
+V2 edits PDF objects and operators and verifies each published revision. `--dry-run` reports
+whether the requested edit is supported before writing an output. The default is strict: an
+unsupported requested edit rejects the output. `--allow-partial --report` can skip whole pages
+when their dependencies can be isolated.
+
+## Feature coverage
+
+| Area | Qualified behavior | Current boundary |
+| --- | --- | --- |
+| Solid paints and text | Invert, replace, and set qualified DeviceGray, DeviceRGB, and profile-aware colors in page content, Forms, and supported Type 3 glyphs. | Unknown required profiles and unsafe shared resources block publication. |
+| Canvas and background | Invert the implicit white canvas, preserve it on request, or set a proven page background. | Ambiguous background geometry blocks the edit. |
+| Complex colors | CalGray, CalRGB, Lab, ICCBased, Indexed, Separation, DeviceN, tiling patterns, and qualified functions and shadings have operator-level contract checks. | A selected CMYK color needs a source profile. Unsupported function maps, sharing, and rendering states block the edit. CalGray pixel rendering remains unqualified in PDFium and MuPDF. |
+| Images | `--images skip` preserves image data. `recolor` handles qualified lossless, inline, mask, and Gray/RGB JPEG cases while checking samples and coverage. | JPX, CCITT, JBIG2, many filter chains, nonopaque matte masks, and other unqualified image cases block recoloring. |
+| Annotations | Qualified static colors, simple appearance streams, and direct Button Widget states can be recolored. | Dynamic appearances, rich text, complex or shared appearance programs, and other Widget forms block the edit. |
+| Credentials and signatures | Qualified encrypted PDFs can be inspected with a supplied password. Signed PDFs can be inspected. | Transformation requiring a nonempty password is blocked. A transformed PDF is not claimed to preserve signature validity. |
+
+This table describes the qualified subset; it does not promise that every document using a listed
+feature can be changed. The planner checks the actual object graph and reports a stable blocker
+when it cannot prove the requested edit safe.
+
+## Automated viewer matrix
+
+The local `release-matrix` task invokes the installed CLI on a synthetic page and compares each
+result against an independently drawn expected PDF. It checks incremental publication, the
+verified report, geometry and coverage (T1), exact expected pixels, and the inversion oracle (T2).
+The fixture has a full-page gray fill and a white foreground rectangle. It covers the four V2
+color commands at 72 and 144 DPI in each available engine.
+
+| Viewer engine | 72 DPI | 144 DPI | Scope |
+| --- | --- | --- | --- |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix |
+| MuPDF 1.28.2 | 4/4 pass | 4/4 pass | Local synthetic solid-color CLI matrix, ICC disabled for the screen-sRGB oracle |
+| Poppler | Pending | Pending | Adapter and release fixture run pending |
+| PDF.js | Pending | Pending | Adapter and release fixture run pending |
+| macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Manual release checks pending |
+
+The automated result above was recorded on macOS arm64 on 2026-10-26. It covers simple solid
+colors only. The broader local synthetic suite covers images, annotations, patterns, shadings,
+and other supported cases in PDFium and MuPDF; it is separate from this release matrix. No
+universal viewer equivalence is claimed.
+
+Run the matrix locally with the optional QA dependencies:
+
+```bash
+uv run --group qa poe release-matrix
+```
+
+The JSON artifact stays in the ignored `qa-reports/release-matrix.json`. It records the operating
+system, Python and package versions, input/output/expected hashes, renderer binary and font hashes,
+render settings, and each check result. Renderer runs are local only; CI does not install the QA
+group or execute this task.

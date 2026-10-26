@@ -103,7 +103,8 @@ Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 ## How It Works
 
 V2 plans byte-level PDF changes, verifies preservation independently, and appends one incremental
-revision. Unsupported requested edits are rejected. See `docs/architecture.md` for details.
+revision. Unsupported requested edits are rejected. See `docs/architecture.md` for details and
+`docs/qualification.md` for feature and viewer coverage.
 
 ## Configuration
 
@@ -132,6 +133,7 @@ uv run poe fmt
 uv run poe test-fast
 uv run poe docs
 uv run poe audit
+uv run --group qa poe release-matrix
 uv build --package nvert-native && uv build --package nvert
 uv run --no-sync python packages/nvert-native/tools/application_qualification.py
 ```

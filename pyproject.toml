@@ -356,6 +356,7 @@ corpus-select = { cmd = "python -m nvert_qa.corpus.select", env = { PYTHONPATH =
 corpus-run = { cmd = "python -m nvert_qa.corpus.run", env = { PYTHONPATH = "qa:src" } }
 corpus-report = { cmd = "python -m nvert_qa.report", env = { PYTHONPATH = "qa:src" } }
 corpus-minimize = { cmd = "python -m nvert_qa.minimize", env = { PYTHONPATH = "qa:src" } }
+release-matrix = { cmd = "python -m nvert_qa.release_matrix", env = { PYTHONPATH = "qa:src" } }
 
 [tool.poe.tasks.audit]
 shell = """

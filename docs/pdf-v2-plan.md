@@ -3061,6 +3061,15 @@ text, a link, and metadata. An independent pypdf read checks those protected pro
 geometry, verified reports, and incremental output. It also exercises dry-run, page-atomic partial
 publication, and strict rejection with their documented exit codes. Both archive types passed the
 local offline run; CI resolution remains pending.
+The first executable release viewer matrix (2026-10-26) uses the installed CLI and independently
+drawn solid-color expected PDFs. All 16 scenarios pass: invert, background, replace, and set at
+72 and 144 DPI in PDFium 156.0.8076.0 and MuPDF 1.28.2, with T1 geometry, exact expected pixels,
+and a T2 inversion check. The ignored local JSON artifact records renderer settings, binary and
+font hashes, package versions, and per-case results. `docs/qualification.md` publishes the tested
+feature and viewer subset. Poppler, PDF.js, manual viewers, and complex-feature release fixtures
+remain open. The local `release-matrix` task passes 16/16 cases, `qa-check` passes 256 tests,
+`poe check` passes 2,433 Python tests at 95.04% coverage and 166 native sanitizer cases, and the
+strict documentation build passes.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
