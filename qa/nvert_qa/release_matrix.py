@@ -57,8 +57,9 @@ _SCENARIOS = (
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
 _HIGH_DPI = 300
-_FIXTURES = ("solid", "mixed", "annotation", "rotated")
+_FIXTURES = ("solid", "mixed", "annotation", "rotated", "alpha")
 _PAGE_ROTATION = 90
+_ALPHA = 0.5
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
 
@@ -71,7 +72,7 @@ def _fixture_scenarios(fixture: str) -> tuple[Scenario, ...]:
     return tuple(
         scenario
         for scenario in _SCENARIOS
-        if fixture != "annotation" or scenario.name != "background"
+        if fixture not in {"annotation", "alpha"} or scenario.name != "background"
     )
 
 
@@ -157,6 +158,13 @@ def _document(
             page.obj.MediaBox = pikepdf.Array([30, 40, 642, 832])
             page.obj.CropBox = pikepdf.Array([60, 80, 582, 752])
             page.obj.Rotate = _PAGE_ROTATION
+        elif fixture == "alpha":
+            page.obj.Resources = pikepdf.Dictionary(
+                ExtGState=pikepdf.Dictionary(
+                    GS0=pikepdf.Dictionary(Type=pikepdf.Name.ExtGState, ca=_ALPHA)
+                )
+            )
+            content += b"q /GS0 gs " + background + b" 170 110 220 200 re f Q\n"
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
 
@@ -240,7 +248,14 @@ def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]
         or original["rotation"] != _PAGE_ROTATION
     ):
         raise RuntimeError("rotated fixture lacks its required page geometry")
+    if fixture == "alpha" and (_alpha_value(source) != _ALPHA or _alpha_value(output) != _ALPHA):
+        raise RuntimeError("alpha fixture failed graphics-state preservation")
     return {"status": "PASS", **transformed}
+
+
+def _alpha_value(path: Path) -> float:
+    with pikepdf.open(path) as pdf:
+        return float(pdf.pages[0].obj.Resources.ExtGState.GS0.ca)
 
 
 def _annotation_color(path: Path) -> tuple[float, ...]:
@@ -283,14 +298,14 @@ def _entry(
         "geometry": _result(geometry),
         "expected_color": _result(pixels),
     }
-    if case.scenario.name == "invert" and case.fixture == "solid":
+    if case.scenario.name == "invert" and case.fixture in {"solid", "rotated"}:
         entry["inversion_oracle"] = _result(color_tier(original, transformed, canvas=False))
     elif case.scenario.name == "invert":
-        reason = (
-            "image samples use renderer color conversion"
-            if case.fixture == "mixed"
-            else "annotation appearance uses independent expected pixels"
-        )
+        reason = {
+            "mixed": "image samples use renderer color conversion",
+            "annotation": "annotation appearance uses independent expected pixels",
+            "alpha": "constant alpha uses independent expected pixels",
+        }[case.fixture]
         entry["inversion_oracle"] = _result(TierResult("T2", "SKIPPED", reason=reason))
     return entry
 
@@ -312,9 +327,8 @@ def _manual_checklist() -> str:
         "",
         "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
         "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
-        "the annotation, page rotation and crop, and the link where present. Record the viewer",
-        "version, device, date,",
-        "and any difference.",
+        "the annotation, page rotation and crop, alpha coverage, and the link where present.",
+        "Record the viewer version, device, date, and any difference.",
         "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
         "",
         "| Fixture | Command | Source | Output | Expected | Report | Preview | Acrobat | Mobile |",

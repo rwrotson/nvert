@@ -7,6 +7,7 @@ import pytest
 
 from nvert_qa.release_matrix import (
     _FIXTURES,
+    _alpha_value,
     _annotation_color,
     _document,
     _export_package,
@@ -74,6 +75,23 @@ def test_rotated_release_fixture_preserves_page_boxes(tmp_path: Path) -> None:
         _preservation(source, changed, "rotated")
 
 
+def test_alpha_release_fixture_preserves_constant_coverage(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="alpha")
+    _document(expected, b"0.8 g", b"0 g", fixture="alpha")
+
+    assert _preservation(source, expected, "alpha")["status"] == "PASS"
+    assert _alpha_value(source) == _alpha_value(expected) == 0.5
+
+    changed = tmp_path / "changed.pdf"
+    with pikepdf.open(expected) as altered:
+        altered.pages[0].obj.Resources.ExtGState.GS0.ca = 0.75
+        altered.save(changed)
+    with pytest.raises(RuntimeError, match="graphics-state preservation"):
+        _preservation(source, changed, "alpha")
+
+
 def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     tmp_path: Path,
 ) -> None:
@@ -91,12 +109,12 @@ def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     _export_package(source, destination, b'{"schema_version":2}\n')
 
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert len(manifest["files"]) == 50
+    assert len(manifest["files"]) == 60
     assert all(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() == digest
         for name, digest in manifest["files"].items()
     )
-    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 50
+    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 60
     assert "[mixed-invert.pdf](mixed-invert.pdf)" in (destination / "README.md").read_text()
     assert "annotation-background" not in (destination / "README.md").read_text()
     with pytest.raises(FileExistsError, match="already exists"):
