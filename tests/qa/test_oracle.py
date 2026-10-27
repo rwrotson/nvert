@@ -1,5 +1,6 @@
 import signal
 import sys
+import zlib
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from io import BytesIO
@@ -340,6 +341,43 @@ def test_classifier_observes_images_but_not_image_masks(
 
     assert classify_page(image.read_bytes(), 0).reasons == ("image_observe",)
     assert classify_page(stencil.read_bytes(), 0).simple
+
+
+def test_classifier_observes_inline_images_in_pages_and_forms(
+    make_pdf: Callable[..., Path],
+) -> None:
+    inline = b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI"
+    stencil = b"BI /W 1 /H 1 /IM true /BPC 1 ID x EI"
+
+    def form_resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(inline)
+        form.Type = pikepdf.Name.XObject
+        form.Subtype = pikepdf.Name.Form
+        form.BBox = pikepdf.Array([0, 0, 1, 1])
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm0=form))
+
+    page = make_pdf(inline, name="inline.pdf")
+    mask = make_pdf(stencil, name="stencil.pdf")
+    form = make_pdf(b"/Fm0 Do", name="form.pdf", resources=form_resources)
+
+    assert classify_page(page.read_bytes(), 0).reasons == ("image_observe",)
+    assert classify_page(mask.read_bytes(), 0).simple
+    assert classify_page(form.read_bytes(), 0).reasons == ("image_observe",)
+
+
+def test_classifier_rejects_overflowing_content_predictor() -> None:
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(612, 792))
+        content = pdf.make_stream(b"")
+        content.write(zlib.compress(b"\x00"), filter=pikepdf.Name.FlateDecode)
+        content.DecodeParms = pikepdf.Dictionary(
+            Predictor=10, Colors=536870913, Columns=1, BitsPerComponent=8
+        )
+        page.obj.Contents = content
+        stream = BytesIO()
+        pdf.save(stream)
+
+    assert classify_page(stream.getvalue(), 0).reasons == ("invalid_content",)
 
 
 def test_drift_compares_color_only_where_engines_agreed() -> None:

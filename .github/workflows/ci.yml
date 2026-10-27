@@ -84,6 +84,8 @@ jobs:
       - run: brew install qpdf little-cms2 pkgconf cmake ninja
       - run: uv venv
       - run: uv pip install --resolution lowest-direct --group dev -e .
+      # Rebuild the workspace extension when uv has a cached editable wheel.
+      - run: uv pip install --reinstall-package nvert-native -e ./packages/nvert-native
       - run: .venv/bin/pytest -W default::DeprecationWarning
 
   # Packaging, docs, and scans do not import the native engine, so this job

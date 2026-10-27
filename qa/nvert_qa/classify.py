@@ -65,6 +65,18 @@ def _images(resources: pikepdf.Dictionary, reasons: set[str]) -> None:
             reasons.add("image_observe")
 
 
+def _inline_images(content: pikepdf.Page | pikepdf.Object, reasons: set[str]) -> None:
+    try:
+        if any(
+            isinstance(instruction, pikepdf.ContentStreamInlineImage)
+            and not instruction.iimage.image_mask
+            for instruction in pikepdf.parse_content_stream(content)
+        ):
+            reasons.add("image_observe")
+    except pikepdf.PdfError, ValueError, RuntimeError:
+        reasons.add("invalid_content")
+
+
 def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:
     # Forms can nest deeper than Python's recursion limit, so the walk keeps an explicit stack.
     font_substitution = False
@@ -87,6 +99,7 @@ def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:
             if _name(xobject.get("/Subtype", "")) != "/Form" or xobject.objgen in seen:
                 continue
             seen.add(xobject.objgen)
+            _inline_images(xobject, reasons)
             # A form without its own resources inherits `current`, which is already scanned.
             if "/Resources" in xobject:
                 pending.append(xobject["/Resources"])
@@ -103,6 +116,7 @@ def _classify(pdf: pikepdf.Pdf, page: int) -> PageClass:
     resources = current.obj.get("/Resources", pikepdf.Dictionary())
     try:
         font_substitution = _resources(resources, reasons)
+        _inline_images(current, reasons)
     except ValueError, TypeError, AttributeError, IndexError:
         # A resource object of an unexpected type makes the page ineligible for T2.
         reasons.add("invalid_resources")

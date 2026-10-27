@@ -100,5 +100,15 @@ The corpus runner repeats each original in separate workers and compares every a
 with its own output. T3 drift checks every pair of selected engines; a failed render skips only
 the affected pairs. Engine selection and binary hashes are part of the run identity, so changing
 the selection starts a separate resumable JSONL run. The four-engine path has a local synthetic
-end-to-end test, and a five-engine fixture passes all ten pairwise T3 checks. No full external
-five-engine corpus result has been published.
+end-to-end test, and a five-engine fixture passes all ten pairwise T3 checks.
+
+A local five-engine run on 2026-10-27 covered the first page of each of the 300 locked smoke PDFs
+at 72 and 144 DPI with `--images skip`. It recorded 129 PASS files, 160 REJECTED files,
+and 11 FAIL files. Ten FAIL files had unavailable original renders. The remaining malformed file
+initially crashed content classification; a targeted rerun after the guard classified its content
+and recorded unavailable original renders. The aggregate run had no T1, T2, or T3 FAIL records:
+3,580 T1 and 7,140 T3 comparisons passed, while 20 T3 comparisons skipped because the engines
+disagreed on the original dimensions. Of 1,290 T2 records, 935 passed the strict color oracle;
+355 were observation-mode passes that retain measured deviations. This first-page lane does not
+qualify the remaining pages or replace a full external five-engine corpus run. The run and its
+HTML/JSON report stay under the ignored local `qa-reports/corpus-five-engine/runs/` directory.

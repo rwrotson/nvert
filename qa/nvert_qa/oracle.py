@@ -101,13 +101,18 @@ _FULL_PIXEL = 1 - 1e-6
 
 
 def on_page(page: RenderedPage) -> NDArray[np.bool_]:
-    """Mark pixels the page covers completely; the last row or column may lie partly off-page."""
+    """Mark fully covered pixels, excluding any fractional outer row or column."""
     rows, columns = page.rgba.shape[:2]
     mask = np.ones((rows, columns), dtype=np.bool_)
     if page.page_extent_px is not None:
         width, height = page.page_extent_px
         mask[:, np.arange(columns) + _FULL_PIXEL > width] = False
-        mask[np.arange(rows) + _FULL_PIXEL > height, :] = False
+        partial_rows = np.arange(rows) + _FULL_PIXEL > height
+        if page.identity.name == "pdfkit":
+            # PDFKit places the fractional page row at the top of its bitmap.
+            mask[: np.count_nonzero(partial_rows), :] = False
+        else:
+            mask[partial_rows, :] = False
     return mask
 
 

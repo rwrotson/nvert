@@ -3088,7 +3088,7 @@ its inversion uses independent expected pixels.
 The mixed fixture checks text, a Form XObject, RGB image recoloring, and a URI link, with independent text, link,
 page box, and title preservation checks. The ignored local JSON artifact records renderer settings,
 binary and font hashes, package versions, and per-case results. `docs/qualification.md` publishes
-the tested feature and viewer subset. The published external corpus result still uses PDFium and
+the tested feature and viewer subset. The earlier full-page external corpus result uses PDFium and
 MuPDF. The corpus runner accepts Poppler, PDF.js, and PDFKit through `--engines`, hashes their
 renderer binaries and local inputs into its run identity, and applies T3 to every selected pair.
 A local synthetic end-to-end corpus run passed with four engines, including 24 pairwise T3 records;
@@ -3096,8 +3096,23 @@ a five-engine fixture passed all ten pairwise T3 checks. A full external five-en
 and manual viewers, and broader complex-feature release fixtures remain open. The local `release-matrix` task
 passes 270/270 cases. An opt-in export packages the synthetic PDFs, CLI reports, automated results,
 checksums, and an unfilled checklist for Preview, Acrobat Reader, and mobile viewers. Manual viewer
-results remain pending. `qa-check` passed 268 tests and `poe check` passed 2,433 Python tests
+results remain pending. `qa-check` passed 270 tests and `poe check` passed 2,433 Python tests
 at 95.05% coverage and 166 native sanitizer cases; the strict documentation build also passed.
+An isolated lowest-direct dependency installation initially failed 60 inline-image tests with a
+cached editable `nvert-native` extension. Rebuilding that workspace package made the inline-image
+suite pass 576/576 and the full lowest-dependency suite pass 2,433/2,433. The CI `lowest` job now
+rebuilds the local extension before pytest.
+A local five-engine external smoke run checked the first page of all 300 locked PDFs at 72 and
+144 DPI with `images=skip`: 129 PASS, 160 REJECTED, and 11 FAIL files. The aggregate run had no
+T1, T2, or T3 FAIL records. It recorded 3,580 T1 and 7,140 T3 passes, 20 T3 skips for original
+dimension disagreement, 935 strict T2 passes, and 355 observation-mode T2 passes with measured
+deviations. Ten FAIL files could not render in at least one engine before transformation. An
+eleventh malformed file first crashed QA content classification; its targeted rerun after the
+guard recorded unavailable original renders. PDFKit's fractional page edge and skipped inline
+images now receive the appropriate T1/T3 mask and T2 classification. This selected-page result
+does not qualify the remaining pages or complete the full external five-engine lane.
+After the final malformed-predictor guard, 34 focused QA tests and strict QA type checking passed;
+the full `qa-check` result above predates that narrow guard.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
