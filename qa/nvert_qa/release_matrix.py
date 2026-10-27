@@ -67,7 +67,16 @@ _SCENARIOS = (
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
 _HIGH_DPI = 300
-_FIXTURES = ("solid", "mixed", "annotation", "rotated", "alpha", "shared_form")
+_FIXTURES = (
+    "solid",
+    "mixed",
+    "annotation",
+    "rotated",
+    "alpha",
+    "shared_form",
+    "tiling_pattern",
+    "axial_shading",
+)
 _PAGE_ROTATION = 90
 _SHARED_PAGE_COUNT = 2
 _ALPHA = 0.5
@@ -83,7 +92,8 @@ def _fixture_scenarios(fixture: str) -> tuple[Scenario, ...]:
     return tuple(
         scenario
         for scenario in _SCENARIOS
-        if fixture not in {"annotation", "alpha"} or scenario.name != "background"
+        if (fixture not in {"annotation", "alpha"} or scenario.name != "background")
+        and (fixture not in {"tiling_pattern", "axial_shading"} or scenario.name == "invert")
     )
 
 
@@ -103,13 +113,51 @@ def _add_annotation(pdf: pikepdf.Pdf, page: pikepdf.Page, gray: float) -> None:
     page.obj.Annots = pikepdf.Array([pdf.make_indirect(annotation)])
 
 
+def _add_complex_color(
+    pdf: pikepdf.Pdf, page: pikepdf.Page, fixture: str, *, inverted: bool
+) -> bytes:
+    if fixture == "tiling_pattern":
+        cell = pdf.make_stream(
+            (b"0.6 g" if inverted else b"0.4 g") + b" 0 0 5 5 re f\n",
+            PatternType=1,
+            PaintType=1,
+            TilingType=1,
+            BBox=[0, 0, 10, 10],
+            XStep=10,
+            YStep=10,
+            Resources=pikepdf.Dictionary(),
+        )
+        page.obj.Resources = pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=cell))
+        return b"/Pattern cs /P0 scn 72 72 200 100 re f\n"
+    function = pdf.make_indirect(
+        pikepdf.Dictionary(
+            FunctionType=2,
+            Domain=[0, 1],
+            C0=[0.8 if inverted else 0.2],
+            C1=[0.2 if inverted else 0.8],
+            N=1,
+        )
+    )
+    shading = pdf.make_indirect(
+        pikepdf.Dictionary(
+            ShadingType=2,
+            ColorSpace=pikepdf.Name.DeviceGray,
+            Coords=[72, 72, 272, 172],
+            Function=function,
+            Extend=[True, True],
+        )
+    )
+    page.obj.Resources = pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+    return b"q 72 72 200 100 re W n /S0 sh Q\n"
+
+
 def _document(
     path: Path,
     background: bytes,
     foreground: bytes,
     *,
     fixture: str,
-    invert_image: bool = False,
+    inverted: bool = False,
 ) -> None:
     with pikepdf.new() as pdf:
         page = pdf.add_blank_page(page_size=(612, 792))
@@ -122,7 +170,7 @@ def _document(
             form.Resources = pikepdf.Dictionary()
             samples = (
                 bytes(255 - component for component in _IMAGE_SAMPLES)
-                if invert_image
+                if inverted
                 else _IMAGE_SAMPLES
             )
             image = pdf.make_stream(samples)
@@ -142,7 +190,7 @@ def _document(
                     )
                 ),
             )
-            text_color = b"0 g" if invert_image else b"1 g"
+            text_color = b"0 g" if inverted else b"1 g"
             content += (
                 b"q 1 0 0 1 320 300 cm /Fm1 Do Q\n"
                 b"q 128 0 0 128 320 100 cm /Im1 Do Q\n"
@@ -194,6 +242,8 @@ def _document(
                 + b" 180 240 160 120 re f\n"
                 + b"q 1 0 0 1 72 480 cm /Fm1 Do Q\n"
             )
+        elif fixture in {"tiling_pattern", "axial_shading"}:
+            content += _add_complex_color(pdf, page, fixture, inverted=inverted)
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
 
@@ -351,6 +401,8 @@ def _entry(
             "mixed": "image samples use renderer color conversion",
             "annotation": "annotation appearance uses independent expected pixels",
             "alpha": "constant alpha uses independent expected pixels",
+            "tiling_pattern": "tiling pattern uses independent expected pixels",
+            "axial_shading": "axial shading uses independent expected pixels",
         }[case.fixture]
         entry["inversion_oracle"] = _result(TierResult("T2", "SKIPPED", reason=reason))
     return entry
@@ -373,8 +425,8 @@ def _manual_checklist() -> str:
         "",
         "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
         "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
-        "the annotation, page rotation and crop, alpha coverage, shared Form, and link",
-        "where present.",
+        "Inspect annotations, page rotation and crop, alpha coverage, shared Forms, patterns,",
+        "shadings, and links where present.",
         "Record the viewer version, device, date, and any difference.",
         "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
         "",
@@ -456,7 +508,7 @@ def run_matrix(
                     scenario.background,
                     scenario.foreground,
                     fixture=fixture,
-                    invert_image=scenario.name == "invert",
+                    inverted=scenario.name == "invert",
                 )
                 if fixture == "annotation" and _annotation_color(transformed) != _annotation_color(
                     expected

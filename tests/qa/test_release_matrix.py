@@ -21,7 +21,7 @@ def test_mixed_release_fixture_preserves_structure_and_inverts_image(tmp_path: P
     source = tmp_path / "source.pdf"
     expected = tmp_path / "expected.pdf"
     _document(source, b"0.2 g", b"1 g", fixture="mixed")
-    _document(expected, b"0.8 g", b"0 g", fixture="mixed", invert_image=True)
+    _document(expected, b"0.8 g", b"0 g", fixture="mixed", inverted=True)
 
     assert _preservation(source, expected, "mixed")["status"] == "PASS"
     with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
@@ -130,6 +130,31 @@ def test_shared_form_release_fixture_checks_both_pages_and_resource_identity(
         _preservation(source, unshared, "shared_form")
 
 
+@pytest.mark.parametrize("fixture", ["tiling_pattern", "axial_shading"])
+def test_complex_color_release_fixtures_have_independent_expected_colors(
+    tmp_path: Path, fixture: str
+) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture=fixture)
+    _document(expected, b"0.8 g", b"0 g", fixture=fixture, inverted=True)
+
+    assert _preservation(source, expected, fixture)["status"] == "PASS"
+    with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
+        if fixture == "tiling_pattern":
+            before = original.pages[0].obj.Resources.Pattern.P0.read_bytes()
+            after = inverted.pages[0].obj.Resources.Pattern.P0.read_bytes()
+            assert before == b"0.4 g 0 0 5 5 re f\n"
+            assert after == b"0.6 g 0 0 5 5 re f\n"
+        else:
+            before_function = original.pages[0].obj.Resources.Shading.S0.Function
+            after_function = inverted.pages[0].obj.Resources.Shading.S0.Function
+            assert tuple(float(value) for value in before_function.C0) == (0.2,)
+            assert tuple(float(value) for value in after_function.C0) == (0.8,)
+            assert tuple(float(value) for value in before_function.C1) == (0.8,)
+            assert tuple(float(value) for value in after_function.C1) == (0.2,)
+
+
 def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     tmp_path: Path,
 ) -> None:
@@ -147,12 +172,12 @@ def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     _export_package(source, destination, b'{"schema_version":2}\n')
 
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert len(manifest["files"]) == 73
+    assert len(manifest["files"]) == 81
     assert all(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() == digest
         for name, digest in manifest["files"].items()
     )
-    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 73
+    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 81
     assert "[mixed-invert.pdf](mixed-invert.pdf)" in (destination / "README.md").read_text()
     assert "annotation-background" not in (destination / "README.md").read_text()
     with pytest.raises(FileExistsError, match="already exists"):

@@ -3121,6 +3121,12 @@ The expanded matrix passed 390/390 cases at 72, 144, and 300 DPI across PDFium, 
 PDF.js, and PDFKit. The local two-engine run passed 104/104 cases. This qualifies shared-Form
 rendering for the synthetic fixture; external full-corpus pages and manual viewers remain open.
 The full local `qa-check` passed 272 tests with strict QA type checking.
+Further viewer qualification (2026-10-28): Colored tiling-pattern and axial-shading inversion now
+have independently drawn release fixtures. Their source and expected cell and function colors are
+checked separately, and the installed CLI output matches exact expected pixels in PDFium, MuPDF,
+Poppler, PDF.js, and PDFKit at 72, 144, and 300 DPI. The eight-fixture matrix passed 420/420 cases;
+the default two-engine run passed 112/112. This covers those simple synthetic programs only;
+complex patterns, mesh shadings, full external-corpus pages, and manual viewers remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
