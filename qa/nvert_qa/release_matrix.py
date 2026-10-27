@@ -57,13 +57,37 @@ _SCENARIOS = (
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
 _HIGH_DPI = 300
-_FIXTURES = ("solid", "mixed")
+_FIXTURES = ("solid", "mixed", "annotation")
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
 
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _fixture_scenarios(fixture: str) -> tuple[Scenario, ...]:
+    return tuple(
+        scenario
+        for scenario in _SCENARIOS
+        if fixture != "annotation" or scenario.name != "background"
+    )
+
+
+def _add_annotation(pdf: pikepdf.Pdf, page: pikepdf.Page, gray: float) -> None:
+    appearance = pdf.make_stream(f"{gray} g 0 0 100 100 re f".encode())
+    appearance.Type = pikepdf.Name.XObject
+    appearance.Subtype = pikepdf.Name.Form
+    appearance.BBox = pikepdf.Array([0, 0, 100, 100])
+    annotation = pikepdf.Dictionary(
+        Type=pikepdf.Name.Annot,
+        Subtype=pikepdf.Name.Square,
+        Rect=pikepdf.Array([100, 72, 200, 172]),
+        F=4,
+        C=pikepdf.Array([gray]),
+        AP=pikepdf.Dictionary(N=pdf.make_indirect(appearance)),
+    )
+    page.obj.Annots = pikepdf.Array([pdf.make_indirect(annotation)])
 
 
 def _document(
@@ -126,6 +150,8 @@ def _document(
                 ]
             )
             pdf.docinfo["/Title"] = "Release viewer fixture"
+        elif fixture == "annotation":
+            _add_annotation(pdf, page, float(background.split()[0]))
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
 
@@ -170,14 +196,18 @@ def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path, fixt
 def _structure(path: Path) -> dict[str, object]:
     reader = PdfReader(path)
     page = reader.pages[0]
-    links = tuple(
-        str(annotation.get_object()["/A"]["/URI"]) for annotation in page.get("/Annots", ())
+    annotations = tuple(annotation.get_object() for annotation in page.get("/Annots", ()))
+    links = tuple(str(node["/A"]["/URI"]) for node in annotations if "/A" in node)
+    shapes = tuple(
+        (str(node["/Subtype"]), tuple(str(value) for value in node["/Rect"]))
+        for node in annotations
     )
     return {
         "pages": len(reader.pages),
         "media_box": tuple(str(value) for value in page.mediabox),
         "text": page.extract_text(),
         "links": links,
+        "annotations": shapes,
         "title": reader.metadata.title if reader.metadata is not None else None,
     }
 
@@ -193,7 +223,17 @@ def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]
         or original["title"] != "Release viewer fixture"
     ):
         raise RuntimeError("mixed fixture lacks its required protected properties")
+    if fixture == "annotation" and original["annotations"] != (
+        ("/Square", ("100", "72", "200", "172")),
+    ):
+        raise RuntimeError("annotation fixture lacks its required Square annotation")
     return {"status": "PASS", **transformed}
+
+
+def _annotation_color(path: Path) -> tuple[float, ...]:
+    with pikepdf.open(path) as pdf:
+        annotation = pdf.pages[0].obj.Annots[0]
+        return tuple(float(component) for component in annotation.C)
 
 
 def _result(result: TierResult) -> dict[str, object]:
@@ -233,9 +273,12 @@ def _entry(
     if case.scenario.name == "invert" and case.fixture == "solid":
         entry["inversion_oracle"] = _result(color_tier(original, transformed, canvas=False))
     elif case.scenario.name == "invert":
-        entry["inversion_oracle"] = _result(
-            TierResult("T2", "SKIPPED", reason="image samples use renderer color conversion")
+        reason = (
+            "image samples use renderer color conversion"
+            if case.fixture == "mixed"
+            else "annotation appearance uses independent expected pixels"
         )
+        entry["inversion_oracle"] = _result(TierResult("T2", "SKIPPED", reason=reason))
     return entry
 
 
@@ -256,14 +299,15 @@ def _manual_checklist() -> str:
         "",
         "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
         "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
-        "and the link where present. Record the viewer version, device, date, and any difference.",
+        "the annotation, and the link where present. Record the viewer version, device, date,",
+        "and any difference.",
         "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
         "",
         "| Fixture | Command | Source | Output | Expected | Report | Preview | Acrobat | Mobile |",
         "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for fixture in _FIXTURES:
-        for scenario in _SCENARIOS:
+        for scenario in _fixture_scenarios(fixture):
             stem = f"{fixture}-{scenario.name}"
             rows.append(
                 f"| {fixture} | {scenario.name} | [{fixture}-source.pdf]({fixture}-source.pdf) "
@@ -283,7 +327,7 @@ def _export_package(root: Path, destination: Path, matrix: bytes) -> None:
         filenames = {"matrix.json"}
         for fixture in _FIXTURES:
             filenames.add(f"{fixture}-source.pdf")
-            for scenario in _SCENARIOS:
+            for scenario in _fixture_scenarios(fixture):
                 stem = f"{fixture}-{scenario.name}"
                 filenames.update((f"{stem}.pdf", f"{stem}-expected.pdf", f"{stem}.json"))
         (stage / "matrix.json").write_bytes(matrix)
@@ -323,7 +367,7 @@ def run_matrix(
             source = root / f"{fixture}-source.pdf"
             _document(source, b"0.2 g", b"1 g", fixture=fixture)
             sources[fixture] = _sha256(source)
-            for scenario in _SCENARIOS:
+            for scenario in _fixture_scenarios(fixture):
                 transformed = _run_cli(executable, source, scenario, root, fixture)
                 case = Case(fixture, scenario, _preservation(source, transformed, fixture))
                 expected = root / f"{fixture}-{scenario.name}-expected.pdf"
@@ -334,6 +378,10 @@ def run_matrix(
                     fixture=fixture,
                     invert_image=scenario.name == "invert",
                 )
+                if fixture == "annotation" and _annotation_color(transformed) != _annotation_color(
+                    expected
+                ):
+                    raise RuntimeError(f"{scenario.name} failed annotation color comparison")
                 for engine in engines:
                     entries.extend(
                         _entry(source, transformed, expected, case, (engine, dpi)) for dpi in dpis

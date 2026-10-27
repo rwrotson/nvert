@@ -22,23 +22,25 @@ when it cannot prove the requested edit safe.
 
 ## Automated viewer matrix
 
-The local `release-matrix` task invokes the installed CLI on two synthetic PDFs and compares each
+The local `release-matrix` task invokes the installed CLI on three synthetic PDFs and compares each
 result against an independently drawn expected PDF. It checks incremental publication, the
 verified report, geometry and coverage (T1), and exact expected pixels. The solid fixture has a
 full-page gray fill and a white foreground rectangle; its inversion also runs the T2 oracle. The
 mixed fixture adds text, a Form XObject, an RGB image, and a URI link. Its inversion recolors image
 samples. An independent pypdf read checks text, page geometry, link URI, and title preservation.
-T2 is marked skipped for mixed-image inversion because viewer color conversion makes direct sample
-inversion an unsuitable oracle. Both fixtures cover all four V2 color commands at 72, 144, and
-300 DPI in each available engine.
+The annotation fixture adds a visible Square appearance and checks its `/C` color and rectangle.
+It covers invert, replace, and set; background rejects this painting appearance by design. T2 is
+marked skipped for mixed-image and annotation inversion; both use independently drawn expected
+pixels. The solid and mixed fixtures cover all four V2 color commands. All supported cases run at
+72, 144, and 300 DPI in each available engine.
 
 | Viewer engine | 72 DPI | 144 DPI | 300 DPI | Scope |
 | --- | --- | --- | --- | --- |
-| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures |
-| MuPDF 1.28.2 | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures, ICC disabled |
-| Poppler 26.10.0 (`pdftocairo`) | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures with transparent Cairo PNG output |
-| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 8/8 pass | 8/8 pass | 8/8 pass | Local Node display-layer render of solid and mixed CLI fixtures |
-| PDFKit 1451.5.3 (macOS 26.5.1) | 8/8 pass | 8/8 pass | 8/8 pass | Local PDFKit page drawing through a Swift helper |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 11/11 pass | 11/11 pass | 11/11 pass | Solid, mixed, and annotation CLI fixtures |
+| MuPDF 1.28.2 | 11/11 pass | 11/11 pass | 11/11 pass | Three CLI fixtures, ICC disabled |
+| Poppler 26.10.0 (`pdftocairo`) | 11/11 pass | 11/11 pass | 11/11 pass | Three CLI fixtures with transparent Cairo PNG output |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 11/11 pass | 11/11 pass | 11/11 pass | Local Node display-layer render of three CLI fixtures |
+| PDFKit 1451.5.3 (macOS 26.5.1) | 11/11 pass | 11/11 pass | 11/11 pass | Local PDFKit page drawing through a Swift helper |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Pending | Manual release checks pending |
 
 The automated result above was recorded on macOS arm64 on 2026-10-27. The broader local synthetic
