@@ -22,7 +22,7 @@ when it cannot prove the requested edit safe.
 
 ## Automated viewer matrix
 
-The local `release-matrix` task invokes the installed CLI on five synthetic PDFs and compares each
+The local `release-matrix` task invokes the installed CLI on six synthetic PDFs and compares each
 result against an independently drawn expected PDF. It checks incremental publication, the
 verified report, geometry and coverage (T1), and exact expected pixels. The solid fixture has a
 full-page gray fill and a white foreground rectangle; its inversion also runs the T2 oracle. The
@@ -33,20 +33,22 @@ It covers invert, replace, and set; background rejects this painting appearance 
 rotated fixture has a nonzero `/MediaBox`, a smaller `/CropBox`, and `/Rotate 90`; an independent
 read checks their preservation. Its inversion also runs T2. The alpha fixture paints an overlapping
 path with constant `/ca 0.5` and checks that the graphics state and coverage survive recoloring.
-It covers invert, replace, and set. T2 is marked skipped for mixed-image, annotation, and alpha
-inversion; these use independently drawn expected pixels. Solid, mixed, and rotated fixtures cover
+It covers invert, replace, and set. The shared-Form fixture has two pages that use one Form XObject;
+the matrix checks both pages, the shared resource reference, and independently drawn expected colors.
+T2 is marked skipped for mixed-image, annotation, and alpha inversion; these use independently drawn
+expected pixels. Solid, mixed, rotated, and shared-Form fixtures cover
 all four V2 color commands. All supported cases run at 72, 144, and 300 DPI in each available engine.
 
 | Viewer engine | 72 DPI | 144 DPI | 300 DPI | Scope |
 | --- | --- | --- | --- | --- |
-| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 18/18 pass | 18/18 pass | 18/18 pass | Solid, mixed, annotation, rotated, and alpha CLI fixtures |
-| MuPDF 1.28.2 | 18/18 pass | 18/18 pass | 18/18 pass | Five CLI fixtures, ICC disabled |
-| Poppler 26.10.0 (`pdftocairo`) | 18/18 pass | 18/18 pass | 18/18 pass | Five CLI fixtures with transparent Cairo PNG output |
-| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 18/18 pass | 18/18 pass | 18/18 pass | Local Node display-layer render of five CLI fixtures |
-| PDFKit 1451.5.3 (macOS 26.5.1) | 18/18 pass | 18/18 pass | 18/18 pass | Local PDFKit page drawing through a Swift helper |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 26/26 pass | 26/26 pass | 26/26 pass | Six CLI fixtures, including both shared-Form pages |
+| MuPDF 1.28.2 | 26/26 pass | 26/26 pass | 26/26 pass | Six CLI fixtures, ICC disabled |
+| Poppler 26.10.0 (`pdftocairo`) | 26/26 pass | 26/26 pass | 26/26 pass | Six CLI fixtures with transparent Cairo PNG output |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 26/26 pass | 26/26 pass | 26/26 pass | Local Node display-layer render of six CLI fixtures |
+| PDFKit 1451.5.3 (macOS 26.5.1) | 26/26 pass | 26/26 pass | 26/26 pass | Local PDFKit page drawing through a Swift helper |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Pending | Manual release checks pending |
 
-The automated result above was recorded on macOS arm64 on 2026-10-27. The broader local synthetic
+The 390 automated cases above passed on macOS arm64 on 2026-10-28. The broader local synthetic
 suite covers other image types, annotations, patterns, shadings, and supported cases in PDFium and
 MuPDF; it is separate from this release matrix. Poppler, PDF.js, and PDFKit can join local corpus
 runs with `--engines`; the published external corpus result still covers PDFium and MuPDF. The

@@ -36,6 +36,16 @@ class Case:
     fixture: str
     scenario: Scenario
     preservation: dict[str, object]
+    page_count: int
+
+
+@dataclass(frozen=True, slots=True)
+class FixtureDocuments:
+    """Hold the original, transformed, and independently drawn PDFs."""
+
+    source: Path
+    output: Path
+    expected: Path
 
 
 _SCENARIOS = (
@@ -57,8 +67,9 @@ _SCENARIOS = (
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
 _HIGH_DPI = 300
-_FIXTURES = ("solid", "mixed", "annotation", "rotated", "alpha")
+_FIXTURES = ("solid", "mixed", "annotation", "rotated", "alpha", "shared_form")
 _PAGE_ROTATION = 90
+_SHARED_PAGE_COUNT = 2
 _ALPHA = 0.5
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
@@ -165,6 +176,24 @@ def _document(
                 )
             )
             content += b"q /GS0 gs " + background + b" 170 110 220 200 re f Q\n"
+        elif fixture == "shared_form":
+            form = pdf.make_stream(foreground + b" 0 0 80 80 re f\n")
+            form.Type = pikepdf.Name.XObject
+            form.Subtype = pikepdf.Name.Form
+            form.BBox = pikepdf.Array([0, 0, 80, 80])
+            form.Resources = pikepdf.Dictionary()
+            shared = pdf.make_indirect(form)
+            page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm1=shared))
+            content += b"q 1 0 0 1 320 300 cm /Fm1 Do Q\n"
+            second = pdf.add_blank_page(page_size=(612, 792))
+            second.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm1=shared))
+            second.obj.Contents = pdf.make_stream(
+                background
+                + b" 0 0 612 792 re f\n"
+                + foreground
+                + b" 180 240 160 120 re f\n"
+                + b"q 1 0 0 1 72 480 cm /Fm1 Do Q\n"
+            )
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
 
@@ -208,23 +237,37 @@ def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path, fixt
 
 def _structure(path: Path) -> dict[str, object]:
     reader = PdfReader(path)
-    page = reader.pages[0]
-    annotations = tuple(annotation.get_object() for annotation in page.get("/Annots", ()))
-    links = tuple(str(node["/A"]["/URI"]) for node in annotations if "/A" in node)
-    shapes = tuple(
-        (str(node["/Subtype"]), tuple(str(value) for value in node["/Rect"]))
-        for node in annotations
-    )
+    page_structures: list[dict[str, object]] = []
+    for page in reader.pages:
+        annotations = tuple(annotation.get_object() for annotation in page.get("/Annots", ()))
+        page_structures.append(
+            {
+                "media_box": tuple(str(value) for value in page.mediabox),
+                "crop_box": tuple(str(value) for value in page.cropbox),
+                "rotation": int(page.get("/Rotate", 0)),
+                "text": page.extract_text(),
+                "links": tuple(str(node["/A"]["/URI"]) for node in annotations if "/A" in node),
+                "annotations": tuple(
+                    (str(node["/Subtype"]), tuple(str(value) for value in node["/Rect"]))
+                    for node in annotations
+                ),
+            }
+        )
     return {
         "pages": len(reader.pages),
-        "media_box": tuple(str(value) for value in page.mediabox),
-        "crop_box": tuple(str(value) for value in page.cropbox),
-        "rotation": int(page.get("/Rotate", 0)),
-        "text": page.extract_text(),
-        "links": links,
-        "annotations": shapes,
+        **page_structures[0],
+        "page_structures": tuple(page_structures),
         "title": reader.metadata.title if reader.metadata is not None else None,
     }
+
+
+def _shared_form(path: Path) -> bool:
+    with pikepdf.open(path) as pdf:
+        if len(pdf.pages) != _SHARED_PAGE_COUNT:
+            return False
+        first = pdf.pages[0].obj.Resources.XObject.Fm1
+        second = pdf.pages[1].obj.Resources.XObject.Fm1
+        return first.objgen == second.objgen and first.objgen[0] > 0
 
 
 def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]:
@@ -250,6 +293,8 @@ def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]
         raise RuntimeError("rotated fixture lacks its required page geometry")
     if fixture == "alpha" and (_alpha_value(source) != _ALPHA or _alpha_value(output) != _ALPHA):
         raise RuntimeError("alpha fixture failed graphics-state preservation")
+    if fixture == "shared_form" and (not _shared_form(source) or not _shared_form(output)):
+        raise RuntimeError("shared Form fixture failed resource-sharing preservation")
     return {"status": "PASS", **transformed}
 
 
@@ -274,31 +319,32 @@ def _result(result: TierResult) -> dict[str, object]:
 
 
 def _entry(
-    source: Path,
-    output: Path,
-    expected: Path,
+    documents: FixtureDocuments,
     case: Case,
     setting: tuple[str, int],
+    *,
+    page: int,
 ) -> dict[str, object]:
     engine, dpi = setting
-    original: RenderedPage = render_isolated(source.read_bytes(), engine, 0, dpi)
-    transformed = render_isolated(output.read_bytes(), engine, 0, dpi)
-    reference = render_isolated(expected.read_bytes(), engine, 0, dpi)
+    original: RenderedPage = render_isolated(documents.source.read_bytes(), engine, page, dpi)
+    transformed = render_isolated(documents.output.read_bytes(), engine, page, dpi)
+    reference = render_isolated(documents.expected.read_bytes(), engine, page, dpi)
     geometry = geometry_tier(original, transformed)
     pixels = identity_tier(reference, transformed)
     entry: dict[str, object] = {
         "scenario": case.scenario.name,
         "fixture": case.fixture,
+        "page": page + 1,
         "engine": engine,
         "dpi": dpi,
-        "output_sha256": _sha256(output),
-        "expected_sha256": _sha256(expected),
+        "output_sha256": _sha256(documents.output),
+        "expected_sha256": _sha256(documents.expected),
         "identity": transformed.identity.as_dict(),
         "preservation": case.preservation,
         "geometry": _result(geometry),
         "expected_color": _result(pixels),
     }
-    if case.scenario.name == "invert" and case.fixture in {"solid", "rotated"}:
+    if case.scenario.name == "invert" and case.fixture in {"solid", "rotated", "shared_form"}:
         entry["inversion_oracle"] = _result(color_tier(original, transformed, canvas=False))
     elif case.scenario.name == "invert":
         reason = {
@@ -327,7 +373,8 @@ def _manual_checklist() -> str:
         "",
         "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
         "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
-        "the annotation, page rotation and crop, alpha coverage, and the link where present.",
+        "the annotation, page rotation and crop, alpha coverage, shared Form, and link",
+        "where present.",
         "Record the viewer version, device, date, and any difference.",
         "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
         "",
@@ -397,7 +444,12 @@ def run_matrix(
             sources[fixture] = _sha256(source)
             for scenario in _fixture_scenarios(fixture):
                 transformed = _run_cli(executable, source, scenario, root, fixture)
-                case = Case(fixture, scenario, _preservation(source, transformed, fixture))
+                case = Case(
+                    fixture,
+                    scenario,
+                    _preservation(source, transformed, fixture),
+                    len(PdfReader(source).pages),
+                )
                 expected = root / f"{fixture}-{scenario.name}-expected.pdf"
                 _document(
                     expected,
@@ -410,9 +462,12 @@ def run_matrix(
                     expected
                 ):
                     raise RuntimeError(f"{scenario.name} failed annotation color comparison")
+                documents = FixtureDocuments(source, transformed, expected)
                 for engine in engines:
                     entries.extend(
-                        _entry(source, transformed, expected, case, (engine, dpi)) for dpi in dpis
+                        _entry(documents, case, (engine, dpi), page=page)
+                        for page in range(case.page_count)
+                        for dpi in dpis
                     )
         result: dict[str, object] = {
             "schema_version": 2,

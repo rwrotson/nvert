@@ -13,6 +13,7 @@ from nvert_qa.release_matrix import (
     _export_package,
     _fixture_scenarios,
     _preservation,
+    _shared_form,
 )
 
 
@@ -92,6 +93,43 @@ def test_alpha_release_fixture_preserves_constant_coverage(tmp_path: Path) -> No
         _preservation(source, changed, "alpha")
 
 
+def test_shared_form_release_fixture_checks_both_pages_and_resource_identity(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="shared_form")
+    _document(expected, b"0.8 g", b"0 g", fixture="shared_form")
+
+    assert _shared_form(source)
+    assert _shared_form(expected)
+    structure = _preservation(source, expected, "shared_form")
+    assert structure["pages"] == 2
+    page_structures = structure["page_structures"]
+    assert isinstance(page_structures, tuple)
+    assert len(page_structures) == 2
+
+    changed = tmp_path / "changed.pdf"
+    with pikepdf.open(expected) as altered:
+        altered.pages[1].obj.MediaBox = pikepdf.Array([0, 0, 300, 300])
+        altered.save(changed)
+    with pytest.raises(RuntimeError, match="structure preservation"):
+        _preservation(source, changed, "shared_form")
+
+    unshared = tmp_path / "unshared.pdf"
+    with pikepdf.open(expected) as altered:
+        original = altered.pages[1].obj.Resources.XObject.Fm1
+        separate = altered.make_stream(original.read_bytes())
+        separate.Type = pikepdf.Name.XObject
+        separate.Subtype = pikepdf.Name.Form
+        separate.BBox = pikepdf.Array([0, 0, 80, 80])
+        separate.Resources = pikepdf.Dictionary()
+        altered.pages[1].obj.Resources.XObject.Fm1 = separate
+        altered.save(unshared)
+    with pytest.raises(RuntimeError, match="resource-sharing preservation"):
+        _preservation(source, unshared, "shared_form")
+
+
 def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     tmp_path: Path,
 ) -> None:
@@ -109,12 +147,12 @@ def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     _export_package(source, destination, b'{"schema_version":2}\n')
 
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert len(manifest["files"]) == 60
+    assert len(manifest["files"]) == 73
     assert all(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() == digest
         for name, digest in manifest["files"].items()
     )
-    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 60
+    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 73
     assert "[mixed-invert.pdf](mixed-invert.pdf)" in (destination / "README.md").read_text()
     assert "annotation-background" not in (destination / "README.md").read_text()
     with pytest.raises(FileExistsError, match="already exists"):

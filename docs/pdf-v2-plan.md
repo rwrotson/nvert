@@ -3073,7 +3073,8 @@ geometry, verified reports, and incremental output. It also exercises dry-run, p
 publication, and strict rejection with their documented exit codes. Both archive types passed the
 local offline run; CI resolution remains pending.
 The executable release viewer matrix (2026-10-27) uses the installed CLI and independently
-drawn solid, mixed-feature, annotation, rotated-page, and constant-alpha expected PDFs. All 270 viewer cases pass:
+drawn solid, mixed-feature, annotation, rotated-page, and constant-alpha expected PDFs. Its first
+five-fixture run passed 270 viewer cases:
 invert, background, replace, and set for solid, mixed, and rotated fixtures, plus invert, replace,
 and set for a visible Square annotation and an alpha-overlap fixture, at 72, 144, and 300 DPI in
 PDFium 156.0.8076.0, MuPDF 1.28.2,
@@ -3096,7 +3097,7 @@ a five-engine fixture passed all ten pairwise T3 checks. A full external five-en
 and manual viewers, and broader complex-feature release fixtures remain open. The local `release-matrix` task
 passes 270/270 cases. An opt-in export packages the synthetic PDFs, CLI reports, automated results,
 checksums, and an unfilled checklist for Preview, Acrobat Reader, and mobile viewers. Manual viewer
-results remain pending. `qa-check` passed 270 tests and `poe check` passed 2,433 Python tests
+results remain pending. The five-fixture `qa-check` passed 270 tests and `poe check` passed 2,433 Python tests
 at 95.05% coverage and 166 native sanitizer cases; the strict documentation build also passed.
 An isolated lowest-direct dependency installation initially failed 60 inline-image tests with a
 cached editable `nvert-native` extension. Rebuilding that workspace package made the inline-image
@@ -3113,6 +3114,13 @@ images now receive the appropriate T1/T3 mask and T2 classification. This select
 does not qualify the remaining pages or complete the full external five-engine lane.
 After the final malformed-predictor guard, 34 focused QA tests and strict QA type checking passed;
 the full `qa-check` result above predates that narrow guard.
+Further release-matrix progress (2026-10-28): A two-page fixture now invokes one shared Form
+XObject from both pages. The independent expected PDFs cover all four color commands, and the
+matrix checks every page's geometry, pixels, protected structure, and shared resource reference.
+The expanded matrix passed 390/390 cases at 72, 144, and 300 DPI across PDFium, MuPDF, Poppler,
+PDF.js, and PDFKit. The local two-engine run passed 104/104 cases. This qualifies shared-Form
+rendering for the synthetic fixture; external full-corpus pages and manual viewers remain open.
+The full local `qa-check` passed 272 tests with strict QA type checking.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
