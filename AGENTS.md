@@ -44,7 +44,7 @@ uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check # local renderer checks; never in CI
-uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-300-dpi # --export-dir qa-reports/viewer-fixtures-YYYY-MM-DD
+uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-pdfkit --with-300-dpi # build qa/pdfkit/render.swift first; --export-dir qa-reports/viewer-fixtures-YYYY-MM-DD
 uv run --group qa poe corpus-fetch --tier smoke --seed 0 --local-dir test_files # add --max-gib N to cap
 uv run --group qa poe corpus-select --tier smoke --seed 0
 uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6), --images recolor, --engines pdfium,mupdf,poppler,pdfjs
@@ -238,7 +238,7 @@ Tests run in parallel (pytest-xdist) and in random order (pytest-randomly); warn
 
 ### Local render qualification
 
-`qa/nvert_qa/` is a local-only harness (Sections 9.7–9.8 of `docs/pdf-v2-plan.md`) using the `qa` dependency group, which CI never installs; import-linter forbids `nvert` from importing it or the renderers. `render.py` renders PDFium/MuPDF pages in bounded worker processes (MuPDF with ICC off, matching the screen-sRGB policy), `oracle.py` holds tiers T0–T3 with tolerances from `qa/tolerances.toml`, `corpus/` fetches, selects, and runs the external corpus, `report.py` writes HTML/JSON summaries, and `minimize.py` reduces a failure to one page. Tests live in `tests/qa/` (excluded from `poe test`). Corpus files, locks, runs, reports, and minimized pages stay under `--corpus-dir` (default `~/.cache/nvert-corpus`) and are never committed.
+`qa/nvert_qa/` is a local-only harness (Sections 9.7–9.8 of `docs/pdf-v2-plan.md`) using the `qa` dependency group, which CI never installs; import-linter forbids `nvert` from importing it or the renderers. `render.py` renders PDFium/MuPDF pages and opt-in Poppler/PDF.js/PDFKit pages in bounded worker processes (MuPDF with ICC off, matching the screen-sRGB policy), `oracle.py` holds tiers T0–T3 with tolerances from `qa/tolerances.toml`, `corpus/` fetches, selects, and runs the external corpus, `report.py` writes HTML/JSON summaries, and `minimize.py` reduces a failure to one page. Tests live in `tests/qa/` (excluded from `poe test`). Corpus files, locks, runs, reports, and minimized pages stay under `--corpus-dir` (default `~/.cache/nvert-corpus`) and are never committed.
 
 ### Type Checking
 

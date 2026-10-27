@@ -2,6 +2,7 @@ import functools
 import hashlib
 import importlib.metadata
 import json
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -148,22 +149,40 @@ def selected_environment_fingerprint(engines: tuple[str, ...]) -> dict[str, str]
         identity["poppler_version"] = (version.stderr or version.stdout).splitlines()[0]
         identity["poppler_binary"] = _file_hash(path)
     if "pdfjs" in engines:
-        root = Path(__file__).resolve().parents[1] / "pdfjs"
-        binaries = list((root / "node_modules").rglob("*.node"))
-        node = shutil.which("node")
-        if node is None or len(binaries) != 1:
-            raise ValueError("PDF.js requires Node.js and npm ci --prefix qa/pdfjs")
-        for name, path in {
-            "pdfjs_bundle": root / "node_modules/pdfjs-dist/legacy/build/pdf.mjs",
-            "canvas_binary": binaries[0],
-            "node_binary": Path(node).resolve(strict=True),
-            "npm_lock": root / "package-lock.json",
-            "render_script": root / "render.mjs",
-        }.items():
-            if not path.is_file():
-                raise ValueError(f"PDF.js dependency is missing: {name}")
-            identity[name] = _file_hash(path)
+        identity.update(_pdfjs_fingerprint())
+    if "pdfkit" in engines:
+        identity.update(_pdfkit_fingerprint())
     return identity
+
+
+def _pdfjs_fingerprint() -> dict[str, str]:
+    root = Path(__file__).resolve().parents[1] / "pdfjs"
+    binaries = list((root / "node_modules").rglob("*.node"))
+    node = shutil.which("node")
+    if node is None or len(binaries) != 1:
+        raise ValueError("PDF.js requires Node.js and npm ci --prefix qa/pdfjs")
+    paths = {
+        "pdfjs_bundle": root / "node_modules/pdfjs-dist/legacy/build/pdf.mjs",
+        "canvas_binary": binaries[0],
+        "node_binary": Path(node).resolve(strict=True),
+        "npm_lock": root / "package-lock.json",
+        "render_script": root / "render.mjs",
+    }
+    if missing := next((name for name, path in paths.items() if not path.is_file()), None):
+        raise ValueError(f"PDF.js dependency is missing: {missing}")
+    return {name: _file_hash(path) for name, path in paths.items()}
+
+
+def _pdfkit_fingerprint() -> dict[str, str]:
+    binary = Path(__file__).resolve().parents[1] / "pdfkit/build/pdfkit-render"
+    source = binary.parents[1] / "render.swift"
+    if platform.system() != "Darwin" or not binary.is_file():
+        raise ValueError("PDFKit requires macOS and a built qa/pdfkit renderer")
+    return {
+        "pdfkit_renderer": _file_hash(binary),
+        "pdfkit_source": _file_hash(source),
+        "macos_version": platform.mac_ver()[0],
+    }
 
 
 class _PdfiumDocument:
@@ -453,15 +472,88 @@ class PdfjsEngine:
         return _PdfjsDocument(pdf_bytes)
 
 
-_ENGINE_TYPES: dict[str, type[PdfiumEngine | MupdfEngine | PopplerEngine | PdfjsEngine]] = {
+class _PdfkitDocument:
+    def __init__(self, pdf_bytes: bytes) -> None:
+        binary = Path(__file__).resolve().parents[1] / "pdfkit/build/pdfkit-render"
+        if platform.system() != "Darwin" or not binary.is_file():
+            raise RuntimeError("macOS and a built qa/pdfkit renderer are required")
+        self._binary = binary
+        self._binary_hash = _file_hash(binary)
+        self._temporary = tempfile.TemporaryDirectory(prefix="nvert-pdfkit-")
+        self._root = Path(self._temporary.name)
+        self._source = self._root / "source.pdf"
+        self._source.write_bytes(pdf_bytes)
+        with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
+            self._sizes = tuple(_PopplerDocument._page_size(page) for page in pdf.pages)
+        self.page_count = len(self._sizes)
+
+    def page_size(self, page: int) -> tuple[float, float]:
+        return self._sizes[page]
+
+    def render(self, page: int, dpi: int) -> RenderedPage:
+        stem = self._root / f"page-{page + 1}-{dpi}"
+        image_path = stem.with_suffix(".png")
+        metadata_path = stem.with_suffix(".json")
+        result = subprocess.run(  # noqa: S603 - fixed renderer binary and arguments
+            [
+                str(self._binary),
+                str(self._source),
+                str(page),
+                str(dpi),
+                str(image_path),
+                str(metadata_path),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=55,
+        )
+        if result.returncode != 0:
+            raise RuntimeError(f"PDFKit render failed: {result.stderr[-1000:]}")
+        metadata = json.loads(metadata_path.read_text())
+        if metadata["pageCount"] != self.page_count:
+            raise RuntimeError("PDFKit page count differs from the fixture")
+        with Image.open(image_path) as image:
+            rgba = np.asarray(image.convert("RGBA")).copy()
+        identity = EngineIdentity(
+            name=PdfkitEngine.name,
+            version=f"PDFKit {metadata['pdfkitVersion']} / macOS {metadata['macOSVersion']}",
+            library_sha256=self._binary_hash,
+            dpi=dpi,
+            antialiasing="coregraphics-default",
+            icc=True,
+            annotations=True,
+            forms=True,
+            font_list_sha256=_font_hash(),
+        )
+        return RenderedPage(rgba, identity, (), ())
+
+    def close(self) -> None:
+        self._temporary.cleanup()
+
+
+class PdfkitEngine:
+    """Render local macOS fixtures through PDFKit and Core Graphics."""
+
+    name = "pdfkit"
+
+    def open(self, pdf_bytes: bytes) -> OpenDocument:
+        """Open a PDF for PDFKit release fixture rendering."""
+        return _PdfkitDocument(pdf_bytes)
+
+
+_ENGINE_TYPES: dict[
+    str, type[PdfiumEngine | MupdfEngine | PopplerEngine | PdfjsEngine | PdfkitEngine]
+] = {
     "pdfium": PdfiumEngine,
     "mupdf": MupdfEngine,
     "poppler": PopplerEngine,
     "pdfjs": PdfjsEngine,
+    "pdfkit": PdfkitEngine,
 }
 # Corpus runs default to PDFium and MuPDF; other engines require explicit selection.
 ENGINE_NAMES = ("pdfium", "mupdf")
-OPTIONAL_ENGINE_NAMES = ("poppler", "pdfjs")
+OPTIONAL_ENGINE_NAMES = ("poppler", "pdfjs", "pdfkit")
 # A rendered page array is height x width x channels.
 IMAGE_DIMENSIONS = 3
 

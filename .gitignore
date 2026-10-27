@@ -118,6 +118,7 @@ venv.bak/
 /site
 qa-reports/
 qa/pdfjs/node_modules/
+qa/pdfkit/build/
 .corpus/
 
 # mypy

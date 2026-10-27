@@ -31,6 +31,7 @@ from nvert_qa.report import build_report, save_images
 _PDFJS_BUNDLE = (
     Path(__file__).resolve().parents[2] / "qa/pdfjs/node_modules/pdfjs-dist/legacy/build/pdf.mjs"
 )
+_PDFKIT_RENDERER = Path(__file__).resolve().parents[2] / "qa/pdfkit/build/pdfkit-render"
 
 
 def _lock_fixture(root: Path, source: Path) -> Candidate:
@@ -364,6 +365,43 @@ def test_corpus_run_records_optional_engine_identity(
         )
         == path
     )
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin"
+    or not _PDFKIT_RENDERER.is_file()
+    or shutil.which("pdftocairo") is None
+    or shutil.which("node") is None
+    or not _PDFJS_BUNDLE.is_file(),
+    reason="five local corpus renderers are absent",
+)
+def test_corpus_render_chunk_compares_pdfkit_with_every_engine(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    source = make_pdf(b"1 0 0 rg 0 0 20 20 re f\n")
+    candidate = _lock_fixture(tmp_path / "corpus", source)
+    options = run.RunOptions(
+        ("render",),
+        (72,),
+        1,
+        "r" * 64,
+        "l" * 64,
+        tmp_path / "runs",
+        engines=("pdfium", "mupdf", "poppler", "pdfjs", "pdfkit"),
+    )
+
+    records = run._render_chunk(
+        candidate,
+        options,
+        source=source,
+        outputs={"comment": source},
+        classes={0: None},
+        pages=[0],
+    )
+
+    drift = [item for item in records if item["tier"] == "T3"]
+    assert len(drift) == 10
+    assert all(item["status"] == "PASS" for item in records)
 
 
 def test_chunks_cover_every_page_once(

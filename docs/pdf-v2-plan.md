@@ -716,9 +716,9 @@ bytes where a normal serializer would erase the condition being tested.
 
 ### 9.3 Renderer and viewer matrix
 
-Automate PDFium, MuPDF, PDF.js, and Poppler for supported release fixtures. Use pinned versions and
+Automate PDFium, MuPDF, PDF.js, Poppler, and macOS PDFKit for supported release fixtures. Use pinned versions and
 record build options, fonts, ICC profiles, operating system, page box, DPI, and background policy.
-Use PDFKit/Preview on macOS and Adobe Acrobat/Reader for release qualification; include representative
+Use Preview on macOS and Adobe Acrobat/Reader for manual release qualification; include representative
 mobile viewers in the manual release checklist. Chrome and Edge are not independent engines simply
 because they are different applications.
 
@@ -736,9 +736,10 @@ Sources: [MuPDF rendering tool](https://mupdf.readthedocs.io/en/latest/tools/mut
 [pypdfium2 API](https://pypdfium2.readthedocs.io/en/stable/python_api.html),
 [PDF.js test corpus](https://github.com/mozilla/pdf.js/tree/master/test/pdfs),
 [Poppler `pdftocairo` manual](https://manpages.debian.org/unstable/poppler-utils/pdftocairo.1.en.html),
-and [PDF.js Node rendering example](https://github.com/mozilla/pdf.js/blob/master/examples/node/pdf2png/pdf2png.mjs).
+[PDF.js Node rendering example](https://github.com/mozilla/pdf.js/blob/master/examples/node/pdf2png/pdf2png.mjs),
+and [PDFKit page drawing API](https://developer.apple.com/documentation/pdfkit/pdfpage/draw%28with%3Ato%3A%29).
 
-Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler and PDF.js use the same
+Section 9.7 specifies the concrete harness for PDFium and MuPDF. Poppler, PDF.js, and PDFKit use the same
 isolated render interface for release fixtures and opt-in corpus runs. Corpus T3 checks every
 selected engine pair. All renderer runs are local (Section 9.6).
 
@@ -799,7 +800,7 @@ runs structural checks only.
 | --- | --- |
 | Every change (CI) | Existing Python checks; native unit tests; writer regression suite; small synthetic structural preservation suite. No renderers. |
 | Native changes (CI) | ASan/UBSan jobs, compiler warnings, native coverage, binding lifetime/error tests. |
-| Local render qualification | Synthetic render suite and harness self-tests (Section 9.7); smoke external corpus (Section 9.8); four-engine rendering; bounded fuzzing; repeated-update and resource-limit tests. Run before each stage boundary that changes output. |
+| Local render qualification | Synthetic render suite and harness self-tests (Section 9.7); smoke external corpus (Section 9.8); five-engine rendering on macOS; bounded fuzzing; repeated-update and resource-limit tests. Run before each stage boundary that changes output. |
 | Release | Full supported-feature matrix; macOS/Linux/Windows wheels; Python 3.14; lowest supported dependencies; PDFKit and Acrobat/manual viewer checks. Before tagging, run local render qualification on the full external corpus and the local books; record only counts and engine identities in this document. |
 
 Keep the existing 95% Python branch-coverage gate. Track native coverage separately; Python
@@ -3072,24 +3073,23 @@ geometry, verified reports, and incremental output. It also exercises dry-run, p
 publication, and strict rejection with their documented exit codes. Both archive types passed the
 local offline run; CI resolution remains pending.
 The executable release viewer matrix (2026-10-27) uses the installed CLI and independently
-drawn solid and mixed-feature expected PDFs. All 64 viewer cases pass: invert, background,
-replace, and set at
-72, 144, and 300 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2, Poppler 26.10.0, and PDF.js 6.4.299,
-with T1 geometry and exact expected pixels. The solid cases also pass T2; mixed-image inversion
+drawn solid and mixed-feature expected PDFs. All 120 viewer cases pass: invert, background,
+replace, and set at 72, 144, and 300 DPI in PDFium 156.0.8076.0, MuPDF 1.28.2,
+Poppler 26.10.0, PDF.js 6.4.299, and PDFKit 1451.5.3 on macOS 26.5.1, with T1 geometry and
+exact expected pixels. The solid cases also pass T2; mixed-image inversion
 marks T2 skipped because viewer color conversion makes direct sample inversion an unsuitable oracle.
-The mixed fixture
-checks text, a Form XObject, RGB image recoloring, and a URI link, with independent text, link,
+The mixed fixture checks text, a Form XObject, RGB image recoloring, and a URI link, with independent text, link,
 page box, and title preservation checks. The ignored local JSON artifact records renderer settings,
 binary and font hashes, package versions, and per-case results. `docs/qualification.md` publishes
 the tested feature and viewer subset. The published external corpus result still uses PDFium and
-MuPDF. The corpus runner accepts Poppler and PDF.js through `--engines`, hashes their binaries and
-lock files into its run identity,
-and applies T3 to every selected pair. A local synthetic end-to-end corpus run passed with all four
-engines, including 24 pairwise T3 records. A full external four-engine run, browser and manual
-viewers, and broader complex-feature release fixtures remain open. The local `release-matrix` task
-passes 96/96 cases. An opt-in export packages the synthetic PDFs, CLI reports, automated results,
+MuPDF. The corpus runner accepts Poppler, PDF.js, and PDFKit through `--engines`, hashes their
+renderer binaries and local inputs into its run identity, and applies T3 to every selected pair.
+A local synthetic end-to-end corpus run passed with four engines, including 24 pairwise T3 records;
+a five-engine fixture passed all ten pairwise T3 checks. A full external five-engine run, browser
+and manual viewers, and broader complex-feature release fixtures remain open. The local `release-matrix` task
+passes 120/120 cases. An opt-in export packages the synthetic PDFs, CLI reports, automated results,
 checksums, and an unfilled checklist for Preview, Acrobat Reader, and mobile viewers. Manual viewer
-results remain pending. `qa-check` passed 263 tests and `poe check` passed 2,433 Python tests
+results remain pending. `qa-check` passed 265 tests and `poe check` passed 2,433 Python tests
 at 95.05% coverage and 166 native sanitizer cases; the strict documentation build also passed.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
@@ -3109,7 +3109,7 @@ Acceptance:
   behavior is documented before enabling the V2 CLI.
 - Release viewer matrix is executed and results are attached to qualification artifacts.
 - Available local corpus passes full structural checks and selected/full render lanes as specified.
-- Local render qualification passes on the full external corpus tier, with Poppler and PDF.js added
+- Local render qualification passes on the full external corpus tier, with Poppler, PDF.js, and PDFKit added
   through the same engine adapter; only counts and engine identities are recorded here.
 - V1 is never invoked as a hidden fallback. Migration and known limitations are documented.
 

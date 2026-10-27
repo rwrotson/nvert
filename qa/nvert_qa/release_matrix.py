@@ -364,6 +364,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("qa-reports/release-matrix.json"))
     parser.add_argument("--with-poppler", action="store_true")
     parser.add_argument("--with-pdfjs", action="store_true")
+    parser.add_argument("--with-pdfkit", action="store_true")
     parser.add_argument("--with-300-dpi", action="store_true")
     parser.add_argument("--export-dir", type=Path)
     arguments = parser.parse_args()
@@ -374,10 +375,14 @@ def main() -> None:
     )
     if arguments.with_pdfjs and (shutil.which("node") is None or not pdfjs_bundle.is_file()):
         parser.error("--with-pdfjs requires Node.js and npm ci --prefix qa/pdfjs")
+    pdfkit_binary = Path(__file__).resolve().parents[1] / "pdfkit/build/pdfkit-render"
+    if arguments.with_pdfkit and (sys.platform != "darwin" or not pdfkit_binary.is_file()):
+        parser.error("--with-pdfkit requires macOS and a built qa/pdfkit renderer")
     engines = (
         *_ENGINES,
         *(("poppler",) if arguments.with_poppler else ()),
         *(("pdfjs",) if arguments.with_pdfjs else ()),
+        *(("pdfkit",) if arguments.with_pdfkit else ()),
     )
     dpis = (*_DPIS, _HIGH_DPI) if arguments.with_300_dpi else _DPIS
     try:

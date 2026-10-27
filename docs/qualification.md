@@ -38,13 +38,16 @@ inversion an unsuitable oracle. Both fixtures cover all four V2 color commands a
 | MuPDF 1.28.2 | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures, ICC disabled |
 | Poppler 26.10.0 (`pdftocairo`) | 8/8 pass | 8/8 pass | 8/8 pass | Local solid and mixed CLI fixtures with transparent Cairo PNG output |
 | PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 8/8 pass | 8/8 pass | 8/8 pass | Local Node display-layer render of solid and mixed CLI fixtures |
+| PDFKit 1451.5.3 (macOS 26.5.1) | 8/8 pass | 8/8 pass | 8/8 pass | Local PDFKit page drawing through a Swift helper |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Pending | Manual release checks pending |
 
 The automated result above was recorded on macOS arm64 on 2026-10-27. The broader local synthetic
 suite covers other image types, annotations, patterns, shadings, and supported cases in PDFium and
-MuPDF; it is separate from this release matrix. Poppler and PDF.js can join local corpus runs with
-`--engines`; the published external corpus result still covers PDFium and MuPDF. The PDF.js result
-uses the Node display layer, not a browser's viewer interface.
+MuPDF; it is separate from this release matrix. Poppler, PDF.js, and PDFKit can join local corpus
+runs with `--engines`; the published external corpus result still covers PDFium and MuPDF. The
+PDF.js result uses the Node display layer, not a browser's viewer interface. The PDFKit result uses
+Apple's [page drawing API](https://developer.apple.com/documentation/pdfkit/pdfpage/draw%28with%3Ato%3A%29),
+not Preview's user interface.
 No universal viewer equivalence is claimed.
 
 Run the matrix locally with the optional QA dependencies:
@@ -54,6 +57,7 @@ uv run --group qa poe release-matrix
 uv run --group qa poe release-matrix --with-poppler
 uv run --group qa poe release-matrix --with-poppler --with-pdfjs
 uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-300-dpi
+uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-pdfkit --with-300-dpi
 ```
 
 The JSON artifact stays in the ignored `qa-reports/release-matrix.json`. It records the operating
@@ -70,6 +74,8 @@ npm ci --prefix qa/pdfjs --ignore-scripts
 
 The Node dependencies stay under ignored `qa/pdfjs/node_modules/`. Their exact versions and
 integrity hashes are in `qa/pdfjs/package-lock.json`.
+The PDFKit run requires macOS and the compiled Swift helper described in
+`qa/pdfkit/README.md`. Its binary stays in ignored `qa/pdfkit/build/`.
 
 For manual viewer checks, add `--export-dir qa-reports/viewer-fixtures-YYYY-MM-DD` to the matrix
 command. The new directory contains the source, transformed, and independently drawn expected PDFs;
@@ -78,15 +84,16 @@ the CLI reports; the automated matrix; `manifest.json` and `SHA256SUMS` for inte
 new directory for each run: an existing package is never overwritten. The package records no
 manual result until a reviewer opens the files and fills the checklist.
 
-For a selected corpus, opt into all four renderers with:
+For a selected corpus, opt into all five renderers on macOS with:
 
 ```bash
 uv run --group qa poe corpus-run --tier smoke --checks structure,render \
-  --engines pdfium,mupdf,poppler,pdfjs
+  --engines pdfium,mupdf,poppler,pdfjs,pdfkit
 ```
 
 The corpus runner repeats each original in separate workers and compares every available engine
 with its own output. T3 drift checks every pair of selected engines; a failed render skips only
 the affected pairs. Engine selection and binary hashes are part of the run identity, so changing
 the selection starts a separate resumable JSONL run. The four-engine path has a local synthetic
-end-to-end test; no full external four-engine corpus result has been published.
+end-to-end test, and a five-engine fixture passes all ten pairwise T3 checks. No full external
+five-engine corpus result has been published.
