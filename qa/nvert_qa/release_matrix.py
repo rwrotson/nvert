@@ -57,7 +57,8 @@ _SCENARIOS = (
 _ENGINES = ("pdfium", "mupdf")
 _DPIS = (72, 144)
 _HIGH_DPI = 300
-_FIXTURES = ("solid", "mixed", "annotation")
+_FIXTURES = ("solid", "mixed", "annotation", "rotated")
+_PAGE_ROTATION = 90
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
 
@@ -152,6 +153,10 @@ def _document(
             pdf.docinfo["/Title"] = "Release viewer fixture"
         elif fixture == "annotation":
             _add_annotation(pdf, page, float(background.split()[0]))
+        elif fixture == "rotated":
+            page.obj.MediaBox = pikepdf.Array([30, 40, 642, 832])
+            page.obj.CropBox = pikepdf.Array([60, 80, 582, 752])
+            page.obj.Rotate = _PAGE_ROTATION
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
 
@@ -205,6 +210,8 @@ def _structure(path: Path) -> dict[str, object]:
     return {
         "pages": len(reader.pages),
         "media_box": tuple(str(value) for value in page.mediabox),
+        "crop_box": tuple(str(value) for value in page.cropbox),
+        "rotation": int(page.get("/Rotate", 0)),
         "text": page.extract_text(),
         "links": links,
         "annotations": shapes,
@@ -227,6 +234,12 @@ def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]
         ("/Square", ("100", "72", "200", "172")),
     ):
         raise RuntimeError("annotation fixture lacks its required Square annotation")
+    if fixture == "rotated" and (
+        original["media_box"] != ("30", "40", "642", "832")
+        or original["crop_box"] != ("60", "80", "582", "752")
+        or original["rotation"] != _PAGE_ROTATION
+    ):
+        raise RuntimeError("rotated fixture lacks its required page geometry")
     return {"status": "PASS", **transformed}
 
 
@@ -299,7 +312,8 @@ def _manual_checklist() -> str:
         "",
         "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
         "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
-        "the annotation, and the link where present. Record the viewer version, device, date,",
+        "the annotation, page rotation and crop, and the link where present. Record the viewer",
+        "version, device, date,",
         "and any difference.",
         "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
         "",
