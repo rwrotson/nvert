@@ -15,6 +15,7 @@ from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObjec
 
 from nvert.services.pdf_v2 import (
     Background,
+    ImagePolicy,
     Invert,
     RejectionCode,
     Replace,
@@ -2310,6 +2311,52 @@ def test_skip_preserves_indexed_inline_image(
     assert parsed.family == "Indexed"
     assert parsed.data == data
     assert b"0.8 g" in content
+
+
+_SPLIT_OPERANDS = (
+    b"/P <</MCID",
+    b" 0 >>BDC 0.2 g BT /F1 1 Tf [(a)",
+    b" 5 (b)] TJ ET EMC BI /W 1 /H 1 /CS /G /BPC 8 ID \x20 EI",
+)
+
+
+@pytest.mark.parametrize("images", ["skip", "recolor"])
+def test_inline_verification_reads_page_streams_as_one_content(
+    content_pdf: Build, images: ImagePolicy
+) -> None:
+    source = content_pdf(*_SPLIT_OPERANDS)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images=images))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"\n".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert scan_inline_images(content)[0].data == (b"\xdf" if images == "recolor" else b"\x20")
+
+
+def test_inline_verification_rejects_wrong_samples_after_split_operands(
+    content_pdf: Build,
+) -> None:
+    source = content_pdf(*_SPLIT_OPERANDS)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    revisions = tuple(
+        replace(
+            revision,
+            patches=tuple(
+                replace(patch, replacement=b"\xde") if patch.replacement == b"\xdf" else patch
+                for patch in revision.patches
+            ),
+        )
+        for revision in plan.revisions
+    )
+    assert revisions != plan.revisions
+    wrong = replace(plan, revisions=revisions)
+    candidate = append_content_batch_revision(source, wrong.input_sha256, wrong.revisions)
+
+    with pytest.raises(VerificationError, match="inline image pixels differ"):
+        verify_transform(source, candidate, wrong)
 
 
 def test_recolor_rejects_indexed_inline_image(content_pdf: Build) -> None:

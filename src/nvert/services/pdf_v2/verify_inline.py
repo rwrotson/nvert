@@ -1,4 +1,7 @@
+from bisect import bisect_right
+from collections.abc import Callable
 from dataclasses import replace
+from itertools import accumulate
 
 from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
@@ -85,40 +88,56 @@ def check_inline_images(
     clear_codes: int,
 ) -> None:
     """Check every inline image; each one in an unprotected executed stream must be recolored."""
-    direct_refs = {ref for page in inventory.page_contents for ref in page.streams}
     revised = {revision.stream for revision in plan.revisions}
     cloned_sources = {clone.source for clone in plan.isolation.clones}
     selected = (executed - cloned_sources) | revised
-    refs = (
-        direct_refs
-        | {item.stream for item in inventory.resource_streams}
-        | set(inventory.glyph_streams)
-    )
-    for ref in refs:
-        _check_inline_stream(decoders, (ref, ref), plan, clear_codes, selected=ref in selected)
+    for page in inventory.page_contents:
+        _check_inline_page(decoders, page.streams, plan, clear_codes, selected)
+    for ref in {item.stream for item in inventory.resource_streams} | set(inventory.glyph_streams):
+        streams = (decoders[0].decode_stream(ref), decoders[1].decode_stream(ref))
+        _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=ref in selected))
     for clone in plan.isolation.clones:
-        _check_inline_stream(decoders, (clone.source, clone.new), plan, clear_codes, selected=True)
+        streams = (decoders[0].decode_stream(clone.source), decoders[1].decode_stream(clone.new))
+        _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True))
 
 
-def _check_inline_stream(
+def _everywhere(*, selected: bool) -> Callable[[int], bool]:
+    return lambda _offset: selected
+
+
+def _check_inline_page(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    refs: tuple[ObjectRef, ObjectRef],
+    refs: tuple[ObjectRef, ...],
     plan: TransformPlan,
     clear_codes: int,
-    *,
-    selected: bool,
+    selected: set[ObjectRef],
 ) -> None:
-    source, candidate = refs
+    # A page's content is the concatenation of its streams, which may split composite operands.
+    original = [decoders[0].decode_stream(ref) for ref in refs]
+    updated = [decoders[1].decode_stream(ref) for ref in refs]
+    ends = tuple(accumulate(len(part) + 1 for part in original))
+
+    def owner_selected(offset: int) -> bool:
+        return refs[min(bisect_right(ends, offset), len(refs) - 1)] in selected
+
+    _check_inline_bytes(
+        (b"\n".join(original), b"\n".join(updated)), plan, clear_codes, owner_selected
+    )
+
+
+def _check_inline_bytes(
+    streams: tuple[bytes, bytes],
+    plan: TransformPlan,
+    clear_codes: int,
+    is_selected: Callable[[int], bool],
+) -> None:
     try:
-        original = scan_inline_images(
-            decoders[0].decode_stream(source), max_lzw_clear_codes=clear_codes
-        )
-        updated = scan_inline_images(
-            decoders[1].decode_stream(candidate), max_lzw_clear_codes=clear_codes
-        )
+        original = scan_inline_images(streams[0], max_lzw_clear_codes=clear_codes)
+        updated = scan_inline_images(streams[1], max_lzw_clear_codes=clear_codes)
     except ValueError as error:
         raise fail("inline image syntax is unsupported") from error
     if len(original) != len(updated):
         raise fail("inline image count changed")
     for before, after in zip(original, updated, strict=True):
+        selected = is_selected(before.offset)
         _check_inline_pair(before, after, plan, clear_codes, selected=selected)

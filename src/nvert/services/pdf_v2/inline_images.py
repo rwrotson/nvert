@@ -1,5 +1,6 @@
 import base64
 import zlib
+from bisect import bisect_right
 from dataclasses import dataclass
 
 from pypdf.errors import PdfReadError
@@ -159,14 +160,37 @@ def recolor_inline_samples(
     return encoded
 
 
-def _replacement(ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext) -> bytes:
+def _scan_page(page_index: int, context: _PlanContext) -> None:
+    # A page's content is the concatenation of its streams, which may split composite operands.
+    refs = context.inventory.page_contents[page_index].streams
+    parts = [context.decoder.decode_stream(ref) for ref in refs]
+    starts, start = [], 0
+    for part in parts:
+        starts.append(start)
+        start += len(part) + 1
+    for ref in refs:
+        context.cache.setdefault(ref, {})
+    images = scan_inline_images(b"\n".join(parts), max_lzw_clear_codes=context.max_lzw_clear_codes)
+    for image in images:
+        # Native scanning rejects images split across streams, so each lies within one stream.
+        index = bisect_right(starts, image.offset) - 1
+        context.cache[refs[index]][image.offset - starts[index]] = image
+
+
+def _replacement(
+    page_index: int, ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext
+) -> bytes:
     if ref not in context.cache:
-        context.cache[ref] = {
-            image.offset: image
-            for image in scan_inline_images(
-                context.decoder.decode_stream(ref), max_lzw_clear_codes=context.max_lzw_clear_codes
-            )
-        }
+        if ref in context.inventory.page_contents[page_index].streams:
+            _scan_page(page_index, context)
+        else:
+            context.cache[ref] = {
+                image.offset: image
+                for image in scan_inline_images(
+                    context.decoder.decode_stream(ref),
+                    max_lzw_clear_codes=context.max_lzw_clear_codes,
+                )
+            }
     image = context.cache[ref][offset]
     if image.data != raw:
         raise ValueError("inline image parsers disagree on pixel bytes")
@@ -229,7 +253,7 @@ def _plan_invocation(
                 raise ValueError("inline image device color may be remapped by a profile")
             if span_index <= item.operator_span:
                 raise ValueError("inline image data precedes its operator")
-            replacement = _replacement(ref, span.offset, span.raw, context)
+            replacement = _replacement(page.page_index, ref, span.offset, span.raw, context)
         except (KeyError, ValueError, PdfReadError) as error:
             failures.append(InlineFailure(page.page_index, ref, span.offset, str(error)))
             continue
