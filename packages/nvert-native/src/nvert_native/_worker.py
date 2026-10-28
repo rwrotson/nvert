@@ -9,6 +9,9 @@ from nvert_native import ScanPolicy, inspect_file, scan_page
 
 
 def _apply_cpu_limit(seconds: int) -> None:
+    if sys.platform == "win32":
+        # Windows workers use the parent's wall-clock deadline.
+        return
     try:
         import resource  # noqa: PLC0415 - optional POSIX module is loaded only in the worker
 

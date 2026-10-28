@@ -534,6 +534,13 @@ def test_rss_monitor_reads_current_process() -> None:
     assert isolated._worker_rss_bytes(os.getpid()) > 0
 
 
+def test_windows_rss_monitor_uses_working_set_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(isolated, "_windows_rss_bytes", lambda _pid: 12345)
+
+    assert isolated._worker_rss_bytes(42) == 12345
+
+
 def test_isolated_scan_rejects_missing_worker_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -580,6 +587,12 @@ def test_worker_sets_cpu_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     _worker._apply_cpu_limit(7)
 
     assert calls == [(resource.RLIMIT_CPU, (7, 8))]
+
+
+def test_windows_worker_uses_parent_wall_clock_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "platform", "win32")
+
+    _worker._apply_cpu_limit(7)
 
 
 def test_worker_rejects_unavailable_cpu_limit(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -68,6 +68,8 @@ wheel and source archive, the application wheel and source archive, native Pytho
 of the linked libraries, licenses, extension, and archives. The Linux wheel uses external shared
 libraries from the build environment. The Linux lane has not yet been observed passing in CI;
 Windows archive qualification remains pending.
+The Windows native worker uses a parent wall-clock deadline and sampled process working-set bytes.
+That path has not yet been qualified on Windows and does not provide a hard memory limit.
 
 Run the matrix locally with the optional QA dependencies:
 

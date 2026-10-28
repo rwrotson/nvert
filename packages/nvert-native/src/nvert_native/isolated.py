@@ -1119,6 +1119,8 @@ def _worker_rss_bytes(pid: int) -> int:
     try:
         if sys.platform == "darwin":
             return _darwin_rss_bytes(pid)
+        if sys.platform == "win32":
+            return _windows_rss_bytes(pid)
         if sys.platform.startswith("linux"):
             for line in Path(f"/proc/{pid}/status").read_bytes().splitlines():
                 if line.startswith(b"VmRSS:"):
@@ -1154,6 +1156,60 @@ def _darwin_rss_bytes(pid: int) -> int:
         if returned != ctypes.sizeof(info):
             raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
         return int(info.resident_size)
+    except (AttributeError, OSError) as error:
+        raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
+
+
+class _WindowsMemoryCounters(ctypes.Structure):
+    _fields_ = [
+        ("cb", ctypes.c_uint32),
+        ("PageFaultCount", ctypes.c_uint32),
+        ("PeakWorkingSetSize", ctypes.c_size_t),
+        ("WorkingSetSize", ctypes.c_size_t),
+        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+        ("PagefileUsage", ctypes.c_size_t),
+        ("PeakPagefileUsage", ctypes.c_size_t),
+        ("PrivateUsage", ctypes.c_size_t),
+    ]
+
+
+_WINDOWS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _windows_rss_bytes(pid: int) -> int:
+    try:
+        win_dll = getattr(ctypes, "WinDLL", None)
+        if win_dll is None:
+            raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+        kernel32 = win_dll("kernel32", use_last_error=True)
+        psapi = win_dll("psapi", use_last_error=True)
+        open_process = kernel32.OpenProcess
+        open_process.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        open_process.restype = ctypes.c_void_p
+        close_handle = kernel32.CloseHandle
+        close_handle.argtypes = [ctypes.c_void_p]
+        close_handle.restype = ctypes.c_int
+        get_memory = psapi.GetProcessMemoryInfo
+        get_memory.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(_WindowsMemoryCounters),
+            ctypes.c_uint32,
+        ]
+        get_memory.restype = ctypes.c_int
+        handle = open_process(_WINDOWS_QUERY_LIMITED_INFORMATION, 0, pid)
+        if not handle:
+            raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+        try:
+            counters = _WindowsMemoryCounters()
+            counters.cb = ctypes.sizeof(counters)
+            if not get_memory(handle, ctypes.byref(counters), counters.cb):
+                raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
+            return int(counters.WorkingSetSize)
+        finally:
+            close_handle(handle)
     except (AttributeError, OSError) as error:
         raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
 

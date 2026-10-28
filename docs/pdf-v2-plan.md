@@ -3134,6 +3134,11 @@ checks native worker resource behavior, runs native Python tests, and records li
 extension, and archive hashes. The libraries are external runtime dependencies of the Linux
 wheel. This job is not yet observed passing in CI; Windows wheels and hard worker memory limits
 remain open.
+Windows worker preparation (2026-10-28): The isolated native worker now uses the parent wall-clock
+deadline where POSIX CPU limits are unavailable, and reads current working-set bytes through the
+Win32 process-memory API for its soft RSS guard. The Windows path still needs a native wheel and
+on-platform qualification; sampled RSS cannot prove a hard memory boundary or catch every short
+spike.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
