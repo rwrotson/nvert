@@ -358,6 +358,25 @@ def test_graphics_state_type3_font_is_rejected(content_pdf: Build) -> None:
     assert plan.revisions == ()
 
 
+def test_repeated_page_objects_are_rejected_but_inspectable(content_pdf: Build) -> None:
+    with pikepdf.open(BytesIO(content_pdf(b"0.2 g 0 0 1 1 re f"))) as pdf:
+        pages = pdf.Root.Pages
+        pages.Kids.append(pages.Kids[0])
+        pages.Count = 2
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, Invert())
+
+    assert inspect_bytes(source).page_count == 2
+    assert _codes(plan) == [RejectionCode.MALFORMED_INPUT]
+    (blocker,) = plan.blockers
+    assert blocker.page_index == 1
+    assert blocker.message == "page object repeats in the page tree"
+    assert plan.revisions == ()
+
+
 def test_blockers_report_stream_locations(content_pdf: Build) -> None:
     plan = plan_bytes(content_pdf(b"1 g", b" 0 0 0 1 k 0 0 1 1 re f"), Invert())
 

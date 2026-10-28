@@ -745,6 +745,20 @@ def _appearance_blockers(
 
 def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> list[PlanBlocker]:
     blockers = []
+    seen: set[ObjectRef] = set()
+    for page_index, page in enumerate(inventory.page_refs):
+        if page in seen:
+            # A page tree node has one /Parent; a repeated page cannot be edited per page.
+            blockers.append(
+                PlanBlocker(
+                    RejectionCode.MALFORMED_INPUT,
+                    page_index,
+                    page,
+                    None,
+                    "page object repeats in the page tree",
+                )
+            )
+        seen.add(page)
     if inventory.signed:
         blockers.append(
             PlanBlocker(
