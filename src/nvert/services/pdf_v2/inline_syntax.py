@@ -368,7 +368,10 @@ def _format(
     if mask is not None and not isinstance(mask, BooleanObject):
         raise ValueError("inline image mask is unsupported")
     if stencil:
-        if bits is not None or space is not None:
+        # A stencil may state its only valid depth, /BPC 1, but never a color space.
+        if (bits is not None and not (isinstance(bits, NumberObject) and bits == 1)) or (
+            space is not None
+        ):
             raise ValueError("inline stencil has color parameters")
         bits = NumberObject(1)
         space = NameObject("/DeviceGray")

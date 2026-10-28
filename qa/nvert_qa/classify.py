@@ -75,6 +75,9 @@ def _inline_images(content: pikepdf.Page | pikepdf.Object, reasons: set[str]) ->
             reasons.add("image_observe")
     except pikepdf.PdfError, ValueError, RuntimeError:
         reasons.add("invalid_content")
+    except pikepdf.DependencyError:
+        # A filter such as JBIG2 needs an external decoder that this host may not have.
+        reasons.add("undecodable_content")
 
 
 def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:

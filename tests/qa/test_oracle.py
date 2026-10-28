@@ -426,3 +426,18 @@ def test_canvas_coverage_allows_one_level_only_where_the_original_was_translucen
     assert geometry_tier(original, _page((0, 0, 0, 253)), background_added=True).status == "FAIL"
     opaque = _page((0, 0, 0, 255))
     assert geometry_tier(opaque, short, background_added=True).status == "FAIL"
+
+
+def test_classifier_marks_content_that_needs_an_unavailable_decoder(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def unavailable(_content: object) -> list[object]:
+        raise pikepdf.DependencyError("jbig2dec - not installed or not found")
+
+    monkeypatch.setattr(pikepdf, "parse_content_stream", unavailable)
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page(page_size=(612, 792)).obj.Contents = pdf.make_stream(b"0 g")
+        stream = BytesIO()
+        pdf.save(stream)
+
+    assert classify_page(stream.getvalue(), 0).reasons == ("undecodable_content",)

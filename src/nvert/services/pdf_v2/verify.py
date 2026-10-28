@@ -170,6 +170,19 @@ def _same_value(original: object, updated: object, known: _KnownObjects) -> bool
     return _scalar_identity(original) == _scalar_identity(updated)
 
 
+def _same_entry(original: object, updated: object, known: _KnownObjects) -> bool:
+    """Compare a dictionary entry, keeping an indirect entry a reference to the same object."""
+    if isinstance(original, pikepdf.Object) and original.is_indirect:
+        return (
+            isinstance(updated, pikepdf.Object)
+            and updated.is_indirect
+            and (original.objgen == updated.objgen)
+        )
+    if isinstance(updated, pikepdf.Object) and updated.is_indirect:
+        return False
+    return _same_value(original, updated, known)
+
+
 def _check_untouched_object(
     original: object, updated: object, ref: ObjectRef, known: _KnownObjects
 ) -> None:
@@ -262,7 +275,7 @@ def _check_updated_page(
     if set(original.keys()) - allowed != set(updated.keys()) - allowed:
         raise VerificationError(f"updated page entries changed: {ref}", check="existing_objects")
     for key in sorted(original.keys()):
-        if key not in allowed and not _same_value(original[key], updated[key], known):
+        if key not in allowed and not _same_entry(original[key], updated[key], known):
             raise VerificationError(f"updated page entry changed: {ref}", check="existing_objects")
     if change.resources is not None and not _is_reference(
         updated.get("/Resources"), change.resources

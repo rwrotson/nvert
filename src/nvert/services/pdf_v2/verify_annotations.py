@@ -348,6 +348,8 @@ def _check_button_root(
 
 def _annotation_has_dynamic_actions(annotation: DictionaryObject) -> bool:
     action = annotation.get("/A")
+    if isinstance(action, IndirectObject):
+        action = action.get_object()
     return "/AA" in annotation or (
         isinstance(action, DictionaryObject) and action.get("/S") == "/JavaScript"
     )

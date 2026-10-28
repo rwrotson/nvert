@@ -86,6 +86,8 @@ def _color(value: object) -> ColorValue:
 
 def _dynamic_actions(node: DictionaryObject) -> bool:
     action = node.get("/A")
+    if isinstance(action, IndirectObject):
+        action = action.get_object()
     return "/AA" in node or (
         isinstance(action, DictionaryObject) and action.get("/S") == "/JavaScript"
     )

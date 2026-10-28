@@ -389,6 +389,9 @@ def _real(value: Number) -> float:
 
 
 def _integer(value: Number) -> int:
+    if isinstance(value, float) and value.is_integer():
+        # floor, ceiling, round, and truncate return integral reals that viewers use as integers.
+        return int(value)
     if isinstance(value, bool) or not isinstance(value, int):
         raise FunctionError("calculator operand is not an integer")
     return value

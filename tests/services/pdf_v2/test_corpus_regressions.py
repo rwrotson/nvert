@@ -1,0 +1,195 @@
+import hashlib
+from collections.abc import Callable
+from io import BytesIO
+from pathlib import Path
+
+import pikepdf
+import pytest
+
+from nvert.services.pdf_v2 import (
+    Invert,
+    ObjectRef,
+    RejectionCode,
+    apply_transform,
+    plan_bytes,
+)
+from nvert.services.pdf_v2.errors import WriterError
+from nvert.services.pdf_v2.inline_syntax import scan_inline_images
+from nvert.services.pdf_v2.publish import publish_comment_probe
+
+type Build = Callable[..., bytes]
+
+
+def _published(tmp_path: Path, source: bytes, operation: Invert | None = None) -> bytes:
+    path = tmp_path / "source.pdf"
+    path.write_bytes(source)
+    plan = plan_bytes(source, operation or Invert())
+    assert not plan.rejected, plan.blockers
+    result = apply_transform(path, plan, tmp_path / "output.pdf")
+    assert result.status == "complete"
+    return (tmp_path / "output.pdf").read_bytes()
+
+
+def _saved(pdf: pikepdf.Pdf) -> bytes:
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+def _raw_pdf(*objects: bytes) -> bytes:
+    """Write numbered objects and a classic xref table without normalizing their syntax."""
+    data, offsets = b"%PDF-1.4\n", []
+    for number, body in enumerate(objects, 1):
+        offsets.append(len(data))
+        data += b"%d 0 obj\n%s\nendobj\n" % (number, body)
+    xref = len(data)
+    data += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objects) + 1)
+    data += b"".join(b"%010d 00000 n \n" % offset for offset in offsets)
+    return data + b"trailer\n<< /Root 1 0 R /Size %d >>\nstartxref\n%d\n%%%%EOF\n" % (
+        len(objects) + 1,
+        xref,
+    )
+
+
+def _stream(dictionary: bytes, data: bytes) -> bytes:
+    return b"<< %s /Length %d >>\nstream\n%s\nendstream" % (dictionary, len(data), data)
+
+
+def test_form_boxes_with_indirect_numbers_keep_a_proven_background(tmp_path: Path) -> None:
+    source = _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 50] /Contents 4 0 R"
+        b" /Resources << /XObject << /Fm 5 0 R >> >> >>",
+        _stream(b"", b"/Fm Do 0.2 g 10 10 20 20 re f"),
+        _stream(
+            b"/Type /XObject /Subtype /Form /BBox [0 0 200 6 0 R] /Matrix [1 0 0 1 0 0]",
+            b"0.5 g 0 88 521 -88 re f",
+        ),
+        b"50",
+    )
+
+    plan = plan_bytes(source, Invert())
+
+    assert plan.canvases == ()
+    _published(tmp_path, source)
+
+
+def test_page_entries_may_reference_another_updated_page(tmp_path: Path) -> None:
+    with pikepdf.new() as pdf:
+        first = pdf.add_blank_page(page_size=(10, 10))
+        second = pdf.add_blank_page(page_size=(10, 10))
+        for page in (first, second):
+            page.obj.Contents = pdf.make_stream(b"0.2 g 1 1 2 2 re f")
+        first.obj.OtherPage = second.obj
+        source = _saved(pdf)
+
+    output = _published(tmp_path, source)
+
+    with pikepdf.open(BytesIO(output)) as pdf:
+        assert pdf.pages[0].obj.OtherPage.objgen == pdf.pages[1].obj.objgen
+
+
+def test_shading_entries_may_be_indirect(tmp_path: Path, content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceGray,
+                Coords=[0, 0, 1, 0],
+                BBox=pdf.make_indirect(pikepdf.Array([0, 0, 1, 1])),
+                Function=pdf.make_indirect(
+                    pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0.2], C1=[0.8], N=1)
+                ),
+            )
+        )
+        return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+
+    _published(tmp_path, content_pdf(b"/S0 sh", resources=resources), Invert(canvas="preserve"))
+
+
+def test_indirect_javascript_actions_block_annotation_colors(content_pdf: Build) -> None:
+    with pikepdf.open(BytesIO(content_pdf(b"0.2 g 1 1 2 2 re f"))) as pdf:
+        action = pdf.make_indirect(
+            pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1);"))
+        )
+        link = pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot,
+            Subtype=pikepdf.Name.Link,
+            Rect=[0, 0, 1, 1],
+            C=[1, 1, 0],
+            A=action,
+        )
+        pdf.pages[0].obj.Annots = pikepdf.Array([pdf.make_indirect(link)])
+        source = _saved(pdf)
+
+    plan = plan_bytes(source, Invert())
+
+    assert RejectionCode.UNSUPPORTED_ANNOTATION_COLOR in {item.code for item in plan.blockers}
+
+
+@pytest.mark.parametrize(("depth", "accepted"), [(b"1", True), (b"8", False)])
+def test_inline_stencils_may_state_only_one_bit(depth: bytes, accepted: bool) -> None:
+    content = b"BI /IM true /W 8 /H 1 /BPC " + depth + b" ID \x0f EI"
+
+    if accepted:
+        assert scan_inline_images(content)[0].stencil
+    else:
+        with pytest.raises(ValueError, match="stencil has color parameters"):
+            scan_inline_images(content)
+
+
+def test_unused_forms_need_not_contain_content_syntax(tmp_path: Path, content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        unused = pdf.make_stream(
+            b"\xabu\xc0}L\xb5\x04\x00",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=[0, 0, 1, 1],
+        )
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Unused=unused))
+
+    _published(tmp_path, content_pdf(b"0.2 g 1 1 2 2 re f", resources=resources))
+
+
+def test_table_trailers_keep_cross_reference_stream_keys(
+    tmp_path: Path, content_pdf: Build
+) -> None:
+    original = content_pdf(b"0.2 g 1 1 2 2 re f")
+    head, tail = original.rsplit(b"trailer", 1)
+    source = (
+        head + b"trailer" + tail.replace(b"<<", b"<< /Type /XRef /DecodeParms << /Columns 7 >>", 1)
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        page = ObjectRef(*pdf.pages[0].obj.Contents[0].objgen)
+    path = tmp_path / "source.pdf"
+    path.write_bytes(source)
+
+    publish_comment_probe(path, tmp_path / "comment.pdf", hashlib.sha256(source).hexdigest(), page)
+
+    output = (tmp_path / "comment.pdf").read_bytes()
+    trailer = output.rsplit(b"trailer", 1)[1]
+    assert b"/Type /XRef" in trailer
+    assert b"/DecodeParms" in trailer
+
+
+def test_sources_that_qpdf_cannot_open_are_rejected_before_writing(
+    tmp_path: Path, content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = content_pdf(b"0.2 g 1 1 2 2 re f")
+    with pikepdf.open(BytesIO(source)) as pdf:
+        page = ObjectRef(*pdf.pages[0].obj.Contents[0].objgen)
+    path = tmp_path / "source.pdf"
+    path.write_bytes(source)
+
+    def unreadable(*_args: object, **_kwargs: object) -> pikepdf.Pdf:
+        raise pikepdf.PdfError("unable to find page tree")
+
+    monkeypatch.setattr(pikepdf, "open", unreadable)
+    with pytest.raises(WriterError) as error:
+        publish_comment_probe(
+            path, tmp_path / "comment.pdf", hashlib.sha256(source).hexdigest(), page
+        )
+
+    assert error.value.code == RejectionCode.MALFORMED_INPUT
+    assert not (tmp_path / "comment.pdf").exists()

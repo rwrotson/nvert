@@ -95,6 +95,10 @@ def check_inline_images(
         _check_inline_page(decoders, page.streams, plan, clear_codes, selected)
     for ref in {item.stream for item in inventory.resource_streams} | set(inventory.glyph_streams):
         streams = (decoders[0].decode_stream(ref), decoders[1].decode_stream(ref))
+        # Identical bytes keep every inline image of an unselected stream, even an unused one
+        # whose data is not a content stream.
+        if ref not in selected and streams[0] == streams[1]:
+            continue
         _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=ref in selected))
     for clone in plan.isolation.clones:
         streams = (decoders[0].decode_stream(clone.source), decoders[1].decode_stream(clone.new))

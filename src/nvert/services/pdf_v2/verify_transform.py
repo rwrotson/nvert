@@ -399,13 +399,23 @@ def _form_state(xobject: StreamObject, scope: _Scope, state: _State) -> _State:
 
 def _six(value: PdfObject) -> Matrix | None:
     resolved = value.get_object()
-    items = numbers(list(resolved), 6) if isinstance(resolved, ArrayObject) else None
+    # Array elements may be indirect numbers, which a Form's /Matrix and /BBox allow.
+    items = (
+        numbers([item.get_object() for item in resolved], 6)
+        if isinstance(resolved, ArrayObject)
+        else None
+    )
     return None if items is None else (items[0], items[1], items[2], items[3], items[4], items[5])
 
 
 def _four(value: PdfObject | None) -> tuple[float, float, float, float] | None:
     resolved = value.get_object() if value is not None else None
-    items = numbers(list(resolved), 4) if isinstance(resolved, ArrayObject) else None
+    # Array elements may be indirect numbers, which a Form's /Matrix and /BBox allow.
+    items = (
+        numbers([item.get_object() for item in resolved], 4)
+        if isinstance(resolved, ArrayObject)
+        else None
+    )
     return None if items is None else (items[0], items[1], items[2], items[3])
 
 
@@ -1124,7 +1134,7 @@ def _check_shading_function(
                 raise fail("shading function color differs")
 
 
-def _same_function_entry(first: PdfObject, second: PdfObject) -> bool:
+def _same_raw_entry(first: PdfObject, second: PdfObject) -> bool:
     if isinstance(first, IndirectObject) or isinstance(second, IndirectObject):
         return (
             isinstance(first, IndirectObject)
@@ -1136,14 +1146,14 @@ def _same_function_entry(first: PdfObject, second: PdfObject) -> bool:
             isinstance(first, ArrayObject)
             and isinstance(second, ArrayObject)
             and len(first) == len(second)
-            and all(_same_function_entry(old, new) for old, new in zip(first, second, strict=True))
+            and all(_same_raw_entry(old, new) for old, new in zip(first, second, strict=True))
         )
     if isinstance(first, DictionaryObject) or isinstance(second, DictionaryObject):
         return (
             isinstance(first, DictionaryObject)
             and isinstance(second, DictionaryObject)
             and set(first) == set(second)
-            and all(_same_function_entry(first.raw_get(key), second.raw_get(key)) for key in first)
+            and all(_same_raw_entry(first.raw_get(key), second.raw_get(key)) for key in first)
         )
     return first == second
 
@@ -1206,7 +1216,7 @@ def _check_function_shape(first: DictionaryObject, second: DictionaryObject, kin
     if isinstance(first, StreamObject):
         allowed.update({"/Length", "/Filter", "/DecodeParms"})
     if set(first) - allowed != set(second) - allowed or any(
-        not _same_function_entry(first.raw_get(key), second.raw_get(key))
+        not _same_raw_entry(first.raw_get(key), second.raw_get(key))
         for key in first
         if key not in allowed
     ):
@@ -1258,7 +1268,7 @@ def _function_pair(
 ) -> tuple[DictionaryObject, DictionaryObject, int]:
     if (
         isinstance(first, IndirectObject) or isinstance(second, IndirectObject)
-    ) and not _same_function_entry(first, second):
+    ) and not _same_raw_entry(first, second):
         raise fail("shading function reference differs")
     original = first.get_object()
     updated = second.get_object()
@@ -1320,7 +1330,9 @@ def _compare_shading(
     if isinstance(first, StreamObject):
         allowed.update({"/Length", "/Filter", "/DecodeParms"})
     if set(first) - allowed != set(second) - allowed or any(
-        first.raw_get(key) != second.raw_get(key) for key in first if key not in allowed
+        not _same_raw_entry(first.raw_get(key), second.raw_get(key))
+        for key in first
+        if key not in allowed
     ):
         raise fail("shading geometry or color space changed")
     if before.protected or not plan.selector.shadings or not plan.selector.selects(before.kind):

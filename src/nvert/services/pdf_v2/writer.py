@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import BinaryIO
 
+import pikepdf
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -269,8 +270,13 @@ class _PreservationWriter(IncrementalPdfFileWriter):
         super()._populate_trailer(trailer)  # type: ignore[no-untyped-call]
         # pyHanko and pypdf inherit keys from earlier trailers, but qpdf reads only the last one.
         # Repeating only the last trailer's keys keeps every reader's view unchanged.
-        for key in trailer.keys() - latest_trailer(self.prev).keys() - _REVISION_TRAILER_KEYS:
+        latest = latest_trailer(self.prev)
+        for key in trailer.keys() - latest.keys() - _REVISION_TRAILER_KEYS:
             del trailer[key]
+        if not self.stream_xrefs:
+            # pyHanko drops cross-reference stream keys, but a table trailer keeps them as data.
+            for key in latest.keys() & (TrailerDictionary.non_trailer_keys - {"/XRefStm"}):
+                trailer[generic.NameObject(key)] = latest.raw_get(key)
 
     def _write_header(self, stream: BinaryIO) -> None:
         super()._write_header(stream)  # type: ignore[no-untyped-call]
@@ -309,6 +315,16 @@ class _SourceSnapshot:
     shared_streams: frozenset[ObjectRef]
 
 
+def _require_qpdf_source(source: bytes, password: str) -> None:
+    """Reject a source that qpdf, the verifier's reader, cannot open."""
+    # pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
+    with (
+        parser_errors_as(_malformed, (RuntimeError,)),
+        pikepdf.open(BytesIO(source), password=password),
+    ):
+        pass
+
+
 def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) -> _SourceSnapshot:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError(RejectionCode.SOURCE_CHANGED, "source hash changed")
@@ -322,6 +338,7 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         raise WriterError(error.code, str(error)) from error
     if reader.embedded_signatures:
         raise WriterError(RejectionCode.SIGNED_INPUT, "signed input is inspect-only")
+    _require_qpdf_source(source, policy.password)
     next_number = _validate_source_layout(source, int(reader.trailer["/Size"]), policy)
     try:
         inventory = inspect_bytes(source, policy)
