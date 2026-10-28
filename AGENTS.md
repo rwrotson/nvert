@@ -8,7 +8,7 @@ A CLI that inverts PDF color schemes without rasterizing content, built on [pike
 
 Distribution name: `nvert` | Python package: `nvert` | Entry point: `nvert`
 
-`nvert INPUT [-o OUTPUT] [--images skip|decode|pixels]` writes an inverted copy of `INPUT` (default `<stem>_inverted<suffix>`).
+`nvert [GLOBAL OPTIONS] {inspect|background|invert|replace|set} INPUT [-o OUTPUT]` inspects a PDF or publishes a verified incremental revision through the V2 engine (default output `<stem>_<command-suffix><suffix>`, for example `<stem>_inverted.pdf`).
 
 ## Commands
 
@@ -158,15 +158,16 @@ from nvert.utils.console import get_console
 ### CLI Structure
 
 ```
-src/nvert/cli/app.py              — Root Typer app; registers the single `invert` command
+src/nvert/cli/app.py              — Root Typer group; global options callback and the five V2 commands
 src/nvert/cli/context.py          — AppContext (settings, console, output format) and init_app_context()
-src/nvert/cli/errors.py           — ServiceErrorCommand: reports ServiceError on stderr and exits with its code
+src/nvert/cli/errors.py           — PdfV2ErrorGroup: maps PdfV2Error codes to stderr diagnostics and exit codes
+src/nvert/cli/credentials.py      — Bounded password-file and interactive-prompt PDF password sources
 src/nvert/cli/callbacks/          — Eager option callbacks that print metadata and exit
-src/nvert/cli/commands/invert.py  — `nvert INPUT` command and its options
+src/nvert/cli/commands/v2.py      — `inspect`, `background`, `invert`, `replace`, and `set` commands and options
 src/nvert/services/               — Use cases, document processors, and ServiceError subclasses
 ```
 
-The app has one command and no callback, so Typer runs it as the root command; global options (`--verbose`, `--output-format`, `--version`, `--authors`) are options of that command. The command stores an `AppContext` in `ctx.obj` with `init_app_context()` before calling the use case, so `ServiceErrorCommand` can report errors in the selected output format. Adding a second command turns the app into a group: move the shared options to a callback and report errors with a `TyperGroup` subclass.
+The app is a group whose callback owns the global options (`--verbose`, `--output-format`, `--version`, `--authors`) and stores an `AppContext` in `ctx.obj` with `init_app_context()`. Commands call the V2 service API (`plan_transform`, `apply_transform`, inventory and reports). `PdfV2ErrorGroup` reports `PdfV2Error` in the selected output format and exits with the stable codes documented in the README: 2 for invalid invocations or destinations, 3 for unsupported or malformed input, 4 for verified page-atomic partial output, 5 for verification failures, and 6 for I/O and worker failures. `ServiceErrorCommand` is the generic `ServiceError` reporter; the V2 commands do not use it.
 
 Follow the layers in `docs/architecture.md`: commands call use cases in `nvert.services`; services never import Typer, Rich, structlog, settings, `nvert.cli`, or `nvert.utils`, and only services import pikepdf. Services log with stdlib `logging`. Expected failures raise a `ServiceError` subclass with an `exit_code` instead of `typer.Exit`. import-linter contracts in `pyproject.toml` enforce the boundaries (`uv run poe lint-imports`).
 
@@ -194,7 +195,7 @@ comment that explains why.
 
 All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
 
-The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is a service-level API that the CLI does not use yet: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches; with `images="recolor"` it also recolors qualified image and inline image samples (`pdf_v2/images.py`, `pdf_v2/inline_images.py`), and it recolors typed annotation colors and simple appearance streams (`pdf_v2/annotations.py`, `pdf_v2/appearances.py`). `apply_transform` appends, verifies (`verify_transform` with `verify_images`, `verify_inline`, and `verify_annotations`), and publishes one incremental revision. The verifier must not import the planner's image and annotation modules (an import-linter contract); shared syntax lives in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`. Never route V2 failures through V1.
+The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is what every CLI command uses; V1 (`services/pdf/`) is library code only and is never a CLI fallback: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches; with `images="recolor"` it also recolors qualified image and inline image samples (`pdf_v2/images.py`, `pdf_v2/inline_images.py`), and it recolors typed annotation colors and simple appearance streams (`pdf_v2/annotations.py`, `pdf_v2/appearances.py`). `apply_transform` appends, verifies (`verify_transform` with `verify_images`, `verify_inline`, and `verify_annotations`), and publishes one incremental revision. The verifier must not import the planner's image and annotation modules (an import-linter contract); shared syntax lives in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`. Never route V2 failures through V1.
 
 ### Configuration via Environment Variables
 
