@@ -12,10 +12,14 @@ from nvert_qa.release_matrix import (
     _document,
     _export_package,
     _fixture_scenarios,
+    _icc_indexed_spaces,
     _mesh_vertices,
     _preservation,
+    _shading_geometry,
     _shared_form,
     _soft_mask_samples,
+    _type3_font,
+    _uncolored_cell,
 )
 
 
@@ -132,7 +136,7 @@ def test_shared_form_release_fixture_checks_both_pages_and_resource_identity(
         _preservation(source, unshared, "shared_form")
 
 
-@pytest.mark.parametrize("fixture", ["tiling_pattern", "axial_shading"])
+@pytest.mark.parametrize("fixture", ["tiling_pattern", "axial_shading", "radial_shading"])
 def test_complex_color_release_fixtures_have_independent_expected_colors(
     tmp_path: Path, fixture: str
 ) -> None:
@@ -214,13 +218,105 @@ def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     _export_package(source, destination, b'{"schema_version":2}\n')
 
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert len(manifest["files"]) == 89
+    assert len(manifest["files"]) == 105
     assert all(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() == digest
         for name, digest in manifest["files"].items()
     )
-    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 89
+    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 105
     assert "[mixed-invert.pdf](mixed-invert.pdf)" in (destination / "README.md").read_text()
     assert "annotation-background" not in (destination / "README.md").read_text()
     with pytest.raises(FileExistsError, match="already exists"):
         _export_package(source, destination, b"changed")
+
+
+def test_radial_shading_release_fixture_preserves_circles(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    moved = tmp_path / "moved.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="radial_shading")
+    _document(expected, b"0.8 g", b"0 g", fixture="radial_shading", inverted=True)
+
+    assert _shading_geometry(source) == (
+        3,
+        (172.0, 122.0, 0.0, 172.0, 122.0, 80.0),
+        (True, True),
+        (0.0, 1.0),
+    )
+    assert _shading_geometry(expected) == _shading_geometry(source)
+    with pikepdf.open(expected) as altered:
+        altered.pages[0].obj.Resources.Shading.S0.Coords = pikepdf.Array(
+            [172, 122, 0, 172, 122, 60]
+        )
+        altered.save(moved)
+    with pytest.raises(RuntimeError, match="shading geometry preservation"):
+        _preservation(source, moved, "radial_shading")
+
+
+def test_uncolored_pattern_release_fixture_inverts_only_scn_operands(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    painted = tmp_path / "painted.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="uncolored_pattern")
+    _document(expected, b"0.8 g", b"0 g", fixture="uncolored_pattern", inverted=True)
+
+    assert _preservation(source, expected, "uncolored_pattern")["status"] == "PASS"
+    assert _uncolored_cell(source) == _uncolored_cell(expected)
+    with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
+        assert b"/Cs0 cs 0.2 0.4 0.6 /P0 scn" in original.pages[0].Contents.read_bytes()
+        assert b"/Cs0 cs 0.8 0.6 0.4 /P0 scn" in inverted.pages[0].Contents.read_bytes()
+        inverted.pages[0].obj.Resources.Pattern.P0.write(b"0.5 g 0 0 5 5 re f\n")
+        inverted.save(painted)
+    with pytest.raises(RuntimeError, match="cell preservation"):
+        _preservation(source, painted, "uncolored_pattern")
+
+
+def test_icc_indexed_release_fixture_keeps_profile_and_palette(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    repainted = tmp_path / "repainted.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="icc_indexed")
+    _document(expected, b"0.8 g", b"0 g", fixture="icc_indexed", inverted=True)
+
+    assert _preservation(source, expected, "icc_indexed")["status"] == "PASS"
+    profile, channels, base, high, palette = _icc_indexed_spaces(source)
+    assert isinstance(profile, bytes)
+    assert profile[36:40] == b"acsp"
+    assert int.from_bytes(profile[:4]) == len(profile)
+    assert (channels, base, high) == (3, "/DeviceRGB", 3)
+    assert isinstance(palette, bytes)
+    assert palette[3:6] == bytes(255 - sample for sample in palette[:3])
+    with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
+        before = original.pages[0].Contents.read_bytes()
+        after = inverted.pages[0].Contents.read_bytes()
+        assert b"/CsI cs 1 1 1 sc" in before
+        assert b"/CsX cs 0 sc" in before
+        assert b"/CsI cs 0 0 0 sc" in after
+        assert b"/CsX cs 1 sc" in after
+        lookup = inverted.pages[0].obj.Resources.ColorSpace.CsX
+        lookup[3] = pikepdf.String(bytes(12))
+        inverted.save(repainted)
+    with pytest.raises(RuntimeError, match="color space preservation"):
+        _preservation(source, repainted, "icc_indexed")
+
+
+def test_type3_release_fixture_changes_only_glyph_and_text_colors(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    widened = tmp_path / "widened.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="type3_glyphs")
+    _document(expected, b"0.8 g", b"0 g", fixture="type3_glyphs", inverted=True)
+
+    assert _preservation(source, expected, "type3_glyphs")["status"] == "PASS"
+    assert _type3_font(source) == _type3_font(expected)
+    with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
+        before = original.pages[0].obj.Resources.Font.T3.CharProcs.a.read_bytes()
+        after = inverted.pages[0].obj.Resources.Font.T3.CharProcs.a.read_bytes()
+        assert b"0.2 g" in before
+        assert b"0.8 g" in after
+        assert b"0.3 g BT" in original.pages[0].Contents.read_bytes()
+        assert b"0.7 g BT" in inverted.pages[0].Contents.read_bytes()
+        inverted.pages[0].obj.Resources.Font.T3.Widths = pikepdf.Array([900, 1000])
+        inverted.save(widened)
+    with pytest.raises(RuntimeError, match="glyph program preservation"):
+        _preservation(source, widened, "type3_glyphs")

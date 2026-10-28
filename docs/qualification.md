@@ -22,7 +22,7 @@ when it cannot prove the requested edit safe.
 
 ## Automated viewer matrix
 
-The local `release-matrix` task invokes the installed CLI on ten synthetic PDFs and compares each
+The local `release-matrix` task invokes the installed CLI on fourteen synthetic PDFs and compares each
 result against an independently drawn expected PDF. It checks incremental publication, the
 verified report, geometry and coverage (T1), and exact expected pixels. The solid fixture has a
 full-page gray fill and a white foreground rectangle; its inversion also runs the T2 oracle. The
@@ -35,23 +35,29 @@ read checks their preservation. Its inversion also runs T2. The alpha fixture pa
 path with constant `/ca 0.5` and checks that the graphics state and coverage survive recoloring.
 It covers invert, replace, and set. The shared-Form fixture has two pages that use one Form XObject;
 the matrix checks both pages, the shared resource reference, and independently drawn expected colors.
-The colored tiling-pattern, axial-shading, and lattice-mesh fixtures exercise inversion through
-independently drawn cells, function endpoints, and mesh decoding. The soft-mask image fixture
-checks recolored RGB samples while preserving its four alpha samples. T2 is marked skipped for
-mixed-image, soft-mask image, annotation, alpha, pattern, and shading inversion; these use
-independently drawn expected pixels. Solid, mixed, rotated, and shared-Form fixtures cover
+The colored tiling-pattern, axial-shading, radial-shading, and lattice-mesh fixtures exercise
+inversion through independently drawn cells, function endpoints, and mesh decoding; the shading
+checks also preserve coordinates, extension, and domain. The uncolored tiling-pattern fixture
+changes only the `scn` components of a `[/Pattern /DeviceRGB]` space and preserves the cell program.
+The ICCBased and Indexed fixture inverts a white matrix/TRC ICC paint to black and selects the
+inverted entry of an unchanged palette. The Type 3 fixture recolors a colored glyph's own color
+operator and the text color of an uncolored glyph while preserving the font matrix, bounding box,
+widths, encoding, and the rest of each glyph program. The soft-mask image fixture checks recolored
+RGB samples while preserving its four alpha samples. T2 is marked skipped for mixed-image,
+soft-mask image, annotation, alpha, pattern, shading, ICCBased and Indexed, and Type 3 inversion;
+these use independently drawn expected pixels. Solid, mixed, rotated, and shared-Form fixtures cover
 all four V2 color commands. All supported cases run at 72, 144, and 300 DPI in each available engine.
 
 | Viewer engine | 72 DPI | 144 DPI | 300 DPI | Scope |
 | --- | --- | --- | --- | --- |
-| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 30/30 pass | 30/30 pass | 30/30 pass | Ten CLI fixtures, including both shared-Form pages |
-| MuPDF 1.28.2 | 30/30 pass | 30/30 pass | 30/30 pass | Ten CLI fixtures, ICC disabled |
-| Poppler 26.10.0 (`pdftocairo`) | 30/30 pass | 30/30 pass | 30/30 pass | Ten CLI fixtures with transparent Cairo PNG output |
-| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 30/30 pass | 30/30 pass | 30/30 pass | Local Node display-layer render of ten CLI fixtures |
-| PDFKit 1451.5.3 (macOS 26.5.1) | 30/30 pass | 30/30 pass | 30/30 pass | Local PDFKit page drawing through a Swift helper |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 34/34 pass | 34/34 pass | 34/34 pass | Fourteen CLI fixtures, including both shared-Form pages |
+| MuPDF 1.28.2 | 34/34 pass | 34/34 pass | 34/34 pass | Fourteen CLI fixtures, ICC disabled |
+| Poppler 26.10.0 (`pdftocairo`) | 34/34 pass | 34/34 pass | 34/34 pass | Fourteen CLI fixtures with transparent Cairo PNG output |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 34/34 pass | 34/34 pass | 34/34 pass | Local Node display-layer render of fourteen CLI fixtures |
+| PDFKit 1451.5.3 (macOS 26.5.1) | 34/34 pass | 34/34 pass | 34/34 pass | Local PDFKit page drawing through a Swift helper |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Pending | Manual release checks pending |
 
-The 450 automated cases above passed on macOS arm64 on 2026-10-28. The broader local synthetic
+The 510 automated cases above passed on macOS arm64 on 2026-10-28. The broader local synthetic
 suite covers other image types, annotations, complex patterns and shadings, and supported cases in PDFium and
 MuPDF; it is separate from this release matrix. Poppler, PDF.js, and PDFKit can join local corpus
 runs with `--engines`; the published external corpus result still covers PDFium and MuPDF. The

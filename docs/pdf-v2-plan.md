@@ -3153,6 +3153,18 @@ samples while preserving all four alpha values. The installed CLI outputs passed
 and expected-pixel cases across PDFium, MuPDF, Poppler, PDF.js, and PDFKit at 72, 144, and 300 DPI.
 The focused two-engine run passed 8/8 new cases, and the full local `qa-check` passed 276 tests
 with strict QA type checking. Full external-corpus and manual viewer qualification remain open.
+Further viewer qualification (2026-10-28): The release matrix now has fourteen fixtures. New
+independently drawn references cover a radial shading with preserved coordinates, extension, and
+domain; an uncolored tiling pattern whose `scn` components change while the cell program stays
+byte-identical; an ICCBased white paint inverted to black together with an Indexed paint that
+selects the inverted entry of an unchanged palette; and a Type 3 font whose colored glyph operator
+and uncolored-glyph text color change while matrix, bounding box, widths, encoding, and the other
+glyph bytes are preserved. The ICC fixture's colorant columns sum exactly to D50 in s15Fixed16, so
+its profile white is PCS white; an earlier draft with rounded sRGB colorants produced a correct but
+non-endpoint inverse that color-managed viewers rendered one level away from the reference. The
+installed CLI passed 510/510 cases across PDFium, MuPDF, Poppler, PDF.js, and PDFKit at 72, 144, and
+300 DPI, and the default two-engine run passed 136/136. External full-corpus pages and manual
+viewers remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

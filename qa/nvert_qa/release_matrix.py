@@ -4,12 +4,15 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import pikepdf
 from pypdf import PdfReader
@@ -75,9 +78,13 @@ _FIXTURES = (
     "alpha",
     "shared_form",
     "tiling_pattern",
+    "uncolored_pattern",
     "axial_shading",
+    "radial_shading",
     "lattice_mesh",
     "soft_mask_image",
+    "icc_indexed",
+    "type3_glyphs",
 )
 _PAGE_ROTATION = 90
 _SHARED_PAGE_COUNT = 2
@@ -85,6 +92,37 @@ _ALPHA = 0.5
 _IMAGE_SIDE = 2
 _IMAGE_BITS = 8
 _MESH_SHADING_TYPE = 5
+_UNCOLORED_CELL = b"0 0 5 5 re f\n"
+_UNCOLORED_RGB = (0.2, 0.4, 0.6)
+_COMPLEX_FIXTURES = frozenset(
+    {
+        "tiling_pattern",
+        "uncolored_pattern",
+        "axial_shading",
+        "radial_shading",
+        "lattice_mesh",
+        "soft_mask_image",
+        "icc_indexed",
+        "type3_glyphs",
+    }
+)
+_D50 = (0.9642, 1.0, 0.8249)
+# Red and green sRGB primaries adapted to D50; blue is derived in _colorants().
+_RED_GREEN_COLORANTS = (
+    (0.4361, 0.2225, 0.0139),
+    (0.3851, 0.7169, 0.0971),
+)
+_ICC_GAMMA = 2.2
+_ICC_RGB = (1, 1, 1)
+_PALETTE = bytes((51, 102, 153, 204, 153, 102, 0, 0, 0, 255, 255, 255))
+_PALETTE_SOURCE = 0
+_PALETTE_INVERTED = 1
+_GLYPH_COLOR = re.compile(rb"\b[0-9.]+ g\b")
+_UNCOLORED_GLYPH = b"1000 0 0 0 800 800 d1 0 0 800 800 re f\n"
+_FUNCTION_SHADINGS = {
+    "axial_shading": (2, (72, 72, 272, 172)),
+    "radial_shading": (3, (172, 122, 0, 172, 122, 80)),
+}
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
 
@@ -98,10 +136,7 @@ def _fixture_scenarios(fixture: str) -> tuple[Scenario, ...]:
         scenario
         for scenario in _SCENARIOS
         if (fixture not in {"annotation", "alpha"} or scenario.name != "background")
-        and (
-            fixture not in {"tiling_pattern", "axial_shading", "lattice_mesh", "soft_mask_image"}
-            or scenario.name == "invert"
-        )
+        and (fixture not in _COMPLEX_FIXTURES or scenario.name == "invert")
     )
 
 
@@ -124,6 +159,8 @@ def _add_annotation(pdf: pikepdf.Pdf, page: pikepdf.Page, gray: float) -> None:
 def _add_complex_color(
     pdf: pikepdf.Pdf, page: pikepdf.Page, fixture: str, *, inverted: bool
 ) -> bytes:
+    if (builder := _SURFACE_BUILDERS.get(fixture)) is not None:
+        return builder(pdf, page, inverted=inverted)
     if fixture == "tiling_pattern":
         cell = pdf.make_stream(
             (b"0.6 g" if inverted else b"0.4 g") + b" 0 0 5 5 re f\n",
@@ -137,6 +174,26 @@ def _add_complex_color(
         )
         page.obj.Resources = pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=cell))
         return b"/Pattern cs /P0 scn 72 72 200 100 re f\n"
+    if fixture == "uncolored_pattern":
+        cell = pdf.make_stream(
+            _UNCOLORED_CELL,
+            PatternType=1,
+            PaintType=2,
+            TilingType=1,
+            BBox=[0, 0, 10, 10],
+            XStep=10,
+            YStep=10,
+            Resources=pikepdf.Dictionary(),
+        )
+        page.obj.Resources = pikepdf.Dictionary(
+            Pattern=pikepdf.Dictionary(P0=cell),
+            ColorSpace=pikepdf.Dictionary(
+                Cs0=pikepdf.Array([pikepdf.Name.Pattern, pikepdf.Name.DeviceRGB])
+            ),
+        )
+        rgb = tuple(round(1 - c, 1) for c in _UNCOLORED_RGB) if inverted else _UNCOLORED_RGB
+        operands = " ".join(str(component) for component in rgb).encode()
+        return b"/Cs0 cs " + operands + b" /P0 scn 72 72 200 100 re f\n"
     if fixture == "lattice_mesh":
         vertices = bytes(
             (
@@ -182,17 +239,111 @@ def _add_complex_color(
             N=1,
         )
     )
+    shading_type, coords = _FUNCTION_SHADINGS[fixture]
     shading = pdf.make_indirect(
         pikepdf.Dictionary(
-            ShadingType=2,
+            ShadingType=shading_type,
             ColorSpace=pikepdf.Name.DeviceGray,
-            Coords=[72, 72, 272, 172],
+            Coords=list(coords),
             Function=function,
             Extend=[True, True],
         )
     )
     page.obj.Resources = pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
     return b"q 72 72 200 100 re W n /S0 sh Q\n"
+
+
+def _fixed(value: float) -> int:
+    return round(value * 65536)
+
+
+def _colorants() -> tuple[tuple[int, ...], ...]:
+    # The encoded columns sum exactly to D50, so profile white is PCS white and inverts to black.
+    red, green = (tuple(_fixed(item) for item in colorant) for colorant in _RED_GREEN_COLORANTS)
+    blue = tuple(_fixed(white) - r - g for white, r, g in zip(_D50, red, green, strict=True))
+    return red, green, blue
+
+
+def _icc_tag(signature: bytes, values: tuple[int, ...]) -> bytes:
+    return signature + b"\0\0\0\0" + struct.pack(f">{len(values)}i", *values)
+
+
+def _rgb_profile() -> bytes:
+    gamma = b"curv\0\0\0\0" + struct.pack(">IH", 1, round(_ICC_GAMMA * 256)) + b"\0\0"
+    white = tuple(_fixed(item) for item in _D50)
+    tags = [
+        (b"wtpt", _icc_tag(b"XYZ ", white)),
+        *(
+            (name, _icc_tag(b"XYZ ", colorant))
+            for name, colorant in zip((b"rXYZ", b"gXYZ", b"bXYZ"), _colorants(), strict=True)
+        ),
+        *((name, gamma) for name in (b"rTRC", b"gTRC", b"bTRC")),
+    ]
+    offset = 128 + 4 + 12 * len(tags)
+    table, data = bytearray(struct.pack(">I", len(tags))), bytearray()
+    for name, body in tags:
+        table += name + struct.pack(">II", offset + len(data), len(body))
+        data += body + b"\0" * (-len(body) % 4)
+    header = (
+        struct.pack(">I4sI", 128 + len(table) + len(data), b"\0" * 4, 0x02100000)
+        + b"mntrRGB XYZ "
+        + b"\0" * 12
+        + b"acsp"
+        + b"\0" * 28
+        + struct.pack(">3i", *white)
+        + b"\0" * 48
+    )
+    return header + bytes(table) + bytes(data)
+
+
+def _add_icc_indexed(pdf: pikepdf.Pdf, page: pikepdf.Page, *, inverted: bool) -> bytes:
+    profile = pdf.make_stream(_rgb_profile(), N=3, Alternate=pikepdf.Name.DeviceRGB)
+    page.obj.Resources = pikepdf.Dictionary(
+        ColorSpace=pikepdf.Dictionary(
+            CsI=pikepdf.Array([pikepdf.Name.ICCBased, profile]),
+            CsX=pikepdf.Array(
+                [
+                    pikepdf.Name.Indexed,
+                    pikepdf.Name.DeviceRGB,
+                    len(_PALETTE) // 3 - 1,
+                    pikepdf.String(_PALETTE),
+                ]
+            ),
+        )
+    )
+    rgb = tuple(1 - component for component in _ICC_RGB) if inverted else _ICC_RGB
+    index = _PALETTE_INVERTED if inverted else _PALETTE_SOURCE
+    return (
+        b"/CsI cs "
+        + " ".join(str(component) for component in rgb).encode()
+        + b" sc 320 300 120 80 re f\n/CsX cs "
+        + str(index).encode()
+        + b" sc 320 450 120 80 re f\n"
+    )
+
+
+def _add_type3_glyphs(pdf: pikepdf.Pdf, page: pikepdf.Page, *, inverted: bool) -> bytes:
+    colored = pdf.make_stream(
+        b"1000 0 d0 " + (b"0.8 g" if inverted else b"0.2 g") + b" 0 0 800 800 re f\n"
+    )
+    font = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font,
+        Subtype=pikepdf.Name.Type3,
+        FontBBox=[0, 0, 1000, 1000],
+        FontMatrix=[0.001, 0, 0, 0.001, 0, 0],
+        CharProcs=pikepdf.Dictionary(a=colored, b=pdf.make_stream(_UNCOLORED_GLYPH)),
+        Encoding=pikepdf.Dictionary(
+            Type=pikepdf.Name.Encoding,
+            Differences=[97, pikepdf.Name.a, pikepdf.Name.b],
+        ),
+        FirstChar=97,
+        LastChar=98,
+        Widths=[1000, 1000],
+        Resources=pikepdf.Dictionary(),
+    )
+    page.obj.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(T3=pdf.make_indirect(font)))
+    text_color = b"0.7 g" if inverted else b"0.3 g"
+    return text_color + b" BT /T3 60 Tf 320 300 Td (abab) Tj ET\n"
 
 
 def _add_soft_mask_image(pdf: pikepdf.Pdf, page: pikepdf.Page, *, inverted: bool) -> bytes:
@@ -217,6 +368,17 @@ def _add_soft_mask_image(pdf: pikepdf.Pdf, page: pikepdf.Page, *, inverted: bool
     )
     page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im1=image))
     return b"q 160 0 0 160 320 100 cm /Im1 Do Q\n"
+
+
+class _SurfaceBuilder(Protocol):
+    def __call__(self, pdf: pikepdf.Pdf, page: pikepdf.Page, *, inverted: bool) -> bytes: ...
+
+
+_SURFACE_BUILDERS: dict[str, _SurfaceBuilder] = {
+    "soft_mask_image": _add_soft_mask_image,
+    "icc_indexed": _add_icc_indexed,
+    "type3_glyphs": _add_type3_glyphs,
+}
 
 
 def _document(
@@ -279,8 +441,6 @@ def _document(
                 ]
             )
             pdf.docinfo["/Title"] = "Release viewer fixture"
-        elif fixture == "soft_mask_image":
-            content += _add_soft_mask_image(pdf, page, inverted=inverted)
         elif fixture == "annotation":
             _add_annotation(pdf, page, float(background.split()[0]))
         elif fixture == "rotated":
@@ -312,7 +472,7 @@ def _document(
                 + b" 180 240 160 120 re f\n"
                 + b"q 1 0 0 1 72 480 cm /Fm1 Do Q\n"
             )
-        elif fixture in {"tiling_pattern", "axial_shading", "lattice_mesh"}:
+        elif fixture in _COMPLEX_FIXTURES:
             content += _add_complex_color(pdf, page, fixture, inverted=inverted)
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
@@ -421,6 +581,60 @@ def _mesh_vertices(path: Path) -> bytes:
         return shading.read_bytes()
 
 
+def _shading_geometry(path: Path) -> tuple[object, ...]:
+    with pikepdf.open(path) as pdf:
+        shading = pdf.pages[0].obj.Resources.Shading.S0
+        return (
+            int(shading.ShadingType),
+            tuple(float(value) for value in shading.Coords),
+            tuple(bool(value) for value in shading.Extend),
+            tuple(float(value) for value in shading.Function.Domain),
+        )
+
+
+def _uncolored_cell(path: Path) -> tuple[object, ...]:
+    with pikepdf.open(path) as pdf:
+        resources = pdf.pages[0].obj.Resources
+        cell = resources.Pattern.P0
+        return (
+            cell.read_bytes(),
+            int(cell.PaintType),
+            tuple(float(value) for value in cell.BBox),
+            float(cell.XStep),
+            float(cell.YStep),
+            tuple(str(value) for value in resources.ColorSpace.Cs0),
+        )
+
+
+def _icc_indexed_spaces(path: Path) -> tuple[object, ...]:
+    with pikepdf.open(path) as pdf:
+        spaces = pdf.pages[0].obj.Resources.ColorSpace
+        profile = spaces.CsI[1]
+        indexed = spaces.CsX
+        return (
+            profile.read_bytes(),
+            int(profile.N),
+            str(indexed[1]),
+            int(indexed[2]),
+            bytes(indexed[3]),
+        )
+
+
+def _type3_font(path: Path) -> tuple[object, ...]:
+    """Return Type 3 font properties with the colored glyph's color operator removed."""
+    with pikepdf.open(path) as pdf:
+        font = pdf.pages[0].obj.Resources.Font.T3
+        procs = font.CharProcs
+        return (
+            tuple(float(value) for value in font.FontMatrix),
+            tuple(float(value) for value in font.FontBBox),
+            tuple(int(value) for value in font.Widths),
+            tuple(str(value) for value in font.Encoding.Differences),
+            _GLYPH_COLOR.sub(b"", procs.a.read_bytes()),
+            procs.b.read_bytes(),
+        )
+
+
 def _preserve_complex_surfaces(source: Path, output: Path, fixture: str) -> None:
     if fixture == "soft_mask_image" and (
         _soft_mask_samples(source) != bytes((255, 128, 64, 0))
@@ -429,6 +643,36 @@ def _preserve_complex_surfaces(source: Path, output: Path, fixture: str) -> None
         raise RuntimeError("soft mask fixture failed coverage preservation")
     if fixture == "lattice_mesh" and _mesh_vertices(source) != _mesh_vertices(output):
         raise RuntimeError("mesh fixture failed vertex preservation")
+    if fixture == "icc_indexed" and (
+        _icc_indexed_spaces(source)[1:] != (3, "/DeviceRGB", len(_PALETTE) // 3 - 1, _PALETTE)
+        or _icc_indexed_spaces(output) != _icc_indexed_spaces(source)
+    ):
+        raise RuntimeError("ICC and Indexed fixture failed color space preservation")
+    if fixture == "type3_glyphs" and (
+        _type3_font(source)[2:]
+        != ((1000, 1000), ("97", "/a", "/b"), b"1000 0 d0  0 0 800 800 re f\n", _UNCOLORED_GLYPH)
+        or _type3_font(output) != _type3_font(source)
+    ):
+        raise RuntimeError("Type 3 fixture failed glyph program preservation")
+    if fixture == "uncolored_pattern" and (
+        _uncolored_cell(source)[:2] != (_UNCOLORED_CELL, 2)
+        or _uncolored_cell(output) != _uncolored_cell(source)
+    ):
+        raise RuntimeError("uncolored pattern fixture failed cell preservation")
+    if fixture in _FUNCTION_SHADINGS:
+        shading_type, coords = _FUNCTION_SHADINGS[fixture]
+        geometry = _shading_geometry(source)
+        if (
+            geometry
+            != (
+                shading_type,
+                tuple(float(value) for value in coords),
+                (True, True),
+                (0.0, 1.0),
+            )
+            or _shading_geometry(output) != geometry
+        ):
+            raise RuntimeError(f"{fixture} fixture failed shading geometry preservation")
 
 
 def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]:
@@ -456,7 +700,7 @@ def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]
         raise RuntimeError("alpha fixture failed graphics-state preservation")
     if fixture == "shared_form" and (not _shared_form(source) or not _shared_form(output)):
         raise RuntimeError("shared Form fixture failed resource-sharing preservation")
-    if fixture in {"soft_mask_image", "lattice_mesh"}:
+    if fixture in _COMPLEX_FIXTURES:
         _preserve_complex_surfaces(source, output, fixture)
     return {"status": "PASS", **transformed}
 
@@ -515,9 +759,13 @@ def _entry(
             "annotation": "annotation appearance uses independent expected pixels",
             "alpha": "constant alpha uses independent expected pixels",
             "tiling_pattern": "tiling pattern uses independent expected pixels",
+            "uncolored_pattern": "uncolored pattern uses independent expected pixels",
             "axial_shading": "axial shading uses independent expected pixels",
+            "radial_shading": "radial shading uses independent expected pixels",
             "lattice_mesh": "mesh shading uses independent expected pixels",
             "soft_mask_image": "soft mask image uses independent expected pixels",
+            "icc_indexed": "ICCBased and Indexed paints use independent expected pixels",
+            "type3_glyphs": "Type 3 glyphs use independent expected pixels",
         }[case.fixture]
         entry["inversion_oracle"] = _result(TierResult("T2", "SKIPPED", reason=reason))
     return entry
