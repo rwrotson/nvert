@@ -152,6 +152,7 @@ class _Shading:
     ref: ObjectRef
     kind: str
     value: DictionaryObject
+    protected: bool = False
 
 
 @dataclass(slots=True)
@@ -600,7 +601,7 @@ class _PageModel:
         shading = _dictionary(entry)
         if shading is None:
             raise fail("shading resource is invalid")
-        self.shadings.append(_Shading(_ref(entry), "shading", shading))
+        self.shadings.append(_Shading(_ref(entry), "shading", shading, scope.protected))
         self._mark(scope, state, None, "shading", None)
 
     def _paint(self, scope: _Scope, state: _State, operator: bytes) -> bool:
@@ -685,7 +686,7 @@ class _PageModel:
             shading = _dictionary(shading_ref)
             if shading is None:
                 raise fail("pattern shading is invalid")
-            self.shadings.append(_Shading(_ref(shading_ref), kind, shading))
+            self.shadings.append(_Shading(_ref(shading_ref), kind, shading, scope.protected))
             self.shading_patterns.add(color.pattern)
             return
         key = (color.pattern, scope.invocation)
@@ -1312,7 +1313,7 @@ def _compare_shading(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
 ) -> None:
     """Check unchanged geometry and the requested affine color map independently."""
-    if before.ref != after.ref or before.kind != after.kind:
+    if before.ref != after.ref or before.kind != after.kind or before.protected != after.protected:
         raise fail("shading resource selection changed")
     first, second = before.value, after.value
     allowed = {"/Function", "/Decode", "/Background"}
@@ -1322,7 +1323,7 @@ def _compare_shading(
         first.raw_get(key) != second.raw_get(key) for key in first if key not in allowed
     ):
         raise fail("shading geometry or color space changed")
-    if not plan.selector.shadings or not plan.selector.selects(before.kind):
+    if before.protected or not plan.selector.shadings or not plan.selector.selects(before.kind):
         return
     if isinstance(plan.operation, Background):
         return
@@ -1442,6 +1443,7 @@ def _check_page_shadings(
             raise fail("unselected page shading was revised")
         selected = (
             selected_page
+            and not before.protected
             and not isinstance(plan.operation, Background)
             and plan.selector.shadings
             and plan.selector.selects(before.kind)

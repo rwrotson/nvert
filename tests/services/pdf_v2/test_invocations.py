@@ -30,7 +30,11 @@ from nvert.services.pdf_v2.types import (
     ObjectRef,
     SourceSpan,
 )
-from nvert.services.pdf_v2.verify_transform import _compare_protected, _PageModel
+from nvert.services.pdf_v2.verify_transform import (
+    _check_page_shadings,
+    _compare_protected,
+    _PageModel,
+)
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 _TEXT_ONLY = TransformPolicy(selector=PaintSelector(paths=False, stencils=False))
@@ -464,6 +468,60 @@ def test_contract_model_follows_graphics_state_fonts_and_repeated_masks() -> Non
 
     assert [paint.kind for paint in model.paints] == ["text", "stencil_mask"]
     assert len(model.protected) == 1
+
+
+def _masked_shading(document: _Document) -> None:
+    function = document.pdf.make_indirect(
+        pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[1, 0.78431, 0], C1=[0, 0, 1], N=1)
+    )
+    shading = document.pdf.make_indirect(
+        pikepdf.Dictionary(
+            ShadingType=2, ColorSpace=pikepdf.Name.DeviceRGB, Coords=[0, 0, 1, 1], Function=function
+        )
+    )
+    group = document.pdf.make_stream(
+        b"/SH0 sh",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        Resources=pikepdf.Dictionary(Shading=pikepdf.Dictionary(SH0=shading)),
+    )
+    document.soft_mask("/M", group)
+
+
+def _masked_shading_refs(source: bytes) -> set[ObjectRef]:
+    with pikepdf.open(BytesIO(source)) as pdf:
+        group = pdf.pages[0].Resources.ExtGState.M.SMask.G
+        shading = group.Resources.Shading.SH0
+        return {ObjectRef(*shading.objgen), ObjectRef(*shading.Function.objgen)}
+
+
+def test_soft_mask_shading_is_preserved_and_not_selected() -> None:
+    document = _Document()
+    _masked_shading(document)
+    document.page(b"/M gs 0.4 g 0 0 1 1 re f")
+    source = document.save()
+
+    plan = plan_bytes(source, Invert())
+
+    _verified(source, plan)
+    assert plan.revisions
+    assert not {revision.stream for revision in plan.revisions} & _masked_shading_refs(source)
+
+
+def test_contract_rejects_a_revised_soft_mask_shading() -> None:
+    document = _Document()
+    _masked_shading(document)
+    document.page(b"/M gs")
+    source = document.save()
+    model = _model(source)
+    plan = plan_bytes(source, Invert())
+    decoder = IndependentContentDecoder(source, inspect_bytes(source))
+
+    assert [use.protected for use in model.shadings] == [True]
+    with pytest.raises(VerificationError, match="unselected shading was revised"):
+        _check_page_shadings(
+            (model, model), plan, (decoder, decoder), (set(), _masked_shading_refs(source))
+        )
 
 
 def test_contract_rejects_different_soft_mask_references() -> None:
