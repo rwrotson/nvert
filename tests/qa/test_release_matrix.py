@@ -12,8 +12,10 @@ from nvert_qa.release_matrix import (
     _document,
     _export_package,
     _fixture_scenarios,
+    _mesh_vertices,
     _preservation,
     _shared_form,
+    _soft_mask_samples,
 )
 
 
@@ -155,6 +157,46 @@ def test_complex_color_release_fixtures_have_independent_expected_colors(
             assert tuple(float(value) for value in after_function.C1) == (0.2,)
 
 
+def test_lattice_mesh_release_fixture_preserves_vertices_and_inverts_colors(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="lattice_mesh")
+    _document(expected, b"0.8 g", b"0 g", fixture="lattice_mesh", inverted=True)
+
+    before = _mesh_vertices(source)
+    after = _mesh_vertices(expected)
+    assert _preservation(source, expected, "lattice_mesh")["status"] == "PASS"
+    assert before == after
+    assert len(before) == 20
+    with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
+        before_decode = tuple(
+            float(value) for value in original.pages[0].Resources.Shading.S0.Decode
+        )
+        after_decode = tuple(
+            float(value) for value in inverted.pages[0].Resources.Shading.S0.Decode
+        )
+    assert before_decode == (0, 255, 0, 255, 0, 1, 0, 1, 0, 1)
+    assert after_decode == (0, 255, 0, 255, 1, 0, 1, 0, 1, 0)
+
+
+def test_soft_mask_release_fixture_preserves_coverage_and_inverts_samples(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source.pdf"
+    expected = tmp_path / "expected.pdf"
+    _document(source, b"0.2 g", b"1 g", fixture="soft_mask_image")
+    _document(expected, b"0.8 g", b"0 g", fixture="soft_mask_image", inverted=True)
+
+    assert _preservation(source, expected, "soft_mask_image")["status"] == "PASS"
+    assert _soft_mask_samples(source) == _soft_mask_samples(expected) == bytes((255, 128, 64, 0))
+    with pikepdf.open(source) as original, pikepdf.open(expected) as inverted:
+        before = original.pages[0].obj.Resources.XObject.Im1.read_bytes()
+        after = inverted.pages[0].obj.Resources.XObject.Im1.read_bytes()
+    assert after == bytes(255 - sample for sample in before)
+
+
 def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     tmp_path: Path,
 ) -> None:
@@ -172,12 +214,12 @@ def test_manual_viewer_package_has_complete_checksums_and_does_not_overwrite(
     _export_package(source, destination, b'{"schema_version":2}\n')
 
     manifest = json.loads((destination / "manifest.json").read_text())
-    assert len(manifest["files"]) == 81
+    assert len(manifest["files"]) == 89
     assert all(
         hashlib.sha256((destination / name).read_bytes()).hexdigest() == digest
         for name, digest in manifest["files"].items()
     )
-    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 81
+    assert len((destination / "SHA256SUMS").read_text().splitlines()) == 89
     assert "[mixed-invert.pdf](mixed-invert.pdf)" in (destination / "README.md").read_text()
     assert "annotation-background" not in (destination / "README.md").read_text()
     with pytest.raises(FileExistsError, match="already exists"):

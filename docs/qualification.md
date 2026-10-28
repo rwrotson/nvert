@@ -22,7 +22,7 @@ when it cannot prove the requested edit safe.
 
 ## Automated viewer matrix
 
-The local `release-matrix` task invokes the installed CLI on eight synthetic PDFs and compares each
+The local `release-matrix` task invokes the installed CLI on ten synthetic PDFs and compares each
 result against an independently drawn expected PDF. It checks incremental publication, the
 verified report, geometry and coverage (T1), and exact expected pixels. The solid fixture has a
 full-page gray fill and a white foreground rectangle; its inversion also runs the T2 oracle. The
@@ -35,22 +35,23 @@ read checks their preservation. Its inversion also runs T2. The alpha fixture pa
 path with constant `/ca 0.5` and checks that the graphics state and coverage survive recoloring.
 It covers invert, replace, and set. The shared-Form fixture has two pages that use one Form XObject;
 the matrix checks both pages, the shared resource reference, and independently drawn expected colors.
-The colored tiling-pattern and axial-shading fixtures exercise inversion through an independently
-drawn cell and function endpoints. T2 is marked skipped for mixed-image, annotation, alpha, pattern,
-and shading inversion; these use independently drawn expected pixels. Solid, mixed, rotated, and
-shared-Form fixtures cover
+The colored tiling-pattern, axial-shading, and lattice-mesh fixtures exercise inversion through
+independently drawn cells, function endpoints, and mesh decoding. The soft-mask image fixture
+checks recolored RGB samples while preserving its four alpha samples. T2 is marked skipped for
+mixed-image, soft-mask image, annotation, alpha, pattern, and shading inversion; these use
+independently drawn expected pixels. Solid, mixed, rotated, and shared-Form fixtures cover
 all four V2 color commands. All supported cases run at 72, 144, and 300 DPI in each available engine.
 
 | Viewer engine | 72 DPI | 144 DPI | 300 DPI | Scope |
 | --- | --- | --- | --- | --- |
-| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 28/28 pass | 28/28 pass | 28/28 pass | Eight CLI fixtures, including both shared-Form pages |
-| MuPDF 1.28.2 | 28/28 pass | 28/28 pass | 28/28 pass | Eight CLI fixtures, ICC disabled |
-| Poppler 26.10.0 (`pdftocairo`) | 28/28 pass | 28/28 pass | 28/28 pass | Eight CLI fixtures with transparent Cairo PNG output |
-| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 28/28 pass | 28/28 pass | 28/28 pass | Local Node display-layer render of eight CLI fixtures |
-| PDFKit 1451.5.3 (macOS 26.5.1) | 28/28 pass | 28/28 pass | 28/28 pass | Local PDFKit page drawing through a Swift helper |
+| PDFium 156.0.8076.0 (`pypdfium2` 5.14.0) | 30/30 pass | 30/30 pass | 30/30 pass | Ten CLI fixtures, including both shared-Form pages |
+| MuPDF 1.28.2 | 30/30 pass | 30/30 pass | 30/30 pass | Ten CLI fixtures, ICC disabled |
+| Poppler 26.10.0 (`pdftocairo`) | 30/30 pass | 30/30 pass | 30/30 pass | Ten CLI fixtures with transparent Cairo PNG output |
+| PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13) | 30/30 pass | 30/30 pass | 30/30 pass | Local Node display-layer render of ten CLI fixtures |
+| PDFKit 1451.5.3 (macOS 26.5.1) | 30/30 pass | 30/30 pass | 30/30 pass | Local PDFKit page drawing through a Swift helper |
 | macOS Preview, Adobe Reader, mobile viewers | Pending | Pending | Pending | Manual release checks pending |
 
-The 420 automated cases above passed on macOS arm64 on 2026-10-28. The broader local synthetic
+The 450 automated cases above passed on macOS arm64 on 2026-10-28. The broader local synthetic
 suite covers other image types, annotations, complex patterns and shadings, and supported cases in PDFium and
 MuPDF; it is separate from this release matrix. Poppler, PDF.js, and PDFKit can join local corpus
 runs with `--engines`; the published external corpus result still covers PDFium and MuPDF. The
@@ -66,8 +67,9 @@ from a fresh environment outside the checkout. A Linux lane is configured on Ubu
 checksum-verified qpdf 12.4.2 and Little CMS 2.19.1 source builds. It checks the installed native
 wheel and source archive, the application wheel and source archive, native Python tests, and hashes
 of the linked libraries, licenses, extension, and archives. The Linux wheel uses external shared
-libraries from the build environment. The Linux lane has not yet been observed passing in CI;
-Windows archive qualification remains pending.
+libraries from the build environment. A Windows Server 2022 lane is also configured with
+checksum-verified qpdf and Little CMS source builds and external DLLs. Neither the Linux nor
+Windows lane has yet been observed passing in CI.
 The Windows native worker uses a parent wall-clock deadline and sampled process working-set bytes.
 That path has not yet been qualified on Windows and does not provide a hard memory limit.
 

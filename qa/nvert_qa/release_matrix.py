@@ -76,10 +76,15 @@ _FIXTURES = (
     "shared_form",
     "tiling_pattern",
     "axial_shading",
+    "lattice_mesh",
+    "soft_mask_image",
 )
 _PAGE_ROTATION = 90
 _SHARED_PAGE_COUNT = 2
 _ALPHA = 0.5
+_IMAGE_SIDE = 2
+_IMAGE_BITS = 8
+_MESH_SHADING_TYPE = 5
 _IMAGE_SAMPLES = bytes((32, 64, 96, 192, 128, 16, 240, 80, 160, 16, 224, 112))
 
 
@@ -93,7 +98,10 @@ def _fixture_scenarios(fixture: str) -> tuple[Scenario, ...]:
         scenario
         for scenario in _SCENARIOS
         if (fixture not in {"annotation", "alpha"} or scenario.name != "background")
-        and (fixture not in {"tiling_pattern", "axial_shading"} or scenario.name == "invert")
+        and (
+            fixture not in {"tiling_pattern", "axial_shading", "lattice_mesh", "soft_mask_image"}
+            or scenario.name == "invert"
+        )
     )
 
 
@@ -129,6 +137,42 @@ def _add_complex_color(
         )
         page.obj.Resources = pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=cell))
         return b"/Pattern cs /P0 scn 72 72 200 100 re f\n"
+    if fixture == "lattice_mesh":
+        vertices = bytes(
+            (
+                72,
+                72,
+                51,
+                102,
+                153,
+                172,
+                72,
+                204,
+                153,
+                102,
+                72,
+                172,
+                51,
+                102,
+                153,
+                172,
+                172,
+                204,
+                153,
+                102,
+            )
+        )
+        mesh = pdf.make_stream(
+            vertices,
+            ShadingType=_MESH_SHADING_TYPE,
+            ColorSpace=pikepdf.Name.DeviceRGB,
+            BitsPerCoordinate=8,
+            BitsPerComponent=8,
+            VerticesPerRow=2,
+            Decode=[0, 255, 0, 255, *((1, 0) * 3 if inverted else (0, 1) * 3)],
+        )
+        page.obj.Resources = pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=mesh))
+        return b"q 72 72 200 100 re W n /S0 sh Q\n"
     function = pdf.make_indirect(
         pikepdf.Dictionary(
             FunctionType=2,
@@ -149,6 +193,30 @@ def _add_complex_color(
     )
     page.obj.Resources = pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
     return b"q 72 72 200 100 re W n /S0 sh Q\n"
+
+
+def _add_soft_mask_image(pdf: pikepdf.Pdf, page: pikepdf.Page, *, inverted: bool) -> bytes:
+    samples = bytes(255 - component for component in _IMAGE_SAMPLES) if inverted else _IMAGE_SAMPLES
+    image = pdf.make_stream(
+        samples,
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=_IMAGE_SIDE,
+        Height=_IMAGE_SIDE,
+        BitsPerComponent=_IMAGE_BITS,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+    )
+    image.SMask = pdf.make_stream(
+        bytes((255, 128, 64, 0)),
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=_IMAGE_SIDE,
+        Height=_IMAGE_SIDE,
+        BitsPerComponent=_IMAGE_BITS,
+        ColorSpace=pikepdf.Name.DeviceGray,
+    )
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im1=image))
+    return b"q 160 0 0 160 320 100 cm /Im1 Do Q\n"
 
 
 def _document(
@@ -211,6 +279,8 @@ def _document(
                 ]
             )
             pdf.docinfo["/Title"] = "Release viewer fixture"
+        elif fixture == "soft_mask_image":
+            content += _add_soft_mask_image(pdf, page, inverted=inverted)
         elif fixture == "annotation":
             _add_annotation(pdf, page, float(background.split()[0]))
         elif fixture == "rotated":
@@ -242,7 +312,7 @@ def _document(
                 + b" 180 240 160 120 re f\n"
                 + b"q 1 0 0 1 72 480 cm /Fm1 Do Q\n"
             )
-        elif fixture in {"tiling_pattern", "axial_shading"}:
+        elif fixture in {"tiling_pattern", "axial_shading", "lattice_mesh"}:
             content += _add_complex_color(pdf, page, fixture, inverted=inverted)
         page.obj.Contents = pdf.make_stream(content)
         pdf.save(path)
@@ -261,7 +331,11 @@ def _run_cli(executable: str, source: Path, scenario: Scenario, root: Path, fixt
         scenario.name,
         str(source),
         *scenario.options,
-        *(("--images", "recolor") if fixture == "mixed" and scenario.name == "invert" else ()),
+        *(
+            ("--images", "recolor")
+            if fixture in {"mixed", "soft_mask_image"} and scenario.name == "invert"
+            else ()
+        ),
         "-o",
         str(output),
         "--report",
@@ -320,6 +394,43 @@ def _shared_form(path: Path) -> bool:
         return first.objgen == second.objgen and first.objgen[0] > 0
 
 
+def _soft_mask_samples(path: Path) -> bytes:
+    with pikepdf.open(path) as pdf:
+        mask = pdf.pages[0].obj.Resources.XObject.Im1.SMask
+        if (
+            int(mask.Width) != _IMAGE_SIDE
+            or int(mask.Height) != _IMAGE_SIDE
+            or int(mask.BitsPerComponent) != _IMAGE_BITS
+        ):
+            raise RuntimeError("soft mask fixture has invalid coverage geometry")
+        return mask.read_bytes()
+
+
+def _mesh_vertices(path: Path) -> bytes:
+    with pikepdf.open(path) as pdf:
+        shading = pdf.pages[0].obj.Resources.Shading.S0
+        if int(shading.ShadingType) != _MESH_SHADING_TYPE or tuple(
+            float(v) for v in shading.Decode[:4]
+        ) != (
+            0.0,
+            255.0,
+            0.0,
+            255.0,
+        ):
+            raise RuntimeError("mesh fixture has invalid geometry")
+        return shading.read_bytes()
+
+
+def _preserve_complex_surfaces(source: Path, output: Path, fixture: str) -> None:
+    if fixture == "soft_mask_image" and (
+        _soft_mask_samples(source) != bytes((255, 128, 64, 0))
+        or _soft_mask_samples(output) != _soft_mask_samples(source)
+    ):
+        raise RuntimeError("soft mask fixture failed coverage preservation")
+    if fixture == "lattice_mesh" and _mesh_vertices(source) != _mesh_vertices(output):
+        raise RuntimeError("mesh fixture failed vertex preservation")
+
+
 def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]:
     original = _structure(source)
     transformed = _structure(output)
@@ -345,6 +456,8 @@ def _preservation(source: Path, output: Path, fixture: str) -> dict[str, object]
         raise RuntimeError("alpha fixture failed graphics-state preservation")
     if fixture == "shared_form" and (not _shared_form(source) or not _shared_form(output)):
         raise RuntimeError("shared Form fixture failed resource-sharing preservation")
+    if fixture in {"soft_mask_image", "lattice_mesh"}:
+        _preserve_complex_surfaces(source, output, fixture)
     return {"status": "PASS", **transformed}
 
 
@@ -403,6 +516,8 @@ def _entry(
             "alpha": "constant alpha uses independent expected pixels",
             "tiling_pattern": "tiling pattern uses independent expected pixels",
             "axial_shading": "axial shading uses independent expected pixels",
+            "lattice_mesh": "mesh shading uses independent expected pixels",
+            "soft_mask_image": "soft mask image uses independent expected pixels",
         }[case.fixture]
         entry["inversion_oracle"] = _result(TierResult("T2", "SKIPPED", reason=reason))
     return entry
@@ -425,8 +540,8 @@ def _manual_checklist() -> str:
         "",
         "Compare each output with its expected PDF at the same zoom in Preview, Acrobat Reader,",
         "and a representative mobile viewer. Inspect colors, shapes, text, the Form, the image,",
-        "Inspect annotations, page rotation and crop, alpha coverage, shared Forms, patterns,",
-        "shadings, and links where present.",
+        "Inspect annotations, page rotation and crop, alpha and image-mask coverage, shared",
+        "Forms, patterns, shadings, and links where present.",
         "Record the viewer version, device, date, and any difference.",
         "These checkboxes are intentionally blank; automated results are in `matrix.json`.",
         "",

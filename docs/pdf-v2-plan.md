@@ -3146,6 +3146,13 @@ both application and native release archives outside the checkout, checks the wo
 behavior, and records hashes for the external DLLs, licenses, extension, and archives. This job
 is not yet observed passing in CI. The DLLs remain external runtime dependencies of the Windows
 wheel; the sampled RSS guard is not a hard memory limit.
+Further viewer qualification (2026-10-28): The release matrix now includes lattice-mesh shading
+and an RGB image with a nonopaque soft mask. The mesh reference independently specifies inverted
+color decoding while preserving packed vertices and coordinates; the image reference inverts
+samples while preserving all four alpha values. The installed CLI outputs passed 450/450 geometry
+and expected-pixel cases across PDFium, MuPDF, Poppler, PDF.js, and PDFKit at 72, 144, and 300 DPI.
+The focused two-engine run passed 8/8 new cases, and the full local `qa-check` passed 276 tests
+with strict QA type checking. Full external-corpus and manual viewer qualification remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
