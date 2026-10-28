@@ -59,6 +59,16 @@ Apple's [page drawing API](https://developer.apple.com/documentation/pdfkit/pdfp
 not Preview's user interface.
 No universal viewer equivalence is claimed.
 
+## Installed archive qualification
+
+The macOS native CI lane builds the native and application distributions and probes each archive
+from a fresh environment outside the checkout. A Linux lane is configured on Ubuntu 24.04 with
+checksum-verified qpdf 12.4.2 and Little CMS 2.19.1 source builds. It checks the installed native
+wheel and source archive, the application wheel and source archive, native Python tests, and hashes
+of the linked libraries, licenses, extension, and archives. The Linux wheel uses external shared
+libraries from the build environment. The Linux lane has not yet been observed passing in CI;
+Windows archive qualification remains pending.
+
 Run the matrix locally with the optional QA dependencies:
 
 ```bash

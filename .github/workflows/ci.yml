@@ -75,6 +75,41 @@ jobs:
             dist/nvert_native-*.tar.gz
           if-no-files-found: error
 
+  native-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+      - run: echo "NVERT_NATIVE_PREFIX=$RUNNER_TEMP/nvert-native-deps" >> "$GITHUB_ENV"
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake curl libjpeg-dev libssl-dev ninja-build pkg-config zlib1g-dev
+      - run: bash packages/nvert-native/tools/install_linux_deps.sh
+      - run: |
+          echo "PKG_CONFIG_PATH=$NVERT_NATIVE_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$NVERT_NATIVE_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
+      - run: uv sync --locked --all-groups --no-group qa
+      - run: uv build --package nvert-native
+      - run: uv build --package nvert
+      - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
+      - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
+      - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-qualification-linux
+          path: |
+            dist/native-qualification.json
+            dist/native-archive-qualification.json
+            dist/application-qualification.json
+            dist/nvert-*.whl
+            dist/nvert-*.tar.gz
+            dist/nvert_native-*.whl
+            dist/nvert_native-*.tar.gz
+          if-no-files-found: error
+
   # Verify direct-dependency lower bounds with current transitive dependencies.
   lowest:
     runs-on: macos-15

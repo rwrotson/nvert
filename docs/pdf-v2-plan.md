@@ -3127,6 +3127,13 @@ checked separately, and the installed CLI output matches exact expected pixels i
 Poppler, PDF.js, and PDFKit at 72, 144, and 300 DPI. The eight-fixture matrix passed 420/420 cases;
 the default two-engine run passed 112/112. This covers those simple synthetic programs only;
 complex patterns, mesh shadings, full external-corpus pages, and manual viewers remain open.
+Linux native CI qualification is now configured on Ubuntu 24.04. The job builds qpdf 12.4.2 and
+Little CMS 2.19.1 from checksum-verified source archives, builds both package distributions,
+installs the native wheel and source archive and both application archives outside the checkout,
+checks native worker resource behavior, runs native Python tests, and records library, license,
+extension, and archive hashes. The libraries are external runtime dependencies of the Linux
+wheel. This job is not yet observed passing in CI; Windows wheels and hard worker memory limits
+remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
