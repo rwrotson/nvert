@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import platform
 import shutil
 import subprocess
@@ -32,16 +33,28 @@ def _pkg_config(option: str, module: str) -> str:
 def _library_record(
     module: str, library: str, license_name: str, spdx: str, upstream: str
 ) -> dict[str, object]:
-    version = _pkg_config("--modversion", module)
-    directory = Path(_pkg_config("--variable=libdir", module)).resolve(strict=True)
-    if sys.platform == "darwin":
-        suffix = ".dylib"
-    elif sys.platform.startswith("linux"):
-        suffix = ".so"
+    if sys.platform == "win32":
+        prefix_value = os.environ.get("NVERT_NATIVE_PREFIX")
+        if not prefix_value:
+            raise RuntimeError("NVERT_NATIVE_PREFIX is required for Windows qualification")
+        prefix = Path(prefix_value).resolve(strict=True)
+        paths = sorted(prefix.joinpath("bin").glob(f"*{library}*.dll"))
+        if len(paths) != 1:
+            raise RuntimeError(f"expected one {library} DLL in {prefix / 'bin'}")
+        path = paths[0].resolve(strict=True)
+        version = "12.4.2" if module == "libqpdf" else "2.19"
+        license_path = (prefix / license_name).resolve(strict=True)
     else:
-        raise RuntimeError(f"unsupported library layout: {sys.platform}")
-    path = (directory / f"lib{library}{suffix}").resolve(strict=True)
-    license_path = (directory.parent / license_name).resolve(strict=True)
+        version = _pkg_config("--modversion", module)
+        directory = Path(_pkg_config("--variable=libdir", module)).resolve(strict=True)
+        if sys.platform == "darwin":
+            suffix = ".dylib"
+        elif sys.platform.startswith("linux"):
+            suffix = ".so"
+        else:
+            raise RuntimeError(f"unsupported library layout: {sys.platform}")
+        path = (directory / f"lib{library}{suffix}").resolve(strict=True)
+        license_path = (directory.parent / license_name).resolve(strict=True)
     return {
         "version": version,
         "path": str(path),

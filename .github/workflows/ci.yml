@@ -110,6 +110,40 @@ jobs:
             dist/nvert_native-*.tar.gz
           if-no-files-found: error
 
+  native-windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          enable-cache: true
+      - run: |
+          "NVERT_NATIVE_PREFIX=$env:RUNNER_TEMP/nvert-native-deps" >> $env:GITHUB_ENV
+          "ZLIB_ROOT=$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static" >> $env:GITHUB_ENV
+      - run: ./packages/nvert-native/tools/install_windows_deps.ps1
+      - run: |
+          "CMAKE_PREFIX_PATH=$env:NVERT_NATIVE_PREFIX" >> $env:GITHUB_ENV
+          "$env:NVERT_NATIVE_PREFIX/bin" >> $env:GITHUB_PATH
+      - run: uv sync --locked --all-groups --no-group qa
+      - run: uv build --package nvert-native
+      - run: uv build --package nvert
+      - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
+      - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
+      - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-qualification-windows
+          path: |
+            dist/native-qualification.json
+            dist/native-archive-qualification.json
+            dist/application-qualification.json
+            dist/nvert-*.whl
+            dist/nvert-*.tar.gz
+            dist/nvert_native-*.whl
+            dist/nvert_native-*.tar.gz
+          if-no-files-found: error
+
   # Verify direct-dependency lower bounds with current transitive dependencies.
   lowest:
     runs-on: macos-15

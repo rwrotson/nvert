@@ -3139,6 +3139,13 @@ deadline where POSIX CPU limits are unavailable, and reads current working-set b
 Win32 process-memory API for its soft RSS guard. The Windows path still needs a native wheel and
 on-platform qualification; sampled RSS cannot prove a hard memory boundary or catch every short
 spike.
+Windows native CI qualification is now configured on Windows Server 2022. It builds qpdf 12.4.2
+and Little CMS 2.19.1 from checksum-verified sources, uses vcpkg for qpdf's static dependencies,
+and builds the native extension against the installed CMake package targets. The job installs
+both application and native release archives outside the checkout, checks the worker resource
+behavior, and records hashes for the external DLLs, licenses, extension, and archives. This job
+is not yet observed passing in CI. The DLLs remain external runtime dependencies of the Windows
+wheel; the sampled RSS guard is not a hard memory limit.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
