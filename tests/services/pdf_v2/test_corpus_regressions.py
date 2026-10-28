@@ -193,3 +193,18 @@ def test_sources_that_qpdf_cannot_open_are_rejected_before_writing(
 
     assert error.value.code == RejectionCode.MALFORMED_INPUT
     assert not (tmp_path / "comment.pdf").exists()
+
+
+def test_pages_may_inherit_boxes_from_the_page_tree(tmp_path: Path) -> None:
+    source = _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 20 20] >>",
+        b"<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>",
+        _stream(b"", b"0.2 g 1 1 2 2 re f"),
+    )
+
+    assert plan_bytes(source, Invert()).canvases
+    output = _published(tmp_path, source)
+
+    with pikepdf.open(BytesIO(output)) as pdf:
+        assert list(pdf.pages[0].mediabox) == [0, 0, 20, 20]

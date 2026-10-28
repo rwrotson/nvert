@@ -170,16 +170,20 @@ def _same_value(original: object, updated: object, known: _KnownObjects) -> bool
     return _scalar_identity(original) == _scalar_identity(updated)
 
 
+def _xref_objgen(value: object, known: frozenset[_ObjGen]) -> _ObjGen | None:
+    if isinstance(value, pikepdf.Object) and value.is_indirect and value.objgen in known:
+        objgen: _ObjGen = value.objgen
+        return objgen
+    return None
+
+
 def _same_entry(original: object, updated: object, known: _KnownObjects) -> bool:
-    """Compare a dictionary entry, keeping an indirect entry a reference to the same object."""
-    if isinstance(original, pikepdf.Object) and original.is_indirect:
-        return (
-            isinstance(updated, pikepdf.Object)
-            and updated.is_indirect
-            and (original.objgen == updated.objgen)
-        )
-    if isinstance(updated, pikepdf.Object) and updated.is_indirect:
-        return False
+    """Compare a dictionary entry, keeping an xref entry a reference to the same object."""
+    original_ref = _xref_objgen(original, known.original)
+    updated_ref = _xref_objgen(updated, known.updated)
+    if original_ref is not None or updated_ref is not None:
+        return original_ref == updated_ref
+    # qpdf's temporary objects, such as pushed-down inherited attributes, compare by value.
     return _same_value(original, updated, known)
 
 
