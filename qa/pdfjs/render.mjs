@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 
 import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 
@@ -14,7 +15,9 @@ if (
 }
 
 const data = new Uint8Array(fs.readFileSync(source));
-const loadingTask = getDocument({ data, useSystemFonts: true });
+// CCITT, JBIG2, and JPX images and ICC profiles decode only through the bundled WebAssembly.
+const wasmUrl = fileURLToPath(new URL("./node_modules/pdfjs-dist/wasm/", import.meta.url));
+const loadingTask = getDocument({ data, useSystemFonts: true, wasmUrl });
 try {
   const document = await loadingTask.promise;
   const page = await document.getPage(pageNumber);

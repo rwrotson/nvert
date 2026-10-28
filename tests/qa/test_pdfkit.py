@@ -2,6 +2,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+import numpy as np
 import pikepdf
 import pytest
 
@@ -51,3 +52,38 @@ def test_pdfkit_fractional_page_edge_does_not_fail_canvas_checks(tmp_path: Path)
 
     assert geometry_tier(pdfkit_before, pdfkit_after, background_added=True).status == "PASS"
     assert drift_tier(pdfium_before, pdfium_after, pdfkit_before, pdfkit_after).status == "PASS"
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or not _RENDERER.is_file(), reason="PDFKit renderer is absent"
+)
+@pytest.mark.parametrize("rotate", [0, 90, 180, 270])
+@pytest.mark.parametrize(
+    ("media", "crop"),
+    [((0, 50, 100, 150), None), ((0, 0, 100, 100), (10, 20, 90, 80))],
+)
+def test_pdfkit_places_offset_and_rotated_boxes_like_pdfium(
+    tmp_path: Path,
+    media: tuple[int, int, int, int],
+    crop: tuple[int, int, int, int] | None,
+    rotate: int,
+) -> None:
+    left, bottom = (crop or media)[:2]
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page()
+        page.obj.MediaBox = media
+        if crop is not None:
+            page.obj.CropBox = crop
+        page.obj.Rotate = rotate
+        page.obj.Contents = pdf.make_stream(
+            b"0 g %d %d 100 100 re f 1 0 0 rg %d %d 7 3 re f" % (*media[:2], left, bottom)
+        )
+        pdf.save(tmp_path / "boxes.pdf")
+    data = (tmp_path / "boxes.pdf").read_bytes()
+
+    pdfkit = render_isolated(data, "pdfkit", 0, 72).rgba
+    pdfium = render_isolated(data, "pdfium", 0, 72).rgba
+
+    assert pdfkit.shape == pdfium.shape
+    assert np.all(pdfkit[:, :, 3] == 255)
+    assert np.array_equal(pdfkit[:, :, 0] > 128, pdfium[:, :, 0] > 128)

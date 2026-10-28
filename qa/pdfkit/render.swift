@@ -26,9 +26,10 @@ else {
 }
 page.displaysAnnotations = true
 let bounds = page.bounds(for: .cropBox)
+let quarterTurn = page.rotation % 180 != 0
 let scale = CGFloat(dpi) / 72
-let width = Int(ceil(bounds.width * scale))
-let height = Int(ceil(bounds.height * scale))
+let width = Int(ceil((quarterTurn ? bounds.height : bounds.width) * scale))
+let height = Int(ceil((quarterTurn ? bounds.width : bounds.height) * scale))
 guard width > 0, height > 0,
   let context = CGContext(
     data: nil,
@@ -44,7 +45,7 @@ else {
 }
 
 context.scaleBy(x: scale, y: scale)
-context.translateBy(x: -bounds.minX, y: -bounds.minY)
+// draw(with:to:) already moves the box origin to (0, 0) and applies the page rotation.
 page.draw(with: .cropBox, to: context)
 guard let image = context.makeImage() else {
   fail("PDFKit did not produce an image")
