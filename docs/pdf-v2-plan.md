@@ -3165,6 +3165,20 @@ non-endpoint inverse that color-managed viewers rendered one level away from the
 installed CLI passed 510/510 cases across PDFium, MuPDF, Poppler, PDF.js, and PDFKit at 72, 144, and
 300 DPI, and the default two-engine run passed 136/136. External full-corpus pages and manual
 viewers remain open.
+Full external corpus qualification (2026-10-29): The first page of each of the 5,000 locked
+full-tier PDFs ran at 144 DPI on PDFium, MuPDF, Poppler, PDF.js, and PDFKit. The harness first
+gained two renderer fixes: PDFKit pages now honor box origins and quarter-turn rotations, and PDF.js
+loads the WebAssembly decoders for CCITT, JBIG2, and JPX images. The run exposed a verifier false
+positive: qpdf's in-memory copies of inherited page attributes are renumbered between revisions, so
+those page entries now compare by value. It also exposed a harness crash: render workers killed
+mid-write left truncated result archives, and results are now published atomically. After a rerun
+of the 222 files whose result changed, the run recorded 3,032 PASS, 1,892 REJECTED, and 76 FAIL
+files, with no worker crash. Sixty-one FAIL files have unavailable original renders. The other 15
+hold 7 T1, 6 T2, and 45 T3 FAIL records, each reduced to a renderer behavior: CIE color conversion
+drift beyond the two-level tolerance on dark inverses, unclipped oversized CropBoxes in three
+engines, PDFium soft-mask coverage, a Poppler Cairo knockout bug, a damaged JBIG2 stencil that
+only MuPDF draws, and one scan edge column. `docs/qualification.md` records the counts. Manual
+viewers and observed Linux and Windows CI runs remain open.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

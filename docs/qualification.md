@@ -59,8 +59,8 @@ all four V2 color commands. All supported cases run at 72, 144, and 300 DPI in e
 
 The 510 automated cases above passed on macOS arm64 on 2026-10-28. The broader local synthetic
 suite covers other image types, annotations, complex patterns and shadings, and supported cases in PDFium and
-MuPDF; it is separate from this release matrix. Poppler, PDF.js, and PDFKit can join local corpus
-runs with `--engines`; the published external corpus result still covers PDFium and MuPDF. The
+MuPDF; it is separate from this release matrix. The external corpus result below covers all five
+engines on the first page of each locked PDF. The
 PDF.js result uses the Node display layer, not a browser's viewer interface. The PDFKit result uses
 Apple's [page drawing API](https://developer.apple.com/documentation/pdfkit/pdfpage/draw%28with%3Ato%3A%29),
 not Preview's user interface.
@@ -136,3 +136,32 @@ disagreed on the original dimensions. Of 1,290 T2 records, 935 passed the strict
 355 were observation-mode passes that retain measured deviations. This first-page lane does not
 qualify the remaining pages or replace a full external five-engine corpus run. The run and its
 HTML/JSON report stay under the ignored local `qa-reports/corpus-five-engine/runs/` directory.
+
+A local five-engine run on 2026-10-29 covered the first page of each of the 5,000 locked full-tier
+PDFs at 144 DPI with `--images skip`, using PDFium 156.0.8076.0, MuPDF 1.28.2, Poppler 26.10.0
+(`pdftocairo`), PDF.js 6.4.299 (Node 26.12.1, Canvas 1.0.13), and PDFKit 1451.5.3 (macOS 26.5.1).
+That run exposed a verifier false positive, now fixed: qpdf copies inherited page attributes into
+new in-memory objects whose numbers differ between revisions, and those entries now compare by
+value. The 222 files whose result changed from the previous two-engine run were rerun on the fixed
+code, and the one file that crashed a worker was rerun after the archive fix below. Combined, the
+run recorded 3,032 PASS files, 1,892 REJECTED files, and 76 FAIL files.
+Sixty-one FAIL files had at least one unavailable original render: PDFKit could not render 42 of
+the originals, Poppler 30, MuPDF 21, PDF.js 16, and PDFium 6. The remaining 15 files hold all
+7 T1, 6 T2, and 45 T3 FAIL records; 36,934 T1, 15,250 T2, and 73,691 T3 comparisons passed, and 274 T3
+comparisons skipped. Each of the 15 files was reduced to a renderer behavior, not an nvert output
+error:
+
+| Files | Cause |
+| --- | --- |
+| 9 | CIE-based colors (CalGray, CalRGB, ICCBased) convert to sRGB differently per engine. A one- or two-level gap on light originals grows to three to six levels on their dark inverses, where the sRGB curve is steeper; the output matches the exact inverse in at least one engine. |
+| 2 | Poppler, PDF.js, and PDFKit do not clip a CropBox larger than the MediaBox, so the area outside the MediaBox has no canvas. |
+| 1 | PDFium renders opaque soft-masked images with 253 coverage, so the backdrop shows two levels through after it changes from white to black. |
+| 1 | Poppler's Cairo backend erases the backdrop under a knockout group that contains a soft mask; its Splash backend does not. |
+| 1 | Only MuPDF draws a damaged JBIG2 stencil, which shows only after inversion; PDFium, Poppler, and PDF.js discard it. |
+| 1 | PDFium and MuPDF differ by 12 pixels in the edge column where a CCITT scan meets the page edge. |
+
+The harness itself needed two fixes during the run. PDFKit pages with a nonzero box origin or a
+quarter-turn rotation are now placed like the other engines, and PDF.js loads its WebAssembly
+image decoders, without which CCITT, JBIG2, and JPX images rendered blank. A render worker killed
+mid-write now leaves no partial result archive. The run and its report stay under the ignored
+local corpus directory.
