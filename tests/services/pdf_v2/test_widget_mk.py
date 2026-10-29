@@ -684,14 +684,12 @@ def test_unqualified_widget_mk_is_blocked(content_pdf: Build, alteration: str) -
     ]
 
 
-@pytest.mark.parametrize("alteration", ["appearance", "annotation_action", "javascript"])
-def test_widget_appearance_or_actions_are_blocked(content_pdf: Build, alteration: str) -> None:
+@pytest.mark.parametrize("alteration", ["annotation_action", "javascript"])
+def test_widget_actions_are_blocked(content_pdf: Build, alteration: str) -> None:
     source = _widget(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
         widget = pdf.pages[0].Annots[0]
-        if alteration == "appearance":
-            widget.AP = pikepdf.Dictionary(N=pdf.make_stream(b"q Q"))
-        elif alteration == "annotation_action":
+        if alteration == "annotation_action":
             widget.AA = pikepdf.Dictionary()
         else:
             widget.A = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS="alert(1)")

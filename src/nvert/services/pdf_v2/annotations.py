@@ -11,7 +11,11 @@ from pypdf.generic import (
     NumberObject,
 )
 
-from nvert.services.pdf_v2.appearance_syntax import parse_default_appearance
+from nvert.services.pdf_v2.appearance_syntax import (
+    empty_default_appearance,
+    parse_default_appearance,
+    regenerates_appearances,
+)
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue
 from nvert.services.pdf_v2.operations import (
     Background,
@@ -49,6 +53,8 @@ _COLOR_ENTRIES = {
     "/FreeText": (("/DA", "text"),),
     "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
+# Typed colors that a recolored appearance stream of any other subtype accompanies.
+_APPEARANCE_ENTRIES = (("/C", "path_stroke"), ("/IC", "path_fill"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,9 +147,27 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     raise ValueError("widget field tree exceeds the supported depth")
 
 
-def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
+def _any_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    current, current_ref = node, ref
+    seen = {ref}
+    for _ in range(_MAX_FIELD_DEPTH):
+        if "/Parent" not in current:
+            return current_ref
+        current_ref, current = _field_parent(current, current_ref)
+        if current_ref in seen:
+            raise ValueError("widget field tree has a cycle")
+        seen.add(current_ref)
+    raise ValueError("widget field tree exceeds the supported depth")
+
+
+def _widget_field(
+    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, *, appearance: bool
+) -> None:
+    """Qualify a widget's field tree; an appearance stream fixes how any field type looks."""
     root_ref = ref
-    if "/Parent" in node:
+    if appearance:
+        root_ref = _any_field_root(node, ref)
+    elif "/Parent" in node:
         if _inherited_field_type(node) == "/Btn":
             root_ref, root = _button_root(node, ref)
             _qualified_button(root, node)
@@ -151,10 +175,10 @@ def _widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> 
             root_ref = _field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise ValueError("widget must be a merged text or button field")
-    if "/Parent" not in node and node.get("/FT") == "/Btn":
+    if not appearance and "/Parent" not in node and node.get("/FT") == "/Btn":
         _qualified_button(node, node)
     form = _acroform(reader)
-    if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
+    if form is None or "/XFA" in form or "/AA" in form or regenerates_appearances(form):
         raise ValueError("widget AcroForm is not qualified")
     fields = form.get("/Fields")
     if not isinstance(fields, ArrayObject) or not any(
@@ -331,8 +355,6 @@ def _widget_mk(
 
 
 def _qualified_annotation(node: DictionaryObject, annotation: AnnotationInventory) -> None:
-    if "/AP" in node and annotation.subtype not in ("/Link", "/Square", "/Circle"):
-        raise ValueError("annotation color has an appearance")
     if _dynamic_actions(node):
         raise ValueError("annotation has dynamic actions")
     if annotation.subtype == "/FreeText" and any(key in node for key in ("/RC", "/DS")):
@@ -360,12 +382,20 @@ def _inherited_default_appearance(reader: PdfReader, node: DictionaryObject) -> 
     return _form_default_appearance(reader)
 
 
+def _color_entries(annotation: AnnotationInventory) -> tuple[tuple[str, str], ...]:
+    """Return the typed color entries to recolor and the paint kind that selects each."""
+    entries = _COLOR_ENTRIES.get(annotation.subtype or "", ())
+    if annotation.appearances and annotation.subtype != "/Widget":
+        entries = tuple(dict.fromkeys((*entries, *_APPEARANCE_ENTRIES)))
+    return entries
+
+
 def _annotation_entries(
     reader: PdfReader, annotation: AnnotationInventory, policy: TransformPolicy
 ) -> tuple[str, ...]:
     selected = [
         name
-        for name, kind in _COLOR_ENTRIES.get(annotation.subtype or "", ())
+        for name, kind in _color_entries(annotation)
         if name in annotation.color_entries and policy.selector.selects(kind)
     ]
     if (
@@ -397,11 +427,10 @@ def _direct_colors(
             value = node.raw_get(name)
             if isinstance(value, ArrayObject) and not value:
                 continue
-        appearance = (
-            parse_default_appearance(node.raw_get(name) if "/DA" in node else inherited_da)
-            if name == "/DA"
-            else None
-        )
+        default = node.raw_get(name) if "/DA" in node else inherited_da
+        if name == "/DA" and empty_default_appearance(default):
+            continue
+        appearance = parse_default_appearance(default) if name == "/DA" else None
         current = appearance.color if appearance is not None else _color(node.raw_get(name))
         target = operation.apply(current)
         if target != current:
@@ -426,7 +455,7 @@ def _revision(
         raise ValueError("annotation is not a dictionary")
     _qualified_annotation(node, annotation)
     if annotation.subtype == "/Widget":
-        _widget_field(reader, node, annotation.ref)
+        _widget_field(reader, node, annotation.ref, appearance=bool(annotation.appearances))
         if "/DA" in selected and _rich_text_field(node):
             raise ValueError("widget text uses rich text")
     entries: list[tuple[str, bytes]] = []
@@ -435,7 +464,7 @@ def _revision(
             raise ValueError("widget source snapshot is missing")
         revised_mk = _widget_mk(node, annotation.ref, snapshot, operation)
         if revised_mk is not None:
-            reason = _viewer_drawn_color(node)
+            reason = None if annotation.appearances else _viewer_drawn_color(node)
             if reason is not None:
                 raise ValueError(reason)
             entries.append(("/MK", revised_mk))
@@ -448,10 +477,16 @@ def _revision(
     return ObjectRevision(annotation.ref, tuple(entries)) if entries else None
 
 
+def _check_encrypted_strings(revision: ObjectRevision | None, *, encrypted: bool) -> None:
+    # Raw entries keep their bytes, so a new string would miss the document's encryption.
+    if encrypted and revision is not None and any(name == "/DA" for name, _ in revision.entries):
+        raise ValueError("default appearance strings of an encrypted document are not rewritten")
+
+
 def plan_annotations(
     source: bytes, inventory: DocumentInventory, operation: ColorOperation, policy: TransformPolicy
 ) -> AnnotationEdits:
-    """Plan typed colors for static annotations without appearance streams."""
+    """Plan typed annotation colors, consistent with their interpreted appearance streams."""
     if isinstance(operation, Background):
         return AnnotationEdits((), (), ())
     reader = strict_pypdf_reader(source, policy.inspection.password)
@@ -469,6 +504,7 @@ def plan_annotations(
                 snapshot = _open_source(source, inventory.input_sha256, policy.inspection)
             try:
                 revision = _revision(reader, annotation, selected, operation, snapshot)
+                _check_encrypted_strings(revision, encrypted=inventory.encrypted)
             except ValueError as error:
                 failures.append(AnnotationFailure(page_index, annotation.ref, str(error)))
                 continue

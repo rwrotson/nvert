@@ -13,7 +13,7 @@ when their dependencies can be isolated.
 | Canvas and background | Invert the implicit white canvas, preserve it on request, or set a proven page background. | Ambiguous background geometry blocks the edit. |
 | Complex colors | CalGray, CalRGB, Lab, ICCBased, Indexed, Separation, DeviceN, tiling patterns, and qualified functions and shadings have operator-level contract checks. | A selected CMYK color needs a source profile. Unsupported function maps, sharing, and rendering states block the edit. CalGray pixel rendering remains unqualified in PDFium and MuPDF. |
 | Images | `--images skip` preserves image data. `recolor` handles qualified lossless, inline, mask, and Gray/RGB JPEG cases while checking samples and coverage. | JPX, CCITT, JBIG2, many filter chains, nonopaque matte masks, and other unqualified image cases block recoloring. |
-| Annotations | Qualified static colors, simple appearance streams, and direct Button Widget states can be recolored. | Dynamic appearances, rich text, complex or shared appearance programs, and other Widget forms block the edit. |
+| Annotations | Appearance streams are interpreted and recolored like Forms, together with the annotation's typed colors (`/C`, `/IC`, `/MK`, `/DA`). | `/NeedAppearances true`, XFA, JavaScript actions, rich text, unparseable `/DA` strings, `/DA` edits in encrypted files, and appearances shared by uses that need different edits block the edit. |
 | Credentials and signatures | Qualified encrypted PDFs can be inspected with a supplied password. Signed PDFs can be inspected. | Transformation requiring a nonempty password is blocked. A transformed PDF is not claimed to preserve signature validity. |
 
 This table describes the qualified subset; it does not promise that every document using a listed
@@ -185,3 +185,14 @@ levels between engines, the CIE conversion class above. Of the 85 formula-mode C
 that code, 17 now publish and 66 remain blocked by overprint; their T3 drift of 28 to 53 levels is
 the formula approximation. MuPDF logs adjacent text of one color as one vector entry, so the
 geometry tier now compares only non-text vector boxes and leaves text to its character boxes.
+
+Also on 2026-10-29 the native interpreter began running every annotation appearance stream after
+the page content, with its own resources and default state, so the page planner recolors
+appearances like Forms and the annotation's typed colors follow them. The 321 full-tier files
+whose first rejection was `UNSUPPORTED_ANNOTATION_APPEARANCE` were rerun on the same five engines:
+188 now publish, and 131 stay rejected for other reasons. `UNSUPPORTED_ANNOTATION_COLOR` covers 88
+of them: `/NeedAppearances true`, XFA, JavaScript actions, rich text, and `/DA` strings that are
+unparseable or would need rewriting in an encrypted file. Blend modes block 19 files and other
+codes the rest. No file crashed, and every T1 and T2 comparison passed. Two files have T3 drift:
+3 levels of antialiasing along substituted-font text rows, and up to 127 levels on 84 pixels at
+the edges of a Highlight annotation without an appearance stream, which each viewer draws itself.

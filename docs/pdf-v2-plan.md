@@ -3194,6 +3194,11 @@ now gets a device setter before each paint and a restore of the original space a
 of `UNSUPPORTED_COLOR_CHANGE`. Restores never name a color-space resource from another invocation,
 and verification rejects any edited color-space name that does not resolve. Of 141 corpus files
 with that blocker, 120 now publish with all T1 and T2 comparisons passing.
+Annotation appearances (2026-10-29): The native interpreter runs each annotation appearance stream
+as an `appearance` invocation after the page content, so the page planner, routing, and verifier
+treat it like a Form and the annotation's `/C`, `/IC`, `/MK`, and `/DA` follow it. The old
+canonical-path parser is gone. Of 321 corpus files first rejected with
+`UNSUPPORTED_ANNOTATION_APPEARANCE`, 188 now publish with all T1 and T2 comparisons passing.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

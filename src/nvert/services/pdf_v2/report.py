@@ -32,7 +32,7 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 6
+REPORT_SCHEMA_VERSION = 7
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 

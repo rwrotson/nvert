@@ -328,21 +328,22 @@ def _check_existing_objects(
 def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
     annotation_subtype = original.get("/Subtype")
     action = original.get("/A")
-    if (
-        isinstance(original, pikepdf.Stream)
-        or "/AA" in original
-        or ("/AP" in original and annotation_subtype not in {"/Link", "/Square", "/Circle"})
-    ):
+    if isinstance(original, pikepdf.Stream) or "/AA" in original:
         return set()
     if isinstance(action, pikepdf.Dictionary) and action.get("/S") == "/JavaScript":
         return set()
+    keys = set(original.keys())
+    if annotation_subtype == "/Widget":
+        return ({"/MK"} & keys) | {"/DA"}
+    # Typed colors accompany a recolored appearance stream of any other subtype.
+    allowed = {"/C", "/IC"} if "/AP" in original else set()
     if annotation_subtype == "/Link":
-        return {"/C"} & set(original.keys())
-    if annotation_subtype in {"/Square", "/Circle"}:
-        return {"/C", "/IC"} & set(original.keys())
-    if annotation_subtype == "/FreeText" and "/RC" not in original and "/DS" not in original:
-        return {"/DA"} & set(original.keys())
-    return ({"/MK"} & set(original.keys())) | {"/DA"} if annotation_subtype == "/Widget" else set()
+        allowed.add("/C")
+    elif annotation_subtype in {"/Square", "/Circle"}:
+        allowed.update(("/C", "/IC"))
+    elif annotation_subtype == "/FreeText" and "/RC" not in original and "/DS" not in original:
+        allowed.add("/DA")
+    return allowed & keys
 
 
 def _allowed_image_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:

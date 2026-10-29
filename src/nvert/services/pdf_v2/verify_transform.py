@@ -68,10 +68,7 @@ from nvert.services.pdf_v2.types import (
     VerificationReport,
 )
 from nvert.services.pdf_v2.verify import verify_content_batch_candidate
-from nvert.services.pdf_v2.verify_annotations import (
-    check_annotation_revisions,
-    check_appearance_revisions,
-)
+from nvert.services.pdf_v2.verify_annotations import check_annotation_revisions
 from nvert.services.pdf_v2.verify_background import (
     IDENTITY,
     Classification,
@@ -481,6 +478,8 @@ class _PageModel:
         self.marks = Marks()
         self._black = _BLACK
         self._patterns: set[tuple[ObjectRef, int]] = set()
+        # Annotation appearances draw above the page, so they never classify its background.
+        self._annotations = False
 
     def _font_identity(self, font: DictionaryObject) -> int:
         for index, known in enumerate(self._fonts):
@@ -499,9 +498,33 @@ class _PageModel:
         operations, decoded = _page_operations(
             reader, self._decoder, page_index, skip_first=skip_canvas
         )
-        black = _initial(_resolved(lambda: self._spaces.device(resources, "DeviceGray")))
+        black = self._initial_black(resources)
         self._black = black
         self._run(operations, decoded, _Scope(resources), _State(black, black))
+        self._run_annotations(inventory, page_index)
+
+    def _initial_black(self, resources: DictionaryObject) -> PaintColor:
+        return _initial(_resolved(lambda: self._spaces.device(resources, "DeviceGray")))
+
+    def _run_annotations(self, inventory: DocumentInventory, page_index: int) -> None:
+        """Model each annotation appearance from the default state over its own resources."""
+        reader = self._decoder.reader
+        self._annotations = True
+        for annotation in inventory.page_annotations[page_index].annotations:
+            ref = annotation.ref
+            node = _dictionary(IndirectObject(ref.number, ref.generation, reader))
+            optional = node is not None and _present(node, "/OC")
+            for use in annotation.appearances:
+                stream = _dictionary(
+                    IndirectObject(use.stream.number, use.stream.generation, reader)
+                )
+                own = _dictionary(stream.get("/Resources")) if stream is not None else None
+                resources = own or DictionaryObject()
+                black = self._initial_black(resources)
+                self._black = black
+                # Marks are not recorded, so the appearance geometry is not modeled.
+                initial = _State(black, black, known=False, optional=optional)
+                self._enter(use.stream, _Scope(resources), initial)
 
     def _enter(self, ref: ObjectRef, scope: _Scope, state: _State) -> None:
         if ref in self._active or len(self._active) >= _MAX_DEPTH:
@@ -650,6 +673,8 @@ class _PageModel:
         opaque: bool = False,
         pattern: bool = False,
     ) -> None:
+        if self._annotations:
+            return
         self.marks.marks.append(Mark(paint, kind, bounds, opaque, scope.glyph))
         if self.marks.first is not None:
             return
@@ -1549,9 +1574,6 @@ def _check_contract(
     annotation_revisions, annotation_pages = check_annotation_revisions(
         decoders, inventories[0], plan
     )
-    appearance_revisions, appearance_pages = check_appearance_revisions(
-        decoders, inventories[0], plan
-    )
     rebound = {update.page for update in plan.isolation.updates}
     canvases = {canvas.page: canvas for canvas in plan.canvases}
     tagged = inventories[0].catalog_features.structure_tree
@@ -1600,7 +1622,6 @@ def _check_contract(
             or shading_changed
             or image_revisions & original.images
             or page_index in annotation_pages
-            or page_index in appearance_pages
         ):
             affected.append(page_index)
     screens = _Screens.load(
@@ -1642,9 +1663,7 @@ def _check_contract(
             set().union(*(model.protected_images for model in originals)),
         ),
     )
-    if not changed_objects <= (
-        selected_shading_refs | image_revisions | annotation_revisions | appearance_revisions
-    ):
+    if not changed_objects <= (selected_shading_refs | image_revisions | annotation_revisions):
         raise fail("object revision is outside selected color surfaces")
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):

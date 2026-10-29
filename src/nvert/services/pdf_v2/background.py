@@ -110,8 +110,10 @@ def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> lis
     marks = []
     for index, paint in enumerate(page.paints):
         # Glyph geometry is unknown, but glyphs are small; they never hide a background.
-        glyph = page.invocations[paint.invocation].kind == "type3_glyph"
-        if index == proven or paint.kind not in _FILL_KINDS or glyph:
+        invocation = page.invocations[paint.invocation]
+        glyph = invocation.kind == "type3_glyph"
+        # Annotations draw above the page and are recolored with it; they never hide it.
+        if index == proven or paint.kind not in _FILL_KINDS or glyph or invocation.annotation:
             continue
         if paint.bbox is None or _bounds_cover(paint.bbox, box):
             marks.append((paint.operator_span, "a fill may cover the page"))
@@ -121,6 +123,7 @@ def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> lis
         for image in page.images
         if image.opaque
         and page.invocations[image.invocation].kind != "type3_glyph"
+        and not page.invocations[image.invocation].annotation
         and (image.bbox is None or _bounds_cover(image.bbox, box))
     )
     return marks
@@ -132,7 +135,10 @@ def classify(page: NativePage, geometry: PageGeometry | None) -> PageBackground:
         return PageBackground(page.page_index, "ambiguous", reason="the page has no valid boxes")
     box = _float_box(geometry.crop_box)
     opaque_image = any(
-        image.opaque and image.bbox is not None and _bounds_cover(image.bbox, box)
+        image.opaque
+        and not page.invocations[image.invocation].annotation
+        and image.bbox is not None
+        and _bounds_cover(image.bbox, box)
         for image in page.images
     )
     failure = _proof_failure(page, box)

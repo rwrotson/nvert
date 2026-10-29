@@ -6,7 +6,6 @@ from pathlib import Path
 from typing import Literal
 
 from nvert.services.pdf_v2.annotations import plan_annotations
-from nvert.services.pdf_v2.appearances import plan_appearances
 from nvert.services.pdf_v2.background import (
     PageBackground,
     canvas_failure,
@@ -66,8 +65,6 @@ _COMPONENT_OPERATORS = frozenset({"sc", "SC", "scn", "SCN"})
 _FAMILIES: dict[str, ColorFamily] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
 _WHITE: RGB8 = (255, 255, 255)
 _BLACK: RGB8 = (0, 0, 0)
-_PDF_WHITESPACE = frozenset(b"\x00\t\n\f\r ")
-_AP_STACK_LIMIT = 64
 _ASSUMPTIONS: dict[ColorFamily, str] = {
     "DeviceGray": "DeviceGray is interpreted as neutral screen gray",
     "DeviceRGB": "DeviceRGB is interpreted as encoded sRGB",
@@ -98,7 +95,8 @@ class InvocationFrame:
 
     kind: str
     stream: ObjectRef
-    caller_offset: int
+    # None for an annotation appearance, which the page runs without an operator.
+    caller_offset: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -251,7 +249,7 @@ def _invocation_path(
             InvocationFrame(
                 invocation.kind,
                 ObjectRef(invocation.object_number, invocation.generation),
-                page.spans[invocation.caller_span].offset,
+                page.spans[invocation.caller_span].offset if invocation.caller_span >= 0 else None,
             )
         )
         owner = invocation.parent
@@ -602,8 +600,9 @@ class _PagePlanner:
         local: dict[int, list[tuple[Channel, int, ColorValue]]] = defaultdict(list)
         for (channel, source), (_, target) in changes.items():
             uses = groups[(channel, source)]
-            # A pattern cell starts with its own initial color, which only a local pair sets.
-            cells = [use for use in uses if source == _INITIAL and self._in_pattern(use[0])]
+            # A pattern cell or annotation appearance starts with its own initial color, which
+            # only a local pair sets.
+            cells = [use for use in uses if source == _INITIAL and self._own_initial(use[0])]
             uses = [use for use in uses if use not in cells]
             # A source that only local edits can change keeps its uses for them.
             if (
@@ -618,9 +617,9 @@ class _PagePlanner:
         for index in sorted(local):
             self._local_edit(self._page.paints[index], local[index])
 
-    def _in_pattern(self, paint: int) -> bool:
-        invocation = self._page.paints[paint].invocation
-        return self._page.invocations[invocation].kind == "pattern"
+    def _own_initial(self, paint: int) -> bool:
+        invocation = self._page.invocations[self._page.paints[paint].invocation]
+        return invocation.kind == "pattern" or invocation.annotation
 
     def _named_restore(self, source: int) -> int | None:
         """Return the invocation whose resources a restore's color-space name refers to."""
@@ -718,56 +717,6 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
             )
         )
     return blockers
-
-
-def _nonpainting_appearance(data: bytes) -> bool:
-    """Recognize balanced graphics-state saves with no painting instructions."""
-    offset = 0
-    depth = 0
-    while offset < len(data):
-        current = data[offset]
-        if current in _PDF_WHITESPACE:
-            offset += 1
-            continue
-        if current == ord("%"):
-            while offset < len(data) and data[offset] not in (ord("\r"), ord("\n")):
-                offset += 1
-            continue
-        if current not in (ord("q"), ord("Q")) or (
-            offset + 1 < len(data)
-            and data[offset + 1] not in _PDF_WHITESPACE
-            and data[offset + 1] != ord("%")
-        ):
-            return False
-        depth += 1 if current == ord("q") else -1
-        if depth < 0 or depth > _AP_STACK_LIMIT:
-            return False
-        offset += 1
-    return depth == 0
-
-
-def _appearance_blockers(
-    decoder: IndependentContentDecoder,
-    inventory: DocumentInventory,
-    revised: frozenset[ObjectRef],
-) -> list[PlanBlocker]:
-    appearances = [
-        (page_index, use.stream)
-        for page_index, page in enumerate(inventory.page_annotations)
-        for annotation in page.annotations
-        for use in annotation.appearances
-    ]
-    return [
-        PlanBlocker(
-            RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE,
-            page_index,
-            stream,
-            None,
-            "annotation appearance has unsupported content",
-        )
-        for page_index, stream in appearances
-        if stream not in revised and not _nonpainting_appearance(decoder.decode_stream(stream))
-    ]
 
 
 def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> list[PlanBlocker]:
@@ -1100,20 +1049,6 @@ def _plan_selected_pages(
             pages.routed.append(_routed_page(page, []))
 
 
-def _append_appearance_blockers(
-    blockers: list[PlanBlocker],
-    decoder: IndependentContentDecoder,
-    inventory: DocumentInventory,
-    qualified_refs: frozenset[ObjectRef],
-    selected: frozenset[int],
-) -> None:
-    blockers.extend(
-        item
-        for item in _appearance_blockers(decoder, inventory, qualified_refs)
-        if item.page_index in selected
-    )
-
-
 def _plan_strict_bytes(
     source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
 ) -> TransformPlan:
@@ -1161,7 +1096,6 @@ def _plan_strict_bytes(
             grouped_inline[edit.page_index].append(edit)
         pages.inline_edits = {index: tuple(edits) for index, edits in grouped_inline.items()}
         annotation_result = plan_annotations(source, inventory, operation, policy)
-        appearance_result = plan_appearances(decoder, inventory, operation, policy)
         images_recolored = image_result.recolored
         inline_recolored = len(inline_result.edits)
         blockers.extend(
@@ -1184,9 +1118,6 @@ def _plan_strict_bytes(
             )
             for item in inline_result.failures
         )
-        _append_appearance_blockers(
-            blockers, decoder, inventory, appearance_result.qualified_refs, selected
-        )
         blockers.extend(
             PlanBlocker(
                 RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
@@ -1207,7 +1138,6 @@ def _plan_strict_bytes(
                     *shading_result.revisions,
                     *image_result.revisions,
                     *annotation_result.revisions,
-                    *appearance_result.revisions,
                 ),
                 shading_result.revisions,
             )
@@ -1224,7 +1154,6 @@ def _plan_strict_bytes(
                 *shading_result.revisions,
                 *image_result.revisions,
                 *annotation_result.revisions,
-                *appearance_result.revisions,
             )
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             affected = tuple(
@@ -1234,7 +1163,6 @@ def _plan_strict_bytes(
                         *shading_result.affected_pages,
                         *image_result.affected_pages,
                         *annotation_result.affected_pages,
-                        *appearance_result.affected_pages,
                         *(index for index, _ in pages.canvases),
                     }
                 )

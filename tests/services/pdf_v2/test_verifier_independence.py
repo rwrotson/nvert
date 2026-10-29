@@ -19,6 +19,7 @@ from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.inline_syntax import InlineImage, scan_inline_images
 from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
+from nvert.services.pdf_v2.types import ObjectRef
 from nvert.services.pdf_v2.verify_images import _expected_sample
 from nvert.services.pdf_v2.verify_inline import _check_inline_pair
 from nvert.services.pdf_v2.writer import append_content_batch_revision
@@ -107,39 +108,39 @@ def test_verifier_rejects_wrong_planner_inline_samples(
         verify_transform(source, _candidate(source, plan), plan)
 
 
-def test_verifier_rejects_a_wrong_appearance_color(content_pdf: Build) -> None:
-    source = _appearance_page(content_pdf, b"0.2 g 0 0 1 1 re f")
-    plan = plan_bytes(source, Invert(canvas="preserve"))
-    assert not plan.rejected, plan.blockers
-    revision = next(item for item in plan.object_revisions if item.decoded is not None)
-    assert revision.decoded == b"0.8 g 0 0 1 1 re f"
-    forged = replace(
-        plan,
-        object_revisions=tuple(
-            replace(item, decoded=b"0.7 g 0 0 1 1 re f") if item is revision else item
-            for item in plan.object_revisions
-        ),
+def _forged_appearance(
+    plan: TransformPlan, appearance: ObjectRef, replacement: bytes
+) -> TransformPlan:
+    revisions = tuple(
+        replace(item, patches=(replace(item.patches[0], replacement=replacement),))
+        if item.stream == appearance
+        else item
+        for item in plan.revisions
     )
+    return replace(plan, revisions=revisions)
 
-    with pytest.raises(VerificationError, match="appearance color differs"):
-        verify_transform(source, _candidate(source, forged), forged)
+
+def _appearance_ref(source: bytes) -> ObjectRef:
+    with pikepdf.open(BytesIO(source)) as pdf:
+        return ObjectRef(*pdf.pages[0].Annots[0].AP.N.objgen)
 
 
 @pytest.mark.parametrize(
-    "decoded", [b"0.8 g 0 0 1 2 re f", b"0.8 g 0 0 1 1 re f 0.8 g 0 0 1 1 re f", b"0.8 g"]
+    ("replacement", "message"),
+    [
+        (b"0.7", "paint color differs"),
+        (b"0.8 g 0 0 1 2 re f 0.8", "non-color instructions differ"),
+    ],
 )
-def test_verifier_rejects_a_changed_appearance_program(content_pdf: Build, decoded: bytes) -> None:
+def test_verifier_rejects_a_forged_appearance_edit(
+    content_pdf: Build, replacement: bytes, message: str
+) -> None:
     source = _appearance_page(content_pdf, b"0.2 g 0 0 1 1 re f")
     plan = plan_bytes(source, Invert(canvas="preserve"))
-    forged = replace(
-        plan,
-        object_revisions=tuple(
-            replace(item, decoded=decoded) if item.decoded is not None else item
-            for item in plan.object_revisions
-        ),
-    )
+    assert not plan.rejected, plan.blockers
+    forged = _forged_appearance(plan, _appearance_ref(source), replacement)
 
-    with pytest.raises(VerificationError, match="appearance color differs"):
+    with pytest.raises(VerificationError, match=message):
         verify_transform(source, _candidate(source, forged), forged)
 
 
@@ -148,7 +149,7 @@ def test_appearance_already_at_the_planned_target_needs_no_revision(content_pdf:
     source = _appearance_page(content_pdf, b"0.501961 g 0 0 1 1 re f")
     plan = plan_bytes(source, SetColor((128, 128, 128)))
     assert not plan.rejected, plan.blockers
-    assert all(item.decoded is None for item in plan.object_revisions)
+    assert _appearance_ref(source) not in {item.stream for item in plan.revisions}
 
     verify_transform(source, _candidate(source, plan), plan)
 

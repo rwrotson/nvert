@@ -76,8 +76,10 @@ use this engine. The retained V1 processor is not used by the CLI.
    With `TransformPolicy(images="recolor")`, `images.py` recolors qualified Image XObject samples
    and `inline_images.py` recolors qualified inline image data that `scan.cc` located. The default
    `images="skip"` keeps image bytes. `annotations.py` recolors typed annotation and Widget color
-   entries (`/C`, `/IC`, `/MK`, `/DA`), and `appearances.py` recolors simple painted appearance
-   streams. One `IndependentContentDecoder` serves every planning stage.
+   entries (`/C`, `/IC`, `/MK`, `/DA`). The native interpreter runs every annotation appearance
+   stream after the page content as an `appearance` invocation with its own resources and default
+   state, so the page planner edits appearances like Forms. One `IndependentContentDecoder` serves
+   every planning stage.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.
@@ -85,7 +87,8 @@ use this engine. The retained V1 processor is not used by the CLI.
    image data, and annotation colors with the verifier's own color model in `verify_common.py`,
    including that every qualified image the operation changes was revised. An import-linter
    contract keeps these modules from importing the planner's image and annotation modules; both
-   sides share only syntax in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`.
+   sides share only syntax in `inline_syntax.py`, `appearance_syntax.py` (default appearance
+   strings), and `pixels.py`.
    `verify_background.py` repeats the background classification independently, so a canvas is
    accepted only on pages that need one and only as an isolated MediaBox fill.
 5. `report.py` serializes inspection, dry-run, rejection, and verified publication records. The

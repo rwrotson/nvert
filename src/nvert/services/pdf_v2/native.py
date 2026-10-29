@@ -100,7 +100,23 @@ def _validate_invocations(inventory: DocumentInventory, page: NativePage) -> Non
         },
         "type3_glyph": set(inventory.glyph_streams),
     }
+    appearances = [
+        ObjectRef(invocation.object_number, invocation.generation)
+        for invocation in page.invocations
+        if invocation.kind == "appearance"
+    ]
+    expected = [
+        use.stream
+        for annotation in inventory.page_annotations[page.page_index].annotations
+        for use in annotation.appearances
+    ]
+    if appearances != expected:
+        raise InspectionError(
+            RejectionCode.PARSER_DISAGREEMENT, "native annotation appearances differ"
+        )
     for invocation in page.invocations[1:]:
+        if invocation.kind == "appearance":
+            continue
         ref = ObjectRef(invocation.object_number, invocation.generation)
         kind = {"soft_mask": "form", "uncolored_pattern": "pattern"}.get(
             invocation.kind, invocation.kind

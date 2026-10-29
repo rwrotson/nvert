@@ -305,14 +305,11 @@ class _SourceSnapshot:
     next_number: int
     decoder: IndependentContentDecoder
     inventory: DocumentInventory
-    # Page Contents, Form XObject, and Type 3 glyph streams: the content a plan may edit.
+    # Page Contents, Form, Type 3 glyph, and appearance streams: the content a plan may edit.
     content_streams: frozenset[ObjectRef]
     policy: InspectionPolicy
     reachable: frozenset[ObjectRef]
     pages: frozenset[ObjectRef]
-    appearance_streams: frozenset[ObjectRef]
-    # Page Contents, glyph streams, and every resource binding target.
-    shared_streams: frozenset[ObjectRef]
 
 
 def _require_qpdf_source(source: bytes, password: str) -> None:
@@ -356,32 +353,16 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
             {ref for contents in inventory.page_contents for ref in contents.streams}
             | {item.stream for item in inventory.resource_streams}
             | set(inventory.glyph_streams)
+            | {
+                use.stream
+                for page in inventory.page_annotations
+                for annotation in page.annotations
+                for use in annotation.appearances
+            }
         ),
         policy=policy,
         reachable=frozenset(inventory.reachable_refs),
         pages=frozenset(inventory.page_refs),
-        appearance_streams=frozenset(
-            use.stream
-            for page in inventory.page_annotations
-            for annotation in page.annotations
-            for use in annotation.appearances
-        ),
-        shared_streams=frozenset(
-            {ref for contents in inventory.page_contents for ref in contents.streams}
-            | set(inventory.glyph_streams)
-            | {
-                binding.target
-                for page_resources in inventory.page_resources
-                for binding in page_resources.bindings
-                if binding.target is not None
-            }
-            | {
-                binding.target
-                for resource in inventory.resource_streams
-                for binding in resource.bindings
-                if binding.target is not None
-            }
-        ),
     )
 
 
@@ -668,13 +649,7 @@ def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> gene
     """Build a qualified shading or function object from its untouched raw entries."""
     if revision.ref not in snapshot.reachable:
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision is not reachable")
-    if revision.ref in snapshot.pages or (
-        revision.ref in snapshot.content_streams
-        and (
-            revision.ref not in snapshot.appearance_streams
-            or revision.ref in snapshot.shared_streams
-        )
-    ):
+    if revision.ref in snapshot.pages or revision.ref in snapshot.content_streams:
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision targets content or a page")
     if len(dict(revision.entries)) != len(revision.entries):
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision repeats an entry")

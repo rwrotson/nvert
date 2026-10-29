@@ -102,6 +102,8 @@ struct PageContext {
   std::set<std::pair<QPDFObjGen, std::size_t>> soft_masks;
   std::set<std::pair<QPDFObjGen, std::size_t>> patterns;
   std::vector<QPDFObjectHandle> fonts;
+  // Set once the page content has run and annotation appearances run.
+  bool annotations = false;
 
   std::size_t FontIdentity(const QPDFObjectHandle& font) {
     for (std::size_t index = 0; index < fonts.size(); ++index) {
@@ -455,6 +457,60 @@ std::vector<LexicalSpan> ScanForInterpretation(
     bool stopped = false;
     return ScanDecoded(decoded, segments, max_tokens, &stopped);
   }
+}
+
+// Groups composite in their own space; only the screen device spaces are
+// qualified.
+bool IsSupportedGroupSpace(const QPDFObjectHandle& group) {
+  const QPDFObjectHandle space = group.getKeyIfDict("/CS");
+  return space.isNull() || space.isNameAndEquals("/DeviceRGB") ||
+         space.isNameAndEquals("/DeviceGray");
+}
+
+// The initial state of an annotation appearance (ISO 32000-2, 12.5.5): its
+// /Matrix, then the map of the transformed /BBox onto the annotation /Rect,
+// with the /BBox clip. Viewers start each appearance from the default state.
+GraphicsState AppearanceState(const QPDFObjectHandle& annotation,
+                              const QPDFObjectHandle& dictionary) {
+  GraphicsState state;
+  Matrix matrix{};
+  Box bbox{};
+  Box rect{};
+  Box mapped{};
+  bool has_mapped = false;
+  const bool readable = ReadMatrix(dictionary.getKey("/Matrix"), &matrix) &&
+                        ReadBox(dictionary.getKey("/BBox"), &bbox) &&
+                        ReadBox(annotation.getKey("/Rect"), &rect);
+  if (readable) {
+    for (const auto& [x, y] :
+         {std::pair{bbox[0], bbox[1]}, std::pair{bbox[2], bbox[1]},
+          std::pair{bbox[0], bbox[3]}, std::pair{bbox[2], bbox[3]}}) {
+      Extend(matrix, x, y, &has_mapped, &mapped);
+    }
+  }
+  const double width = mapped[2] - mapped[0];
+  const double height = mapped[3] - mapped[1];
+  state.geometry_known = readable && width > 0 && height > 0;
+  if (state.geometry_known) {
+    const double scale_x = (rect[2] - rect[0]) / width;
+    const double scale_y = (rect[3] - rect[1]) / height;
+    const Matrix fit = {scale_x,
+                        0,
+                        0,
+                        scale_y,
+                        rect[0] - (mapped[0] * scale_x),
+                        rect[1] - (mapped[1] * scale_y)};
+    state.ctm = Compose(matrix, fit);
+    state.geometry_known = AllFinite(state.ctm);
+  }
+  if (state.geometry_known) {
+    state.clips.push_back({.matrix = state.ctm, .box = bbox});
+  } else {
+    state.ctm = kIdentity;
+  }
+  state.optional = !annotation.getKey("/OC").isNull();
+  state.grouped = dictionary.getKey("/Group").isDictionary();
+  return state;
 }
 
 // Interprets the instructions of one invocation in content order.
@@ -847,7 +903,8 @@ class ContentInterpreter {
   // Records the first visible mark of the page as its background candidate.
   void RecordCandidate(bool path_fill, std::int64_t paint) {
     BackgroundCandidate& candidate = result_->background;
-    if (candidate.kind != "none") return;
+    // Annotations draw above the page, so they never show its background.
+    if (candidate.kind != "none" || context_->annotations) return;
     const bool fill = path_fill && kind_ != ContentKind::kGlyph;
     candidate.kind = fill ? "path_fill" : "other";
     candidate.paint = fill ? paint : -1;
@@ -1586,14 +1643,6 @@ class ContentInterpreter {
     context_->active_forms.pop_back();
   }
 
-  // Groups composite in their own space; only the screen device spaces are
-  // qualified.
-  static bool IsSupportedGroupSpace(const QPDFObjectHandle& group) {
-    const QPDFObjectHandle space = group.getKeyIfDict("/CS");
-    return space.isNull() || space.isNameAndEquals("/DeviceRGB") ||
-           space.isNameAndEquals("/DeviceGray");
-  }
-
   // Runs a soft-mask group once per page in the protected role, so that the
   // streams it reaches keep their original bytes.
   void RunSoftMask(const QPDFObjectHandle& state, std::size_t operator_span) {
@@ -1790,6 +1839,97 @@ class ContentInterpreter {
   std::vector<bool> marked_optional_;
 };
 
+// Returns the appearance streams of one /AP entry: the stream itself, or the
+// streams of a state map in name order.
+std::vector<std::pair<std::string, QPDFObjectHandle>> AppearanceStreams(
+    const std::string& entry, const QPDFObjectHandle& value) {
+  std::vector<std::pair<std::string, QPDFObjectHandle>> streams;
+  if (value.isStream()) {
+    streams.emplace_back(entry, value);
+  } else if (value.isDictionary()) {
+    for (const std::string& state : value.getKeys()) {
+      const QPDFObjectHandle stream = value.getKey(state);
+      std::string name = entry;
+      name.append(" ").append(state);
+      if (stream.isStream()) streams.emplace_back(std::move(name), stream);
+    }
+  }
+  return streams;
+}
+
+// Runs one appearance stream as an invocation of the page, from the default
+// state over its own resources only.
+void RunAppearance(const QPDFObjectHandle& annotation, const std::string& name,
+                   const QPDFObjectHandle& stream, PageContext* context) {
+  PageInterpretation* result = context->result;
+  const InterpretLimits& limits = *context->limits;
+  if (result->invocations.size() >= limits.max_invocations) {
+    throw std::runtime_error("RESOURCE_LIMIT: content invocations");
+  }
+  const std::string decoded =
+      DecodeStream(stream, limits.max_decoded_bytes - context->decoded_bytes);
+  context->decoded_bytes += decoded.size();
+  const std::size_t first = result->spans.size();
+  if (first >= limits.max_tokens) {
+    throw std::runtime_error("RESOURCE_LIMIT: content tokens");
+  }
+  const QPDFObjGen id = stream.getObjGen();
+  std::vector<LexicalSpan> spans =
+      ScanForInterpretation(decoded,
+                            {{.object_number = id.getObj(),
+                              .generation = id.getGen(),
+                              .start = 0,
+                              .end = decoded.size()}},
+                            limits.max_tokens - first);
+  const std::size_t count = spans.size();
+  result->spans.insert(result->spans.end(),
+                       std::make_move_iterator(spans.begin()),
+                       std::make_move_iterator(spans.end()));
+  result->invocations.push_back({.kind = "appearance",
+                                 .parent = 0,
+                                 .object_number = id.getObj(),
+                                 .generation = id.getGen(),
+                                 .resource = name,
+                                 .caller_span = -1,
+                                 .first_span = first,
+                                 .span_count = count,
+                                 .depth = 1});
+  const QPDFObjectHandle dictionary = stream.getDict();
+  if (!IsSupportedGroupSpace(dictionary.getKey("/Group")) &&
+      result->blocker_count++ < kMaxRecordedBlockers) {
+    result->blockers.push_back(
+        {.code = "UNSUPPORTED_COLOR_SPACE",
+         .span = -1,
+         .message = "appearance transparency group color space"});
+  }
+  QPDFObjectHandle resources = dictionary.getKey("/Resources");
+  if (!resources.isDictionary()) resources = QPDFObjectHandle::newDictionary();
+  context->active_forms.push_back(id);
+  ContentInterpreter(context, resources, result->invocations.size() - 1,
+                     ContentKind::kForm,
+                     AppearanceState(annotation, dictionary), false)
+      .Run();
+  context->active_forms.pop_back();
+}
+
+// Runs every annotation appearance of the page, in /Annots order and /N, /R,
+// /D order.
+void RunAppearances(const QPDFObjectHandle& page, PageContext* context) {
+  const QPDFObjectHandle annotations = page.getKey("/Annots");
+  if (!annotations.isArray()) return;
+  context->annotations = true;
+  for (const QPDFObjectHandle& annotation : annotations.getArrayAsVector()) {
+    const QPDFObjectHandle appearance = annotation.getKeyIfDict("/AP");
+    if (!appearance.isDictionary()) continue;
+    for (const char* entry : {"/N", "/R", "/D"}) {
+      for (const auto& [name, stream] :
+           AppearanceStreams(entry, appearance.getKey(entry))) {
+        RunAppearance(annotation, name, stream, context);
+      }
+    }
+  }
+}
+
 void CheckLimits(const InterpretLimits& limits) {
   if (limits.max_decoded_bytes == 0 || limits.max_tokens == 0 ||
       limits.max_streams == 0 || limits.max_stack_depth == 0 ||
@@ -1839,6 +1979,7 @@ std::vector<PageInterpretation> InterpretPages(
     ContentInterpreter(&context, resources, 0, ContentKind::kPage,
                        GraphicsState{}, false)
         .Run();
+    RunAppearances(page, &context);
     results.push_back(std::move(result));
   }
   return results;

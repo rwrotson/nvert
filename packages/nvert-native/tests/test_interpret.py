@@ -551,3 +551,100 @@ def test_protocol_rejects_nested_invocations_of_glyphs(
 
     with pytest.raises(NativeWorkerError, match="glyph invokes"):
         _read(tmp_path, response)
+
+
+def _make_appearance_pdf(path: Path) -> None:
+    """Write a page whose annotation appearances paint and invoke a Form."""
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(10, 10))
+    page.obj.Contents = pdf.make_stream(b"0.5 g 1 1 2 2 re f")
+    inner = pdf.make_stream(b"0 0 1 1 re S", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+    inner.BBox = pikepdf.Array([0, 0, 1, 1])
+    first = pdf.make_stream(
+        b"0 0 10 10 re f /Fm Do",
+        BBox=pikepdf.Array([0, 0, 10, 10]),
+        Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=inner)),
+    )
+    second = pdf.make_stream(b"1 g 0 0 1 1 re f", BBox=pikepdf.Array([0, 0, 1, 1]))
+    page.obj.Annots = pikepdf.Array(
+        [
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Subtype=pikepdf.Name.Square,
+                    Rect=pikepdf.Array([0, 0, 10, 10]),
+                    AP=pikepdf.Dictionary(N=stream),
+                )
+            )
+            for stream in (first, second)
+        ]
+    )
+    pdf.save(path)
+
+
+@pytest.fixture(scope="module")
+def appearance_response(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    path = tmp_path_factory.mktemp("appearances") / "input.pdf"
+    _make_appearance_pdf(path)
+    (page,) = interpret_document_pages(str(path), [0])
+    return {
+        "status": "interpreted",
+        "input_sha256": "0" * 64,
+        "pages": [_interpret_worker._page_record(page)],
+    }
+
+
+def test_protocol_accepts_annotation_appearances(
+    tmp_path: Path, appearance_response: dict[str, object]
+) -> None:
+    (page,) = _read(tmp_path, copy.deepcopy(appearance_response))
+
+    assert [
+        (item.kind, item.parent, item.resource, item.annotation) for item in page.invocations
+    ] == [
+        ("page", -1, b"", False),
+        ("appearance", 0, b"/N", True),
+        ("form", 1, b"/Fm", True),
+        ("appearance", 0, b"/N", True),
+    ]
+    assert [(paint.invocation, paint.fill_source) for paint in page.paints] == [
+        (0, 0),
+        (1, -1),
+        (2, -1),
+        (3, 1),
+    ]
+    assert page.background.kind == "path_fill"
+
+
+def _without_page_paint(response: dict[str, object]) -> None:
+    """Drop the page's own paint so that only appearances paint."""
+    paints = _records(response, "paints")
+    del paints[0]
+    _page(response)["background"] = {
+        **_page(response)["background"],  # type: ignore[dict-item]
+        "kind": "path_fill",
+        "paint": 0,
+    }
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _set("invocations", "parent", 2, index=3),
+        _set("invocations", "caller_span", 0, index=1),
+        _set("invocations", "depth", 2, index=1),
+        _set("invocations", "resource", "L1N=", index=1),
+        _set("invocations", "parent", 0, index=2),
+        _set("paints", "fill_source", 0, index=3),
+        _without_page_paint,
+    ],
+)
+def test_protocol_rejects_inconsistent_appearances(
+    tmp_path: Path, appearance_response: dict[str, object], mutate: Mutation
+) -> None:
+    response = copy.deepcopy(appearance_response)
+    mutate(response)
+
+    with pytest.raises(NativeWorkerError) as error:
+        _read(tmp_path, response)
+
+    assert error.value.code == "WORKER_PROTOCOL"

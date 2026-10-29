@@ -574,7 +574,7 @@ def test_password_protected_input_is_rejected() -> None:
     assert _codes(plan) == [RejectionCode.UNSUPPORTED_ENCRYPTION]
 
 
-def test_annotations_that_paint_appearances_are_rejected(content_pdf: Build) -> None:
+def test_appearances_without_paints_need_no_edits(content_pdf: Build) -> None:
     pdf = pikepdf.open(BytesIO(content_pdf(b"0 g 0 0 1 1 re f")))
     page = pdf.pages[0]
     empty = pdf.make_stream(b" \n", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
@@ -599,8 +599,10 @@ def test_annotations_that_paint_appearances_are_rejected(content_pdf: Build) -> 
 
     plan = plan_bytes(output.getvalue(), Invert())
 
-    assert _codes(plan) == [RejectionCode.UNSUPPORTED_ANNOTATION_APPEARANCE]
-    assert plan.blockers[0].page_index == 0
+    assert not plan.blockers
+    with pikepdf.open(BytesIO(output.getvalue())) as saved:
+        contents = ObjectRef(*saved.pages[0].obj.Contents[0].objgen)
+    assert {item.stream for item in plan.revisions} == {contents}
 
 
 def test_empty_link_appearances_do_not_block(content_pdf: Build) -> None:

@@ -76,6 +76,7 @@ if(NVERT_NATIVE_TESTS)
 
   enable_testing()
   add_executable(nvert_native_tests
+    tests/cpp/appearance_test.cc
     tests/cpp/color_space_test.cc
     tests/cpp/color_test.cc
     tests/cpp/geometry_test.cc

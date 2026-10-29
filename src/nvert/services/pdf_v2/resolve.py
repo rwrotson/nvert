@@ -373,7 +373,7 @@ class ColorResolver:
             self._ops[(index, number)] = _OpColor(space, components)
 
     def _page_scopes(self, page: NativePage) -> list[Resources]:
-        """Return the resources of each invocation: its own, or its parent's."""
+        """Return the resources of each invocation: its own, or its caller's."""
         assert self._builder is not None  # noqa: S101 - set before pages are resolved
         reader = self._builder.reader
         try:
@@ -390,7 +390,9 @@ class ColorResolver:
             if invocation.kind == "type3_glyph":
                 scopes.append(_glyph_resources(parent, ref))
             else:
-                scopes.append(_own_resources(_dictionary(ref), parent))
+                # An annotation appearance never inherits the page's resources.
+                inherited = None if invocation.kind == "appearance" else parent
+                scopes.append(_own_resources(_dictionary(ref), inherited))
             self._scopes[(page.page_index, len(scopes) - 1)] = scopes[-1]
         self._scopes[(page.page_index, 0)] = resources
         return scopes

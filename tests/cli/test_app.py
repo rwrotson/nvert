@@ -504,7 +504,7 @@ def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> No
     result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 6
+    assert payload["schema_version"] == 7
     assert payload["kind"] == "inspection"
     assert payload["inventory"]["page_count"] == 1
     assert "password" not in report.read_text()
@@ -543,7 +543,7 @@ def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Pa
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 6
+    assert payload["schema_version"] == 7
     assert payload["status"] == "complete"
     assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
     assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
@@ -602,7 +602,7 @@ def test_parser_failure_writes_redacted_report(
     assert result.exit_code == 3, result.output
     assert not result.stdout
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 6
+    assert payload["schema_version"] == 7
     assert payload["kind"] == ("inspection" if command == "inspect" else "transform")
     assert payload["status"] == "rejected"
     assert payload["input_sha256"] is None
@@ -736,7 +736,7 @@ def test_publication_failure_writes_redacted_report(
     assert result.exit_code == exit_code
     assert not destination.exists()
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 6
+    assert payload["schema_version"] == 7
     assert payload["status"] == "rejected"
     assert payload["output_sha256"] is None
     assert payload["preservation"]["verified"] is False

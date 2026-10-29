@@ -28,6 +28,8 @@ _FIXED_KINDS = {
     "type3_glyph": "Type 3 glyph description",
     "pattern": "tiling pattern",
     "uncolored_pattern": "tiling pattern",
+    # An annotation's /AP entry, not a resource dictionary, names its appearance.
+    "appearance": "annotation appearance",
 }
 
 
@@ -94,13 +96,6 @@ class _Router:
     def __init__(self, inventory: DocumentInventory) -> None:
         self._inventory = inventory
         self._resources = {item.stream: item for item in inventory.resource_streams}
-        # Annotation appearances are not interpreted, so they keep the original.
-        self._pinned = {
-            use.stream
-            for page in inventory.page_annotations
-            for annotation in page.annotations
-            for use in annotation.appearances
-        }
         self._keys: list[_Key] = []
         self._ids: dict[_Key, int] = {}
         self._uses: dict[ObjectRef, list[_Use]] = defaultdict(list)
@@ -119,8 +114,10 @@ class _Router:
         return self._ids[key]
 
     def _owns_scope(self, invocation: NativeInvocation) -> bool:
-        # Only Forms, soft-mask groups, and pattern cells invoke content, so every ancestor is
-        # one of them.
+        # Only appearances, Forms, soft-mask groups, and pattern cells invoke content, so every
+        # ancestor is one of them; an appearance never uses the page's resources.
+        if invocation.kind == "appearance":
+            return True
         ref = ObjectRef(invocation.object_number, invocation.generation)
         item = self._resources.get(ref)
         return item is not None and item.resources_present
@@ -184,7 +181,7 @@ class _Router:
             return self._choices[ref]
         keys = list(dict.fromkeys(use.key for use in self._uses[ref]))
         fitting = [key for key in keys if self._fits(key)]
-        pinned = ref in self._pinned or any(self._keys[key].pinned for key in keys)
+        pinned = any(self._keys[key].pinned for key in keys)
         identity = any(not self._keys[key].patches for key in fitting)
         choice = None if pinned or identity or not fitting else fitting[0]
         self._choices[ref] = choice

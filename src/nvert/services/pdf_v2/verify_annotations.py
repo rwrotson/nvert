@@ -12,11 +12,9 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.appearance_syntax import (
-    AppearanceProgram,
-    appearance_ref_roles,
-    parse_appearance,
+    empty_default_appearance,
     parse_default_appearance,
-    qualified_appearance,
+    regenerates_appearances,
 )
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
@@ -49,6 +47,7 @@ _ANNOTATION_ENTRIES = {
     "/FreeText": (("/DA", "text"),),
     "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
+_APPEARANCE_ENTRIES = (("/C", "path_stroke"), ("/IC", "path_fill"))
 
 
 def _annotation_color(value: object) -> ColorValue:
@@ -83,9 +82,12 @@ def _same_value(actual: ColorValue, expected: ColorValue) -> bool:
 def _selected_annotation_entries(
     annotation: AnnotationInventory, plan: TransformPlan, reader: PdfReader
 ) -> tuple[str, ...]:
+    entries = _ANNOTATION_ENTRIES.get(annotation.subtype or "", ())
+    if annotation.appearances and annotation.subtype != "/Widget":
+        entries = tuple(dict.fromkeys((*entries, *_APPEARANCE_ENTRIES)))
     selected = [
         name
-        for name, kind in _ANNOTATION_ENTRIES.get(annotation.subtype or "", ())
+        for name, kind in entries
         if name in annotation.color_entries and plan.selector.selects(kind)
     ]
     if (
@@ -164,6 +166,28 @@ def _transparent_annotation_color(
     return True
 
 
+def _default_appearance_colors(
+    source: object, target: object
+) -> tuple[ColorValue, ColorValue] | None:
+    """Return the original and updated fill colors, or None for an empty default appearance."""
+    try:
+        if empty_default_appearance(source):
+            if target != source:
+                raise fail("an empty default appearance changed")
+            return None
+        original = parse_default_appearance(source)
+        updated = parse_default_appearance(target)
+    except ValueError as error:
+        raise fail("default appearance is unsupported") from error
+    if (
+        original.font_name != updated.font_name
+        or original.font_size != updated.font_size
+        or original.color_first != updated.color_first
+    ):
+        raise fail("default appearance changed its font or instruction order")
+    return original.color, updated.color
+
+
 def _check_annotation_color(
     before: DictionaryObject,
     after: DictionaryObject,
@@ -176,18 +200,13 @@ def _check_annotation_color(
     if name in ("/C", "/IC") and _transparent_annotation_color(before, after, name):
         return False
     if name == "/DA":
-        try:
-            original = parse_default_appearance(_effective_default_appearance(readers[0], before))
-            updated = parse_default_appearance(_effective_default_appearance(readers[1], after))
-        except ValueError as error:
-            raise fail("default appearance is unsupported") from error
-        if (
-            original.font_name != updated.font_name
-            or original.font_size != updated.font_size
-            or original.color_first != updated.color_first
-        ):
-            raise fail("default appearance changed its font or instruction order")
-        source, actual = original.color, updated.color
+        colors = _default_appearance_colors(
+            _effective_default_appearance(readers[0], before),
+            _effective_default_appearance(readers[1], after),
+        )
+        if colors is None:
+            return False
+        source, actual = colors
     else:
         source = _annotation_color(before.raw_get(name))
         actual = _annotation_color(after.raw_get(name))
@@ -260,9 +279,26 @@ def _check_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     raise fail("widget field tree exceeds the supported depth")
 
 
-def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRef) -> None:
+def _check_any_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    current, current_ref = node, ref
+    seen = {ref}
+    for _ in range(_MAX_FIELD_DEPTH):
+        if "/Parent" not in current:
+            return current_ref
+        current_ref, current = _check_field_parent(current, current_ref)
+        if current_ref in seen:
+            raise fail("widget field tree has a cycle")
+        seen.add(current_ref)
+    raise fail("widget field tree exceeds the supported depth")
+
+
+def _check_widget_field(
+    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, *, appearance: bool
+) -> None:
     root_ref = ref
-    if "/Parent" in node:
+    if appearance:
+        root_ref = _check_any_field_root(node, ref)
+    elif "/Parent" in node:
         if _inherited_field_type(node) == "/Btn":
             root_ref, root = _check_button_root(node, ref)
             _check_qualified_button(root, node)
@@ -270,10 +306,10 @@ def _check_widget_field(reader: PdfReader, node: DictionaryObject, ref: ObjectRe
             root_ref = _check_field_root(node, ref)
     elif node.get("/FT") not in ("/Tx", "/Btn"):
         raise fail("widget is not a merged text or button field")
-    if "/Parent" not in node and node.get("/FT") == "/Btn":
+    if not appearance and "/Parent" not in node and node.get("/FT") == "/Btn":
         _check_qualified_button(node, node)
     form = _acroform(reader)
-    if form is None or any(key in form for key in ("/XFA", "/AA", "/NeedAppearances")):
+    if form is None or "/XFA" in form or "/AA" in form or regenerates_appearances(form):
         raise fail("widget AcroForm is not qualified")
     fields = form.get("/Fields")
     if not isinstance(fields, ArrayObject) or not any(
@@ -374,14 +410,12 @@ def _check_annotation_qualification(
     annotation: AnnotationInventory,
     before: DictionaryObject,
 ) -> None:
-    if "/AP" in before and annotation.subtype not in ("/Link", "/Square", "/Circle"):
-        raise fail("selected annotation color has an appearance")
     if _annotation_has_dynamic_actions(before):
         raise fail("selected annotation color has dynamic actions")
     if annotation.subtype == "/FreeText" and any(key in before for key in ("/RC", "/DS")):
         raise fail("selected annotation uses rich text")
     if annotation.subtype == "/Widget":
-        _check_widget_field(reader, before, annotation.ref)
+        _check_widget_field(reader, before, annotation.ref, appearance=bool(annotation.appearances))
 
 
 def _inherited_flags(node: DictionaryObject) -> int:
@@ -458,7 +492,11 @@ def _check_annotation(
     )
     if not expected_names:
         return False
-    reason = _viewer_drawn_color(before) if "/MK" in expected_names else None
+    reason = (
+        _viewer_drawn_color(before)
+        if "/MK" in expected_names and not annotation.appearances
+        else None
+    )
     if reason is not None:
         raise fail(reason)
     revision = revised.get(annotation.ref)
@@ -484,82 +522,5 @@ def check_annotation_revisions(
                 continue
             if _check_annotation(decoders, annotation, plan, revised):
                 changed.add(annotation.ref)
-                affected.add(page_index)
-    return changed, affected
-
-
-def _check_appearance_program(
-    program: AppearanceProgram, revised: bytes, targets: tuple[ColorValue, ...]
-) -> None:
-    """Require the same paths and paints with each paint's expected color."""
-    try:
-        updated = parse_appearance(revised)
-    except ValueError as error:
-        raise fail("annotation appearance color differs from operation") from error
-    if (
-        updated.wrapped != program.wrapped
-        or len(updated.paints) != len(program.paints)
-        or any(
-            after.geometry != before.geometry
-            or after.paint != before.paint
-            or not _same_value(after.color, target)
-            for before, after, target in zip(program.paints, updated.paints, targets, strict=True)
-        )
-    ):
-        raise fail("annotation appearance color differs from operation")
-
-
-def _check_unselected_appearances(
-    inventory: DocumentInventory, plan: TransformPlan, revised: dict[ObjectRef, ObjectRevision]
-) -> None:
-    for page_index, page in enumerate(inventory.page_annotations):
-        if page_index in plan.selected_pages:
-            continue
-        if any(
-            use.stream in revised
-            for annotation in page.annotations
-            for use in annotation.appearances
-        ):
-            raise fail("unselected page appearance was revised")
-
-
-def check_appearance_revisions(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    inventory: DocumentInventory,
-    plan: TransformPlan,
-) -> tuple[set[ObjectRef], set[int]]:
-    """Check that every qualified appearance stream carries its expected colors."""
-    revised = {item.ref: item for item in plan.object_revisions}
-    changed: set[ObjectRef] = set()
-    affected: set[int] = set()
-    if isinstance(plan.operation, Background) or not plan.selector.paths:
-        return changed, affected
-    roles = appearance_ref_roles(inventory)
-    _check_unselected_appearances(inventory, plan, revised)
-    for page_index in plan.selected_pages:
-        page = inventory.page_annotations[page_index]
-        for annotation in page.annotations:
-            for use in annotation.appearances:
-                try:
-                    program = qualified_appearance(decoders[0], annotation, use.stream, roles)
-                except ValueError:
-                    continue
-                targets = tuple(
-                    _expected_value(paint.color, plan.operation) for paint in program.paints
-                )
-                revision = revised.get(use.stream)
-                if revision is None and all(
-                    _same_value(paint.color, target)
-                    for paint, target in zip(program.paints, targets, strict=True)
-                ):
-                    continue
-                if (
-                    revision is None
-                    or revision.entries
-                    or decoders[1].decode_stream(use.stream) != revision.decoded
-                ):
-                    raise fail("annotation appearance color differs from operation")
-                _check_appearance_program(program, revision.decoded, targets)
-                changed.add(use.stream)
                 affected.add(page_index)
     return changed, affected

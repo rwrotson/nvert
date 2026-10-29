@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import replace
+from io import BytesIO
 
 import pikepdf
 import pytest
@@ -89,4 +90,35 @@ def test_interpretation_rejects_uninventoried_invocations(content_pdf: Build) ->
         )
 
     assert [item.kind for item in result.pages[0].invocations] == ["page", "form"]
+    assert error.value.code == RejectionCode.PARSER_DISAGREEMENT
+
+
+def test_interpretation_rejects_appearances_the_inventory_lacks(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"")))
+    appearance = pdf.make_stream(b"0 g 0 0 1 1 re f", BBox=pikepdf.Array([0, 0, 1, 1]))
+    pdf.pages[0].obj.Annots = pikepdf.Array(
+        [
+            pdf.make_indirect(
+                pikepdf.Dictionary(
+                    Subtype=pikepdf.Name.Square,
+                    Rect=pikepdf.Array([0, 0, 1, 1]),
+                    AP=pikepdf.Dictionary(N=appearance),
+                )
+            )
+        ]
+    )
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    inventory = inspect_bytes(source)
+    page = inventory.page_annotations[0]
+    bare = replace(page, annotations=(replace(page.annotations[0], appearances=()),))
+
+    result = native.interpret_document(source, inventory, TransformPolicy())
+    with pytest.raises(InspectionError) as error:
+        native.interpret_document(
+            source, replace(inventory, page_annotations=(bare,)), TransformPolicy()
+        )
+
+    assert [item.kind for item in result.pages[0].invocations] == ["page", "appearance"]
     assert error.value.code == RejectionCode.PARSER_DISAGREEMENT

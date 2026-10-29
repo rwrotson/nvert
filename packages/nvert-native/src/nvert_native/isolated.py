@@ -419,7 +419,7 @@ class IsolatedImage:
 
 @dataclass(frozen=True, slots=True)
 class IsolatedInvocation:
-    """Carry one validated content invocation: the page, a Form, a soft mask, or a glyph."""
+    """Carry one validated content invocation: the page, a Form, an appearance, a mask, a glyph."""
 
     kind: str
     parent: int
@@ -432,6 +432,8 @@ class IsolatedInvocation:
     depth: int
     # A soft-mask group and everything it invokes define coverage and are never edited.
     protected: bool = False
+    # Runs inside an annotation appearance, which starts from its own default state.
+    annotation: bool = False
 
     @property
     def end_span(self) -> int:
@@ -611,6 +613,39 @@ def _parse_page_invocation(record: dict[str, object], span_count: int) -> Isolat
     return invocation
 
 
+def _parse_appearance(
+    record: dict[str, object],
+    previous: list[IsolatedInvocation],
+    spans: tuple[IsolatedSpan, ...],
+) -> IsolatedInvocation:
+    """Validate an annotation appearance, which the page runs after its own content."""
+    cursor = previous[-1].end_span
+    invocation = IsolatedInvocation(
+        kind="appearance",
+        parent=_integer(record, "parent", 0, 0),
+        object_number=_integer(record, "object_number", 1, _MAX_OBJECT_NUMBER),
+        generation=_integer(record, "generation", 0, _MAX_GENERATION),
+        resource=_resource(record, "resource"),
+        caller_span=_integer(record, "caller_span", -1, -1),
+        first_span=_integer(record, "first_span", cursor, cursor),
+        span_count=_integer(record, "span_count", 0, len(spans) - cursor),
+        depth=_integer(record, "depth", 1, 1),
+        annotation=True,
+    )
+    if not invocation.resource.startswith((b"/N", b"/R", b"/D")):
+        raise _protocol("worker appearance has no appearance entry")
+    _check_owned_spans(invocation, spans)
+    return invocation
+
+
+def _check_owned_spans(invocation: IsolatedInvocation, spans: tuple[IsolatedSpan, ...]) -> None:
+    ref = (invocation.object_number, invocation.generation)
+    owned = spans[invocation.first_span : invocation.end_span]
+    if any((span.object_number, span.generation) != ref for span in owned):
+        raise _protocol("worker invocation spans belong to another stream")
+    _check_span_sequence(owned, 1)
+
+
 def _parse_nested_invocation(
     record: dict[str, object],
     index: int,
@@ -640,15 +675,12 @@ def _parse_nested_invocation(
             min(parent.depth + 1, policy.interpret.max_form_depth),
         ),
         protected=parent.protected or kind in _PROTECTED_KINDS,
+        annotation=parent.annotation,
     )
     caller = spans[invocation.caller_span]
     if caller.kind != "word" or caller.raw not in _CALLER_OPERATORS[kind]:
         raise _protocol("worker invocation caller is not an invoking operator")
-    ref = (invocation.object_number, invocation.generation)
-    owned = spans[invocation.first_span : invocation.end_span]
-    if any((span.object_number, span.generation) != ref for span in owned):
-        raise _protocol("worker invocation spans belong to another stream")
-    _check_span_sequence(owned, 1)
+    _check_owned_spans(invocation, spans)
     return invocation
 
 
@@ -660,7 +692,15 @@ def _parse_invocations(
         raise _protocol("worker page has no invocations")
     invocations = [_parse_page_invocation(records[0], len(spans))]
     _check_span_sequence(spans[: invocations[0].span_count], policy.interpret.scan.max_streams)
+    appearance = 0
     for index, record in enumerate(records[1:], start=1):
+        if _field(record, "kind") == "appearance":
+            invocations.append(_parse_appearance(record, invocations, spans))
+            appearance = index
+            continue
+        # Content after the first appearance belongs to the latest one.
+        if appearance and _integer(record, "parent", 0, index - 1) < appearance:
+            raise _protocol("worker invocation runs outside its annotation appearance")
         invocations.append(_parse_nested_invocation(record, index, invocations, spans, policy))
     if invocations[-1].end_span != len(spans):
         raise _protocol("worker invocations do not cover the spans")
@@ -674,7 +714,7 @@ def _visible_invocations(invocations: tuple[IsolatedInvocation, ...]) -> list[fr
         if invocation.kind == "type3_glyph":
             # A glyph runs once per page; the colors of the text that shows it are -2.
             visible.append(frozenset({index}))
-        elif invocation.parent < 0:
+        elif invocation.parent < 0 or invocation.kind == "appearance":
             visible.append(frozenset({index}))
         else:
             visible.append(visible[invocation.parent] | {index})
@@ -949,8 +989,12 @@ class _BackgroundRecords:
 
 def _first_mark(records: _BackgroundRecords) -> str:
     """Return the kind the background candidate must have."""
-    paints, ops, images = records.paints, records.ops, records.images
-    shadings, invocations = records.shadings, records.invocations
+    invocations = records.invocations
+    # Annotation appearances draw above the page and never show its background.
+    paints = tuple(use for use in records.paints if not invocations[use.invocation].annotation)
+    images = tuple(use for use in records.images if not invocations[use.invocation].annotation)
+    shadings = tuple(use for use in records.shadings if not invocations[use.invocation].annotation)
+    ops = records.ops
     if not paints and not images and not shadings:
         return "none"
     first_shading = min((use.instruction for use in shadings), default=float("inf"))
