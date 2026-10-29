@@ -202,12 +202,12 @@ The 131 files still rejected after that change were rerun on the same five engin
 planner learned to swap blend modes for their inversion duals, accept CMYK, ICCBased, and
 calibrated groups, `/NeedAppearances true`, static XFA forms, actions whose scripts do not touch
 colors, rich text colors, widgets outside the field tree, and invisible annotations, and after the
-writer kept negative zero and the decoder ignored bytes after a complete Flate stream. 104 now
-publish and none of the 321 files regressed. Of the 27 that stay rejected, 12 need a CMYK source
-profile, 5 run scripts that set field colors or button icons, and the rest stop at a CMYK `/DA`, an
-inherited rich text field, an indirect `/MK`, a radio state outside its field value, a beveled
-widget border, the token limit, a non-device shading space, an inline image, a default color space,
-or a shared content stream. Every T1 and T2 comparison passed. Five files have T3 drift: the two
+writer kept negative zero and the decoder ignored bytes after a complete Flate stream. 106 now
+publish and none of the 321 files regressed. Of the 25 that stay rejected, 12 need a CMYK source
+profile, 5 run scripts that set field colors or button icons, and the rest stop at a CMYK `/DA`, a
+radio state outside its field value, a beveled widget border, the token limit, a non-device shading
+space, an inline image without its end marker, a color that only a remapped default space could
+show, or a page content stream that its pages need to edit differently. Every T1 and T2 comparison passed. Five files have T3 drift: the two
 above, and three whose drift lies inside Highlight, Underline, or StrikeOut rectangles. Poppler and
 PDFKit draw these markup annotations themselves by multiplying `/C` with the backdrop and ignore
 the appearance stream, so on an inverted dark page their highlights turn dark; PDFium, MuPDF, and

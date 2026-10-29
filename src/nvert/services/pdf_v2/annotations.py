@@ -47,6 +47,7 @@ from nvert.services.pdf_v2.writer import (
     _open_source,
     _raw_dict,
     _raw_entries_at,
+    _referenced_value,
     _SourceSnapshot,
 )
 
@@ -430,11 +431,19 @@ def _widget_mk(
     operation: PaintOperation,
 ) -> bytes | None:
     mk = node.raw_get("/MK")
+    indirect = isinstance(mk, IndirectObject)
+    if indirect:
+        # The revision writes a direct copy; the shared object keeps its colors for other users.
+        # Its strings are encrypted with its own object key, so they cannot move.
+        if snapshot.inventory.encrypted:
+            raise ValueError("indirect widget appearance characteristics of an encrypted file")
+        mk = mk.get_object()
     if not isinstance(mk, DictionaryObject):
-        raise ValueError("widget appearance characteristics must be a direct dictionary")
+        raise ValueError("widget appearance characteristics must be a dictionary")
     raw = _entry(_object_entries(snapshot, ref), "/MK")
+    raw = _referenced_value(snapshot, raw) if raw is not None and indirect else raw
     if raw is None or not raw.startswith(b"<<"):
-        raise ValueError("widget appearance characteristics are not direct")
+        raise ValueError("widget appearance characteristics are not a dictionary")
     entries = _raw_entries_at(raw, 0)
     if len({_name_text(key) for key, _ in entries}) != len(entries):
         raise ValueError("widget appearance characteristics repeat an entry")
@@ -620,7 +629,9 @@ def _widget_entries(
             if reason is not None:
                 raise ValueError(reason)
             entries.append(("/MK", revised_mk))
-    if "/DA" in selected:
+    # A static widget is never regenerated, so field rich text cannot reach it.
+    static = bool(annotation.appearances) and _registered_root(node, annotation.ref) is None
+    if "/DA" in selected and not static:
         entries.extend(_widget_rich_text(node, operation))
     return entries, selected
 

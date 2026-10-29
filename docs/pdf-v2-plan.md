@@ -3208,7 +3208,7 @@ accept `/NeedAppearances true`, static XFA forms (removed when a changed documen
 AcroForm fields), actions whose scripts do not name colors, icons, or rich text, rich text colors,
 widgets outside the field tree, and new strings in encrypted files, including members of object
 streams. The raw scanner no longer reads `<<` inside an array as a hex string, and a stroke that
-accompanies a shading-pattern fill is recolored. Of the 131 corpus files still rejected, 104 now
+accompanies a shading-pattern fill is recolored. Of the 131 corpus files still rejected, 106 now
 publish with all T1 and T2 comparisons passing.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,

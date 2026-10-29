@@ -650,10 +650,10 @@ def test_widget_mk_contract_rejects_new_color_on_transparent_border(content_pdf:
 
 @pytest.mark.parametrize(
     "alteration",
-    ["indirect", "cmyk", "form_action", "dynamic_xfa", "parent", "button"],
+    ["cmyk", "form_action", "dynamic_xfa", "parent", "button"],
 )
 def test_unqualified_widget_mk_is_blocked(content_pdf: Build, alteration: str) -> None:
-    source = _widget(content_pdf, indirect_mk=alteration == "indirect")
+    source = _widget(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
         widget = pdf.pages[0].Annots[0]
         if alteration == "cmyk":
@@ -828,3 +828,25 @@ def test_verifier_rejects_a_beveled_widget_mk_revision(content_pdf: Build) -> No
 
     with pytest.raises(VerificationError, match="border shades"):
         verify_transform(source, _candidate(source, forged), forged)
+
+
+def test_indirect_widget_mk_is_written_directly(content_pdf: Build) -> None:
+    source = _widget(content_pdf, indirect_mk=True)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        mk = pdf.pages[0].Annots[0].MK
+        assert not mk.is_indirect
+        assert [float(item) for item in mk.BC] == pytest.approx([0.8, 0.6, 0.4])
+
+
+def test_indirect_widget_mk_of_an_encrypted_file_is_blocked(content_pdf: Build) -> None:
+    with pikepdf.open(BytesIO(_widget(content_pdf, indirect_mk=True))) as pdf:
+        output = BytesIO()
+        pdf.save(output, encryption=pikepdf.Encryption(owner="owner", user="", R=6))
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+    assert [item.message for item in plan.blockers] == [
+        "indirect widget appearance characteristics of an encrypted file"
+    ]

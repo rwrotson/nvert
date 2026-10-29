@@ -424,3 +424,16 @@ def test_named_fields_must_be_registered_text_or_buttons(
     assert plan.rejected
     with pytest.raises(VerificationError, match="widget"):
         verify_transform(source, source, replace(plan, blockers=()))
+
+
+def test_static_widgets_ignore_field_rich_text(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"")))
+    widget = _widget(pdf, FT=pikepdf.Name.Tx, T="Self", DA=pikepdf.String("/Helv 9 Tf 0 g"))
+    widget.Parent = widget
+    widget.Ff = 1 << 25
+    pdf.pages[0].obj.Annots = pikepdf.Array([widget])
+    with pytest.warns(pikepdf.PageCopyWarning):
+        source = _saved(pdf)
+    candidate = _published(source, Invert(canvas="preserve"))
+    with pikepdf.open(BytesIO(candidate)) as result:
+        assert str(result.pages[0].Annots[0].DA) == "/Helv 9 Tf 1 g"

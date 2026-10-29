@@ -353,7 +353,12 @@ def _check_annotation_color(
     return actual != source
 
 
+def _resolved(value: PdfObject) -> PdfObject:
+    return (value.get_object() or value) if isinstance(value, IndirectObject) else value
+
+
 def _check_widget_colors(source: PdfObject, target: PdfObject, operation: PaintOperation) -> bool:
+    source, target = _resolved(source), _resolved(target)
     if not isinstance(source, DictionaryObject) or not isinstance(target, DictionaryObject):
         raise fail("widget appearance characteristics are not direct dictionaries")
     if set(source.keys()) != set(target.keys()):
@@ -692,7 +697,12 @@ def _subtype_checks(
         return selected, False, set()
     if annotation.subtype == "/Widget":
         selected, drawn = _widget_selection(reader, annotation, before, selected, plan)
-        rich = _check_widget_rich_text(before, after, operation) if "/DA" in selected else set()
+        static = bool(annotation.appearances) and _field_tree_root(before, annotation.ref) is None
+        rich = (
+            _check_widget_rich_text(before, after, operation)
+            if "/DA" in selected and not static
+            else set()
+        )
         return selected, drawn, rich
     if annotation.subtype == "/FreeText" and plan.selector.text:
         return selected, False, _check_rich_text(before, after, "/RC", operation)
