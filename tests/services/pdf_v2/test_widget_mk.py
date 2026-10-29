@@ -850,3 +850,76 @@ def test_indirect_widget_mk_of_an_encrypted_file_is_blocked(content_pdf: Build) 
     assert [item.message for item in plan.blockers] == [
         "indirect widget appearance characteristics of an encrypted file"
     ]
+
+
+def _icon_button() -> bytes:
+    pdf = pikepdf.new()
+    pdf.add_blank_page(page_size=(100, 100))
+    pdf.pages[0].obj.Contents = pdf.make_stream(b"")
+    icon = pdf.make_stream(
+        b"0.2 g 0 0 10 10 re f",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=pikepdf.Array([0, 0, 10, 10]),
+    )
+    appearance = pdf.make_stream(
+        b"q /FRM Do Q",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=pikepdf.Array([0, 0, 50, 20]),
+        Resources=pikepdf.Dictionary(XObject=pikepdf.Dictionary(FRM=icon)),
+    )
+    widget = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot,
+            Subtype=pikepdf.Name.Widget,
+            Rect=pikepdf.Array([0, 0, 50, 20]),
+            FT=pikepdf.Name.Btn,
+            Ff=65536,
+            T="Go",
+            MK=pikepdf.Dictionary(BC=pikepdf.Array([0.2]), BG=pikepdf.Array([0.9]), I=icon, TP=1),
+            AP=pikepdf.Dictionary(N=appearance),
+        )
+    )
+    pdf.pages[0].obj.Annots = pikepdf.Array([widget])
+    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([widget]))
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+def test_widget_mk_icon_keeps_its_reference_while_its_content_is_recolored() -> None:
+    source = _icon_button()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    with pikepdf.open(BytesIO(source)) as pdf:
+        icon = ObjectRef(*pdf.pages[0].Annots[0].MK.I.objgen)
+    assert icon in {revision.stream for revision in plan.revisions}
+
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        mk = pdf.pages[0].Annots[0].MK
+        assert mk.I.objgen == (icon.number, icon.generation)
+        assert mk.I.read_bytes() == b"0.8 g 0 0 10 10 re f"
+
+
+def test_widget_mk_contract_rejects_a_retargeted_icon() -> None:
+    source = _icon_button()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    revision = next(item for item in plan.object_revisions if item.entries[0][0] == "/MK")
+    raw = revision.entries[0][1]
+    with pikepdf.open(BytesIO(source)) as pdf:
+        appearance = pdf.pages[0].Annots[0].AP.N.objgen
+        icon = pdf.pages[0].Annots[0].MK.I.objgen
+    forged_raw = raw.replace(b"/I %d %d R" % icon, b"/I %d %d R" % appearance)
+    assert forged_raw != raw
+    forged = replace(
+        plan,
+        object_revisions=tuple(
+            replace(item, entries=(("/MK", forged_raw),)) if item is revision else item
+            for item in plan.object_revisions
+        ),
+    )
+    with pytest.raises(VerificationError, match="characteristics changed"):
+        verify_transform(source, _candidate(source, forged), forged)

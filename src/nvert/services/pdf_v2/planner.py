@@ -1109,6 +1109,27 @@ def _selected_pages(
     return selected, frozenset(selected)
 
 
+def _independent_decoder(
+    source: bytes,
+    inventory: DocumentInventory,
+    policy: TransformPolicy,
+    pages: tuple[NativePage, ...],
+) -> IndependentContentDecoder:
+    """Open the strict decoder and reject streams that only libqpdf's recovery can read."""
+    decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+    # The verifier models every page, so an unselected page cannot be skipped here.
+    invoked: dict[ObjectRef, None] = {}
+    for page in pages:
+        decoder.decode_page(page.page_index)
+        invoked.update(
+            (ObjectRef(invocation.object_number, invocation.generation), None)
+            for invocation in page.invocations[1:]
+        )
+    for ref in invoked:
+        decoder.decode_stream(ref)
+    return decoder
+
+
 def _selected_native_pages(
     pages: tuple[NativePage, ...], selected: frozenset[int]
 ) -> tuple[NativePage, ...]:
@@ -1163,7 +1184,7 @@ def _plan_strict_bytes(
                 )
             )
         # One independent reader serves every planning stage; the verifier opens its own.
-        decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
+        decoder = _independent_decoder(source, inventory, policy, native.pages)
         pages.colors = _color_resolver(decoder, policy, chosen, operation)
         image_result = plan_images(decoder, inventory, chosen, operation, policy)
         inline_result = plan_inline_images(decoder, inventory, chosen, operation, policy)

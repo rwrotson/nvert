@@ -443,8 +443,9 @@ def _check_widget_characteristics(
         raise VerificationError(
             "widget appearance characteristics differ", check="existing_objects"
         )
+    # An icon stream such as /I stays a reference; its revised content is verified separately.
     if set(source_mk.keys()) != set(target_mk.keys()) or any(
-        not _same_value(source_mk[str(key)], target_mk[str(key)], known)
+        not _same_entry(source_mk[str(key)], target_mk[str(key)], known)
         for key in source_mk
         if key not in ("/BC", "/BG")
     ):
@@ -493,9 +494,10 @@ def _check_revised_values(
     known: _KnownObjects,
 ) -> None:
     for name, raw in revision.entries:
-        if name in ("/Resources", "/AcroForm"):
+        if name in ("/Resources", "/AcroForm", "/MK"):
             # These dictionaries hold references that a detached parse cannot resolve; the
-            # transform verifier compares them entry by entry against the source.
+            # transform verifier compares them entry by entry against the source, and
+            # _check_widget_characteristics keeps every /MK entry except its colors.
             continue
         if raw == b"null":
             # qpdf drops a dictionary entry whose value is null.

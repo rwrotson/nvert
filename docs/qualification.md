@@ -212,3 +212,13 @@ above, and three whose drift lies inside Highlight, Underline, or StrikeOut rect
 PDFKit draw these markup annotations themselves by multiplying `/C` with the backdrop and ignore
 the appearance stream, so on an inverted dark page their highlights turn dark; PDFium, MuPDF, and
 PDF.js show the recolored appearance.
+
+The 1,590 files that the full five-engine run had rejected for inversion were replayed through the
+CLI on 2026-10-29 after the changes above: 675 now publish, 911 stay rejected, and 4 had failed
+verification after planning. One was a verifier false positive: a push button whose `/MK /I` icon
+is also drawn by its appearance stream compared the icon's recolored content instead of its
+reference. Three had page streams that libqpdf recovers but the strict independent decoder rejects,
+a Flate stream without its end or LZW data after the end code. The planner now decodes every page
+and invoked stream with that decoder and rejects such files as `MALFORMED_INPUT`, even on
+unselected pages, because verification models every page. The button file passes T1 and T2 in
+PDFium and MuPDF. No file of the 675 changed its result.

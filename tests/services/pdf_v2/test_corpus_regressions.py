@@ -1,4 +1,5 @@
 import hashlib
+import zlib
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
@@ -10,10 +11,11 @@ from nvert.services.pdf_v2 import (
     Invert,
     ObjectRef,
     RejectionCode,
+    TransformPolicy,
     apply_transform,
     plan_bytes,
 )
-from nvert.services.pdf_v2.errors import WriterError
+from nvert.services.pdf_v2.errors import InspectionError, WriterError
 from nvert.services.pdf_v2.inline_syntax import scan_inline_images
 from nvert.services.pdf_v2.publish import publish_comment_probe
 
@@ -225,3 +227,25 @@ def test_icc_spaces_with_unbounded_ranges_are_unsupported() -> None:
     plan = plan_bytes(source, Invert())
 
     assert RejectionCode.UNSUPPORTED_COLOR_SPACE in {item.code for item in plan.blockers}
+
+
+@pytest.mark.parametrize("pages", [None, (0,)])
+def test_streams_that_only_libqpdf_recovers_are_rejected_before_writing(
+    pages: tuple[int, ...] | None,
+) -> None:
+    # A sync flush without a final block: every operator decodes, but the stream never ends.
+    compressor = zlib.compressobj()
+    truncated = compressor.compress(b"0 0 1 rg 0 0 50 50 re f\n")
+    truncated += compressor.flush(zlib.Z_SYNC_FLUSH)
+    page = b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents %d 0 R >>"
+    source = _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        page % 5,
+        page % 6,
+        _stream(b"", b"0 0 1 rg 0 0 50 50 re f"),
+        _stream(b"/Filter /FlateDecode", truncated),
+    )
+    with pytest.raises(InspectionError, match="incomplete Flate data") as raised:
+        plan_bytes(source, Invert(), TransformPolicy(pages=pages))
+    assert raised.value.code is RejectionCode.MALFORMED_INPUT

@@ -3210,6 +3210,14 @@ widgets outside the field tree, and new strings in encrypted files, including me
 streams. The raw scanner no longer reads `<<` inside an array as a hex string, and a stroke that
 accompanies a shading-pattern fill is recolored. Of the 131 corpus files still rejected, 106 now
 publish with all T1 and T2 comparisons passing.
+Verification-failure follow-ups (2026-10-29): Replaying the 1,590 earlier full-tier rejections
+through the CLI publishes 675, rejects 911, and found 4 plans that verification rejected. The
+verifier now compares `/MK` entries such as an icon stream by reference, since the content
+verifier checks a recolored icon. The planner decodes every page and invoked stream with the
+strict independent decoder, so a stream that only libqpdf's recovery reads is rejected before
+writing. The largest remaining rejections are `UNSUPPORTED_INLINE_IMAGE` (196),
+`MISSING_SOURCE_PROFILE` (193), `RESOURCE_LIMIT` (177), `UNSUPPORTED_SHADING` (98),
+`MALFORMED_INPUT` (78), and `PARSER_DISAGREEMENT` (56).
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
