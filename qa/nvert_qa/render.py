@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zipfile
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -89,7 +90,11 @@ def _save_page(path: Path, rendered: RenderedPage) -> None:
         "requested_dpi": rendered.requested_dpi,
         "page_extent_px": rendered.page_extent_px,
     }
-    np.savez_compressed(path, rgba=rendered.rgba, metadata=json.dumps(metadata))
+    # The parent may kill the worker mid-write; only a complete archive takes the final name.
+    partial = path.with_name(f".{path.name}")
+    with partial.open("wb") as stream:
+        np.savez_compressed(stream, rgba=rendered.rgba, metadata=json.dumps(metadata))
+    os.replace(partial, path)
 
 
 def _render_request(document: OpenDocument, page: int, dpi: int, pixels: int) -> RenderedPage:
@@ -196,7 +201,8 @@ def _exit_error(code: int, stderr: str) -> RenderError:
 
 def _load_result(result: Path, policy: RenderPolicy) -> RenderedPage:
     try:
-        with np.load(result, allow_pickle=False) as payload:
+        # np.load leaks its own handle when the archive is truncated.
+        with result.open("rb") as stream, np.load(stream, allow_pickle=False) as payload:
             rgba = payload["rgba"]
             metadata = json.loads(str(payload["metadata"]))
         if (
@@ -215,7 +221,7 @@ def _load_result(result: Path, policy: RenderPolicy) -> RenderedPage:
             None if requested is None else int(requested),
             None if extent is None else (float(extent[0]), float(extent[1])),
         )
-    except (OSError, ValueError, KeyError, TypeError) as error:
+    except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile) as error:
         raise RenderError("WORKER_PROTOCOL", "invalid render worker result") from error
 
 

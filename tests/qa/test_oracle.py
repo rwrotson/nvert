@@ -26,6 +26,8 @@ from nvert_qa.render import (
     RenderPolicy,
     RenderResult,
     _exit_error,
+    _load_result,
+    _save_page,
     fitting_dpi,
     render_batch,
     render_isolated,
@@ -151,6 +153,19 @@ def test_worker_time_limits(make_pdf: Callable[..., Path]) -> None:
     crashed = _exit_error(-signal.SIGKILL, "")
     assert crashed.code == "CRASH"
     assert f"exited with {-signal.SIGKILL}" in str(crashed)
+
+
+def test_worker_results_are_whole_archives_or_protocol_errors(tmp_path: Path) -> None:
+    result = tmp_path / "0.npz"
+    _save_page(result, _page((1, 2, 3, 255)))
+    assert [path.name for path in tmp_path.iterdir()] == ["0.npz"]
+    assert _load_result(result, RenderPolicy()).rgba[0, 0].tolist() == [1, 2, 3, 255]
+
+    # A worker killed mid-write would leave a truncated archive.
+    result.write_bytes(result.read_bytes()[:100])
+    with pytest.raises(RenderError) as error:
+        _load_result(result, RenderPolicy())
+    assert error.value.code == "WORKER_PROTOCOL"
 
 
 def test_tolerances_have_rationale() -> None:
