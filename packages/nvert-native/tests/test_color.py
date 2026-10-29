@@ -314,6 +314,26 @@ def test_interpretation_rejects_unqualified_icc_spaces(
 
 
 @pytest.mark.parametrize(
+    ("count", "extra", "content"),
+    [
+        (2, "", b"/Cs1 cs 0 0 sc 0 0 5 5 re f"),
+        (3, "range", b"/Cs1 cs 0 0 0 sc 0 0 5 5 re f"),
+    ],
+)
+def test_isolated_interpretation_blocks_unqualified_icc_spaces(
+    tmp_path: Path, count: int, extra: str, content: bytes
+) -> None:
+    source = _icc_pdf(tmp_path / "input.pdf", content, _icc(3), count=count, extra=extra)
+
+    with open_isolated_document(source) as document:
+        (page,) = document.interpret_pages([0])
+
+    assert {op.family for op in page.color_ops} == {"ICCBased"}
+    assert all(op.profile is None for op in page.color_ops)
+    assert page.blockers[0].code == "UNSUPPORTED_COLOR_SPACE"
+
+
+@pytest.mark.parametrize(
     ("content", "intent"),
     [
         (b"/Cs1 cs /AbsoluteColorimetric ri 0 0 5 5 re f", "AbsoluteColorimetric"),

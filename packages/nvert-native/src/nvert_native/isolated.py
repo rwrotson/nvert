@@ -732,8 +732,9 @@ def _parse_color_op(
         invocation=invocation,
         profile=_profile(record),
     )
-    if (color_op.family == "ICCBased") != (color_op.profile is not None) or (
-        color_op.profile is not None and op.lower() not in _SPACE_OPERATORS
+    # An unsupported ICCBased space, such as one with a nondefault Range, has no profile.
+    if color_op.profile is not None and (
+        color_op.family != "ICCBased" or op.lower() not in _SPACE_OPERATORS
     ):
         raise _protocol("worker color op profile differs from its family")
     _check_space_source(color_op, index, page, previous)

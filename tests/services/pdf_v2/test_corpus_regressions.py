@@ -208,3 +208,18 @@ def test_pages_may_inherit_boxes_from_the_page_tree(tmp_path: Path) -> None:
 
     with pikepdf.open(BytesIO(output)) as pdf:
         assert list(pdf.pages[0].mediabox) == [0, 0, 20, 20]
+
+
+def test_icc_spaces_with_unbounded_ranges_are_unsupported() -> None:
+    source = _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents 4 0 R"
+        b" /Resources << /ColorSpace << /Cs1 [/ICCBased 5 0 R] >> >> >>",
+        _stream(b"", b"/Cs1 cs 0.5 sc 1 1 2 2 re f"),
+        _stream(b"/N 1 /Range [-2147483648 2147483647]", b"profile"),
+    )
+
+    plan = plan_bytes(source, Invert())
+
+    assert RejectionCode.UNSUPPORTED_COLOR_SPACE in {item.code for item in plan.blockers}
