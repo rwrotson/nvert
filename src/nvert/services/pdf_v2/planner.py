@@ -409,33 +409,43 @@ class _PagePlanner:
     def _same_stream(self, first: int, last: int) -> bool:
         return len({self._occurrence[i] for i in range(first, last + 1)}) == 1
 
-    def _edit_initial(self, channel: Channel, target: ColorValue) -> None:
-        """Set the target before the page content in place of the initial black."""
+    def _edit_initial(self, channel: Channel, target: ColorValue) -> bool:
+        """Set the target before the page content in place of the initial black.
+
+        Returns False when later components reuse the initial space, so only local edits fit.
+        """
         encoded = self._colors.encode(self._page.page_index, _INITIAL, target)
         setter = self._setter(channel, target, 0)
-        if encoded is None and self._space_dependents(channel, _INITIAL):
-            self._block(
-                RejectionCode.UNSUPPORTED_COLOR_CHANGE, None, "initial color space is reused"
-            )
-        elif setter is None:
+        if setter is None:
             self._block_setter(None)
+        elif encoded is None and self._space_dependents(channel, _INITIAL):
+            return False
         else:
             self._insert(0, setter, after=False)
+        return True
 
-    def _family_blocker(self, channel: Channel, source: int, op: NativeColorOp) -> str | None:
-        """Return why the color op cannot change to a device family, if it cannot."""
+    def _needs_local_edit(self, channel: Channel, source: int, op: NativeColorOp) -> bool:
+        """Report whether a device setter cannot replace the op in place.
+
+        Later components may reuse its space, a component op cannot change the space, and an
+        instruction split across streams cannot be replaced as one.
+        """
         if self._space_dependents(channel, source):
-            return "replacement changes a color space that later components use"
+            return True
         if op.op in _RESET_OPERATORS:
-            return None
-        if op.op in _COMPONENT_OPERATORS or not self._same_stream(op.first_span, op.operator_span):
-            return "replacement needs a color space change this instruction cannot express"
-        return None
+            return False
+        return op.op in _COMPONENT_OPERATORS or not self._same_stream(
+            op.first_span, op.operator_span
+        )
 
-    def _edit_source(self, channel: Channel, source: int, target: ColorValue) -> None:
+    def _edit_source(self, channel: Channel, source: int, target: ColorValue) -> bool:
+        """Edit the color op that defines a color, or block the change.
+
+        Returns False when the op cannot change its space because later components reuse it;
+        a setter and restore pair around each paint then expresses the change instead.
+        """
         if source == _INITIAL:
-            self._edit_initial(channel, target)
-            return
+            return self._edit_initial(channel, target)
         op = self._page.color_ops[source]
         if (channel, source) in self._overprinted_sources:
             self._block(
@@ -443,28 +453,28 @@ class _PagePlanner:
                 op.operator_span,
                 "editing a colorant or CMYK color can change overprint",
             )
-            return
+            return True
         encoded = self._colors.encode(self._page.page_index, source, target)
         if encoded is not None and op.op not in _RESET_OPERATORS:
             self._replace_operands(op, encoded)
-            return
+            return True
         if encoded is not None:
             components = b" ".join(format_number(item) for item in encoded)
             operator = b" SC" if channel == "stroke" else b" sc"
             self._insert(op.operator_span, components + operator, after=True)
-            return
-        blocker = self._family_blocker(channel, source, op)
+            return True
         setter = self._setter(channel, target, op.invocation)
-        if blocker is not None:
-            self._block(RejectionCode.UNSUPPORTED_COLOR_CHANGE, op.operator_span, blocker)
-        elif setter is None:
+        if setter is None:
             self._block_setter(op.operator_span)
+        elif self._needs_local_edit(channel, source, op):
+            return False
         elif op.op in _RESET_OPERATORS:
             self._insert(op.operator_span, setter, after=True)
         else:
             self._tally.instructions_replaced += 1
             length = op.operator_span - op.first_span + 1
             self._add(op.first_span, after=False, length=length, replacement=setter)
+        return True
 
     def _replace_operands(self, op: NativeColorOp, components: Components) -> None:
         for span, component in zip(numeric_spans(op), components, strict=True):
@@ -595,8 +605,12 @@ class _PagePlanner:
             # A pattern cell starts with its own initial color, which only a local pair sets.
             cells = [use for use in uses if source == _INITIAL and self._in_pattern(use[0])]
             uses = [use for use in uses if use not in cells]
-            if uses and all(selected for _, selected in uses):
-                self._edit_source(channel, source, target)
+            # A source that only local edits can change keeps its uses for them.
+            if (
+                uses
+                and all(selected for _, selected in uses)
+                and self._edit_source(channel, source, target)
+            ):
                 uses = []
             for index, selected in (*uses, *cells):
                 if selected:
@@ -608,23 +622,25 @@ class _PagePlanner:
         invocation = self._page.paints[paint].invocation
         return self._page.invocations[invocation].kind == "pattern"
 
-    def _named_restore(self, source: int) -> bool:
-        """Report whether restoring a color op names a color-space resource."""
+    def _named_restore(self, source: int) -> int | None:
+        """Return the invocation whose resources a restore's color-space name refers to."""
         if source == _INITIAL:
-            return False
+            return None
         op = self._page.color_ops[source]
         if op.op in _COMPONENT_OPERATORS and op.space_source != _INITIAL:
             op = self._page.color_ops[op.space_source]
-        return op.op in _RESET_OPERATORS and op.resource not in _DEVICE_SPACE_NAMES
+        if op.op in _RESET_OPERATORS and op.resource not in _DEVICE_SPACE_NAMES:
+            return op.invocation
+        return None
 
     def _local_edit(
         self, paint: NativePaint, changes: list[tuple[Channel, int, ColorValue]]
     ) -> None:
         for channel, source, _ in changes:
-            # A resource name can mean another color space in the paint's own resources.
-            if self._named_restore(source) and (
-                self._page.color_ops[source].invocation != paint.invocation
-            ):
+            # A resource name can mean another color space, or nothing, in the paint's own
+            # resources, such as a Form whose components use a space its caller selected.
+            named = self._named_restore(source)
+            if named is not None and named != paint.invocation:
                 self._block(
                     RejectionCode.UNSAFE_RESOURCE_ISOLATION,
                     paint.operator_span,

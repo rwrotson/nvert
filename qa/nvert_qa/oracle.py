@@ -116,6 +116,17 @@ def on_page(page: RenderedPage) -> NDArray[np.bool_]:
     return mask
 
 
+# MuPDF logs consecutive text of one color as one entry, so a color change between two text
+# paints splits it; the character boxes compared above already fix the text geometry.
+_GROUPED_TEXT_KINDS = frozenset({"fill-text", "stroke-text", "ignore-text"})
+
+
+def _drawn_boxes(
+    boxes: tuple[tuple[str, tuple[float, float, float, float]], ...],
+) -> tuple[tuple[str, tuple[float, float, float, float]], ...]:
+    return tuple(box for box in boxes if box[0] not in _GROUPED_TEXT_KINDS)
+
+
 def geometry_tier(
     original: RenderedPage, output: RenderedPage, *, background_added: bool = False
 ) -> TierResult:
@@ -124,8 +135,8 @@ def geometry_tier(
         return TierResult("T1", "ENGINE_MISMATCH")
     if not _same_text(original.text, output.text):
         return TierResult("T1", "FAIL", reason="text characters or boxes differ")
-    old_boxes = original.vector_bboxes
-    new_boxes = output.vector_bboxes
+    old_boxes = _drawn_boxes(original.vector_bboxes)
+    new_boxes = _drawn_boxes(output.vector_bboxes)
     if background_added and new_boxes:
         new_boxes = new_boxes[1:]
     if len(old_boxes) != len(new_boxes) or any(

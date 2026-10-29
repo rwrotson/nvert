@@ -260,23 +260,37 @@ def test_replace_switches_gray_setters_to_rgb_when_needed(content_pdf: Build) ->
 
 
 @pytest.mark.parametrize(
-    "content",
+    ("content", "expected"),
     [
-        (b"0 g 0 0 1 1 re f 0.5 sc 0 0 1 1 re f",),
-        (b"0 0 1 1 re f 0.5 sc 0 0 1 1 re f",),
-        (b"/DeviceGray cs 0 0 1 1 re f 0 sc 0 0 1 1 re f",),
-        (b"/DeviceGray cs 0.5 sc 0 sc 0 0 1 1 re f",),
-        (b"0", b" g 0 0 1 1 re f"),
+        (
+            (b"0 g 0 0 1 1 re f 0.5 sc 0 0 1 1 re f",),
+            b"0 g \n1 0 0 rg\n0 0 1 1 re f\n0 g\n 0.5 sc 0 0 1 1 re f",
+        ),
+        (
+            (b"0 0 1 1 re f 0.5 sc 0 0 1 1 re f",),
+            b"\n1 0 0 rg\n0 0 1 1 re f\n0 g\n 0.5 sc 0 0 1 1 re f",
+        ),
+        (
+            (b"/DeviceGray cs 0 0 1 1 re f 0 sc 0 0 1 1 re f",),
+            b"/DeviceGray cs \n1 0 0 rg\n0 0 1 1 re f\n/DeviceGray cs\n 0 sc \n1 0 0 rg"
+            b"\n0 0 1 1 re f\n/DeviceGray cs 0 sc\n",
+        ),
+        (
+            (b"/DeviceGray cs 0.5 sc 0 sc 0 0 1 1 re f",),
+            b"/DeviceGray cs 0.5 sc 0 sc \n1 0 0 rg\n0 0 1 1 re f\n/DeviceGray cs 0 sc\n",
+        ),
+        # The restore reassembles an instruction split across content streams.
+        ((b"0", b" g 0 0 1 1 re f"), b" g \n1 0 0 rg\n0 0 1 1 re f\n0 g\n"),
     ],
 )
-def test_replace_rejects_space_changes_that_later_components_rely_on(
-    content_pdf: Build, content: tuple[bytes, ...]
+def test_space_changes_that_later_components_rely_on_use_local_edits(
+    content_pdf: Build, content: tuple[bytes, ...], expected: bytes
 ) -> None:
-    plan = plan_bytes(content_pdf(*content), Replace((0, 0, 0), (255, 0, 0)))
+    source = content_pdf(*content)
 
-    assert RejectionCode.UNSUPPORTED_COLOR_CHANGE in _codes(plan)
-    assert plan.rejected
-    assert plan.revisions == ()
+    plan = plan_bytes(source, Replace((0, 0, 0), (255, 0, 0)))
+
+    assert _stream(source, plan) == expected
 
 
 def _resources_with(**entries: object) -> Callable[[pikepdf.Pdf], pikepdf.Dictionary]:

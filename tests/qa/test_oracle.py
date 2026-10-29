@@ -98,6 +98,23 @@ def test_isolated_noop_render(make_pdf: Callable[..., Path], engine: str) -> Non
     assert classify_page(pdf_bytes, 0).simple
 
 
+def test_split_text_log_entries_keep_geometry_but_path_boxes_do_not() -> None:
+    page = _page((255, 0, 0, 255))
+    grouped = (("fill-path", (0.0, 0.0, 5.0, 5.0)), ("fill-text", (1.0, 1.0, 9.0, 3.0)))
+    split = (
+        ("fill-path", (0.0, 0.0, 5.0, 5.0)),
+        ("fill-text", (1.0, 1.0, 1.0, 1.0)),
+        ("fill-text", (9.0, 3.0, 9.0, 3.0)),
+    )
+    moved = (("fill-path", (0.0, 0.0, 5.0, 6.0)), ("fill-text", (1.0, 1.0, 9.0, 3.0)))
+
+    def boxes(value: tuple[tuple[str, tuple[float, float, float, float]], ...]) -> RenderedPage:
+        return RenderedPage(page.rgba, page.identity, page.text, value)
+
+    assert geometry_tier(boxes(grouped), boxes(split)).status == "PASS"
+    assert geometry_tier(boxes(grouped), boxes(moved)).status == "FAIL"
+
+
 def test_render_input_limit() -> None:
     with pytest.raises(RenderError, match="QA input limit"):
         render_isolated(b"too big", "pdfium", 0, 72, policy=RenderPolicy(max_input_bytes=1))

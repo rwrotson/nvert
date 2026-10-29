@@ -145,8 +145,11 @@ def test_icc_cmyk_spaces_convert_through_their_profile(cmyk_profile: bytes) -> N
 
     plan = plan_bytes(source, _INVERT)
 
-    # The coarse test LUT cannot write the complement back within the screen tolerance.
-    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    # The coarse test LUT cannot write the complement back, so a local device setter shows it.
+    assert _edited(source, plan) == (
+        b"/Cs cs 0.2 0.4 0.6 0.1 sc \n0.274493 0.449789 0.627416 rg\n0 0 10 10 re f\n"
+        b"/Cs cs 0.2 0.4 0.6 0.1 sc\n"
+    )
 
 
 def test_indexed_and_separation_spaces_accept_cmyk_bases(cmyk_profile: bytes) -> None:

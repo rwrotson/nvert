@@ -187,21 +187,33 @@ def test_targets_outside_the_profile_use_a_device_setter_after_a_reset(
 
 
 @pytest.mark.parametrize(
-    ("content", "channels", "saturation"),
+    ("content", "channels", "saturation", "expected"),
     [
-        (b"/Cs cs 0.5 0.5 0.5 sc 0 0 10 10 re f /Cs cs 0 0 1 1 re f", 3, 0.5),
-        (b"/Cs cs 0.5 sc 0 0 10 10 re f", 1, 1.0),
+        (
+            b"/Cs cs 0.5 0.5 0.5 sc 0 0 10 10 re f /Cs cs 0 0 1 1 re f",
+            3,
+            0.5,
+            b"/Cs cs 0.5 0.5 0.5 sc \n1 0 0 rg\n0 0 10 10 re f\n/Cs cs 0.5 0.5 0.5 sc\n"
+            b" /Cs cs\n1 0 0 rg\n 0 0 1 1 re f",
+        ),
+        (
+            b"/Cs cs 0.5 sc 0 0 10 10 re f",
+            1,
+            1.0,
+            b"/Cs cs 0.5 sc \n1 0 0 rg\n0 0 10 10 re f\n/Cs cs 0.5 sc\n",
+        ),
     ],
 )
-def test_targets_a_component_instruction_cannot_express_are_rejected(
-    icc_profile: Profile, content: bytes, channels: int, saturation: float
+def test_targets_a_component_instruction_cannot_express_use_local_edits(
+    icc_profile: Profile, content: bytes, channels: int, saturation: float, expected: bytes
 ) -> None:
     profile = icc_profile(channels, saturation=saturation)
     source = _icc_pdf(content, profile, channels=channels)
 
     plan = plan_bytes(source, SetColor((255, 0, 0)))
 
-    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    assert _stream(source, plan) == expected
+    verify_transform(source, _candidate(source, plan), plan)
 
 
 def test_local_edits_restore_the_icc_color(icc_profile: Profile) -> None:
@@ -270,13 +282,14 @@ def test_verifier_rejects_a_device_color_for_an_icc_target(icc_profile: Profile)
         verify_transform(source, _candidate(source, forged), forged)
 
 
-def test_targets_just_outside_the_profile_fail_the_round_trip(icc_profile: Profile) -> None:
+def test_targets_just_outside_the_profile_use_a_device_setter(icc_profile: Profile) -> None:
     # The rounded test colorants put pure blue about 0.0013 outside the profile's gamut.
     source = _icc_pdf(b"/Cs cs 1 0 0 sc 0 0 10 10 re f", icc_profile(3))
 
     plan = plan_bytes(source, Replace((255, 0, 0), (0, 0, 255)))
 
-    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    assert _stream(source, plan) == b"/Cs cs 1 0 0 sc \n0 0 1 rg\n0 0 10 10 re f\n/Cs cs 1 0 0 sc\n"
+    verify_transform(source, _candidate(source, plan), plan)
 
 
 def test_native_color_failures_become_inspection_errors(

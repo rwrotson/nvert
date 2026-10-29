@@ -464,6 +464,8 @@ class _PageModel:
         self._spaces = spaces
         self._exact = exact
         self.instructions: list[_Operation] = []
+        # cs and CS operators whose color space does not resolve in their own resources.
+        self.unresolved_spaces = 0
         self.paints: list[_Paint] = []
         self.shadings: list[_Shading] = []
         self.images: set[ObjectRef] = set()
@@ -554,6 +556,9 @@ class _PageModel:
             raise fail("uncolored glyph sets a color")
         operands, operator = operation
         _set_color(state, scope.resources, operands, operator, raw=raw, spaces=self._spaces)
+        if operator.lower() == b"cs":
+            current = state.stroke if operator == b"CS" else state.fill
+            self.unresolved_spaces += isinstance(current.space, SpaceError)
 
     def _execute(
         self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
@@ -971,6 +976,14 @@ def _exact_number(stream: BytesIO) -> Decimal | None:
     return Decimal(raw.decode("ascii")) if _NUMBER.fullmatch(raw) else None
 
 
+def _check_structure(original: _PageModel, candidate: _PageModel) -> None:
+    """Require equal non-color instructions and no new unresolvable color space names."""
+    if candidate.instructions != original.instructions:
+        raise fail("non-color instructions differ")
+    if candidate.unresolved_spaces > original.unresolved_spaces:
+        raise fail("an edited color space name does not resolve")
+
+
 def _compare_page(
     models: tuple[_PageModel, _PageModel],
     plan: TransformPlan,
@@ -981,8 +994,7 @@ def _compare_page(
 ) -> None:
     """Compare paints; the background operation changes only the proven background paint."""
     original, candidate = models
-    if candidate.instructions != original.instructions:
-        raise fail("non-color instructions differ")
+    _check_structure(original, candidate)
     operation = plan.operation
     # Equal non-color instructions over unchanged resources yield the same paint uses.
     for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):

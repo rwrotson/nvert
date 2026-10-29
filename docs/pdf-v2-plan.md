@@ -3189,6 +3189,11 @@ without a source profile stays rejected by default, and the CLI error now names 
 and the new opt-in `--cmyk-conversion formula`. The formula publishes 62 of the 171 corpus files
 that lacked a profile; only MuPDF renders all of them exactly, so the plan, CLI result, and report
 mark such output approximate.
+Local color edits (2026-10-29): A color that a component operator cannot write in its own space
+now gets a device setter before each paint and a restore of the original space after it, instead
+of `UNSUPPORTED_COLOR_CHANGE`. Restores never name a color-space resource from another invocation,
+and verification rejects any edited color-space name that does not resolve. Of 141 corpus files
+with that blocker, 120 now publish with all T1 and T2 comparisons passing.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

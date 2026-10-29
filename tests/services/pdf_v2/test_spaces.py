@@ -19,8 +19,10 @@ from nvert.services.pdf_v2 import (
     plan_bytes,
     verify_transform,
 )
+from nvert.services.pdf_v2 import planner as planner_module
 from nvert.services.pdf_v2.colors import ColorValue
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.profiles import SCREEN_TOLERANCE, ScreenTable
 from nvert.services.pdf_v2.resolve import SpaceBuilder, encode_color, lookup_name, screen_color
@@ -129,10 +131,12 @@ def test_indexed_colors_select_the_entry_that_shows_the_target() -> None:
     assert _verified(source, plan) == b"/Ix cs 1 sc 0 0 10 10 re f"
 
 
-def test_indexed_colors_without_the_target_entry_are_rejected() -> None:
+def test_indexed_colors_without_the_target_entry_use_local_edits() -> None:
     source = _pdf(b"/Ix cs 0 sc 0 0 10 10 re f", {"/Ix": _indexed(b"\x00\x00\x00\xff\x00\x00")})
 
-    assert _codes(plan_bytes(source, _INVERT)) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    assert _verified(source, plan_bytes(source, _INVERT)) == (
+        b"/Ix cs 0 sc \n1 1 1 rg\n0 0 10 10 re f\n/Ix cs 0 sc\n"
+    )
 
 
 def test_indexed_colors_with_a_cie_base_convert_their_entries(icc_profile: Profile) -> None:
@@ -197,13 +201,60 @@ def test_separation_colors_change_family_after_a_reset(name: str) -> None:
     assert any("Separation" in item for item in plan.assumptions)
 
 
-def test_separation_components_cannot_change_family() -> None:
+def test_separation_components_change_family_around_each_paint() -> None:
     source = _pdf(
-        b"/Sp cs 0.5 sc 0 0 10 10 re f",
+        b"/Sp cs 0.5 sc 0 0 10 10 re f 1 sc 0 0 5 5 re f 0 0 m 5 5 l S",
         {"/Sp": _separation(pikepdf.Name.DeviceRGB, _linear([1, 1, 1], [1, 0, 0]))},
     )
 
-    assert _codes(plan_bytes(source, _INVERT)) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    # Each paint gets a device setter and a restore, so later components keep the tint space.
+    assert _verified(source, plan_bytes(source, _INVERT)) == (
+        b"\n1 G\n/Sp cs 0.5 sc \n0 0.5 0.5 rg\n0 0 10 10 re f\n/Sp cs 0.5 sc\n 1 sc "
+        b"\n0 1 1 rg\n0 0 5 5 re f\n/Sp cs 1 sc\n 0 0 m 5 5 l S"
+    )
+
+
+def _form_using_the_callers_space(form_resources: dict[str, Builder]) -> bytes:
+    def form(pdf: pikepdf.Pdf) -> object:
+        return pikepdf.Dictionary(
+            Fm=pdf.make_stream(
+                b"0.5 sc 0 0 10 10 re f",
+                Type=pikepdf.Name.XObject,
+                Subtype=pikepdf.Name.Form,
+                BBox=[0, 0, 100, 100],
+                Resources=pikepdf.Dictionary(
+                    ColorSpace=pikepdf.Dictionary({k: v(pdf) for k, v in form_resources.items()})
+                ),
+            )
+        )
+
+    spot = _separation(pikepdf.Name.DeviceRGB, _linear([1, 1, 1], [1, 0, 0]))
+    return _pdf(b"/Sp cs /Fm Do", {"/Sp": spot}, {"/XObject": form})
+
+
+@pytest.mark.parametrize(
+    "form_resources",
+    [{}, {"/Sp": _separation(pikepdf.Name.DeviceRGB, _linear([0, 0, 0], [0, 1, 0]))}],
+)
+def test_restores_never_name_a_space_from_the_callers_resources(
+    form_resources: dict[str, Builder],
+) -> None:
+    source = _form_using_the_callers_space(form_resources)
+
+    plan = plan_bytes(source, _INVERT)
+
+    assert _codes(plan) == [RejectionCode.UNSAFE_RESOURCE_ISOLATION]
+
+
+def test_verification_rejects_edited_space_names_that_do_not_resolve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _form_using_the_callers_space({})
+    monkeypatch.setattr(planner_module._PagePlanner, "_named_restore", lambda _self, _source: None)
+    plan = plan_bytes(source, _INVERT)
+
+    with pytest.raises(VerificationError, match="does not resolve"):
+        verify_transform(source, _candidate(source, plan), plan)
 
 
 def test_unchanged_separation_colors_verify() -> None:

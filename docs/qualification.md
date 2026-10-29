@@ -174,3 +174,14 @@ pixels in every engine. The other 12 matched exactly only in MuPDF, which runs w
 and uses the formula itself; PDFium, Poppler, PDF.js, and PDFKit each convert DeviceCMYK their own
 way and differed from the expected pixels by up to 71 levels. This confirms that formula results
 are approximate outside formula-based renderers.
+
+On 2026-10-29 the planner began expressing colors that a component operator cannot write in its
+own space, such as inverses outside an ICCBased profile or beyond one Separation tint, with a
+device setter before each paint and a restore of the original space and components after it.
+The 141 full-tier files rejected only with `UNSUPPORTED_COLOR_CHANGE` were rerun on the same five
+engines; 120 now publish, 17 still report the code from another cause, and 4 stop at
+`AMBIGUOUS_BACKGROUND`. Every T1 and T2 comparison passed. Five files have T3 drift of 3 to 12
+levels between engines, the CIE conversion class above. Of the 85 formula-mode CMYK files with
+that code, 17 now publish and 66 remain blocked by overprint; their T3 drift of 28 to 53 levels is
+the formula approximation. MuPDF logs adjacent text of one color as one vector entry, so the
+geometry tier now compares only non-text vector boxes and leaves text to its character boxes.
