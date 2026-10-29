@@ -22,10 +22,10 @@ from nvert.services.pdf_v2.errors import (
 )
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.layout import (
-    OBJECT_HEADER,
     PDF_DELIMITERS,
     PDF_WHITESPACE,
     first_free_object_number,
+    match_object_header,
 )
 from nvert.services.pdf_v2.patches import apply_content_patches
 from nvert.services.pdf_v2.readers import latest_trailer, strict_pyhanko_reader
@@ -189,7 +189,7 @@ def _raw_array_items(raw: bytes) -> tuple[bytes, ...]:
 
 def _raw_dictionary_entries(data: bytes, offset: int) -> _RawEntries:
     """Return the exact key and value bytes of the stream dictionary of an object at offset."""
-    header = OBJECT_HEADER.match(data, offset)
+    header = match_object_header(data, offset)
     if header is None:
         raise _malformed("stream object header is missing")
     return _raw_entries_at(data, header.end())
@@ -480,7 +480,7 @@ def _raw_object(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[bytes, int]:
     if ref.generation == 0 and ref.number in snapshot.decoder.reader.xref_objStm:
         return _object_stream_offset(snapshot, ref)
     offset = snapshot.decoder.reader.xref.get(ref.generation, {}).get(ref.number)
-    header = None if offset is None else OBJECT_HEADER.match(snapshot.data, offset)
+    header = None if offset is None else match_object_header(snapshot.data, offset)
     if header is None or (int(header.group(1)), int(header.group(2))) != (
         ref.number,
         ref.generation,

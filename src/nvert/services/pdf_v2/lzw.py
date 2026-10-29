@@ -1,6 +1,7 @@
 from collections.abc import Iterable, Iterator
 
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
+from nvert.services.pdf_v2.layout import PDF_WHITESPACE
 
 _CLEAR = 256
 _END = 257
@@ -35,8 +36,10 @@ def _entry(code: int, table: dict[int, bytes], next_code: int, previous: bytes) 
 
 
 def _finish(data: bytes, bit_offset: int, output: bytearray) -> bytes:
-    remaining = len(data) * _BITS_PER_BYTE - bit_offset
-    if remaining >= _BITS_PER_BYTE or data[-1] & ((1 << remaining) - 1):
+    # Readers ignore the padding bits after the end code and an end-of-line, such as one that
+    # Acrobat Distiller counts in /Length; any other byte after the code is rejected.
+    tail = data[(bit_offset + _BITS_PER_BYTE - 1) // _BITS_PER_BYTE :]
+    if any(byte not in PDF_WHITESPACE for byte in tail):
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "trailing LZW content data")
     return bytes(output)
 

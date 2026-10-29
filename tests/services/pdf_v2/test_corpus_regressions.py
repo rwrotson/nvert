@@ -143,6 +143,54 @@ def test_inline_stencils_may_state_only_one_bit(depth: bytes, accepted: bool) ->
             scan_inline_images(content)
 
 
+@pytest.mark.parametrize(
+    "header",
+    [
+        b"/IM true /W 8 /H 1 /BPC 1",
+        b"/W 8 /H 1 /BPC 1 /IM true",
+        b"/W 1 /H 1 /CS /G /BPC 8 /I true",
+    ],
+)
+def test_planned_inline_images_accept_stated_stencil_depths_and_interpolation(
+    tmp_path: Path, content_pdf: Build, header: bytes
+) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f q 10 0 0 10 0 0 cm BI " + header + b" ID \x0f EI Q")
+
+    output = _published(tmp_path, source, Invert(canvas="preserve"))
+
+    with pikepdf.open(BytesIO(output)) as pdf:
+        content = b"".join(item.read_bytes() for item in pdf.pages[0].obj.Contents)
+        assert content.startswith(b"0.8 g ")
+        assert b"BI " + header + b" ID" in content
+
+
+@pytest.mark.parametrize("value", [b"1", b"/True"])
+def test_inline_interpolation_must_be_a_boolean(value: bytes) -> None:
+    with pytest.raises(ValueError, match="parameters are unsupported"):
+        scan_inline_images(b"BI /W 1 /H 1 /CS /G /BPC 8 /I " + value + b" ID x EI")
+
+
+def test_xref_offsets_may_point_at_whitespace_before_an_object(tmp_path: Path) -> None:
+    source = _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        _stream(b"", b"0.2 g 0 0 50 50 re f"),
+    )
+    # Some writers record the end-of-line before each object header as its offset.
+    head, xref = source.split(b"xref\n", 1)
+    entries = [
+        b"%010d 00000 n " % (int(line[:10]) - 1) if line.endswith(b" n ") else line
+        for line in xref.split(b"\n")
+    ]
+    source = head + b"xref\n" + b"\n".join(entries)
+
+    output = _published(tmp_path, source, Invert(canvas="preserve"))
+
+    with pikepdf.open(BytesIO(output)) as pdf:
+        assert pdf.pages[0].Contents.read_bytes() == b"0.8 g 0 0 50 50 re f"
+
+
 def test_unused_forms_need_not_contain_content_syntax(tmp_path: Path, content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         unused = pdf.make_stream(

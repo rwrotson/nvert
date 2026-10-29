@@ -38,6 +38,7 @@ _CHANNELS: dict[str, tuple[InlineFamily, int]] = {
 _PARAMETERS = frozenset(
     {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
     | {"/F", "/Filter", "/IM", "/ImageMask", "/D", "/Decode", "/DP", "/DecodeParms"}
+    | {"/I", "/Interpolate"}
 )
 _DECODE_PARAMETER_KEYS = frozenset(
     {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent", "/EarlyChange"}
@@ -340,6 +341,13 @@ def _validate_dct_format(filters: tuple[str, ...], bits: int, family: InlineFami
         raise ValueError("inline JPEG color space or bit depth is unsupported")
 
 
+def _check_interpolation(settings: dict[str, PdfObject]) -> None:
+    # Interpolation is a rendering hint that leaves samples and colors unchanged.
+    interpolate = _single(settings, "/I", "/Interpolate")
+    if interpolate is not None and not isinstance(interpolate, BooleanObject):
+        raise ValueError("inline image parameters are unsupported")
+
+
 def _format(
     settings: dict[str, PdfObject],
 ) -> tuple[
@@ -364,6 +372,7 @@ def _format(
     decode = _single(settings, "/D", "/Decode")
     parameters = _single(settings, "/DP", "/DecodeParms")
     mask = _single(settings, "/IM", "/ImageMask")
+    _check_interpolation(settings)
     stencil = isinstance(mask, BooleanObject) and mask.value
     if mask is not None and not isinstance(mask, BooleanObject):
         raise ValueError("inline image mask is unsupported")

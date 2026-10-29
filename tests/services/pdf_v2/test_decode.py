@@ -637,6 +637,14 @@ def _pack_nine_bit_codes(*codes: int) -> bytes:
     return int(bits.ljust((len(bits) + 7) // 8 * 8, "0"), 2).to_bytes((len(bits) + 7) // 8, "big")
 
 
+@pytest.mark.parametrize("tail", [b"", b"\n", b"\r\n", b"\r"])
+def test_lzw_streams_may_end_with_padding_bits_and_an_end_of_line(tail: bytes) -> None:
+    encoded = bytearray(_pack_nine_bit_codes(256, 65, 257))
+    encoded[-1] |= 0x1F  # The five padding bits after the end code are not zero.
+
+    assert decode_lzw(bytes(encoded) + tail, 1, max_clear_codes=1_024) == b"A"
+
+
 def test_lzw_decoder_handles_reset_and_next_code_phrase() -> None:
     assert (
         decode_lzw(_pack_nine_bit_codes(256, 65, 258, 256, 66, 257), 4, max_clear_codes=1_024)

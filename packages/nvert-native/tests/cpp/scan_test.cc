@@ -412,6 +412,33 @@ TEST(ScanTest, ScansFixedLengthInlineStencil) {
   EXPECT_EQ(image->raw, "\xA5\x5F");
 }
 
+TEST(ScanTest, ScansInlineStencilsThatStateOneBit) {
+  for (const std::string& content :
+       {std::string("BI /W 3 /H 2 /IM true /BPC 1 ID \xA5\x5F EI"),
+        std::string("BI /W 3 /H 2 /BPC 1 /IM true ID \xA5\x5F EI"),
+        std::string("BI /W 3 /H 2 /IM true /I false ID \xA5\x5F EI")}) {
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end()) << content;
+    EXPECT_EQ(image->raw, "\xA5\x5F");
+  }
+  for (const std::string& content :
+       {std::string("BI /W 1 /H 1 /IM true /BPC 8 ID x EI"),
+        std::string("BI /W 1 /H 1 /BPC 8 /IM true ID x EI"),
+        std::string("BI /W 1 /H 1 /IM true /BPC 1 /BPC 1 ID x EI"),
+        std::string("BI /W 1 /H 1 /CS /G /BPC 8 /I 1 ID x EI"),
+        std::string(
+            "BI /W 1 /H 1 /CS /G /BPC 8 /I true /Interpolate true ID x EI")}) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos)
+        << content;
+  }
+}
+
 TEST(ScanTest, ScansInlineDecodeArray) {
   const std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0] ID x EI";
   const std::vector<LexicalSpan> spans = ScanOne(content);

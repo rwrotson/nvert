@@ -131,6 +131,31 @@ def test_initial_colors_in_cells_are_set_inside_the_cell() -> None:
     ]
 
 
+def test_initial_colors_in_forms_of_cells_are_set_inside_the_form() -> None:
+    pdf = pikepdf.new()
+    form = pdf.make_stream(
+        b"0 0 5 5 re f",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=pikepdf.Array([0, 0, 10, 10]),
+    )
+    cell = _pattern(pdf, b"/Fx Do", 1)
+    cell.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fx=form))
+    page = pdf.add_blank_page(page_size=(100, 100))
+    page.obj.Resources = pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=cell))
+    page.obj.Contents = pdf.make_stream(b"0 0 1 1 re f /Pattern cs /P0 scn 0 0 50 50 re f")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, _INVERT)
+
+    assert sorted(_edits(source, plan).values()) == [
+        b"\n1 g\n0 0 1 1 re f /Pattern cs /P0 scn 0 0 50 50 re f",
+        b"\n1 g\n0 0 5 5 re f\n0 g\n",
+    ]
+
+
 def test_pattern_text_cannot_be_set_locally() -> None:
     source = _pdf(
         [b"/Cs cs 1 0 0 /P1 scn 0 0 5 5 re f BT /F1 9 Tf (a) Tj ET"],

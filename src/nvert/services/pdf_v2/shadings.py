@@ -110,6 +110,12 @@ def _unsupported(message: str) -> ShadingError:
     return ShadingError(RejectionCode.UNSUPPORTED_SHADING, message)
 
 
+def _resolved_entry(dictionary: DictionaryObject, key: str) -> PdfObject | None:
+    """Return a dictionary entry with an indirect value resolved; dict.get keeps references."""
+    value = dictionary.get(key)
+    return value.get_object() if isinstance(value, IndirectObject) else value
+
+
 def _number_array(raw: bytes, count: int) -> list[Decimal]:
     match = _NUMBER_ARRAY.fullmatch(raw)
     if match is None:
@@ -353,11 +359,33 @@ class ShadingPlanner:
             owner = self._object(ref)
             if not isinstance(owner, DictionaryObject):
                 raise _unsupported("shading invocation has no dictionary")
-            resources = owner.get("/Resources")
+            resources = _resolved_entry(owner, "/Resources")
             if isinstance(resources, DictionaryObject):
                 return resources, ref
+            if index == 0:
+                return self._inherited_resources(owner)
             index = invocation.parent
         raise _unsupported("shading scope has no resources")
+
+    def _inherited_resources(self, page: DictionaryObject) -> tuple[DictionaryObject, ObjectRef]:
+        """Return the resources a page inherits and the page tree node that holds them."""
+        seen: set[ObjectRef] = set()
+        node = page
+        while True:
+            parent = node.raw_get("/Parent") if "/Parent" in node else None
+            if not isinstance(parent, IndirectObject):
+                raise _unsupported("shading scope has no resources")
+            ref = ObjectRef(parent.idnum, parent.generation)
+            if ref in seen:
+                raise _unsupported("shading scope has no resources")
+            seen.add(ref)
+            ancestor = self._object(ref)
+            if not isinstance(ancestor, DictionaryObject):
+                raise _unsupported("shading scope has no resources")
+            node = ancestor
+            resources = _resolved_entry(node, "/Resources")
+            if isinstance(resources, DictionaryObject):
+                return resources, ref
 
     def _resources(self, page: NativePage, use: NativeShading) -> DictionaryObject:
         return self._resource_scope(page, use)[0]
@@ -365,7 +393,7 @@ class ShadingPlanner:
     def _resolve(self, page: NativePage, use: NativeShading) -> tuple[ObjectRef, DictionaryObject]:
         resources = self._resources(page, use)
         category = "/Pattern" if use.kind == "pattern" else "/Shading"
-        entries = resources.get(category)
+        entries = _resolved_entry(resources, category)
         entry = lookup_name(
             entries if isinstance(entries, DictionaryObject) else None, use.resource
         )
@@ -409,11 +437,11 @@ class ShadingPlanner:
     def _space(
         self, resources: DictionaryObject, shading: DictionaryObject
     ) -> tuple[int, tuple[Decimal, ...] | None]:
-        space = shading.get("/ColorSpace")
+        space = _resolved_entry(shading, "/ColorSpace")
         if not isinstance(space, NameObject) or space not in ("/DeviceGray", "/DeviceRGB"):
             raise _unsupported("shading color space is not affine screen color")
         default = "/DefaultGray" if space == "/DeviceGray" else "/DefaultRGB"
-        color_resources = resources.get("/ColorSpace")
+        color_resources = _resolved_entry(resources, "/ColorSpace")
         if isinstance(color_resources, DictionaryObject) and default in color_resources:
             raise _unsupported("default color space remaps shading colors")
         channels = 1 if space == "/DeviceGray" else 3
@@ -486,7 +514,10 @@ class ShadingPlanner:
     ) -> ObjectRef:
         if use.kind == "pattern" and use.pattern is not None:
             return ObjectRef(*use.pattern)
-        category = resources.get("/Shading")
+        raw_category = resources.raw_get("/Shading") if "/Shading" in resources else None
+        if isinstance(raw_category, IndirectObject):
+            return ObjectRef(raw_category.idnum, raw_category.generation)
+        category = _resolved_entry(resources, "/Shading")
         for value in (category, resources):
             reference = getattr(value, "indirect_reference", None)
             if isinstance(reference, IndirectObject):

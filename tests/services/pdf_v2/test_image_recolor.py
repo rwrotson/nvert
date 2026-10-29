@@ -2903,7 +2903,7 @@ def test_recolor_inline_stencil_uses_recolored_fill(content_pdf: Build) -> None:
     assert b"0.8 g" in content
 
 
-@pytest.mark.parametrize("extra", [b"/BPC 1", b"/CS /G", b"/ImageMask true"])
+@pytest.mark.parametrize("extra", [b"/BPC 8", b"/CS /G", b"/ImageMask true"])
 def test_inline_stencil_rejects_conflicting_header(content_pdf: Build, extra: bytes) -> None:
     source = content_pdf(b"BI /W 3 /H 2 /IM true " + extra + b" ID \xa5\x5f EI")
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="skip"))

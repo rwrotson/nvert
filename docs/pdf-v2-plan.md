@@ -3218,6 +3218,13 @@ strict independent decoder, so a stream that only libqpdf's recovery reads is re
 writing. The largest remaining rejections are `UNSUPPORTED_INLINE_IMAGE` (196),
 `MISSING_SOURCE_PROFILE` (193), `RESOURCE_LIMIT` (177), `UNSUPPORTED_SHADING` (98),
 `MALFORMED_INPUT` (78), and `PARSER_DISAGREEMENT` (56).
+Rejection follow-ups (2026-10-30): Indirect Type 3 `/CharProcs` are inventoried, inline stencils
+may state `/BPC 1` and inline images `/I`, Forms in colored pattern cells take the cell's initial
+color, shadings resolve indirect and inherited resources, LZW streams may end with an end-of-line,
+and xref offsets may point at whitespace before an object. A CLI replay of the 4,495 full-tier
+files that reached inversion publishes 3,767 and rejects 728 with no verification failure; the 15
+earlier passes now rejected hold dynamic XFA forms. The 250,000-token limit stays because a
+600,000-token trial mostly reached the worker RSS limit instead.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

@@ -634,8 +634,16 @@ class _PagePlanner:
             self._local_edit(self._page.paints[index], local[index])
 
     def _own_initial(self, paint: int) -> bool:
-        invocation = self._page.invocations[self._page.paints[paint].invocation]
-        return invocation.kind == "pattern" or invocation.annotation
+        index = self._page.paints[paint].invocation
+        if self._page.invocations[index].annotation:
+            return True
+        # A Form inside a colored pattern cell inherits the cell's initial color, not the page's.
+        while index >= 0:
+            invocation = self._page.invocations[index]
+            if invocation.kind == "pattern":
+                return True
+            index = invocation.parent
+        return False
 
     def _named_restore(self, source: int) -> int | None:
         """Return the invocation whose resources a restore's color-space name refers to."""

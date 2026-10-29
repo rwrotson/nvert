@@ -222,3 +222,27 @@ a Flate stream without its end or LZW data after the end code. The planner now d
 and invoked stream with that decoder and rejects such files as `MALFORMED_INPUT`, even on
 unselected pages, because verification models every page. The button file passes T1 and T2 in
 PDFium and MuPDF. No file of the 675 changed its result.
+
+A second pass on 2026-10-30 removed the largest remaining causes that were not policy:
+
+- Type 3 fonts whose `/CharProcs` dictionary is indirect had no inventoried glyph streams, so
+  native interpretation stopped with `PARSER_DISAGREEMENT` (56 files).
+- The native scanner rejected inline stencils that state `/BPC 1`, which the specification allows
+  and the independent parser already accepted; inline images may also carry the `/I`
+  (Interpolate) rendering hint.
+- A Form inside a colored pattern cell now takes the cell's initial color, not the page's.
+- Shadings resolve indirect and inherited `/Resources` and indirect `/Shading` and `/Pattern`
+  dictionaries.
+- LZW streams may end with padding bits and an end-of-line after the end code, as Flate streams
+  already could; the LZW file above now publishes.
+- Xref offsets may point at whitespace before an object header (34 files).
+
+Replaying all 4,495 full-tier files that reached the inversion check publishes 3,767 and rejects
+728, with no verification or I/O failure. 877 of the 1,590 earlier rejections now publish. 15 of
+the 2,905 files that published before are rejected because they hold a dynamic XFA form, a policy
+that the form qualification above introduced. Three newly published files of each class pass T1
+in PDFium and MuPDF at 72 DPI, and T2 wherever their images are recolored. The largest remaining
+rejections are `MISSING_SOURCE_PROFILE` (232), `RESOURCE_LIMIT` (184), `UNSUPPORTED_SHADING` (77),
+and `UNSUPPORTED_INLINE_IMAGE` (43, mostly CCITT data and named color spaces). Raising the
+250,000-token page limit to 600,000 mostly turned `RESOURCE_LIMIT: content tokens` into the
+512 MiB worker RSS limit (5 of 8 sampled files), so the limit stays.

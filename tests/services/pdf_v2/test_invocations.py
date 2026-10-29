@@ -324,6 +324,21 @@ def test_colored_type3_glyphs_change_their_own_colors_and_keep_metrics() -> None
     assert "paint color" in str(_contract_failure(source, wrong))
 
 
+def test_type3_glyphs_of_an_indirect_char_procs_dictionary_are_inventoried() -> None:
+    document = _Document()
+    glyph = document.type3("/T", b"750 0 d0 0.2 g 0 0 1 1 re f")
+    font = document.resources.Font.T
+    font.CharProcs = document.pdf.make_indirect(font.CharProcs)
+    document.page(b"BT /T 1 Tf (a) Tj ET")
+    source = document.save()
+
+    assert _saved_ref(source, glyph.read_bytes()) in inspect_bytes(source).glyph_streams
+    plan = plan_bytes(source, _PRESERVE)
+
+    assert _edits(source, plan)[glyph.read_bytes()] == b"750 0 d0 0.8 g 0 0 1 1 re f"
+    _verified(source, plan)
+
+
 def test_soft_mask_content_is_never_edited() -> None:
     document = _Document()
     group = document.pdf.make_stream(

@@ -8,6 +8,13 @@ _EOF_MARKER = b"%%EOF"
 _STRUCTURAL_TOKEN = re.compile(rb"obj|stream|xref|trailer|%%EOF|%PDF")
 
 
+def match_object_header(data: bytes, offset: int) -> re.Match[bytes] | None:
+    """Match an object header at an xref offset, after whitespace that readers skip."""
+    while offset < len(data) and data[offset] in PDF_WHITESPACE:
+        offset += 1
+    return OBJECT_HEADER.match(data, offset)
+
+
 def body_end(data: bytes, max_trailing_bytes: int) -> int | None:
     """Return where the PDF ends before inert trailing bytes, or None if the tail is unsafe."""
     marker = data.rfind(_EOF_MARKER)

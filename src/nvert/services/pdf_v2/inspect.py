@@ -334,7 +334,10 @@ def _glyph_streams(reader: PdfReader, refs: tuple[ObjectRef, ...]) -> tuple[Obje
         # A stream dictionary, such as a Form's resources, can hold a direct font too.
         value = _resolve_allocated(reader, IndirectObject(ref.number, ref.generation, reader), ref)
         for font in _type3_fonts(value):
-            procs = font.get("/CharProcs")
+            # dict.get returns an indirect /CharProcs reference unresolved.
+            procs = font.raw_get("/CharProcs") if "/CharProcs" in font else None
+            if isinstance(procs, IndirectObject):
+                procs = _resolve_allocated(reader, procs, ObjectRef(procs.idnum, procs.generation))
             if not isinstance(procs, DictionaryObject):
                 continue
             glyphs.update(

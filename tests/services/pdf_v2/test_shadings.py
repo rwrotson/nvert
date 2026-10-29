@@ -341,3 +341,38 @@ def test_shading_composition_states_commute_with_inversion(
 
     assert not plan.rejected, plan.blockers
     verify_transform(source, _candidate(source, plan), plan)
+
+
+def _restructured(source: bytes, change: str) -> bytes:
+    with pikepdf.open(BytesIO(source)) as pdf:
+        page = pdf.pages[0].obj
+        resources = page.Resources
+        if change == "inherited":
+            pdf.Root.Pages.Resources = resources
+            del page["/Resources"]
+        elif change == "indirect_resources":
+            page.Resources = pdf.make_indirect(resources)
+        elif change == "indirect_category":
+            resources.Shading = pdf.make_indirect(resources.Shading)
+        else:
+            shading = resources.Shading.S0
+            del resources["/Shading"]
+            pattern = pikepdf.Dictionary(PatternType=2, Shading=shading)
+            resources.Pattern = pdf.make_indirect(pikepdf.Dictionary(P0=pdf.make_indirect(pattern)))
+            page.Contents = pdf.make_stream(b"/Pattern cs /P0 scn 0 0 50 50 re f")
+        output = BytesIO()
+        pdf.save(output)
+    return output.getvalue()
+
+
+@pytest.mark.parametrize(
+    "change", ["inherited", "indirect_resources", "indirect_category", "indirect_pattern_category"]
+)
+def test_shadings_resolve_inherited_and_indirect_resources(content_pdf: Build, change: str) -> None:
+    source = _restructured(_source(content_pdf, 2), change)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.object_revisions
+    verify_transform(source, _candidate(source, plan), plan)

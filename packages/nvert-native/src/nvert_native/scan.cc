@@ -302,7 +302,10 @@ struct InlineHeader {
   std::size_t height = 0;
   std::size_t channels = 0;
   std::size_t bits = 0;
+  bool bits_seen = false;
+  bool interpolate_seen = false;
   bool image_mask_seen = false;
+  bool stencil = false;
   bool indexed_space = false;
   std::size_t indexed_base_channels = 0;
   std::size_t indexed_entries = 0;
@@ -330,20 +333,37 @@ struct InlineHeader {
       }
       height = PositiveInteger(value);
     } else if (key == "/BPC" || key == "/BitsPerComponent") {
-      if (type != QPDFTokenizer::tt_integer || bits != 0 ||
-          (value != "1" && value != "2" && value != "4" && value != "8")) {
-        throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image bit depth");
-      }
-      bits = static_cast<std::size_t>(value[0] - '0');
+      SetBits(type, value);
     } else if (key == "/CS" || key == "/ColorSpace") {
       SetColorSpace(type, value);
     } else if (key == "/IM" || key == "/ImageMask") {
       SetImageMask(type, value);
     } else if (key == "/F" || key == "/Filter") {
       SetFilter(type, value);
+    } else if (key == "/I" || key == "/Interpolate") {
+      SetInterpolate(type);
     } else {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image parameter");
     }
+  }
+
+  void SetBits(QPDFTokenizer::token_type_e type, const std::string& value) {
+    // A stencil may state its only valid depth, /BPC 1, before or after /IM.
+    if (type != QPDFTokenizer::tt_integer || bits_seen ||
+        (value != "1" && value != "2" && value != "4" && value != "8") ||
+        (stencil && value != "1")) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image bit depth");
+    }
+    bits_seen = true;
+    bits = static_cast<std::size_t>(value[0] - '0');
+  }
+
+  // Interpolation is a rendering hint that leaves samples and colors unchanged.
+  void SetInterpolate(QPDFTokenizer::token_type_e type) {
+    if (type != QPDFTokenizer::tt_bool || interpolate_seen) {
+      throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image parameter");
+    }
+    interpolate_seen = true;
   }
 
   void SetColorSpace(QPDFTokenizer::token_type_e type,
@@ -410,11 +430,12 @@ struct InlineHeader {
                     const std::string& value) {
     if (type != QPDFTokenizer::tt_bool || image_mask_seen ||
         (value != "true" && value != "false") ||
-        (value == "true" && (channels != 0 || bits != 0))) {
+        (value == "true" && (channels != 0 || (bits != 0 && bits != 1)))) {
       throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image mask");
     }
     image_mask_seen = true;
     if (value == "true") {
+      stencil = true;
       channels = 1;
       bits = 1;
     }
