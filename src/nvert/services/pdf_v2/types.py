@@ -199,10 +199,12 @@ type Box = tuple[Decimal, Decimal, Decimal, Decimal]
 class PageGroup:
     """Record the compositing properties of a page transparency group."""
 
-    # The group color space name, or None when it is absent or not a name.
+    # The group color space name or color space array family, or None when it is neither.
     space: str | None
     space_present: bool
     knockout: bool
+    # The /N of an ICCBased group space, otherwise None.
+    components: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

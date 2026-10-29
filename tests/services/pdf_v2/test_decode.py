@@ -189,20 +189,10 @@ def _flate_page(raw: bytes) -> tuple[bytes, ObjectRef]:
     return snapshot, inspect_bytes(snapshot).page_contents[0].streams[0]
 
 
-@pytest.mark.parametrize("tail", [b"junk", b"\n\n", b" ", b"\n\r"])
-def test_decoder_rejects_trailing_flate_data(tail: bytes) -> None:
-    snapshot, ref = _flate_page(zlib.compress(b"0 0 m\n") + tail)
-
-    with pytest.raises(InspectionError, match="trailing Flate") as error:
-        decode_stream_bytes(snapshot, ref)
-
-    assert error.value.code == "MALFORMED_INPUT"
-
-
-@pytest.mark.parametrize("eol", [b"\n", b"\r", b"\r\n"])
-def test_decoder_accepts_end_of_line_counted_in_flate_length(eol: bytes) -> None:
+@pytest.mark.parametrize("tail", [b"junk", b"\n\n", b" ", b"\n\r", b"\n", b"\r", b"\r\n"])
+def test_decoder_ignores_data_after_the_flate_stream(tail: bytes) -> None:
     # Acrobat Distiller counts the end-of-line before endstream in /Length.
-    snapshot, ref = _flate_page(zlib.compress(b"0 0 m\n") + eol)
+    snapshot, ref = _flate_page(zlib.compress(b"0 0 m\n") + tail)
 
     assert decode_stream_bytes(snapshot, ref) == b"0 0 m\n"
 
@@ -218,7 +208,7 @@ def test_decoder_rejects_incomplete_flate_data() -> None:
     snapshot = output.getvalue()
     ref = inspect_bytes(snapshot).page_contents[0].streams[0]
 
-    with pytest.raises(InspectionError, match="incomplete or trailing Flate") as error:
+    with pytest.raises(InspectionError, match="incomplete Flate") as error:
         decode_stream_bytes(snapshot, ref)
 
     assert error.value.code == "MALFORMED_INPUT"

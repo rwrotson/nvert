@@ -213,7 +213,7 @@ TEST(InvocationTest, ReportsFormLevelConditionsAtTheCaller) {
   InvocationPdf pdf;
   pdf.Form("/Fm", "1 2",
            "<< /Resources << /ColorSpace << /DefaultCMYK /DeviceCMYK >> >> "
-           "/Group << /S /Transparency /CS /DeviceCMYK >> >>");
+           "/Group << /S /Transparency /CS /Indexed >> >>");
   pdf.Form("/Gray", "", "<< /Group << /S /Transparency /CS /DeviceGray >> >>");
   pdf.Form("/Rgb", "", "<< /Group << /S /Transparency /CS /DeviceRGB >> >>");
 
@@ -614,6 +614,116 @@ TEST(InvocationTest, GraphicsStateFontSelectsType3Glyphs) {
 
   EXPECT_TRUE(page.blockers.empty());
   EXPECT_EQ(page.invocations.size(), 2);
+}
+
+}  // namespace
+}  // namespace nvert_native
+
+namespace nvert_native {
+namespace {
+
+struct GroupSpaceCase {
+  const char* space;
+  // An ICCBased stream with this /N replaces the second array item, or 0.
+  int icc_components;
+  bool supported;
+  bool subtractive;
+};
+
+class GroupSpaceTest : public ::testing::TestWithParam<GroupSpaceCase> {};
+
+TEST_P(GroupSpaceTest, QualifiesTheGroupSpaceAndItsBlendModes) {
+  const GroupSpaceCase& param = GetParam();
+  InvocationPdf pdf;
+  const QPDFObjectHandle form = pdf.Form(
+      "/Fm", "/M gs",
+      "<< /Resources << /ExtGState << /M << /BM /Multiply >> >> >> >>");
+  QPDFObjectHandle space = pdf.Pdf().Parse(param.space);
+  if (param.icc_components != 0) {
+    space.setArrayItem(
+        1, pdf.Pdf().Stream(
+               "", "<< /N " + std::to_string(param.icc_components) + " >>"));
+  }
+  QPDFObjectHandle group = pdf.Pdf().Parse("<< /S /Transparency >>");
+  group.replaceKey("/CS", space);
+  form.getDict().replaceKey("/Group", group);
+
+  const PageInterpretation page = pdf.Interpret("/Fm Do");
+
+  Codes expected;
+  if (!param.supported) expected.emplace_back("UNSUPPORTED_COLOR_SPACE");
+  if (param.subtractive) expected.emplace_back("UNSUPPORTED_BLEND_MODE");
+  EXPECT_EQ(BlockerCodes(page), expected) << param.space;
+  EXPECT_EQ(page.blends.size(), param.subtractive ? 0U : 1U) << param.space;
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Spaces, GroupSpaceTest,
+    ::testing::Values(GroupSpaceCase{"/DeviceCMYK", 0, true, true},
+                      GroupSpaceCase{"[/CalRGB << >>]", 0, true, false},
+                      GroupSpaceCase{"[/CalGray << >>]", 0, true, false},
+                      GroupSpaceCase{"[/CalRGB 1]", 0, false, false},
+                      GroupSpaceCase{"[/Lab << >>]", 0, false, false},
+                      GroupSpaceCase{"[/CalRGB]", 0, false, false},
+                      GroupSpaceCase{"[/ICCBased 0]", 1, true, false},
+                      GroupSpaceCase{"[/ICCBased 0]", 3, true, false},
+                      GroupSpaceCase{"[/ICCBased 0]", 4, true, true},
+                      GroupSpaceCase{"[/ICCBased 0]", 2, false, false},
+                      GroupSpaceCase{"[/ICCBased 1]", 0, false, false},
+                      GroupSpaceCase{"[/ICCBased << /N 3 >>]", 0, false, false},
+                      GroupSpaceCase{"[/Other 0]", 3, false, false},
+                      GroupSpaceCase{"[/ICCBased 0 0]", 0, false, false}));
+
+TEST(InvocationTest, ICCBasedGroupsNeedAnIntegerComponentCount) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle form = pdf.Form("/Fm", "");
+  QPDFObjectHandle space = pdf.Pdf().Parse("[/ICCBased 0]");
+  space.setArrayItem(1, pdf.Pdf().Stream("", "<< /N /Three >>"));
+  QPDFObjectHandle group = pdf.Pdf().Parse("<< /S /Transparency >>");
+  group.replaceKey("/CS", space);
+  form.getDict().replaceKey("/Group", group);
+
+  EXPECT_EQ(BlockerCodes(pdf.Interpret("/Fm Do")),
+            Codes({"UNSUPPORTED_COLOR_SPACE"}));
+}
+
+TEST(InvocationTest, GroupsWithoutASpaceKeepTheEnclosingBlendingSpace) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle inner =
+      pdf.Pdf().Stream("/M gs",
+                       "<< /Subtype /Form /Group << /S /Transparency "
+                       ">> /Resources << /ExtGState << /M << /BM "
+                       "/Screen >> >> >> >>");
+  const QPDFObjectHandle outer = pdf.Form(
+      "/Fm", "/In Do", "<< /Group << /S /Transparency /CS /DeviceCMYK >> >>");
+  outer.getDict().replaceKey("/Resources",
+                             pdf.Pdf().Parse("<< /XObject << >> >>"));
+  outer.getDict()
+      .getKey("/Resources")
+      .getKey("/XObject")
+      .replaceKey("/In", inner);
+
+  EXPECT_EQ(BlockerCodes(pdf.Interpret("/Fm Do")),
+            Codes({"UNSUPPORTED_BLEND_MODE"}));
+}
+
+TEST(InvocationTest, SoftMaskBlendModesRecordTheProtectedRole) {
+  InvocationPdf pdf;
+  const QPDFObjectHandle group = pdf.Pdf().Stream(
+      "/B gs 0 g 0 0 1 1 re f",
+      "<< /Subtype /Form /Resources << /ExtGState << /B << /BM /Darken >> >> "
+      ">> >>");
+  QPDFObjectHandle states = pdf.Category("/ExtGState");
+  states.replaceKey("/M", pdf.Pdf().Parse("<< /SMask << /S /Luminosity >> >>"));
+  states.getKey("/M").getKey("/SMask").replaceKey("/G", group);
+  states.replaceKey("/D", pdf.Pdf().Parse("<< /BM /Difference >>"));
+
+  const PageInterpretation page = pdf.Interpret("/M gs");
+
+  EXPECT_EQ(BlockerCodes(page), Codes{});
+  ASSERT_EQ(page.blends.size(), 1);
+  EXPECT_TRUE(page.blends[0].protected_role);
+  EXPECT_EQ(page.blends[0].modes, Codes({"/Darken"}));
 }
 
 }  // namespace

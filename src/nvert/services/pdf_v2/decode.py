@@ -24,7 +24,6 @@ _RUN_LENGTH_END = 128
 _DOUBLE_FILTER_CHAIN = 2
 _ASCII85_GROUP_LENGTH = 5
 _ASCII85_MAX_VALUE = 0xFFFFFFFF
-_FLATE_TRAILING_EOL = frozenset({b"", b"\n", b"\r", b"\r\n"})
 
 
 def strict_flate(data: bytes, remaining: int) -> bytes:
@@ -40,9 +39,10 @@ def strict_flate(data: bytes, remaining: int) -> bytes:
         ) from error
     if len(decoded) > remaining or decoder.unconsumed_tail:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "page exceeds decoder byte limit")
-    # Some writers (Acrobat Distiller) count the end-of-line before endstream in /Length.
-    if not decoder.eof or decoder.unused_data not in _FLATE_TRAILING_EOL:
-        raise InspectionError(RejectionCode.MALFORMED_INPUT, "incomplete or trailing Flate data")
+    # Bytes after the end of the zlib stream, such as an end-of-line that Acrobat Distiller
+    # counts in /Length, are ignored like every reader does; an edit re-encodes the stream.
+    if not decoder.eof:
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "incomplete Flate data")
     return decoded
 
 

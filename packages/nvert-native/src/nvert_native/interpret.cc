@@ -14,6 +14,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -74,6 +75,8 @@ struct GraphicsState {
   // Inherited from the invoking content: optional content or a /OC Form.
   bool optional = false;
   bool grouped = false;
+  // The nearest transparency group composites in a subtractive space.
+  bool subtractive_group = false;
 };
 
 // The colors of the showing text that one Type 3 glyph description paints.
@@ -93,6 +96,8 @@ struct PageContext {
   PageInterpretation* result;
   std::size_t instruction = 0;
   std::size_t decoded_bytes = 0;
+  // The page group composites in a subtractive space.
+  bool page_subtractive = false;
   // Forms being executed, outermost first, to detect recursion.
   std::vector<QPDFObjGen> active_forms;
   // Invocations with different callers or fonts can resolve the same name to
@@ -459,19 +464,54 @@ std::vector<LexicalSpan> ScanForInterpretation(
   }
 }
 
-// Groups composite in their own space; only the screen device spaces are
-// qualified.
+// The component count of an ICCBased group space, or 0 when it is invalid.
+std::int64_t IccComponents(const QPDFObjectHandle& space) {
+  if (!space.isArray() || space.getArrayNItems() != 2 ||
+      !space.getArrayItem(0).isNameAndEquals("/ICCBased") ||
+      !space.getArrayItem(1).isStream()) {
+    return 0;
+  }
+  const QPDFObjectHandle count = space.getArrayItem(1).getDict().getKey("/N");
+  return count.isInteger() ? count.getIntValue() : 0;
+}
+
+// Groups composite in their own space: a device space, a CIE-based space, or
+// an ICCBased space with one, three, or four components.
 bool IsSupportedGroupSpace(const QPDFObjectHandle& group) {
   const QPDFObjectHandle space = group.getKeyIfDict("/CS");
-  return space.isNull() || space.isNameAndEquals("/DeviceRGB") ||
-         space.isNameAndEquals("/DeviceGray");
+  if (space.isNull() || space.isNameAndEquals("/DeviceRGB") ||
+      space.isNameAndEquals("/DeviceGray") ||
+      space.isNameAndEquals("/DeviceCMYK")) {
+    return true;
+  }
+  if (space.isArray() && space.getArrayNItems() == 2 &&
+      space.getArrayItem(1).isDictionary() &&
+      (space.getArrayItem(0).isNameAndEquals("/CalRGB") ||
+       space.getArrayItem(0).isNameAndEquals("/CalGray"))) {
+    return true;
+  }
+  const std::int64_t components = IccComponents(space);
+  return components == 1 || components == 3 || components == 4;
+}
+
+// Blend modes compose on complements in a subtractive group space.
+bool IsSubtractiveGroupSpace(const QPDFObjectHandle& space) {
+  return space.isNameAndEquals("/DeviceCMYK") || IccComponents(space) == 4;
+}
+
+// Whether the blending space of content inside a group is subtractive; a
+// group without /CS keeps the space of the enclosing group.
+bool SubtractiveGroup(const QPDFObjectHandle& group, bool enclosing) {
+  const QPDFObjectHandle space = group.getKeyIfDict("/CS");
+  return space.isNull() ? enclosing : IsSubtractiveGroupSpace(space);
 }
 
 // The initial state of an annotation appearance (ISO 32000-2, 12.5.5): its
 // /Matrix, then the map of the transformed /BBox onto the annotation /Rect,
 // with the /BBox clip. Viewers start each appearance from the default state.
 GraphicsState AppearanceState(const QPDFObjectHandle& annotation,
-                              const QPDFObjectHandle& dictionary) {
+                              const QPDFObjectHandle& dictionary,
+                              bool page_subtractive) {
   GraphicsState state;
   Matrix matrix{};
   Box bbox{};
@@ -510,6 +550,8 @@ GraphicsState AppearanceState(const QPDFObjectHandle& annotation,
   }
   state.optional = !annotation.getKey("/OC").isNull();
   state.grouped = dictionary.getKey("/Group").isDictionary();
+  state.subtractive_group =
+      SubtractiveGroup(dictionary.getKey("/Group"), page_subtractive);
   return state;
 }
 
@@ -1117,16 +1159,8 @@ class ContentInterpreter {
                                                                      : "fill";
   }
 
-  void BlockColorInPath(std::size_t operator_span) {
-    if (in_path_) {
-      Block("INVALID_CONTENT", operator_span,
-            "color operator inside a path object");
-    }
-  }
-
   // Applies g, rg, k, and their stroking forms.
   void ExecuteDeviceColor(const std::string& op, std::size_t operator_span) {
-    BlockColorInPath(operator_span);
     if (BlockGlyphColor(operator_span)) return;
     const SpaceInfo space = DeviceOperatorSpace(Lowercase(op));
     if (!HasNumbers(space.components)) {
@@ -1148,7 +1182,6 @@ class ContentInterpreter {
 
   // Applies cs and CS, which also reset the color to the space's initial one.
   void ExecuteColorSpace(const std::string& op, std::size_t operator_span) {
-    BlockColorInPath(operator_span);
     if (BlockGlyphColor(operator_span)) return;
     const std::string name =
         NameOperand(operator_span, "invalid color space operand");
@@ -1172,7 +1205,6 @@ class ContentInterpreter {
   // Applies sc, scn, SC, and SCN in the current color space.
   void ExecuteColorComponents(const std::string& op,
                               std::size_t operator_span) {
-    BlockColorInPath(operator_span);
     if (BlockGlyphColor(operator_span)) return;
     ColorState& state = TargetState(op);
     if (state.family == "Pattern" && state.supported) {
@@ -1317,7 +1349,7 @@ class ContentInterpreter {
     }
     const QPDFObjectHandle font = Lookup("/Font", operands_[0].value);
     if (!font.isDictionary()) {
-      Block("MISSING_RESOURCE", operator_span, "missing font resource");
+      // Viewers substitute a simple font; the text color still applies.
       SelectFont(QPDFObjectHandle::newNull());
       return;
     }
@@ -1626,6 +1658,8 @@ class ContentInterpreter {
     state.optional = Optional() || !dictionary.getKey("/OC").isNull();
     state.grouped =
         current_.grouped || dictionary.getKey("/Group").isDictionary();
+    state.subtractive_group = SubtractiveGroup(dictionary.getKey("/Group"),
+                                               current_.subtractive_group);
     return state;
   }
 
@@ -1678,10 +1712,7 @@ class ContentInterpreter {
       Block("MISSING_RESOURCE", operator_span, "missing ExtGState resource");
       return;
     }
-    if (!IsNormalBlendMode(state.getKey("/BM"))) {
-      Block("UNSUPPORTED_BLEND_MODE", operator_span,
-            "non-normal blend mode is not qualified");
-    }
+    RecordBlend(name, state, operator_span);
     ApplyTransparency(state);
     const QPDFObjectHandle intent = state.getKey("/RI");
     if (intent.isName()) current_.intent = IntentName(intent.getName());
@@ -1727,21 +1758,66 @@ class ContentInterpreter {
            name.isNameAndEquals("/Compatible");
   }
 
-  // Normal and Compatible compose affinely; a viewer picks the first blend mode
-  // it supports from an array, so every entry must be one of them.
-  static bool IsNormalBlendMode(const QPDFObjectHandle& mode) {
-    if (mode.isNull()) return true;
-    if (mode.isName()) return IsNormalBlendName(mode);
-    if (!mode.isArray() || mode.getArrayNItems() == 0) return false;
-    return std::ranges::all_of(mode.getArrayAsVector(), IsNormalBlendName);
+  // Blend modes whose result under color inversion equals another standard
+  // mode (or the same one) applied to the inverted colors. Difference,
+  // SoftLight, and Exclusion have no such dual.
+  static bool HasInversionDual(const QPDFObjectHandle& name) {
+    static constexpr std::array<std::string_view, 13> kModes = {
+        "/Normal",  "/Compatible", "/Multiply",  "/Screen",  "/Darken",
+        "/Lighten", "/ColorDodge", "/ColorBurn", "/Overlay", "/HardLight",
+        "/Hue",     "/Saturation", "/Color"};
+    if (!name.isName()) return false;
+    const std::string mode = name.getName();
+    return mode == "/Luminosity" ||
+           std::ranges::find(kModes, mode) != kModes.end();
+  }
+
+  // Records an ExtGState that selects a non-normal blend mode. A viewer picks
+  // the first mode it supports from an array, so every entry needs a dual.
+  void RecordBlend(const std::string& resource, const QPDFObjectHandle& state,
+                   std::size_t operator_span) {
+    const QPDFObjectHandle mode = state.getKey("/BM");
+    if (mode.isNull()) return;
+    std::vector<QPDFObjectHandle> names;
+    if (mode.isArray()) {
+      names = mode.getArrayAsVector();
+    } else {
+      names.push_back(mode);
+    }
+    if (names.empty() || !std::ranges::all_of(names, HasInversionDual)) {
+      Block("UNSUPPORTED_BLEND_MODE", operator_span,
+            "blend mode has no inversion dual");
+      return;
+    }
+    if (std::ranges::all_of(names, IsNormalBlendName)) return;
+    if (current_.subtractive_group) {
+      Block("UNSUPPORTED_BLEND_MODE", operator_span,
+            "non-normal blend mode in a subtractive group");
+      return;
+    }
+    std::vector<std::string> modes;
+    modes.reserve(names.size());
+    for (const QPDFObjectHandle& name : names) modes.push_back(name.getName());
+    const QPDFObjGen id = state.getObjGen();
+    result_->blends.push_back({.instruction = instruction_,
+                               .resource = resource,
+                               .state_object = id.getObj(),
+                               .state_generation = id.getGen(),
+                               .modes = std::move(modes),
+                               .operator_span = operator_span,
+                               .invocation = invocation_,
+                               .protected_role = protected_});
   }
 
   void RecordShading(const std::string& kind, const std::string& resource,
                      const QPDFObjectHandle& shading,
                      const QPDFObjectHandle& pattern,
                      std::size_t operator_span) {
+    // An indirect shading pattern may hold its shading as a direct
+    // dictionary; a revision of the pattern then replaces it.
+    const bool nested = kind == "pattern" && shading.isDictionary();
     if ((!shading.isDictionary() && !shading.isStream()) ||
-        shading.getObjGen().getObj() == 0 ||
+        (shading.getObjGen().getObj() == 0 && !nested) ||
         (kind == "pattern" && pattern.getObjGen().getObj() == 0)) {
       Block("UNSUPPORTED_SHADING", operator_span,
             "shading needs indirect resources");
@@ -1905,9 +1981,9 @@ void RunAppearance(const QPDFObjectHandle& annotation, const std::string& name,
   QPDFObjectHandle resources = dictionary.getKey("/Resources");
   if (!resources.isDictionary()) resources = QPDFObjectHandle::newDictionary();
   context->active_forms.push_back(id);
-  ContentInterpreter(context, resources, result->invocations.size() - 1,
-                     ContentKind::kForm,
-                     AppearanceState(annotation, dictionary), false)
+  ContentInterpreter(
+      context, resources, result->invocations.size() - 1, ContentKind::kForm,
+      AppearanceState(annotation, dictionary, context->page_subtractive), false)
       .Run();
   context->active_forms.pop_back();
 }
@@ -1973,11 +2049,16 @@ std::vector<PageInterpretation> InterpretPages(
     if (!resources.isDictionary()) {
       resources = QPDFObjectHandle::newDictionary();
     }
+    const bool page_subtractive =
+        SubtractiveGroup(page.getKey("/Group"), false);
     PageContext context{.limits = &limits,
                         .result = &result,
-                        .decoded_bytes = decoded.decoded.size()};
+                        .decoded_bytes = decoded.decoded.size(),
+                        .page_subtractive = page_subtractive};
+    GraphicsState initial;
+    initial.subtractive_group = page_subtractive;
     ContentInterpreter(&context, resources, 0, ContentKind::kPage,
-                       GraphicsState{}, false)
+                       std::move(initial), false)
         .Run();
     RunAppearances(page, &context);
     results.push_back(std::move(result));

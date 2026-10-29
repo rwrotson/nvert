@@ -125,13 +125,23 @@ def _validate_invocations(inventory: DocumentInventory, page: NativePage) -> Non
             raise InspectionError(
                 RejectionCode.PARSER_DISAGREEMENT, "native invocation stream is not inventoried"
             )
+    _check_reachable(inventory, page)
+
+
+def _check_reachable(inventory: DocumentInventory, page: NativePage) -> None:
+    """Check that native shading and blend resources are inventoried objects."""
     reachable = set(inventory.reachable_refs)
     for use in page.shadings:
-        if ObjectRef(*use.shading) not in reachable or (
+        if (use.shading != (0, 0) and ObjectRef(*use.shading) not in reachable) or (
             use.pattern is not None and ObjectRef(*use.pattern) not in reachable
         ):
             raise InspectionError(
                 RejectionCode.PARSER_DISAGREEMENT, "native shading resource is not inventoried"
+            )
+    for blend in page.blends:
+        if blend.state is not None and ObjectRef(*blend.state) not in reachable:
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "native blend state is not inventoried"
             )
 
 

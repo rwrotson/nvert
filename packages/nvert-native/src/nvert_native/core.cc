@@ -165,6 +165,7 @@ std::vector<std::vector<double>> ConvertProfileColorsBinding(
 // NOLINTNEXTLINE(misc-use-anonymous-namespace,modernize-avoid-c-arrays)
 NB_MODULE(_core, module) {
   using nvert_native::BackgroundCandidate;
+  using nvert_native::BlendUse;
   using nvert_native::Blocker;
   using nvert_native::ClipBox;
   using nvert_native::ColorOp;
@@ -242,6 +243,18 @@ NB_MODULE(_core, module) {
       .def_ro("overprint", &ShadingUse::overprint)
       .def_ro("transparent", &ShadingUse::transparent)
       .def_ro("protected_role", &ShadingUse::protected_role);
+  nb::class_<BlendUse>(module, "BlendUse")
+      .def_ro("instruction", &BlendUse::instruction)
+      .def_prop_ro("resource",
+                   [](const BlendUse& use) {
+                     return nb::bytes(use.resource.data(), use.resource.size());
+                   })
+      .def_ro("state_object", &BlendUse::state_object)
+      .def_ro("state_generation", &BlendUse::state_generation)
+      .def_ro("modes", &BlendUse::modes)
+      .def_ro("operator_span", &BlendUse::operator_span)
+      .def_ro("invocation", &BlendUse::invocation)
+      .def_ro("protected_role", &BlendUse::protected_role);
   nb::class_<ClipBox>(module, "ClipBox")
       .def_ro("matrix", &ClipBox::matrix)
       .def_ro("box", &ClipBox::box);
@@ -296,6 +309,7 @@ NB_MODULE(_core, module) {
       .def_ro("color_ops", &PageInterpretation::color_ops)
       .def_ro("paints", &PageInterpretation::paints)
       .def_ro("shadings", &PageInterpretation::shadings)
+      .def_ro("blends", &PageInterpretation::blends)
       .def_ro("blockers", &PageInterpretation::blockers)
       .def_ro("blocker_count", &PageInterpretation::blocker_count)
       .def_ro("images_skipped", &PageInterpretation::images_skipped)

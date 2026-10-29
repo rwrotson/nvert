@@ -22,7 +22,14 @@ type Build = Callable[..., bytes]
 _RADIO_FLAG = 1 << 15
 
 
-def _button(content_pdf: Build, *, radio: bool, parented: bool, checked: bool = True) -> bytes:
+def _button(
+    content_pdf: Build,
+    *,
+    radio: bool,
+    parented: bool,
+    checked: bool = True,
+    default_appearance: bool = True,
+) -> bytes:
     pdf = pikepdf.open(BytesIO(content_pdf(b"")))
     on = pikepdf.Name.Choice if radio else pikepdf.Name.Yes
     value = on if checked else pikepdf.Name.Off
@@ -73,9 +80,9 @@ def _button(content_pdf: Build, *, radio: bool, parented: bool, checked: bool = 
         root = widget
         widgets = [widget]
     pdf.pages[0].obj.Annots = pikepdf.Array(widgets)
-    pdf.Root.AcroForm = pikepdf.Dictionary(
-        Fields=pikepdf.Array([root]), DA=pikepdf.String("/Helv 12 Tf 0.2 g")
-    )
+    pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([root]))
+    if default_appearance:
+        pdf.Root.AcroForm.DA = pikepdf.String("/ZaDb 12 Tf 0.2 g")
     output = BytesIO()
     pdf.save(output)
     return output.getvalue()
@@ -93,9 +100,8 @@ def test_checked_widget_mk_is_blocked_by_its_viewer_drawn_mark(
     content_pdf: Build, radio: bool, parented: bool
 ) -> None:
     # Without /DA, viewers draw the mark of an on state in their default color.
-    plan = plan_bytes(
-        _button(content_pdf, radio=radio, parented=parented), Invert(canvas="preserve")
-    )
+    source = _button(content_pdf, radio=radio, parented=parented, default_appearance=False)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
 
     assert "widget button mark keeps the viewer color" in {
         blocker.message for blocker in plan.blockers
@@ -113,8 +119,10 @@ def test_unchecked_widget_mk_recolors_without_changing_field_state(
 
     assert not plan.rejected, plan.blockers
     assert len(plan.object_revisions) == (2 if radio and parented else 1)
+    # The default appearance colors the mark a viewer draws, so each widget takes it along.
     assert all(
-        [name for name, _ in revision.entries] == ["/MK"] for revision in plan.object_revisions
+        [name for name, _ in revision.entries] == ["/MK", "/DA"]
+        for revision in plan.object_revisions
     )
     candidate = _candidate(source, plan)
     verify_transform(source, candidate, plan)
@@ -129,6 +137,7 @@ def test_unchecked_widget_mk_recolors_without_changing_field_state(
         assert [float(value) for value in widget.MK.BG] == pytest.approx([0.9])
         assert str(widget.MK.CA) == "4"
         assert widget.MK.R == 90
+        assert str(widget.DA) == "/ZaDb 12 Tf 0.8 g"
         if radio and parented:
             other = pdf.pages[0].Annots[1]
             assert str(other.AS) == "/Off"
@@ -141,7 +150,9 @@ def test_unchecked_widget_mk_recolors_without_changing_field_state(
 def test_stateful_widget_mk_obeys_path_selector(content_pdf: Build, radio: bool) -> None:
     source = _button(content_pdf, radio=radio, parented=True)
     plan = plan_bytes(
-        source, Invert(canvas="preserve"), TransformPolicy(selector=PaintSelector(paths=False))
+        source,
+        Invert(canvas="preserve"),
+        TransformPolicy(selector=PaintSelector(paths=False, text=False)),
     )
 
     assert plan.unchanged
@@ -189,7 +200,7 @@ def test_nested_stateful_widget_preserves_parent_links(content_pdf: Build, radio
     ],
 )
 def test_unqualified_stateful_widget_is_blocked(content_pdf: Build, alteration: str) -> None:
-    source = _button(content_pdf, radio=False, parented=True)
+    source = _button(content_pdf, radio=False, parented=True, default_appearance=False)
     with pikepdf.open(BytesIO(source)) as pdf:
         widget = pdf.pages[0].Annots[0]
         root = widget.Parent
@@ -253,3 +264,29 @@ def test_stateful_widget_contract_rejects_changed_selection(content_pdf: Build) 
 
     with pytest.raises(VerificationError):
         verify_transform(source, _candidate(source, wrong), wrong)
+
+
+@pytest.mark.parametrize("radio", [False, True])
+def test_checked_widget_with_a_default_appearance_recolors_its_mark(
+    content_pdf: Build, radio: bool
+) -> None:
+    source = _button(content_pdf, radio=radio, parented=False)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert str(pdf.pages[0].Annots[0].DA) == "/ZaDb 12 Tf 0.8 g"
+
+
+def test_invisible_buttons_are_skipped(content_pdf: Build) -> None:
+    pdf = pikepdf.open(
+        BytesIO(_button(content_pdf, radio=True, parented=False, default_appearance=False))
+    )
+    pdf.pages[0].Annots[0].Rect = pikepdf.Array([0, 0, 0, 0])
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert plan.unchanged, plan.blockers
+    verify_transform(source, source, plan)

@@ -61,9 +61,6 @@ class _BoundedRevisionOutput(BytesIO):
         return super().write(data)
 
 
-_NEGATIVE_ZERO = re.compile(rb"-(?:0+(?:\.0*)?|\.0+)")
-
-
 def _after_literal_string(data: bytes, start: int) -> int:
     depth = 1
     cursor = start + 1
@@ -140,6 +137,9 @@ def _after_composite(data: bytes, cursor: int, opening: bytes, closing: bytes) -
             cursor += len(closing)
             if depth == 0:
                 return cursor
+        elif data.startswith(b"<<", cursor):
+            # A nested dictionary opening is not the start of a hex string.
+            cursor += 2
         else:
             cursor += 1
     raise _malformed("unterminated dictionary or array")
@@ -155,6 +155,36 @@ def _after_value(data: bytes, cursor: int) -> int:
         return ignored
     reference = _REFERENCE.match(data, cursor)
     return reference.end() if reference is not None else _after_pdf_word(data, cursor)
+
+
+def _referenced_value(snapshot: _SourceSnapshot, raw: bytes) -> bytes:
+    """Return the raw value bytes, following one indirect reference."""
+    reference = _REFERENCE_VALUE.fullmatch(raw.strip())
+    if reference is None:
+        return raw
+    data, cursor = _raw_object(
+        snapshot, ObjectRef(int(reference.group(1)), int(reference.group(2)))
+    )
+    cursor = _skip_space(data, cursor)
+    return data[cursor : _after_value(data, cursor)]
+
+
+def _raw_array_items(raw: bytes) -> tuple[bytes, ...]:
+    """Return the exact bytes of each item of a direct array."""
+    cursor = _skip_space(raw, 0)
+    if not raw.startswith(b"[", cursor):
+        raise _malformed("array is missing")
+    cursor += 1
+    items: list[bytes] = []
+    while True:
+        cursor = _skip_space(raw, cursor)
+        if raw.startswith(b"]", cursor):
+            return tuple(items)
+        if cursor >= len(raw):
+            raise _malformed("unterminated array")
+        end = _after_value(raw, cursor)
+        items.append(raw[cursor:end])
+        cursor = end
 
 
 def _raw_dictionary_entries(data: bytes, offset: int) -> _RawEntries:
@@ -220,35 +250,24 @@ class _RawValue(generic.PdfObject):
         stream.write(self.raw)
 
 
+def _raw_dict(entries: _RawEntries, changes: Mapping[str, bytes]) -> bytes:
+    """Serialize raw entries as a direct dictionary, replacing or adding the named values."""
+    seen: set[str] = set()
+    values = []
+    for key, original in entries:
+        name = _name_text(key)
+        values.append(key + b" " + changes.get(name, original))
+        seen.add(name)
+    values.extend(
+        name.encode("latin-1") + b" " + value for name, value in changes.items() if name not in seen
+    )
+    return b"<< " + b" ".join(values) + b" >>"
+
+
 def _raw_name(raw: bytes) -> _RawName:
     name = _RawName(_name_text(raw))
     name.raw = raw
     return name
-
-
-def _has_negative_zero_in_dictionary(data: bytes) -> bool:
-    depth = 0
-    cursor = 0
-    while cursor < len(data):
-        ignored_end = _after_ignored_token(data, cursor)
-        if ignored_end is not None:
-            cursor = ignored_end
-        elif data.startswith(b"<<", cursor):
-            depth += 1
-            cursor += 2
-        elif data.startswith(b">>", cursor):
-            depth -= 1
-            cursor += 2
-            if depth == 0:
-                return False
-        elif data[cursor] in PDF_DELIMITERS:
-            cursor += 1
-        else:
-            end = _after_pdf_word(data, cursor)
-            if depth and _NEGATIVE_ZERO.fullmatch(data[cursor:end]):
-                return True
-            cursor = end
-    return False
 
 
 class _PreservationWriter(IncrementalPdfFileWriter):
@@ -377,11 +396,6 @@ def _read_content(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[_RawEntrie
     if not isinstance(original, generic.StreamObject):
         raise WriterError(RejectionCode.INVALID_PLAN, "target is not a stream")
     xref_offset = snapshot.decoder.reader.xref[ref.generation][ref.number]
-    if _has_negative_zero_in_dictionary(snapshot.data[xref_offset:]):
-        raise WriterError(
-            RejectionCode.UNSUPPORTED_SERIALIZATION,
-            "unsupported negative-zero serialization in stream dictionary",
-        )
     entries = _raw_dictionary_entries(snapshot.data, xref_offset)
     if len(entries) != len(original):
         raise WriterError(RejectionCode.PARSER_DISAGREEMENT, "stream dictionary entries differ")
@@ -485,11 +499,6 @@ def _dictionary_entries(snapshot: _SourceSnapshot, data: bytes, cursor: int) -> 
             raise _malformed("reference is malformed")
         data, cursor = _raw_object(snapshot, ObjectRef(int(target.group(1)), int(target.group(2))))
         cursor = _skip_space(data, cursor)
-    if _has_negative_zero_in_dictionary(data[cursor:]):
-        raise WriterError(
-            RejectionCode.UNSUPPORTED_SERIALIZATION,
-            "unsupported negative-zero serialization in a copied dictionary",
-        )
     return _raw_entries_at(data, cursor)
 
 
@@ -591,10 +600,15 @@ def _page_updates(
             raise WriterError(RejectionCode.INVALID_PLAN, "canvas repeats a page")
         index = pages.index(canvas.page)
         changes[canvas.page]["/Contents"] = _contents_value(snapshot, index, canvas.stream)
-    return [
-        (page, _raw_dictionary(_object_entries(snapshot, page), replaced))
-        for page, replaced in changes.items()
-    ]
+    revised: list[tuple[ObjectRef, generic.PdfObject]] = []
+    for page, replaced in changes.items():
+        entries = _object_entries(snapshot, page)
+        raw_values = {
+            _name_text(key): value for key, value in entries if _name_text(key) not in replaced
+        }
+        strings = _stream_object_strings(snapshot, page, raw_values)
+        revised.append((page, _raw_dictionary(entries, {**strings, **replaced})))
+    return revised
 
 
 def _canvas_stream(canvas: PageCanvas) -> generic.StreamObject:
@@ -645,6 +659,123 @@ def _revised_stream(
     return _replacement_stream(entries, revision.decoded or decoded, replacement)
 
 
+def _content_edits(
+    snapshot: _SourceSnapshot,
+    revisions: Sequence[ContentRevision],
+    stream_entries: dict[ObjectRef, tuple[tuple[str, bytes], ...]],
+) -> list[_Edit]:
+    """Patch content streams, taking any resource revision of an edited stream along."""
+    edits = []
+    for revision in revisions:
+        entries, decoded = _read_content(snapshot, revision.stream)
+        updated = apply_content_patches(
+            decoded,
+            revision.stream,
+            revision.decoded_sha256,
+            revision.patches,
+            policy=snapshot.policy,
+        )
+        if revision.stream in stream_entries:
+            entries = _merged_entries(entries, stream_entries.pop(revision.stream))
+            edits.append((revision.stream, entries, updated))
+        elif updated != decoded:
+            edits.append((revision.stream, entries, updated))
+    return edits
+
+
+def _content_resource_entries(
+    snapshot: _SourceSnapshot, object_revisions: Sequence[ObjectRevision]
+) -> dict[ObjectRef, tuple[tuple[str, bytes], ...]]:
+    """Return the /Resources revisions of Form and appearance content streams."""
+    entries: dict[ObjectRef, tuple[tuple[str, bytes], ...]] = {}
+    for item in object_revisions:
+        if item.ref not in snapshot.content_streams:
+            continue
+        if (
+            {name for name, _ in item.entries} != {"/Resources"}
+            or len(item.entries) != 1
+            or item.decoded is not None
+            or item.decoded_sha256 is not None
+            or item.ref in snapshot.pages
+        ):
+            raise WriterError(
+                RejectionCode.INVALID_PLAN, "content stream revision is not resources"
+            )
+        entries[item.ref] = item.entries
+    return entries
+
+
+def _merged_entries(entries: _RawEntries, changes: tuple[tuple[str, bytes], ...]) -> _RawEntries:
+    replaced = dict(changes)
+    if not set(replaced) <= {_name_text(key) for key, _ in entries}:
+        raise WriterError(RejectionCode.INVALID_PLAN, "content stream revision adds an entry")
+    return tuple((key, replaced.get(_name_text(key), value)) for key, value in entries)
+
+
+def _resource_revised_stream(
+    snapshot: _SourceSnapshot, ref: ObjectRef, changes: tuple[tuple[str, bytes], ...]
+) -> generic.StreamObject:
+    """Replace a content stream's resources and keep its encoded data byte for byte."""
+    original = snapshot.decoder.reader.get_object(
+        IndirectObject(ref.number, ref.generation, snapshot.decoder.reader)
+    )
+    if not isinstance(original, StreamObject):
+        raise WriterError(RejectionCode.INVALID_PLAN, "target is not a stream")
+    entries = _merged_entries(_object_entries(snapshot, ref), changes)
+    return generic.StreamObject(
+        dict_data=_raw_dictionary(entries, preserve_encoding=True),
+        encoded_data=original._data,
+    )
+
+
+def _has_string(raw: bytes) -> bool:
+    """Report whether a raw value contains a literal or hexadecimal string."""
+    cursor = 0
+    while cursor < len(raw):
+        if raw.startswith((b"<<", b">>"), cursor):
+            cursor += 2
+        elif raw[cursor] in b"(<":
+            return True
+        elif raw[cursor] == ord("/") or raw[cursor] == ord("%"):
+            cursor = _after_ignored_token(raw, cursor) or cursor + 1
+        else:
+            cursor += 1
+    return False
+
+
+def _stream_object_strings(
+    snapshot: _SourceSnapshot, ref: ObjectRef, values: Mapping[str, bytes]
+) -> dict[str, generic.PdfObject]:
+    """Parse the string-holding values of an encrypted object stream member.
+
+    Object stream members store strings unencrypted, so their bytes copied into a top-level
+    object would decrypt into garbage; pyHanko encrypts the parsed strings when it writes them.
+    """
+    if not snapshot.inventory.encrypted or ref.number not in snapshot.decoder.reader.xref_objStm:
+        return {}
+    # Trailer values are never encrypted, so strings parse as plain text with live references.
+    # pyHanko leaves this constructor untyped.
+    container = generic.TrailerReference(snapshot.reader)  # type: ignore[no-untyped-call]
+    return {
+        name: generic.read_object(BytesIO(raw), container)
+        for name, raw in values.items()
+        if _has_string(raw)
+    }
+
+
+_HEX_STRING = re.compile(rb"<([0-9A-Fa-f\x00\t\n\x0c\r ]*)>\Z")
+
+
+def _revision_value(raw: bytes, *, encrypted: bool) -> generic.PdfObject:
+    """Write a planned value as raw bytes; pyHanko encrypts a new string of an encrypted file."""
+    match = _HEX_STRING.fullmatch(raw)
+    if not encrypted or (match is None and not raw.startswith(b"(")):
+        return _RawValue(raw)
+    if match is None:
+        raise WriterError(RejectionCode.INVALID_PLAN, "planned string is not hexadecimal")
+    return generic.ByteStringObject(bytes.fromhex(match.group(1).decode("ascii")))
+
+
 def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> generic.PdfObject:
     """Build a qualified shading or function object from its untouched raw entries."""
     if revision.ref not in snapshot.reachable:
@@ -654,7 +785,12 @@ def _revised_object(snapshot: _SourceSnapshot, revision: ObjectRevision) -> gene
     if len(dict(revision.entries)) != len(revision.entries):
         raise WriterError(RejectionCode.INVALID_PLAN, "object revision repeats an entry")
     entries = _object_entries(snapshot, revision.ref)
-    replacement = {name: _RawValue(value) for name, value in revision.entries}
+    encrypted = snapshot.inventory.encrypted
+    raw_values = {_name_text(key): value for key, value in entries} | dict(revision.entries)
+    replacement = {
+        **{name: _revision_value(value, encrypted=encrypted) for name, value in revision.entries},
+        **_stream_object_strings(snapshot, revision.ref, raw_values),
+    }
     original = snapshot.decoder.reader.get_object(
         IndirectObject(revision.ref.number, revision.ref.generation, snapshot.decoder.reader)
     )
@@ -722,26 +858,20 @@ def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-onl
                 RejectionCode.INVALID_PLAN, "content revision requires at least one patch"
             )
         snapshot = _open_source(source, expected_sha256, policy or InspectionPolicy())
-        edits = []
-        for revision in revisions:
-            entries, decoded = _read_content(snapshot, revision.stream)
-            updated = apply_content_patches(
-                decoded,
-                revision.stream,
-                revision.decoded_sha256,
-                revision.patches,
-                policy=snapshot.policy,
-            )
-            if updated != decoded:
-                edits.append((revision.stream, entries, updated))
-        added, replaced = _new_objects(snapshot, isolation, canvases)
         object_refs = [item.ref for item in object_revisions]
-        if len(object_refs) != len(set(object_refs)) or set(object_refs) & {
-            *(ref for ref, _, _ in edits),
-            *(ref for ref, _ in replaced),
-        }:
+        if len(object_refs) != len(set(object_refs)):
             raise WriterError(RejectionCode.INVALID_PLAN, "object revisions overlap")
-        replaced.extend((item.ref, _revised_object(snapshot, item)) for item in object_revisions)
+        stream_entries = _content_resource_entries(snapshot, object_revisions)
+        edits = _content_edits(snapshot, revisions, stream_entries)
+        added, replaced = _new_objects(snapshot, isolation, canvases)
+        remaining = [item for item in object_revisions if item.ref not in snapshot.content_streams]
+        if {item.ref for item in remaining} & {ref for ref, _ in replaced}:
+            raise WriterError(RejectionCode.INVALID_PLAN, "object revisions overlap")
+        replaced.extend(
+            (ref, _resource_revised_stream(snapshot, ref, entries))
+            for ref, entries in stream_entries.items()
+        )
+        replaced.extend((item.ref, _revised_object(snapshot, item)) for item in remaining)
         if not edits and not added and not replaced:
             return source
         _check_page_output(snapshot, edits)

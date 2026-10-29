@@ -227,9 +227,9 @@ def _alter_widget_parent_field(pdf: pikepdf.Pdf, alteration: str) -> None:
     elif alteration == "missing_kid":
         parent.Kids = pikepdf.Array([])
     elif alteration == "dynamic":
-        parent.AA = pikepdf.Dictionary()
+        parent.AA = _color_script()
     elif alteration == "bad_da":
-        parent.DA = pikepdf.String("/Helv 12 Tf 0.2 0.4 0.6 k")
+        parent.DA = pikepdf.String("/Helv 12 Tf 0.2 0.4 0.6 0 k")
     elif alteration == "indirect_da":
         parent.DA = pdf.make_indirect(pikepdf.String("/Helv 12 Tf 0.2 g"))
     elif alteration == "wrong_ft":
@@ -443,7 +443,7 @@ def test_unqualified_nested_widget_appearance_is_blocked(
             if alteration == "missing_middle_kid":
                 middle.Kids = pikepdf.Array([])
             elif alteration == "middle_action":
-                middle.AA = pikepdf.Dictionary()
+                middle.AA = _color_script()
             else:
                 root = middle.Parent
                 root.Parent = nearest
@@ -614,7 +614,7 @@ def test_widget_default_appearance_contract_rejects_font_change(content_pdf: Bui
             ),
         ),
     )
-    with pytest.raises(VerificationError, match="font or instruction order"):
+    with pytest.raises(VerificationError, match="changed its instructions"):
         verify_transform(source, _candidate(source, wrong), wrong)
 
 
@@ -650,15 +650,7 @@ def test_widget_mk_contract_rejects_new_color_on_transparent_border(content_pdf:
 
 @pytest.mark.parametrize(
     "alteration",
-    [
-        "indirect",
-        "cmyk",
-        "xfa",
-        "form_action",
-        "need_appearances",
-        "parent",
-        "button",
-    ],
+    ["indirect", "cmyk", "form_action", "dynamic_xfa", "parent", "button"],
 )
 def test_unqualified_widget_mk_is_blocked(content_pdf: Build, alteration: str) -> None:
     source = _widget(content_pdf, indirect_mk=alteration == "indirect")
@@ -666,33 +658,81 @@ def test_unqualified_widget_mk_is_blocked(content_pdf: Build, alteration: str) -
         widget = pdf.pages[0].Annots[0]
         if alteration == "cmyk":
             widget.MK.BC = pikepdf.Array([0.2, 0.3, 0.4, 0.5])
-        elif alteration == "xfa":
+        elif alteration == "dynamic_xfa":
             pdf.Root.AcroForm.XFA = pikepdf.String("dynamic")
+            pdf.Root.AcroForm.Fields = pikepdf.Array([])
+            widget.AP = pikepdf.Dictionary(N=pdf.make_stream(b"", Subtype=pikepdf.Name.Form))
+            widget.AP.N.BBox = pikepdf.Array([0, 0, 1, 1])
         elif alteration == "form_action":
-            pdf.Root.AcroForm.AA = pikepdf.Dictionary()
-        elif alteration == "need_appearances":
-            pdf.Root.AcroForm.NeedAppearances = True
+            pdf.Root.AcroForm.AA = _color_script()
         elif alteration == "parent":
             widget.Parent = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Tx))
         elif alteration == "button":
             widget.FT = pikepdf.Name.Btn
         output = BytesIO()
-        pdf.save(output)
+        if alteration == "dynamic_xfa":
+            with pytest.warns(pikepdf.PageCopyWarning):
+                pdf.save(output)
+        else:
+            pdf.save(output)
     plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
-    assert [blocker.code for blocker in plan.blockers] == [
+    assert {blocker.code for blocker in plan.blockers} == {
         RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
-    ]
+    }
 
 
-@pytest.mark.parametrize("alteration", ["annotation_action", "javascript"])
-def test_widget_actions_are_blocked(content_pdf: Build, alteration: str) -> None:
+def _color_script() -> pikepdf.Dictionary:
+    return pikepdf.Dictionary(
+        K=pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS="event.target.fillColor = color.red;")
+    )
+
+
+@pytest.mark.parametrize("alteration", ["static_xfa", "need_appearances", "safe_actions"])
+def test_widget_form_features_are_qualified(content_pdf: Build, alteration: str) -> None:
     source = _widget(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
         widget = pdf.pages[0].Annots[0]
-        if alteration == "annotation_action":
-            widget.AA = pikepdf.Dictionary()
+        if alteration == "static_xfa":
+            pdf.Root.AcroForm.XFA = pikepdf.String("<xdp/>")
+        elif alteration == "need_appearances":
+            pdf.Root.AcroForm.NeedAppearances = True
         else:
-            widget.A = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS="alert(1)")
+            widget.A = pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS="app.alert(1);")
+            widget.AA = pikepdf.Dictionary(
+                F=pikepdf.Dictionary(
+                    S=pikepdf.Name.JavaScript, JS='AFNumber_Format(2, 0, 0, 0, "\\u20ac", false);'
+                ),
+                D=pikepdf.Dictionary(S=pikepdf.Name.ResetForm),
+            )
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    if alteration == "static_xfa":
+        with pikepdf.open(BytesIO(candidate)) as pdf:
+            assert "/XFA" not in pdf.Root.AcroForm
+        kept = replace(plan, object_revisions=plan.object_revisions[:-1])
+        with pytest.raises(VerificationError, match="keeps its XFA form"):
+            verify_transform(source, _candidate(source, kept), kept)
+
+
+@pytest.mark.parametrize(
+    "script",
+    [
+        "event.target.textColor = color.red;",
+        'this["fill" + "Color"] = 1;',
+        'AFNumber_Format(2, 0, 1, 0, "", true);',
+        "eval(code);",
+    ],
+)
+def test_widget_actions_are_blocked(content_pdf: Build, script: str) -> None:
+    source = _widget(content_pdf)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        widget.AA = pikepdf.Dictionary(F=pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=script))
         output = BytesIO()
         pdf.save(output)
     plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
@@ -701,7 +741,7 @@ def test_widget_actions_are_blocked(content_pdf: Build, alteration: str) -> None
     ]
 
 
-@pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 k", "/Helv 12 Tf 0.2 g q"])
+@pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 0 k", "/CS0 cs 1 sc /Helv 12 Tf"])
 def test_unqualified_widget_default_appearance_is_blocked(
     content_pdf: Build, appearance: str
 ) -> None:
@@ -735,7 +775,7 @@ def test_widget_default_appearance_requires_direct_qualified_field(
     ]
 
 
-@pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 k", "indirect"])
+@pytest.mark.parametrize("appearance", ["/Helv 12 Tf 0.2 0.4 0.6 0 k", "indirect"])
 def test_unqualified_inherited_widget_appearance_is_blocked(
     content_pdf: Build, appearance: str
 ) -> None:

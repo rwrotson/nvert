@@ -648,3 +648,60 @@ def test_protocol_rejects_inconsistent_appearances(
         _read(tmp_path, response)
 
     assert error.value.code == "WORKER_PROTOCOL"
+
+
+@pytest.fixture(scope="module")
+def blend_response(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    path = tmp_path_factory.mktemp("blend") / "input.pdf"
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(10, 10))
+    state = pdf.make_indirect(pikepdf.Dictionary(BM=pikepdf.Array([pikepdf.Name.Multiply])))
+    page.obj.Resources = pikepdf.Dictionary(
+        ExtGState=pikepdf.Dictionary(M=state, D=pikepdf.Dictionary(BM=pikepdf.Name.Screen))
+    )
+    page.obj.Contents = pdf.make_stream(b"/M gs /D gs 0 0 1 1 re f")
+    pdf.save(path)
+    (interpreted,) = interpret_document_pages(str(path), [0])
+    return {
+        "status": "interpreted",
+        "input_sha256": "0" * 64,
+        "pages": [_interpret_worker._page_record(interpreted)],
+    }
+
+
+def test_blend_records_are_accepted(tmp_path: Path, blend_response: dict[str, object]) -> None:
+    (page,) = _read(tmp_path, copy.deepcopy(blend_response))
+
+    assert [(item.resource, item.modes) for item in page.blends] == [
+        (b"/M", ("/Multiply",)),
+        (b"/D", ("/Screen",)),
+    ]
+    assert page.blends[0].state is not None
+    assert page.blends[1].state is None
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _set("blends", "operator_span", 0),
+        _set("blends", "invocation", 5),
+        _set("blends", "state_object", -1),
+        _set("blends", "state_generation", 1, index=1),
+        _set("blends", "modes", []),
+        _set("blends", "modes", ["/Normal"]),
+        _set("blends", "modes", ["/Difference"]),
+        _set("blends", "modes", "/Multiply"),
+        _set("blends", "protected_role", value=True),
+        _drop("blends", "resource"),
+    ],
+)
+def test_protocol_rejects_invalid_blend_records(
+    tmp_path: Path, blend_response: dict[str, object], mutate: Mutation
+) -> None:
+    response = copy.deepcopy(blend_response)
+    mutate(response)
+
+    with pytest.raises(NativeWorkerError) as error:
+        _read(tmp_path, response)
+
+    assert error.value.code == "WORKER_PROTOCOL"

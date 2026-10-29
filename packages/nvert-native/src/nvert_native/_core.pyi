@@ -60,6 +60,16 @@ class ShadingUse:
     transparent: bool
     protected_role: bool
 
+class BlendUse:
+    instruction: int
+    resource: bytes
+    state_object: int
+    state_generation: int
+    modes: list[str]
+    operator_span: int
+    invocation: int
+    protected_role: bool
+
 class ClipBox:
     matrix: list[float]
     box: list[float]
@@ -111,6 +121,7 @@ class PageInterpretation:
     color_ops: list[ColorOp]
     paints: list[PaintUse]
     shadings: list[ShadingUse]
+    blends: list[BlendUse]
     blockers: list[Blocker]
     blocker_count: int
     images_skipped: int

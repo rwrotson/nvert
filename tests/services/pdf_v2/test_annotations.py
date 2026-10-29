@@ -355,9 +355,12 @@ def test_appearance_blend_modes_block_like_page_content(content_pdf: Build) -> N
 
 
 def test_appearances_never_use_page_resources(content_pdf: Build) -> None:
-    source = _appearance_only(content_pdf, b"BT /F1 9 Tf (Hi) Tj ET")
+    pdf = pikepdf.open(BytesIO(_appearance_only(content_pdf, b"/G0 gs 0 0 1 1 re f")))
+    pdf.pages[0].Resources.ExtGState = pikepdf.Dictionary(
+        G0=pikepdf.Dictionary(Type=pikepdf.Name.ExtGState)
+    )
 
-    plan = plan_bytes(source, Invert(canvas="preserve"))
+    plan = plan_bytes(_saved(pdf), Invert(canvas="preserve"))
 
     assert RejectionCode.MISSING_RESOURCE in {item.code for item in plan.blockers}
 
@@ -706,11 +709,11 @@ def test_invalid_annotation_color_component_is_blocked(
     ]
 
 
-def test_dynamic_annotation_action_is_blocked(content_pdf: Build) -> None:
+def test_color_changing_annotation_action_is_blocked(content_pdf: Build) -> None:
     source = _annotated(content_pdf)
     with pikepdf.open(BytesIO(source)) as pdf:
         pdf.pages[0].Annots[0].A = pikepdf.Dictionary(
-            S=pikepdf.Name.JavaScript, JS="app.alert('changed')"
+            S=pikepdf.Name.JavaScript, JS="this.getAnnots()[0].strokeColor = color.red;"
         )
         output = BytesIO()
         pdf.save(output)

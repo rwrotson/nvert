@@ -11,12 +11,15 @@ from pypdf.generic import (
     NumberObject,
 )
 
+from nvert.services.pdf_v2.action_syntax import document_failure, trigger_failure
 from nvert.services.pdf_v2.appearance_syntax import (
     empty_default_appearance,
+    has_rich_text,
+    invisible_annotation,
     parse_default_appearance,
     regenerates_appearances,
 )
-from nvert.services.pdf_v2.colors import ColorFamily, ColorValue
+from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -24,6 +27,13 @@ from nvert.services.pdf_v2.operations import (
     TransformPolicy,
 )
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
+from nvert.services.pdf_v2.rich_text_syntax import (
+    RichText,
+    encode_text,
+    hex_color,
+    parse_default_style,
+    parse_rich_text,
+)
 from nvert.services.pdf_v2.types import (
     AnnotationInventory,
     DocumentInventory,
@@ -35,6 +45,7 @@ from nvert.services.pdf_v2.writer import (
     _name_text,
     _object_entries,
     _open_source,
+    _raw_dict,
     _raw_entries_at,
     _SourceSnapshot,
 )
@@ -45,6 +56,9 @@ _PUSHBUTTON_FLAG = 1 << 16
 _RADIO_FLAG = 1 << 15
 _RICH_TEXT_FLAG = 1 << 25
 _MAX_FIELD_DEPTH = 32
+# Field types whose viewer-drawn value uses the default appearance and /MK colors.
+_TEXT_FIELDS = ("/Tx", "/Ch")
+_BLACK: RGB8 = (0, 0, 0)
 
 _COLOR_ENTRIES = {
     "/Link": (("/C", "path_stroke"),),
@@ -57,25 +71,46 @@ _COLOR_ENTRIES = {
 _APPEARANCE_ENTRIES = (("/C", "path_stroke"), ("/IC", "path_fill"))
 
 
+@dataclass(slots=True)
+class _Source:
+    """Open the raw source snapshot only when a revision needs raw entries."""
+
+    source: bytes
+    sha256: str
+    policy: TransformPolicy
+    snapshot: _SourceSnapshot | None = None
+
+    def get(self) -> _SourceSnapshot:
+        """Return the snapshot, opening it on first use."""
+        if self.snapshot is None:
+            self.snapshot = _open_source(self.source, self.sha256, self.policy.inspection)
+        return self.snapshot
+
+
 @dataclass(frozen=True, slots=True)
 class AnnotationFailure:
     """Identify an annotation color that cannot be edited safely."""
 
-    page_index: int
-    ref: ObjectRef
+    page_index: int | None
+    ref: ObjectRef | None
     message: str
 
 
 @dataclass(frozen=True, slots=True)
 class AnnotationEdits:
-    """Collect typed annotation color revisions and their page uses."""
+    """Collect typed annotation color revisions, their page uses, and an XFA removal."""
 
     revisions: tuple[ObjectRevision, ...]
     affected_pages: tuple[int, ...]
     failures: tuple[AnnotationFailure, ...]
+    # Removes /XFA so viewers show the recolored AcroForm; applied only with other edits.
+    form: ObjectRevision | None = None
 
 
 def _color(value: object) -> ColorValue:
+    # A revision writes a direct array, so an indirect one stays for any other user.
+    if isinstance(value, IndirectObject):
+        value = value.get_object()
     if not isinstance(value, ArrayObject) or len(value) not in (_GRAY_CHANNELS, _RGB_CHANNELS):
         raise ValueError("annotation color must be a direct Gray or RGB array")
     result = []
@@ -90,13 +125,9 @@ def _color(value: object) -> ColorValue:
     return ColorValue(family, tuple(result))
 
 
-def _dynamic_actions(node: DictionaryObject) -> bool:
-    action = node.get("/A")
-    if isinstance(action, IndirectObject):
-        action = action.get_object()
-    return "/AA" in node or (
-        isinstance(action, DictionaryObject) and action.get("/S") == "/JavaScript"
-    )
+def _form_regenerates(reader: PdfReader) -> bool:
+    form = _acroform(reader)
+    return form is not None and regenerates_appearances(form)
 
 
 def _acroform(reader: PdfReader) -> DictionaryObject | None:
@@ -114,8 +145,9 @@ def _field_parent(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, Di
     parent = parent_ref.get_object()
     if not isinstance(parent, DictionaryObject):
         raise ValueError("widget parent must be a field dictionary")
-    if _dynamic_actions(parent):
-        raise ValueError("widget parent has dynamic actions")
+    failure = trigger_failure(parent)
+    if failure is not None:
+        raise ValueError(f"widget parent: {failure}")
     kids = parent.get("/Kids")
     if not isinstance(kids, ArrayObject) or not any(
         isinstance(item, IndirectObject)
@@ -132,9 +164,9 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     text_field = False
     for _ in range(_MAX_FIELD_DEPTH):
         field_type = current.get("/FT")
-        if field_type not in (None, "/Tx"):
-            raise ValueError("widget field tree must be text")
-        text_field |= field_type == "/Tx"
+        if field_type not in (None, *_TEXT_FIELDS):
+            raise ValueError("widget field tree must be text or choice")
+        text_field |= field_type in _TEXT_FIELDS
         if "/Parent" not in current:
             if not text_field:
                 raise ValueError("widget field tree has no text field type")
@@ -147,12 +179,18 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     raise ValueError("widget field tree exceeds the supported depth")
 
 
-def _any_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+def _registered_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef | None:
+    """Return the root field of a widget, or None when no field tree registers it."""
     current, current_ref = node, ref
     seen = {ref}
     for _ in range(_MAX_FIELD_DEPTH):
         if "/Parent" not in current:
             return current_ref
+        parent_ref = current.raw_get("/Parent")
+        parent = parent_ref.get_object() if isinstance(parent_ref, IndirectObject) else None
+        kids = parent.get("/Kids") if isinstance(parent, DictionaryObject) else None
+        if not isinstance(kids, ArrayObject) or not _lists(kids, current_ref):
+            return None
         current_ref, current = _field_parent(current, current_ref)
         if current_ref in seen:
             raise ValueError("widget field tree has a cycle")
@@ -160,33 +198,86 @@ def _any_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     raise ValueError("widget field tree exceeds the supported depth")
 
 
-def _widget_field(
-    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, *, appearance: bool
-) -> None:
-    """Qualify a widget's field tree; an appearance stream fixes how any field type looks."""
-    root_ref = ref
-    if appearance:
-        root_ref = _any_field_root(node, ref)
-    elif "/Parent" in node:
+def _lists(items: ArrayObject, ref: ObjectRef) -> bool:
+    return any(
+        isinstance(item, IndirectObject)
+        and (item.idnum, item.generation) == (ref.number, ref.generation)
+        for item in items
+    )
+
+
+def _naming_parents(node: DictionaryObject) -> bool:
+    """Report whether every ancestor of a field only contributes a partial field name."""
+    current = node
+    for _ in range(_MAX_FIELD_DEPTH):
+        parent = current.get("/Parent")
+        parent = parent.get_object() if isinstance(parent, IndirectObject) else None
+        if not isinstance(parent, DictionaryObject):
+            return True
+        if any(key in parent for key in ("/FT", "/V", "/DV", "/Ff", "/DA", "/AP")):
+            return False
+        current = parent
+    return False
+
+
+def _named_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    """Qualify a terminal field whose ancestors only contribute partial field names."""
+    if node.get("/FT") not in (*_TEXT_FIELDS, "/Btn"):
+        raise ValueError("widget must be a merged text, choice, or button field")
+    if node.get("/FT") == "/Btn":
+        _qualified_button(node, node)
+    root = _registered_root(node, ref)
+    if root is None:
+        raise ValueError("widget is not registered in its parent field")
+    return root
+
+
+def _drawn_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
+    """Qualify the field tree of a widget that viewers draw without an appearance stream."""
+    if "/Parent" in node and "/FT" in node and "/T" in node and _naming_parents(node):
+        return _named_field_root(node, ref)
+    if "/Parent" in node:
         if _inherited_field_type(node) == "/Btn":
             root_ref, root = _button_root(node, ref)
             _qualified_button(root, node)
-        else:
-            root_ref = _field_root(node, ref)
-    elif node.get("/FT") not in ("/Tx", "/Btn"):
-        raise ValueError("widget must be a merged text or button field")
-    if not appearance and "/Parent" not in node and node.get("/FT") == "/Btn":
+            return root_ref
+        return _field_root(node, ref)
+    if node.get("/FT") not in (*_TEXT_FIELDS, "/Btn", "/Sig"):
+        raise ValueError("widget must be a merged text, choice, button, or signature field")
+    if node.get("/FT") == "/Btn":
         _qualified_button(node, node)
+    return ref
+
+
+def _widget_field(
+    reader: PdfReader, node: DictionaryObject, ref: ObjectRef, *, appearance: bool
+) -> bool:
+    """Qualify a widget's field tree; return whether viewers may regenerate its appearance.
+
+    A widget with an appearance stream that no AcroForm field tree registers is a static
+    annotation that no viewer regenerates.
+    """
     form = _acroform(reader)
-    if form is None or "/XFA" in form or "/AA" in form or regenerates_appearances(form):
-        raise ValueError("widget AcroForm is not qualified")
-    fields = form.get("/Fields")
-    if not isinstance(fields, ArrayObject) or not any(
-        isinstance(item, IndirectObject)
-        and (item.idnum, item.generation) == (root_ref.number, root_ref.generation)
-        for item in fields
-    ):
-        raise ValueError("widget is not a root AcroForm field")
+    fields = form.get("/Fields") if form is not None else None
+    if appearance:
+        root_ref = _registered_root(node, ref)
+        if (
+            form is None
+            or root_ref is None
+            or not isinstance(fields, ArrayObject)
+            or not _lists(fields, root_ref)
+        ):
+            return False
+    else:
+        root_ref = _drawn_root(node, ref)
+        if form is None:
+            raise ValueError("widget AcroForm is not qualified")
+        if not isinstance(fields, ArrayObject) or not _lists(fields, root_ref):
+            raise ValueError("widget is not a root AcroForm field")
+    failure = trigger_failure(form)
+    if failure is not None:
+        raise ValueError(f"widget AcroForm: {failure}")
+    return regenerates_appearances(form)
 
 
 def _pushbutton_field(node: DictionaryObject) -> None:
@@ -195,18 +286,19 @@ def _pushbutton_field(node: DictionaryObject) -> None:
         not isinstance(flags, NumberObject)
         or not int(flags) & _PUSHBUTTON_FLAG
         or int(flags) & _RADIO_FLAG
-        or any(key in node for key in ("/V", "/DV", "/AS", "/DA"))
+        or any(key in node for key in ("/V", "/DV", "/AS"))
     ):
         raise ValueError("widget button is not a qualified pushbutton")
 
 
 def _qualified_button(root: DictionaryObject, widget: DictionaryObject) -> None:
-    flags = root.raw_get("/Ff") if "/Ff" in root else None
+    # A field without /Ff has no flags set.
+    flags = root.raw_get("/Ff") if "/Ff" in root else NumberObject(0)
     if not isinstance(flags, NumberObject) or int(flags) < 0:
         raise ValueError("widget button flags are invalid")
     if int(flags) & _PUSHBUTTON_FLAG:
         _pushbutton_field(root)
-        if widget is not root and any(key in widget for key in ("/V", "/DV", "/AS", "/DA")):
+        if widget is not root and any(key in widget for key in ("/V", "/DV", "/AS")):
             raise ValueError("widget pushbutton has a field state")
         return
     value = root.raw_get("/V") if "/V" in root else None
@@ -215,7 +307,7 @@ def _qualified_button(root: DictionaryObject, widget: DictionaryObject) -> None:
         not isinstance(value, NameObject)
         or not isinstance(state, NameObject)
         or ("/DV" in root and not isinstance(root.raw_get("/DV"), NameObject))
-        or (widget is not root and any(key in widget for key in ("/V", "/DV", "/Ff", "/DA")))
+        or (widget is not root and any(key in widget for key in ("/V", "/DV", "/Ff")))
     ):
         raise ValueError("widget button state is not qualified")
     if int(flags) & _RADIO_FLAG:
@@ -229,7 +321,7 @@ def _button_root(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, Dic
     current, current_ref = node, ref
     seen = {ref}
     for _ in range(_MAX_FIELD_DEPTH):
-        if current.get("/FT") not in (None, "/Btn") or "/DA" in current:
+        if current.get("/FT") not in (None, "/Btn"):
             raise ValueError("widget field tree is not a static button")
         if current is not node and any(key in current for key in ("/Subtype", "/AP")):
             raise ValueError("widget button parent is not a plain field")
@@ -281,7 +373,7 @@ def _inherited_flags(node: DictionaryObject) -> int:
     return 0
 
 
-def _viewer_drawn_color(node: DictionaryObject) -> str | None:
+def _viewer_drawn_color(node: DictionaryObject, *, marked: bool) -> str | None:
     """Return why a viewer-drawn widget shows colors that /MK recoloring cannot invert."""
     style = node.get("/BS")
     if isinstance(style, DictionaryObject) and style.get("/S") in ("/B", "/I"):
@@ -292,7 +384,9 @@ def _viewer_drawn_color(node: DictionaryObject) -> str | None:
     if _inherited_flags(node) & _PUSHBUTTON_FLAG:
         return "widget border shades derive from its colors"
     # Without /DA, viewers draw the check or radio mark in their default color.
-    return None if node.get("/AS") == "/Off" else "widget button mark keeps the viewer color"
+    if marked or node.get("/AS") == "/Off":
+        return None
+    return "widget button mark keeps the viewer color"
 
 
 def _rich_text_field(node: DictionaryObject) -> bool:
@@ -354,11 +448,56 @@ def _widget_mk(
     )
 
 
-def _qualified_annotation(node: DictionaryObject, annotation: AnnotationInventory) -> None:
-    if _dynamic_actions(node):
-        raise ValueError("annotation has dynamic actions")
-    if annotation.subtype == "/FreeText" and any(key in node for key in ("/RC", "/DS")):
-        raise ValueError("rich text appearance is unsupported")
+def _qualified_annotation(node: DictionaryObject) -> None:
+    failure = trigger_failure(node)
+    if failure is not None:
+        raise ValueError(f"annotation action: {failure}")
+
+
+def _mapped_rgb(rgb: RGB8, operation: PaintOperation) -> RGB8:
+    return operation.apply(ColorValue.from_rgb8(rgb, "DeviceRGB")).srgb8()
+
+
+def _hex_string(data: bytes) -> bytes:
+    return b"<" + data.hex().encode("ascii") + b">"
+
+
+def _recolored_text(text: RichText, operation: PaintOperation) -> bytes | None:
+    mapped = tuple(_mapped_rgb(color.rgb, operation) for color in text.colors)
+    if mapped == tuple(color.rgb for color in text.colors):
+        return None
+    return text.render(mapped)
+
+
+def _rich_text_entries(
+    node: DictionaryObject, markup: str, operation: PaintOperation
+) -> list[tuple[str, bytes]]:
+    """Recolor /DS and /RC or /RV, giving the default style a color when none is declared."""
+    entries = []
+    rich = parse_rich_text(node[markup]) if markup in node else None
+    style = parse_default_style(node["/DS"]) if "/DS" in node else None
+    for name, text in ((markup, rich), ("/DS", style)):
+        recolored = _recolored_text(text, operation) if text is not None else None
+        if recolored is not None:
+            entries.append((name, _hex_string(recolored)))
+    black = _mapped_rgb(_BLACK, operation)
+    if black != _BLACK and (style is None or not style.colors) and (rich or style):
+        added = (
+            style.with_default(black)
+            if style is not None
+            else encode_text(f"color:{hex_color(black)}", "pdfdoc")
+        )
+        entries.append(("/DS", _hex_string(added)))
+    return entries
+
+
+def _widget_rich_text(node: DictionaryObject, operation: PaintOperation) -> list[tuple[str, bytes]]:
+    """Recolor a merged field's own rich text; rich text inherited from a parent is unsupported."""
+    if not _rich_text_field(node):
+        return []
+    if "/Parent" in node and not any(key in node for key in ("/RV", "/DS")):
+        raise ValueError("widget text uses inherited rich text")
+    return _rich_text_entries(node, "/RV", operation)
 
 
 def _form_default_appearance(reader: PdfReader) -> object | None:
@@ -406,11 +545,26 @@ def _annotation_entries(
         node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
         if (
             isinstance(node, DictionaryObject)
-            and _inherited_field_type(node) != "/Btn"
+            # A viewer draws a button mark without an appearance in the default appearance color.
+            and (
+                _inherited_field_type(node) != "/Btn"
+                or not annotation.appearances
+                or _form_regenerates(reader)
+            )
             and _inherited_default_appearance(reader, node) is not None
         ):
             selected.append("/DA")
     return tuple(selected)
+
+
+def _default_appearance_entry(default: object, operation: PaintOperation) -> bytes | None:
+    """Return the recolored default appearance string, or None when nothing changes."""
+    if empty_default_appearance(default):
+        return None
+    appearance = parse_default_appearance(default)
+    if not appearance.changes(operation.apply):
+        return None
+    return _hex_string(appearance.render(operation.apply))
 
 
 def _direct_colors(
@@ -421,53 +575,72 @@ def _direct_colors(
 ) -> list[tuple[str, bytes]]:
     entries = []
     for name in selected:
-        if name == "/MK":
+        if name == "/DA":
+            default = node.raw_get(name) if "/DA" in node else inherited_da
+            rendered = _default_appearance_entry(default, operation)
+            if rendered is not None:
+                entries.append((name, rendered))
             continue
-        if name in ("/C", "/IC"):
-            value = node.raw_get(name)
-            if isinstance(value, ArrayObject) and not value:
-                continue
-        default = node.raw_get(name) if "/DA" in node else inherited_da
-        if name == "/DA" and empty_default_appearance(default):
+        value = node.raw_get(name)
+        if name == "/MK" or (isinstance(value, ArrayObject) and not value):
             continue
-        appearance = parse_default_appearance(default) if name == "/DA" else None
-        current = appearance.color if appearance is not None else _color(node.raw_get(name))
+        current = _color(value)
         target = operation.apply(current)
         if target != current:
-            raw = (
-                b"<" + appearance.render(target).hex().encode("ascii") + b">"
-                if appearance is not None
-                else b"[" + target.operands() + b"]"
-            )
-            entries.append((name, raw))
+            entries.append((name, b"[" + target.operands() + b"]"))
     return entries
+
+
+def _widget_entries(
+    reader: PdfReader,
+    annotation: AnnotationInventory,
+    node: DictionaryObject,
+    selected: tuple[str, ...],
+    context: tuple[PaintOperation, _Source, bool],
+) -> tuple[list[tuple[str, bytes]], tuple[str, ...]]:
+    """Return a widget's /MK revision and the entries that its default appearance adds."""
+    operation, snapshot, text = context
+    regenerated = _widget_field(
+        reader, node, annotation.ref, appearance=bool(annotation.appearances)
+    )
+    if (
+        regenerated
+        and text
+        and "/DA" not in selected
+        and _inherited_default_appearance(reader, node)
+    ):
+        # A regenerated check mark takes its color from the default appearance.
+        selected = (*selected, "/DA")
+    entries: list[tuple[str, bytes]] = []
+    if "/MK" in selected:
+        revised_mk = _widget_mk(node, annotation.ref, snapshot.get(), operation)
+        if revised_mk is not None:
+            drawn = regenerated or not annotation.appearances
+            reason = _viewer_drawn_color(node, marked="/DA" in selected) if drawn else None
+            if reason is not None:
+                raise ValueError(reason)
+            entries.append(("/MK", revised_mk))
+    if "/DA" in selected:
+        entries.extend(_widget_rich_text(node, operation))
+    return entries, selected
 
 
 def _revision(
     reader: PdfReader,
     annotation: AnnotationInventory,
     selected: tuple[str, ...],
-    operation: PaintOperation,
-    snapshot: _SourceSnapshot | None,
+    context: tuple[PaintOperation, _Source, bool],
 ) -> ObjectRevision | None:
+    operation = context[0]
     node = IndirectObject(annotation.ref.number, annotation.ref.generation, reader).get_object()
     if not isinstance(node, DictionaryObject):
         raise ValueError("annotation is not a dictionary")
-    _qualified_annotation(node, annotation)
-    if annotation.subtype == "/Widget":
-        _widget_field(reader, node, annotation.ref, appearance=bool(annotation.appearances))
-        if "/DA" in selected and _rich_text_field(node):
-            raise ValueError("widget text uses rich text")
+    _qualified_annotation(node)
     entries: list[tuple[str, bytes]] = []
-    if "/MK" in selected:
-        if snapshot is None:
-            raise ValueError("widget source snapshot is missing")
-        revised_mk = _widget_mk(node, annotation.ref, snapshot, operation)
-        if revised_mk is not None:
-            reason = None if annotation.appearances else _viewer_drawn_color(node)
-            if reason is not None:
-                raise ValueError(reason)
-            entries.append(("/MK", revised_mk))
+    if annotation.subtype == "/Widget":
+        entries, selected = _widget_entries(reader, annotation, node, selected, context)
+    elif annotation.subtype == "/FreeText" and context[2]:
+        entries.extend(_rich_text_entries(node, "/RC", operation))
     inherited_da = (
         _inherited_default_appearance(reader, node)
         if annotation.subtype == "/Widget" and "/DA" in selected and "/DA" not in node
@@ -477,10 +650,47 @@ def _revision(
     return ObjectRevision(annotation.ref, tuple(entries)) if entries else None
 
 
-def _check_encrypted_strings(revision: ObjectRevision | None, *, encrypted: bool) -> None:
-    # Raw entries keep their bytes, so a new string would miss the document's encryption.
-    if encrypted and revision is not None and any(name == "/DA" for name, _ in revision.entries):
-        raise ValueError("default appearance strings of an encrypted document are not rewritten")
+def _form_revision(
+    reader: PdfReader, snapshot: _Source
+) -> tuple[ObjectRevision | None, AnnotationFailure | None]:
+    """Plan the removal of /XFA from a form whose AcroForm fields show the same content."""
+    form = _acroform(reader)
+    if form is None or "/XFA" not in form:
+        return None, None
+    fields = form.get("/Fields")
+    if not isinstance(fields, ArrayObject) or not fields:
+        return None, AnnotationFailure(None, None, "dynamic XFA form has no AcroForm fields")
+    root = reader.trailer.raw_get("/Root")
+    catalog_node = reader.trailer["/Root"]
+    raw = catalog_node.raw_get("/AcroForm") if isinstance(catalog_node, DictionaryObject) else None
+    if isinstance(raw, IndirectObject):
+        return ObjectRevision(ObjectRef(raw.idnum, raw.generation), (("/XFA", b"null"),)), None
+    if not isinstance(root, IndirectObject):
+        return None, AnnotationFailure(None, None, "document catalog is not indirect")
+    catalog = ObjectRef(root.idnum, root.generation)
+    form_raw = _entry(_object_entries(snapshot.get(), catalog), "/AcroForm")
+    if form_raw is None or not form_raw.startswith(b"<<"):
+        return None, AnnotationFailure(None, None, "AcroForm is not a direct dictionary")
+    replaced = _raw_dict(_raw_entries_at(form_raw, 0), {"/XFA": b"null"})
+    return ObjectRevision(catalog, (("/AcroForm", replaced),)), None
+
+
+def _script_failure(
+    reader: PdfReader, inventory: DocumentInventory, pages: range | tuple[int, ...]
+) -> AnnotationFailure | None:
+    """Reject document, form, and page scripts once selected pages hold form widgets."""
+    if not any(
+        annotation.subtype == "/Widget"
+        for index in pages
+        for annotation in inventory.page_annotations[index].annotations
+    ):
+        return None
+    root = reader.trailer["/Root"]
+    if not isinstance(root, DictionaryObject):
+        return AnnotationFailure(None, None, "document catalog is not a dictionary")
+    page_nodes = [page for page in reader.pages if isinstance(page, DictionaryObject)]
+    failure = document_failure(root, page_nodes)
+    return AnnotationFailure(None, None, f"document script: {failure}") if failure else None
 
 
 def plan_annotations(
@@ -490,25 +700,33 @@ def plan_annotations(
     if isinstance(operation, Background):
         return AnnotationEdits((), (), ())
     reader = strict_pypdf_reader(source, policy.inspection.password)
-    snapshot: _SourceSnapshot | None = None
+    snapshot = _Source(source, inventory.input_sha256, policy)
+    context = (operation, snapshot, policy.selector.text)
     revisions: dict[ObjectRef, ObjectRevision] = {}
     affected: set[int] = set()
     failures: list[AnnotationFailure] = []
-    for page_index in policy.pages or range(len(inventory.page_annotations)):
-        page = inventory.page_annotations[page_index]
-        for annotation in page.annotations:
-            selected = _annotation_entries(reader, annotation, policy)
-            if not selected:
+    pages = policy.pages or range(len(inventory.page_annotations))
+    for page_index in pages:
+        for annotation in inventory.page_annotations[page_index].annotations:
+            node = IndirectObject(
+                annotation.ref.number, annotation.ref.generation, reader
+            ).get_object()
+            if isinstance(node, DictionaryObject) and invisible_annotation(node):
                 continue
-            if "/MK" in selected and snapshot is None:
-                snapshot = _open_source(source, inventory.input_sha256, policy.inspection)
+            selected = _annotation_entries(reader, annotation, policy)
+            if not selected and not has_rich_text(node, annotation.subtype):
+                continue
             try:
-                revision = _revision(reader, annotation, selected, operation, snapshot)
-                _check_encrypted_strings(revision, encrypted=inventory.encrypted)
+                revision = _revision(reader, annotation, selected, context)
             except ValueError as error:
                 failures.append(AnnotationFailure(page_index, annotation.ref, str(error)))
                 continue
             if revision is not None:
                 revisions[annotation.ref] = revision
                 affected.add(page_index)
-    return AnnotationEdits(tuple(revisions.values()), tuple(sorted(affected)), tuple(failures))
+    form, form_failure = _form_revision(reader, snapshot)
+    script_failure = _script_failure(reader, inventory, pages)
+    failures.extend(item for item in (form_failure, script_failure) if item is not None)
+    return AnnotationEdits(
+        tuple(revisions.values()), tuple(sorted(affected)), tuple(failures), form
+    )

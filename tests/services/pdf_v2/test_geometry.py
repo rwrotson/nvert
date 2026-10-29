@@ -180,6 +180,18 @@ def test_user_unit_is_a_page_entry() -> None:
         ),
         (
             pikepdf.Dictionary(CS=pikepdf.Array([pikepdf.Name.ICCBased]), K=False),
+            PageGroup(space="/ICCBased", space_present=True, knockout=False),
+        ),
+        (
+            pikepdf.Dictionary(CS=pikepdf.Array([pikepdf.Name.CalRGB, pikepdf.Dictionary()])),
+            PageGroup(space="/CalRGB", space_present=True, knockout=False),
+        ),
+        (
+            pikepdf.Dictionary(CS=pikepdf.Array([1])),
+            PageGroup(space=None, space_present=True, knockout=False),
+        ),
+        (
+            pikepdf.Dictionary(CS=pikepdf.Array([])),
             PageGroup(space=None, space_present=True, knockout=False),
         ),
         (pikepdf.Name.X, None),

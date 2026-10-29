@@ -41,7 +41,6 @@ from nvert.services.pdf_v2.verify import (
     verify_content_patch_candidate,
 )
 from nvert.services.pdf_v2.writer import (
-    _has_negative_zero_in_dictionary,
     _PreservationWriter,
     _raw_dictionary_entries,
     _replacement_stream,
@@ -503,13 +502,16 @@ def test_writer_preserves_high_precision_stream_dictionary() -> None:
 
 
 @pytest.mark.parametrize("negative_zero", [b"-0", b"-0.", b"-.0", b"-0.000"])
-def test_writer_rejects_negative_zero_in_stream_dictionary(negative_zero: bytes) -> None:
+def test_writer_preserves_negative_zero_in_stream_dictionary(negative_zero: bytes) -> None:
     source = _sparse_pdf(
         b"1 0 0 rg\n", stream_dictionary_extra=b" /NVertNested << /Zero " + negative_zero + b" >>"
     )
+    ref = ObjectRef(8, 2)
 
-    with pytest.raises(WriterError, match="negative-zero serialization"):
-        append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+    assert b"/Zero " + negative_zero + b" >>" in candidate[len(source) :]
 
 
 @pytest.mark.parametrize(
@@ -531,13 +533,16 @@ def test_writer_allows_negative_zero_text_in_dictionary(extra: bytes) -> None:
     verify_comment_candidate(source, candidate, ref)
 
 
-def test_writer_finds_negative_zero_after_stream_text_in_dictionary() -> None:
+def test_writer_preserves_negative_zero_after_stream_text_in_dictionary() -> None:
     source = _sparse_pdf(
         b"1 0 0 rg\n", stream_dictionary_extra=b" /NVertText (stream\n) /NVertZero -0"
     )
+    ref = ObjectRef(8, 2)
 
-    with pytest.raises(WriterError, match="negative-zero serialization"):
-        append_comment_revision(source, ObjectRef(8, 2), hashlib.sha256(source).hexdigest())
+    candidate = append_comment_revision(source, ref, hashlib.sha256(source).hexdigest())
+
+    verify_comment_candidate(source, candidate, ref)
+    assert b"/NVertZero -0" in candidate[len(source) :]
 
 
 def test_writer_allows_negative_zero_in_content_bytes() -> None:
@@ -1202,7 +1207,7 @@ def test_verifier_rejects_unmodified_content(make_pdf: Callable[..., Path]) -> N
         verify_comment_candidate(source, source, _content_ref(source))
 
 
-@pytest.mark.parametrize("mutation", ["trailing_flate", "unsupported_filter"])
+@pytest.mark.parametrize("mutation", ["incomplete_flate", "unsupported_filter"])
 def test_verifier_rejects_unqualified_edited_stream(
     make_pdf: Callable[..., Path], mutation: str
 ) -> None:
@@ -1216,11 +1221,9 @@ def test_verifier_rejects_unqualified_edited_stream(
     original = generic.IndirectObject(  # type: ignore[no-untyped-call]
         ref.number, ref.generation, reader
     ).get_object()
-    filter_name = "/FlateDecode" if mutation == "trailing_flate" else "/DCTDecode"
+    filter_name = "/FlateDecode" if mutation == "incomplete_flate" else "/DCTDecode"
     encoded = (
-        zlib.compress(updated_content) + b"junk"
-        if mutation == "trailing_flate"
-        else updated_content
+        zlib.compress(updated_content)[:-4] if mutation == "incomplete_flate" else updated_content
     )
     replacement = generic.StreamObject(
         dict_data=generic.DictionaryObject(  # type: ignore[no-untyped-call]
@@ -1240,12 +1243,9 @@ def test_verifier_rejects_unqualified_edited_stream(
     writer.write(output)  # type: ignore[no-untyped-call]
     candidate = output.getvalue()
 
-    if mutation == "trailing_flate":
-        with pikepdf.open(BytesIO(candidate)) as pdf:
-            assert pdf.pages[0].Contents.read_bytes() == updated_content
     expected_code = (
         RejectionCode.MALFORMED_INPUT
-        if mutation == "trailing_flate"
+        if mutation == "incomplete_flate"
         else RejectionCode.UNSUPPORTED_FILTER
     )
     with pytest.raises(VerificationError) as caught:
@@ -1668,11 +1668,6 @@ def test_batch_revision_parses_source_a_bounded_number_of_times(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     assert _parser_openings(monkeypatch, 6) == _parser_openings(monkeypatch, 1)
-
-
-def test_negative_zero_scan_handles_unterminated_dictionary() -> None:
-    assert not _has_negative_zero_in_dictionary(b"<< /Length 5")
-    assert _has_negative_zero_in_dictionary(b"<< /Decode [-0 1]")
 
 
 @pytest.mark.parametrize("target", [b"garbage", b"9 0 obj"])

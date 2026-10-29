@@ -72,11 +72,21 @@ use this engine. The retained V1 processor is not used by the CLI.
    canvas stream before the page contents unless `canvas="preserve"`; `Background` recolors a
    proven background or adds a canvas of its color, and rejects an ambiguous page.
    Shading and function edits are planned as object revisions, and shading patterns follow the
-   path or text selection of the paint that uses them.
+   path or text selection of the paint that uses them; a direct shading inside a shading pattern
+   is revised through its pattern. `blends.py` swaps each non-normal blend mode of inverted
+   content for its inversion dual (Multiply and Screen, Darken and Lighten, ColorDodge and
+   ColorBurn; the other separable and the non-separable modes are their own duals) in an
+   indirect ExtGState or in the `/Resources` of the Form or appearance stream that holds a direct
+   one. Other operations keep blend modes; Difference, SoftLight, Exclusion, blend modes in
+   subtractive groups, and inversions that keep the canvas or select only some paints are blocked.
    With `TransformPolicy(images="recolor")`, `images.py` recolors qualified Image XObject samples
    and `inline_images.py` recolors qualified inline image data that `scan.cc` located. The default
    `images="skip"` keeps image bytes. `annotations.py` recolors typed annotation and Widget color
-   entries (`/C`, `/IC`, `/MK`, `/DA`). The native interpreter runs every annotation appearance
+   entries (`/C`, `/IC`, `/MK`, `/DA`) and rich text (`/DS`, `/RC`, `/RV`). Under
+   `/NeedAppearances true` widgets also obey the rules for viewer-drawn colors; a static XFA form
+   is removed when a changed document keeps its AcroForm fields; a widget with an appearance that
+   no field tree registers is a static annotation. Actions and scripts are accepted unless a
+   script names colors, icons, or rich text, or builds code at run time. The native interpreter runs every annotation appearance
    stream after the page content as an `appearance` invocation with its own resources and default
    state, so the page planner edits appearances like Forms. One `IndependentContentDecoder` serves
    every planning stage.
@@ -88,7 +98,8 @@ use this engine. The retained V1 processor is not used by the CLI.
    including that every qualified image the operation changes was revised. An import-linter
    contract keeps these modules from importing the planner's image and annotation modules; both
    sides share only syntax in `inline_syntax.py`, `appearance_syntax.py` (default appearance
-   strings), and `pixels.py`.
+   strings), `rich_text_syntax.py` (CSS colors in rich text), `action_syntax.py` (action and
+   script checks), `blend_syntax.py` (blend mode duals), and `pixels.py`.
    `verify_background.py` repeats the background classification independently, so a canvas is
    accepted only on pages that need one and only as an isolated MediaBox fill.
 5. `report.py` serializes inspection, dry-run, rejection, and verified publication records. The

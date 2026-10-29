@@ -16,6 +16,7 @@ _OWN = frozenset({"/UserUnit", "/Group"})
 _RECTANGLE = 4
 _ROTATION_STEP = 90
 _FULL_TURN = 360
+_ICC_SPACE_LENGTH = 2
 # pypdf parses reals as floats; exact values come from pyHanko's decimals.
 _TOLERANCE = 1e-9
 
@@ -56,7 +57,10 @@ def _entries(nodes: Iterator[object]) -> dict[str, object]:
 
 def _resolve(value: object) -> object:
     if isinstance(value, (IndirectObject, generic.IndirectObject)):
-        return value.get_object()
+        value = value.get_object()
+    # pyHanko wraps objects of an encrypted document until they are read.
+    if isinstance(value, generic.DecryptedObjectProxy):
+        return value.decrypted
     return value
 
 
@@ -116,10 +120,28 @@ def _group(value: object) -> PageGroup | None:
         knocks_out = knockout.value
     else:
         knocks_out = isinstance(knockout, generic.BooleanObject) and knockout == True  # noqa: E712 - pyHanko BooleanObject
-    named = isinstance(space, (NameObject, generic.NameObject))
+    family, components = _group_space(space)
     return PageGroup(
-        space=str(space) if named else None, space_present=space is not None, knockout=knocks_out
+        space=family, space_present=space is not None, knockout=knocks_out, components=components
     )
+
+
+def _group_space(space: object) -> tuple[str | None, int | None]:
+    """Return the family of a group color space and the /N of an ICCBased space."""
+    if isinstance(space, (NameObject, generic.NameObject)):
+        return str(space), None
+    if not isinstance(space, list) or not space:
+        return None, None
+    family = _resolve(space[0])
+    if not isinstance(family, (NameObject, generic.NameObject)):
+        return None, None
+    components = None
+    if str(family) == "/ICCBased" and len(space) == _ICC_SPACE_LENGTH:
+        stream = _resolve(space[1])
+        count = _resolve(stream.get("/N")) if isinstance(stream, dict) else None
+        if isinstance(count, int) and not isinstance(count, bool):
+            components = int(count)
+    return str(family), components
 
 
 def _view(entries: dict[str, object]) -> _View:

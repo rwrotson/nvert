@@ -113,6 +113,19 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
             }
             for use in page.shadings
         ],
+        "blends": [
+            {
+                "instruction": use.instruction,
+                "resource": base64.b64encode(use.resource).decode("ascii"),
+                "state_object": use.state_object,
+                "state_generation": use.state_generation,
+                "modes": list(use.modes),
+                "operator_span": use.operator_span,
+                "invocation": use.invocation,
+                "protected_role": use.protected_role,
+            }
+            for use in page.blends
+        ],
         "blockers": [
             {"code": blocker.code, "span": blocker.span, "message": blocker.message}
             for blocker in page.blockers

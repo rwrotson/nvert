@@ -172,6 +172,20 @@ struct ShadingUse {
   bool protected_role;
 };
 
+// One ExtGState use that selects a non-normal blend mode with an inversion
+// dual. Modes keep their PDF names, in /BM array order.
+struct BlendUse {
+  std::size_t instruction;
+  std::string resource;
+  // The ExtGState dictionary, or 0 0 when it is direct.
+  int state_object;
+  int state_generation;
+  std::vector<std::string> modes;
+  std::size_t operator_span;
+  std::size_t invocation;
+  bool protected_role;
+};
+
 // A feature that prevents transforming the page, with a stable code.
 struct Blocker {
   std::string code;
@@ -189,6 +203,7 @@ struct PageInterpretation {
   std::vector<ColorOp> color_ops;
   std::vector<PaintUse> paints;
   std::vector<ShadingUse> shadings;
+  std::vector<BlendUse> blends;
   // At most kMaxRecordedBlockers entries; blocker_count counts all of them.
   std::vector<Blocker> blockers;
   std::size_t blocker_count;

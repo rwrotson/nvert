@@ -124,7 +124,7 @@ def test_parented_pushbutton_mk_is_blocked_through_inherited_flags(
 
 def test_parented_pushbutton_mk_obeys_path_selector(content_pdf: Build) -> None:
     source = _parented_pushbutton(content_pdf, form_appearance=True)
-    policy = TransformPolicy(selector=PaintSelector(paths=False))
+    policy = TransformPolicy(selector=PaintSelector(paths=False, text=False))
     plan = plan_bytes(source, Invert(canvas="preserve"), policy)
     assert plan.unchanged
     verify_transform(source, source, plan)

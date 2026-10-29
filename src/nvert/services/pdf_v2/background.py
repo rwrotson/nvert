@@ -5,7 +5,7 @@ from typing import Literal
 
 from nvert.services.pdf_v2.colors import RGB8, ColorValue, format_number
 from nvert.services.pdf_v2.native import NativePage
-from nvert.services.pdf_v2.types import PageGeometry
+from nvert.services.pdf_v2.types import PageGeometry, PageGroup
 
 type BackgroundKind = Literal["explicit", "implicit", "ambiguous"]
 type _Point = tuple[float, float]
@@ -16,6 +16,10 @@ type _FloatBox = tuple[float, float, float, float]
 COVER_TOLERANCE = 1e-3
 _FILL_KINDS = frozenset({"path_fill", "path_fill_stroke", "stencil_mask"})
 _CANVAS_GROUP_SPACES = frozenset({"/DeviceRGB", "/DeviceGray"})
+# Black and white survive the conversion into these spaces and back to the screen.
+_CONVERTED_GROUP_SPACES = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
+_GRAY_GROUP_SPACES = frozenset({"/DeviceGray", "/CalGray"})
+_EXTREME_CANVASES = frozenset({(0, 0, 0), (255, 255, 255)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -162,15 +166,24 @@ def canvas_failure(geometry: PageGeometry | None, color: RGB8) -> str | None:
     if group is None:
         return None
     space = group.space if group.space_present else "/DeviceRGB"
+    gray = space in _GRAY_GROUP_SPACES or (space == "/ICCBased" and group.components == 1)
+    exact = space in _CANVAS_GROUP_SPACES or color in _EXTREME_CANVASES
     checks = (
         (not group.knockout, "a knockout page group would knock out the canvas"),
-        (space in _CANVAS_GROUP_SPACES, "the page group composites in an unsupported space"),
+        (_qualified_group_space(group, space), "the page group composites in an unsupported space"),
+        (exact, "the page group space converts only a black or white canvas exactly"),
         (
-            space != "/DeviceGray" or color[0] == color[1] == color[2],
+            not gray or color[0] == color[1] == color[2],
             "a gray page group cannot show a colored canvas",
         ),
     )
     return next((reason for passed, reason in checks if not passed), None)
+
+
+def _qualified_group_space(group: PageGroup, space: str | None) -> bool:
+    if space == "/ICCBased":
+        return group.components in (1, 3, 4)
+    return space in _CANVAS_GROUP_SPACES or space in _CONVERTED_GROUP_SPACES
 
 
 def canvas_program(geometry: PageGeometry, color: RGB8, *, tagged: bool) -> bytes:

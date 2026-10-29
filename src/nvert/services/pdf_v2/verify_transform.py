@@ -23,6 +23,7 @@ from pypdf.generic import (
     TextStringObject,
 )
 
+from nvert.services.pdf_v2.blend_syntax import INVERSION_DUALS
 from nvert.services.pdf_v2.colors import ColorValue, format_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
@@ -41,6 +42,7 @@ from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
     Invert,
+    PaintSelector,
     SetColor,
 )
 from nvert.services.pdf_v2.planner import TransformPlan
@@ -470,6 +472,9 @@ class _PageModel:
         self.shading_patterns: set[ObjectRef] = set()
         self.streams: set[ObjectRef] = set()
         self.protected: set[ObjectRef] = set()
+        # Indirect ExtGState dictionaries with a /BM entry, by protection role.
+        self.blend_states: set[ObjectRef] = set()
+        self.protected_blend_states: set[ObjectRef] = set()
         self._active: list[ObjectRef] = []
         self._glyphs: dict[tuple[ObjectRef, int, int, bool], _GlyphUse] = {}
         self._masks: set[tuple[ObjectRef, int]] = set()
@@ -721,12 +726,18 @@ class _PageModel:
         cell = _dictionary(reference) or DictionaryObject()
         if cell.get("/PatternType") == _SHADING_PATTERN:
             shading_ref = cell.raw_get("/Shading")
-            if not isinstance(shading_ref, IndirectObject):
+            # A direct shading is identified, and revised, through its pattern.
+            identity = color.pattern
+            if isinstance(shading_ref, IndirectObject):
+                identity = _ref(shading_ref)
+            elif not isinstance(shading_ref, DictionaryObject) or isinstance(
+                shading_ref, StreamObject
+            ):
                 raise fail("pattern shading is not indirect")
             shading = _dictionary(shading_ref)
             if shading is None:
                 raise fail("pattern shading is invalid")
-            self.shadings.append(_Shading(_ref(shading_ref), kind, shading, scope.protected))
+            self.shadings.append(_Shading(identity, kind, shading, scope.protected))
             self.shading_patterns.add(color.pattern)
             return
         key = (color.pattern, scope.invocation)
@@ -769,6 +780,7 @@ class _PageModel:
         graphics = _dictionary(_resource(scope.resources, "/ExtGState", name))
         if graphics is None:
             raise fail("missing graphics state")
+        self._blend_state(scope, graphics, name)
         if "/ca" in graphics:
             alpha = graphics["/ca"]
             # An unreadable alpha counts as transparent.
@@ -795,6 +807,15 @@ class _PageModel:
         group = _dictionary(entry) or DictionaryObject()
         resources = _own_resources(group, scope.resources)
         self._enter(ref, _Scope(resources, protected=True), _State())
+
+    def _blend_state(self, scope: _Scope, graphics: DictionaryObject, name: PdfObject) -> None:
+        if "/BM" not in graphics:
+            return
+        states = _dictionary(scope.resources.get("/ExtGState"))
+        entry = states.raw_get(name) if states is not None and name in states else None
+        if isinstance(entry, IndirectObject):
+            roles = self.protected_blend_states if scope.protected else self.blend_states
+            roles.add(_ref(entry))
 
     def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
         if len(operands) != 1 or not isinstance(operands[0], NameObject):
@@ -1245,7 +1266,8 @@ def _check_function_shape(first: DictionaryObject, second: DictionaryObject, kin
     allowed = {
         0: {"/Decode", "/Range"},
         _EXPONENTIAL_FUNCTION: {"/C0", "/C1", "/Range"},
-        _STITCHING_FUNCTION: {"/Range"},
+        # Stitching children are compared one by one; direct ones may be written inline.
+        _STITCHING_FUNCTION: {"/Range", "/Functions"},
         _CALCULATOR_FUNCTION: {"/Range"},
     }.get(kind)
     if allowed is None:
@@ -1294,7 +1316,13 @@ def _check_stitching_children(
 ) -> None:
     children = first.get("/Functions")
     updated = second.get("/Functions")
-    if not isinstance(children, ArrayObject) or not isinstance(updated, ArrayObject):
+    children = children.get_object() if isinstance(children, IndirectObject) else children
+    updated = updated.get_object() if isinstance(updated, IndirectObject) else updated
+    if (
+        not isinstance(children, ArrayObject)
+        or not isinstance(updated, ArrayObject)
+        or len(children) != len(updated)
+    ):
         raise fail("stitching function children differ")
     for old, new in zip(children, updated, strict=True):
         _check_function_structure(old, new, channels, target, depth + 1)
@@ -1552,6 +1580,126 @@ def _check_calculator_revisions(
             raise fail("calculator program differs from affine rewrite")
 
 
+def _blend_names(value: PdfObject | None) -> tuple[str, ...]:
+    if isinstance(value, NameObject):
+        return (str(value),)
+    if isinstance(value, ArrayObject) and all(isinstance(item, NameObject) for item in value):
+        return tuple(str(item) for item in value)
+    raise fail("blend mode is not a name or name array")
+
+
+def _check_blend_revisions(
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    originals: list[_PageModel],
+) -> set[ObjectRef]:
+    """Check that inverted content blends with the dual modes and other uses keep theirs."""
+    states = set().union(*(originals[index].blend_states for index in plan.selected_pages))
+    protected = set().union(*(model.protected_blend_states for model in originals))
+    operation = plan.operation
+    swaps = (
+        isinstance(operation, Invert)
+        and operation.canvas == "invert"
+        and plan.selector == PaintSelector()
+    )
+    revised = {revision.ref for revision in plan.object_revisions} & (states | protected)
+    for ref in sorted(states | protected, key=lambda item: (item.number, item.generation)):
+        before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
+        after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
+        if before is None or after is None:
+            raise fail("blend graphics state is not a dictionary")
+        if set(before) != set(after) or any(
+            not _same_raw_entry(before.raw_get(key), after.raw_get(key))
+            for key in before
+            if key != "/BM"
+        ):
+            raise fail("blend graphics state changed outside its blend mode")
+        modes = _blend_names(before.get("/BM"))
+        expected = (
+            tuple(INVERSION_DUALS.get(mode, "") for mode in modes)
+            if swaps and ref in states and ref not in protected
+            else modes
+        )
+        if _blend_names(after.get("/BM")) != expected:
+            raise fail("blend mode differs from the operation contract")
+    return revised
+
+
+def _check_state_blends(before: PdfObject, after: PdfObject, *, swaps: bool) -> None:
+    """Check one ExtGState entry: the same reference, or a dictionary with the dual modes."""
+    if isinstance(before, IndirectObject) or isinstance(after, IndirectObject):
+        if not _same_raw_entry(before, after):
+            raise fail("blend resources changed outside their blend modes")
+        return
+    if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
+        raise fail("blend resources changed outside their blend modes")
+    if set(before) != set(after) or any(
+        not _same_raw_entry(before.raw_get(key), after.raw_get(key))
+        for key in before
+        if key != "/BM"
+    ):
+        raise fail("blend graphics state changed outside its blend mode")
+    if "/BM" not in before:
+        return
+    modes = _blend_names(before.get("/BM"))
+    expected = tuple(INVERSION_DUALS.get(mode, "") for mode in modes) if swaps else modes
+    if _blend_names(after.get("/BM")) != expected:
+        raise fail("blend mode differs from the operation contract")
+
+
+def _check_resource_blends(
+    before: DictionaryObject, after: DictionaryObject, *, swaps: bool
+) -> None:
+    """Check that revised resources differ only in the blend modes of direct ExtGStates."""
+    if set(before) != set(after) or any(
+        not _same_raw_entry(before.raw_get(key), after.raw_get(key))
+        for key in before
+        if key != "/ExtGState"
+    ):
+        raise fail("blend resources changed outside their blend modes")
+    states, updated = before.raw_get("/ExtGState"), after.raw_get("/ExtGState")
+    if (
+        not isinstance(states, DictionaryObject)
+        or not isinstance(updated, DictionaryObject)
+        or set(states) != set(updated)
+    ):
+        raise fail("blend resources changed outside their blend modes")
+    for key in states:
+        _check_state_blends(states.raw_get(key), updated.raw_get(key), swaps=swaps)
+
+
+def _check_stream_blend_revisions(
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    originals: list[_PageModel],
+) -> set[ObjectRef]:
+    """Check Form and appearance resource revisions that swap direct ExtGState blend modes."""
+    streams = set().union(*(originals[index].streams for index in plan.selected_pages))
+    protected = set().union(*(model.protected for model in originals))
+    operation = plan.operation
+    swaps = (
+        isinstance(operation, Invert)
+        and operation.canvas == "invert"
+        and plan.selector == PaintSelector()
+    )
+    revised: set[ObjectRef] = set()
+    for revision in plan.object_revisions:
+        if {name for name, _ in revision.entries} != {"/Resources"}:
+            continue
+        ref = revision.ref
+        if not swaps or ref not in streams or ref in protected:
+            raise fail("resource revision is outside inverted content")
+        before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
+        after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
+        first = _dictionary(before.get("/Resources")) if before is not None else None
+        second = _dictionary(after.get("/Resources")) if after is not None else None
+        if first is None or second is None:
+            raise fail("revised resources are not dictionaries")
+        _check_resource_blends(first, second, swaps=swaps)
+        revised.add(ref)
+    return revised
+
+
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
@@ -1619,6 +1767,7 @@ def _check_contract(
             page in rebound
             or canvas is not None
             or changed & streams
+            or changed_objects & streams
             or shading_changed
             or image_revisions & original.images
             or page_index in annotation_pages
@@ -1663,7 +1812,11 @@ def _check_contract(
             set().union(*(model.protected_images for model in originals)),
         ),
     )
-    if not changed_objects <= (selected_shading_refs | image_revisions | annotation_revisions):
+    blend_revisions = _check_blend_revisions(plan, decoders, originals)
+    blend_revisions |= _check_stream_blend_revisions(plan, decoders, originals)
+    if not changed_objects <= (
+        selected_shading_refs | image_revisions | annotation_revisions | blend_revisions
+    ):
         raise fail("object revision is outside selected color surfaces")
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):

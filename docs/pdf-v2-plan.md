@@ -3199,6 +3199,17 @@ as an `appearance` invocation after the page content, so the page planner, routi
 treat it like a Form and the annotation's `/C`, `/IC`, `/MK`, and `/DA` follow it. The old
 canonical-path parser is gone. Of 321 corpus files first rejected with
 `UNSUPPORTED_ANNOTATION_APPEARANCE`, 188 now publish with all T1 and T2 comparisons passing.
+Rejection follow-ups (2026-10-29): The native interpreter records blend modes instead of blocking
+them, and inversion swaps Multiply and Screen, Darken and Lighten, and ColorDodge and ColorBurn in
+an indirect ExtGState or in the `/Resources` of the stream that holds a direct one; the verifier
+checks each dual. Group spaces may be CMYK, calibrated, or ICCBased. A direct shading inside a
+shading pattern and direct stitching children are revised through their parents. Annotations
+accept `/NeedAppearances true`, static XFA forms (removed when a changed document keeps its
+AcroForm fields), actions whose scripts do not name colors, icons, or rich text, rich text colors,
+widgets outside the field tree, and new strings in encrypted files, including members of object
+streams. The raw scanner no longer reads `<<` inside an array as a hex string, and a stroke that
+accompanies a shading-pattern fill is recolored. Of the 131 corpus files still rejected, 104 now
+publish with all T1 and T2 comparisons passing.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

@@ -1,10 +1,12 @@
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from io import BytesIO
 
 import pikepdf
 import pytest
 
 from nvert.services.pdf_v2 import Invert, RejectionCode, plan_bytes, verify_transform
+from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -80,7 +82,27 @@ _CHECKBOX = {"AS": pikepdf.Name.Off}
 @pytest.mark.parametrize(
     ("widget", "parents", "message"),
     [
-        ({"FT": pikepdf.Name.Ch}, None, "merged text or button field"),
+        ({"FT": pikepdf.Name("/Xx")}, None, "button, or signature field"),
+        (
+            {"FT": pikepdf.Name.Btn, "Ff": -1, "AS": pikepdf.Name.Off, "V": pikepdf.Name.Off},
+            None,
+            "flags are invalid",
+        ),
+        (
+            {
+                "FT": pikepdf.Name.Btn,
+                "Ff": 1 << 15,
+                "AS": pikepdf.Name.Other,
+                "V": pikepdf.Name.On,
+            },
+            None,
+            "radio state differs",
+        ),
+        (
+            {"FT": pikepdf.Name("/Xx"), "T": "n"},
+            [pikepdf.Dictionary(T="root")],
+            "merged text, choice, or button field",
+        ),
         (
             _CHECKBOX,
             [pikepdf.Dictionary(FT=pikepdf.Name.Btn, Ff=0, V=pikepdf.Name.Off, Subtype=1)],
@@ -112,6 +134,8 @@ def test_button_field_trees_without_appearances_are_qualified(
     assert [(item.code, message in item.message) for item in plan.blockers] == [
         (RejectionCode.UNSUPPORTED_ANNOTATION_COLOR, True)
     ]
+    with pytest.raises(VerificationError, match="widget"):
+        verify_transform(source, source, replace(plan, blockers=()))
 
 
 @pytest.mark.parametrize("appearance", [False, True])

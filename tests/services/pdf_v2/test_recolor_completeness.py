@@ -175,17 +175,48 @@ def _rich_widget(content_pdf: Build, alteration: str, content: bytes = b"") -> b
     return output.getvalue()
 
 
-@pytest.mark.parametrize("alteration", ["flag", "value", "style"])
-def test_rich_text_widget_blocks_default_appearance_recolor(
-    content_pdf: Build, alteration: str
+@pytest.mark.parametrize(
+    ("alteration", "entries", "style"),
+    [
+        ("flag", ["/DA"], None),
+        ("value", ["/DS", "/DA"], "color:#FFFFFF"),
+        ("style", ["/DS", "/DA"], "color:#CCCCCC"),
+    ],
+)
+def test_rich_text_widget_recolors_with_its_default_appearance(
+    content_pdf: Build, alteration: str, entries: list[str], style: str | None
 ) -> None:
-    plan = plan_bytes(_rich_widget(content_pdf, alteration), Invert(canvas="preserve"))
+    source = _rich_widget(content_pdf, alteration)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    assert [name for name, _ in plan.object_revisions[0].entries] == entries
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        widget = pdf.pages[0].Annots[0]
+        assert (str(widget.DS) if "/DS" in widget else None) == style
 
-    assert any(
-        blocker.code == RejectionCode.UNSUPPORTED_ANNOTATION_COLOR
-        and "rich text" in blocker.message
-        for blocker in plan.blockers
+
+def test_inherited_rich_text_blocks_widget_default_appearance(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(_rich_widget(content_pdf, "flag")))
+    widget = pdf.pages[0].Annots[0]
+    parent = pdf.make_indirect(
+        pikepdf.Dictionary(FT=pikepdf.Name.Tx, T="Root", DS=pikepdf.String("color:#333333"))
     )
+    parent.Kids = pikepdf.Array([widget])
+    widget.Parent = parent
+    del widget["/FT"]
+    del widget["/T"]
+    del widget["/Ff"]
+    pdf.Root.AcroForm.Fields = pikepdf.Array([parent])
+    output = BytesIO()
+    pdf.save(output)
+
+    plan = plan_bytes(output.getvalue(), Invert(canvas="preserve"))
+
+    assert [blocker.message for blocker in plan.blockers] == [
+        "widget text uses inherited rich text"
+    ]
 
 
 def test_image_with_explicit_false_image_mask_recolors() -> None:
@@ -213,7 +244,7 @@ def test_verifier_rejects_rich_text_default_appearance(content_pdf: Build) -> No
     assert not plan.rejected, plan.blockers
     forced = replace(plan, selector=PaintSelector())
 
-    with pytest.raises(VerificationError, match="rich text"):
+    with pytest.raises(VerificationError, match="annotation color"):
         verify_transform(source, _candidate(source, forced), forced)
 
 

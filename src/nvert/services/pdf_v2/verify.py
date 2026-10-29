@@ -47,6 +47,14 @@ _DOCUMENT_ID_PARTS = 2
 _EXPONENTIAL_FUNCTION = 2
 _STITCHING_FUNCTION = 3
 _CALCULATOR_FUNCTION = 4
+_SHADING_PATTERN = 2
+# The entries a revision may change in each function type.
+_FUNCTION_ENTRIES = {
+    0: ("/Decode", "/Range"),
+    _EXPONENTIAL_FUNCTION: ("/C0", "/C1", "/Range"),
+    _STITCHING_FUNCTION: ("/Range", "/Functions"),
+    _CALCULATOR_FUNCTION: ("/Range",),
+}
 # pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
 _QPDF_ERRORS: tuple[type[Exception], ...] = (RuntimeError,)
 _OBJECT_ZERO_ENTRY = re.compile(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n")
@@ -86,15 +94,20 @@ def _protected_stream_dictionary(obj: pikepdf.Object, *, excluded: tuple[str, ..
 
 
 def _check_edited_stream(
-    original: object,
-    updated: object,
+    objects: tuple[object, object],
     expected_content: bytes,
     snapshot: _DecoderSnapshot,
     ref: ObjectRef,
+    revised: tuple[str, ...] = (),
 ) -> None:
+    original, updated = objects
     if not isinstance(original, pikepdf.Stream) or not isinstance(updated, pikepdf.Stream):
         raise VerificationError("edited object is not a stream", check="edited_stream")
-    if _protected_stream_dictionary(original) != _protected_stream_dictionary(updated):
+    if _protected_stream_dictionary(original, excluded=revised) != _protected_stream_dictionary(
+        updated, excluded=revised
+    ) or any(
+        name not in original.stream_dict or name not in updated.stream_dict for name in revised
+    ):
         raise VerificationError("edited stream dictionary changed", check="edited_stream")
     try:
         independently_decoded = decode_with_reader(snapshot.reader, ref, snapshot.policy)
@@ -316,7 +329,9 @@ def _check_existing_objects(
                 f"original object disappeared: {ref}", check="existing_objects"
             ) from error
         if ref in expected_content:
-            _check_edited_stream(item, updated, expected_content[ref], snapshot, ref)
+            revision = changes[1].get(ref)
+            excluded = tuple(name for name, _ in revision.entries) if revision else ()
+            _check_edited_stream((item, updated), expected_content[ref], snapshot, ref, excluded)
         elif ref in changes[0]:
             _check_updated_page(item, updated, ref, changes[0][ref], known)
         elif ref in changes[1]:
@@ -327,23 +342,33 @@ def _check_existing_objects(
 
 def _allowed_annotation_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
     annotation_subtype = original.get("/Subtype")
-    action = original.get("/A")
-    if isinstance(original, pikepdf.Stream) or "/AA" in original:
-        return set()
-    if isinstance(action, pikepdf.Dictionary) and action.get("/S") == "/JavaScript":
+    if isinstance(original, pikepdf.Stream):
         return set()
     keys = set(original.keys())
     if annotation_subtype == "/Widget":
-        return ({"/MK"} & keys) | {"/DA"}
+        # A default appearance or default style may be written onto a widget that inherits it.
+        return ({"/MK", "/RV"} & keys) | {"/DA", "/DS"}
     # Typed colors accompany a recolored appearance stream of any other subtype.
     allowed = {"/C", "/IC"} if "/AP" in original else set()
     if annotation_subtype == "/Link":
         allowed.add("/C")
     elif annotation_subtype in {"/Square", "/Circle"}:
         allowed.update(("/C", "/IC"))
-    elif annotation_subtype == "/FreeText" and "/RC" not in original and "/DS" not in original:
-        allowed.add("/DA")
+    elif annotation_subtype == "/FreeText":
+        allowed.update(("/DA", "/RC"))
+        return (allowed & keys) | ({"/DS"} if "/RC" in keys or "/DS" in keys else set())
     return allowed & keys
+
+
+def _allowed_form_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str] | None:
+    """Return the entries an XFA removal may change in the catalog or its AcroForm."""
+    if isinstance(original, pikepdf.Stream):
+        return None
+    if original.get("/Type") == "/Catalog" and "/AcroForm" in original:
+        return {"/AcroForm"}
+    if "/XFA" in original and "/Fields" in original:
+        return {"/XFA"}
+    return None
 
 
 def _allowed_image_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str]:
@@ -362,16 +387,33 @@ def _allowed_revision_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> 
     annotation_allowed = _allowed_annotation_entries(original)
     if annotation_allowed:
         return annotation_allowed
+    resource_allowed = _allowed_resource_entries(original)
+    if resource_allowed is None:
+        resource_allowed = _allowed_form_entries(original)
+    if resource_allowed is not None:
+        return resource_allowed
+    function_type = original.get("/FunctionType")
+    if isinstance(function_type, int) and function_type in _FUNCTION_ENTRIES:
+        return set(_FUNCTION_ENTRIES[function_type])
+    return _allowed_image_entries(original)
+
+
+def _allowed_resource_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set[str] | None:
+    """Return the entries a shading, ExtGState, shading pattern, or Form revision may change."""
     if original.get("/ShadingType") is not None:
         return {"/Decode", "/Function", "/Background"}
-    function_type = original.get("/FunctionType")
-    if function_type == 0:
-        return {"/Decode", "/Range"}
-    if function_type == _EXPONENTIAL_FUNCTION:
-        return {"/C0", "/C1", "/Range"}
-    if function_type in (_STITCHING_FUNCTION, _CALCULATOR_FUNCTION):
-        return {"/Range"}
-    return _allowed_image_entries(original)
+    if isinstance(original, pikepdf.Stream):
+        return {"/Resources"} if original.get("/Subtype") == "/Form" else None
+    if "/BM" in original:
+        return {"/BM"}
+    shading = original.get("/Shading")
+    if (
+        original.get("/PatternType") == _SHADING_PATTERN
+        and isinstance(shading, pikepdf.Dictionary)
+        and not shading.is_indirect
+    ):
+        return {"/Shading"}
+    return None
 
 
 def _rgb_dct_filter(value: object) -> bool:
@@ -441,7 +483,27 @@ def _check_revision_entries(
             raise VerificationError(
                 f"revised object changed {name}: {ref}", check="existing_objects"
             )
+    _check_revised_values(updated, ref, revision, known)
+
+
+def _check_revised_values(
+    updated: pikepdf.Dictionary | pikepdf.Stream,
+    ref: ObjectRef,
+    revision: ObjectRevision,
+    known: _KnownObjects,
+) -> None:
     for name, raw in revision.entries:
+        if name in ("/Resources", "/AcroForm"):
+            # These dictionaries hold references that a detached parse cannot resolve; the
+            # transform verifier compares them entry by entry against the source.
+            continue
+        if raw == b"null":
+            # qpdf drops a dictionary entry whose value is null.
+            if name in updated and updated[name] is not None:
+                raise VerificationError(
+                    f"revised entry differs: {ref} {name}", check="existing_objects"
+                )
+            continue
         try:
             expected = pikepdf.Object.parse(raw)
         except (ValueError, RuntimeError) as error:
@@ -471,7 +533,7 @@ def _check_revised_stream(
         raise VerificationError("JPEG encoded bytes changed", check="existing_objects")
     if expected_bytes is None:
         if (
-            {name for name, _ in revision.entries} != {"/Decode"}
+            {name for name, _ in revision.entries} not in ({"/Decode"}, {"/Resources"})
             or original.read_raw_bytes() != updated.read_raw_bytes()
             or not _same_value(original.get("/Filter"), updated.get("/Filter"), known)
             or not _same_value(original.get("/DecodeParms"), updated.get("/DecodeParms"), known)

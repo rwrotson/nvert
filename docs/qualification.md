@@ -13,7 +13,8 @@ when their dependencies can be isolated.
 | Canvas and background | Invert the implicit white canvas, preserve it on request, or set a proven page background. | Ambiguous background geometry blocks the edit. |
 | Complex colors | CalGray, CalRGB, Lab, ICCBased, Indexed, Separation, DeviceN, tiling patterns, and qualified functions and shadings have operator-level contract checks. | A selected CMYK color needs a source profile. Unsupported function maps, sharing, and rendering states block the edit. CalGray pixel rendering remains unqualified in PDFium and MuPDF. |
 | Images | `--images skip` preserves image data. `recolor` handles qualified lossless, inline, mask, and Gray/RGB JPEG cases while checking samples and coverage. | JPX, CCITT, JBIG2, many filter chains, nonopaque matte masks, and other unqualified image cases block recoloring. |
-| Annotations | Appearance streams are interpreted and recolored like Forms, together with the annotation's typed colors (`/C`, `/IC`, `/MK`, `/DA`). | `/NeedAppearances true`, XFA, JavaScript actions, rich text, unparseable `/DA` strings, `/DA` edits in encrypted files, and appearances shared by uses that need different edits block the edit. |
+| Annotations | Appearance streams are interpreted and recolored like Forms, together with the annotation's typed colors (`/C`, `/IC`, `/MK`, `/DA`) and rich text colors (`/DS`, `/RC`, `/RV`), also in encrypted files. `/NeedAppearances true` is accepted under the rules for viewer-drawn colors, a static XFA form is removed in favor of its AcroForm fields, and actions are accepted unless a script names colors, icons, or rich text, or builds code at run time. | Dynamic XFA forms, color-changing scripts, CMYK `/DA` colors without a source profile, rich text named colors and properties other than `color`, rich text inherited from a parent field, beveled or inset widget borders, and appearances shared by uses that need different edits block the edit. |
+| Transparency | Constant alpha, soft masks, and groups in device, calibrated, and ICCBased spaces. Inversion swaps blend modes for their duals (Multiply and Screen, Darken and Lighten, ColorDodge and ColorBurn) and keeps self-dual modes. | Difference, SoftLight, and Exclusion, blend modes in CMYK groups, and inversions that keep the canvas or select only some paints block the edit. A CMYK or calibrated page group takes only a black or white canvas. |
 | Credentials and signatures | Qualified encrypted PDFs can be inspected with a supplied password. Signed PDFs can be inspected. | Transformation requiring a nonempty password is blocked. A transformed PDF is not claimed to preserve signature validity. |
 
 This table describes the qualified subset; it does not promise that every document using a listed
@@ -196,3 +197,18 @@ unparseable or would need rewriting in an encrypted file. Blend modes block 19 f
 codes the rest. No file crashed, and every T1 and T2 comparison passed. Two files have T3 drift:
 3 levels of antialiasing along substituted-font text rows, and up to 127 levels on 84 pixels at
 the edges of a Highlight annotation without an appearance stream, which each viewer draws itself.
+
+The 131 files still rejected after that change were rerun on the same five engines after the
+planner learned to swap blend modes for their inversion duals, accept CMYK, ICCBased, and
+calibrated groups, `/NeedAppearances true`, static XFA forms, actions whose scripts do not touch
+colors, rich text colors, widgets outside the field tree, and invisible annotations, and after the
+writer kept negative zero and the decoder ignored bytes after a complete Flate stream. 104 now
+publish and none of the 321 files regressed. Of the 27 that stay rejected, 12 need a CMYK source
+profile, 5 run scripts that set field colors or button icons, and the rest stop at a CMYK `/DA`, an
+inherited rich text field, an indirect `/MK`, a radio state outside its field value, a beveled
+widget border, the token limit, a non-device shading space, an inline image, a default color space,
+or a shared content stream. Every T1 and T2 comparison passed. Five files have T3 drift: the two
+above, and three whose drift lies inside Highlight, Underline, or StrikeOut rectangles. Poppler and
+PDFKit draw these markup annotations themselves by multiplying `/C` with the backdrop and ignore
+the appearance stream, so on an inverted dark page their highlights turn dark; PDFium, MuPDF, and
+PDF.js show the recolored appearance.

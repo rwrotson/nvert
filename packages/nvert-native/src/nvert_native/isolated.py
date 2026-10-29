@@ -285,6 +285,7 @@ _PAGE_FIELDS = frozenset(
         "color_ops",
         "paints",
         "shadings",
+        "blends",
         "blockers",
         "blocker_count",
         "images_skipped",
@@ -367,6 +368,7 @@ class IsolatedShading:
     instruction: int
     kind: str
     resource: bytes
+    # The shading object, or 0 0 for a direct shading inside a shading pattern.
     shading: tuple[int, int]
     pattern: tuple[int, int] | None
     operator_span: int
@@ -374,6 +376,20 @@ class IsolatedShading:
     intent: str
     overprint: bool
     transparent: bool
+    protected_role: bool
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedBlend:
+    """Carry one validated ExtGState use that selects a non-normal blend mode."""
+
+    instruction: int
+    resource: bytes
+    # The ExtGState object, or None when the dictionary is direct.
+    state: tuple[int, int] | None
+    modes: tuple[str, ...]
+    operator_span: int
+    invocation: int
     protected_role: bool
 
 
@@ -470,6 +486,7 @@ class IsolatedPage:
     background: IsolatedBackground = IsolatedBackground()
     images: tuple[IsolatedImage, ...] = ()
     shadings: tuple[IsolatedShading, ...] = ()
+    blends: tuple[IsolatedBlend, ...] = ()
 
 
 def _interpret_command(
@@ -952,7 +969,7 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
     allowed = frozenset({b"sh"}) if kind == "direct" else _PATTERN_CALLERS
     if not owner.owns(operator_span) or page.spans[operator_span].raw not in allowed:
         raise _protocol("invalid worker shading caller")
-    shading_number = _integer(record, "shading_object", 1, _MAX_OBJECT_NUMBER)
+    shading_number = _integer(record, "shading_object", 0, _MAX_OBJECT_NUMBER)
     shading_generation = _integer(record, "shading_generation", 0, _MAX_GENERATION)
     pattern_number = _integer(record, "pattern_object", 0, _MAX_OBJECT_NUMBER)
     pattern_generation = _integer(record, "pattern_generation", 0, _MAX_GENERATION)
@@ -960,6 +977,9 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
         pattern_number == 0 and pattern_generation != 0
     ):
         raise _protocol("invalid worker shading pattern reference")
+    # Only a shading pattern may hold its shading as a direct dictionary.
+    if shading_number == 0 and (kind != "pattern" or shading_generation != 0):
+        raise _protocol("invalid worker shading reference")
     protected_role = _boolean(record, "protected_role")
     if protected_role != owner.protected:
         raise _protocol("worker shading protection differs from invocation")
@@ -974,6 +994,59 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
         intent=_label(record, "intent", _INTENTS),
         overprint=_boolean(record, "overprint"),
         transparent=_boolean(record, "transparent"),
+        protected_role=protected_role,
+    )
+
+
+_BLEND_MODES = frozenset(
+    {
+        "/Normal",
+        "/Compatible",
+        "/Multiply",
+        "/Screen",
+        "/Darken",
+        "/Lighten",
+        "/ColorDodge",
+        "/ColorBurn",
+        "/Overlay",
+        "/HardLight",
+        "/Hue",
+        "/Saturation",
+        "/Color",
+        "/Luminosity",
+    }
+)
+_MAX_BLEND_MODES = 16
+
+
+def _parse_blend(record: dict[str, object], page: _PageRecords) -> IsolatedBlend:
+    invocation = _integer(record, "invocation", 0, len(page.invocations) - 1)
+    operator_span = _integer(record, "operator_span", 0, len(page.spans) - 1)
+    owner = page.invocations[invocation]
+    if not owner.owns(operator_span) or page.spans[operator_span].raw != b"gs":
+        raise _protocol("invalid worker blend caller")
+    number = _integer(record, "state_object", 0, _MAX_OBJECT_NUMBER)
+    generation = _integer(record, "state_generation", 0, _MAX_GENERATION)
+    if number == 0 and generation != 0:
+        raise _protocol("invalid worker blend state reference")
+    modes = _field(record, "modes")
+    if (
+        not isinstance(modes, list)
+        or not 0 < len(modes) <= _MAX_BLEND_MODES
+        or not all(isinstance(mode, str) and mode in _BLEND_MODES for mode in modes)
+        or all(mode in ("/Normal", "/Compatible") for mode in modes)
+    ):
+        raise _protocol("invalid worker blend modes")
+    protected_role = _boolean(record, "protected_role")
+    if protected_role != owner.protected:
+        raise _protocol("worker blend protection differs from invocation")
+    return IsolatedBlend(
+        instruction=_integer(record, "instruction", 0, len(page.spans)),
+        resource=_resource(record, "resource"),
+        state=(number, generation) if number else None,
+        modes=tuple(modes),
+        operator_span=operator_span,
+        invocation=invocation,
         protected_role=protected_role,
     )
 
@@ -1071,6 +1144,9 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         _parse_shading(record, page)
         for record in _records(value["shadings"], "shadings", len(spans))
     )
+    blends = tuple(
+        _parse_blend(record, page) for record in _records(value["blends"], "blends", len(spans))
+    )
     blockers = tuple(
         _parse_blocker(record, len(spans))
         for record in _records(value["blockers"], "blockers", _MAX_RECORDED_BLOCKERS)
@@ -1100,6 +1176,7 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         ),
         images=images,
         shadings=shadings,
+        blends=blends,
     )
 
 

@@ -111,7 +111,9 @@ def test_shading_entries_may_be_indirect(tmp_path: Path, content_pdf: Build) -> 
 def test_indirect_javascript_actions_block_annotation_colors(content_pdf: Build) -> None:
     with pikepdf.open(BytesIO(content_pdf(b"0.2 g 1 1 2 2 re f"))) as pdf:
         action = pdf.make_indirect(
-            pikepdf.Dictionary(S=pikepdf.Name.JavaScript, JS=pikepdf.String("app.alert(1);"))
+            pikepdf.Dictionary(
+                S=pikepdf.Name.JavaScript, JS=pikepdf.String("event.target.fillColor = color.red;")
+            )
         )
         link = pikepdf.Dictionary(
             Type=pikepdf.Name.Annot,

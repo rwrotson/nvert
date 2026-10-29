@@ -308,8 +308,15 @@ def test_form_shading_inherits_page_resources(content_pdf: Build) -> None:
     verify_transform(source, _candidate(source, plan), plan)
 
 
-@pytest.mark.parametrize("state", [pikepdf.Dictionary(op=True), pikepdf.Dictionary(ca=0.5)])
-def test_non_affine_shading_composition_is_rejected(
+@pytest.mark.parametrize(
+    "state",
+    [
+        pikepdf.Dictionary(op=True),
+        pikepdf.Dictionary(ca=0.5),
+        pikepdf.Dictionary(RI=pikepdf.Name.AbsoluteColorimetric),
+    ],
+)
+def test_shading_composition_states_commute_with_inversion(
     content_pdf: Build, state: pikepdf.Dictionary
 ) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
@@ -332,4 +339,5 @@ def test_non_affine_shading_composition_is_rejected(
     source = content_pdf(b"/GS0 gs /S0 sh", resources=resources)
     plan = plan_bytes(source, Invert(canvas="preserve"))
 
-    assert RejectionCode.UNSUPPORTED_SHADING in {item.code for item in plan.blockers}
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)

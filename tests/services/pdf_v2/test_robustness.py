@@ -102,7 +102,7 @@ def test_verifier_rejects_qpdf_runtime_error(monkeypatch: pytest.MonkeyPatch) ->
     source, ref = _source()
     candidate = _comment_revision(source, ref)
 
-    def fail(_: object) -> bytes:
+    def fail(_: object, **__: object) -> bytes:
         raise RuntimeError("std::bad_cast")
 
     monkeypatch.setattr(verify_module, "_protected_stream_dictionary", fail)

@@ -263,8 +263,9 @@ TEST(InterpretTest, ReportsTextAndFontProblems) {
                 "BT /F3 12 Tf (a) Tj ET",
                 "<< /Font << /F3 << /Subtype /Type3 >> >> >>")),
             Codes({"UNSUPPORTED_TYPE3_FONT"}));
-  EXPECT_EQ(BlockerCodes(InterpretContent("BT /F9 12 Tf ET")),
-            Codes({"MISSING_RESOURCE"}));
+  // Viewers substitute a missing font, so its text keeps a recolorable color.
+  EXPECT_EQ(BlockerCodes(InterpretContent("BT /F9 12 Tf 1 g (a) Tj ET")),
+            Codes{});
   for (const char* font :
        {"BT 12 /F1 Tf ET", "BT /F1 Tf ET", "BT /F1 /F2 Tf ET"}) {
     EXPECT_EQ(BlockerCodes(InterpretContent(font)), Codes({"INVALID_CONTENT"}))
@@ -324,17 +325,47 @@ TEST(InterpretTest, CountsGraphicsStatesAndRejectsMissingOnes) {
             Codes({"MISSING_RESOURCE", "INVALID_CONTENT", "INVALID_CONTENT"}));
 }
 
-TEST(InterpretTest, RejectsNonNormalBlendModes) {
+TEST(InterpretTest, RecordsBlendModesWithInversionDuals) {
   const PageInterpretation page = InterpretWithResources(
-      "/N gs /C gs /A gs /M gs /X gs /E gs /I gs",
+      "/N gs /C gs /A gs /M gs /X gs /E gs /I gs /D gs /S gs",
       "<< /ExtGState << /N << /BM /Normal /ca 0.5 >> /C << /BM /Compatible >> "
       "/A << /BM [/Normal /Compatible] >> /M << /BM /Multiply >> "
-      "/X << /BM [/Normal /Screen] >> /E << /BM [] >> /I << /BM 1 >> >> >>");
+      "/X << /BM [/Normal /Screen] >> /E << /BM [] >> /I << /BM 1 >> "
+      "/D << /BM /Difference >> /S << /BM [/Luminosity /SoftLight] >> >> >>");
 
   EXPECT_EQ(BlockerCodes(page),
             Codes({"UNSUPPORTED_BLEND_MODE", "UNSUPPORTED_BLEND_MODE",
                    "UNSUPPORTED_BLEND_MODE", "UNSUPPORTED_BLEND_MODE"}));
-  EXPECT_EQ(Raw(page, static_cast<std::size_t>(page.blockers[0].span)), "gs");
+  EXPECT_EQ(page.blockers[0].message, "blend mode has no inversion dual");
+  ASSERT_EQ(page.blends.size(), 2);
+  EXPECT_EQ(page.blends[0].resource, "/M");
+  EXPECT_EQ(page.blends[0].modes, Codes({"/Multiply"}));
+  EXPECT_EQ(page.blends[0].state_object, 0);
+  EXPECT_EQ(page.blends[1].modes, Codes({"/Normal", "/Screen"}));
+  EXPECT_EQ(Raw(page, page.blends[1].operator_span), "gs");
+  EXPECT_FALSE(page.blends[1].protected_role);
+}
+
+TEST(InterpretTest, RejectsBlendModesInSubtractiveGroups) {
+  TestPdf pdf;
+  const QPDFObjectHandle resources =
+      pdf.Parse("<< /ExtGState << /M << /BM /Multiply >> >> /XObject << >> >>");
+  resources.getKey("/XObject")
+      .replaceKey("/Rgb",
+                  pdf.Stream("/M gs",
+                             "<< /Subtype /Form /Group << /CS /DeviceRGB "
+                             ">> /Resources << /ExtGState << /M << /BM "
+                             "/Multiply >> >> >> >>"));
+  QPDFObjectHandle page = pdf.AddPage({"/M gs /Rgb Do"}, resources);
+  page.replaceKey("/Group", pdf.Parse("<< /CS /DeviceCMYK >>"));
+
+  const PageInterpretation result = pdf.Interpret();
+
+  EXPECT_EQ(BlockerCodes(result), Codes({"UNSUPPORTED_BLEND_MODE"}));
+  EXPECT_EQ(result.blockers[0].message,
+            "non-normal blend mode in a subtractive group");
+  ASSERT_EQ(result.blends.size(), 1);
+  EXPECT_EQ(result.blends[0].invocation, 1);
 }
 
 TEST(InterpretTest, GraphicsStateFontTracksType3AcrossSaveRestore) {
@@ -425,10 +456,10 @@ TEST(InterpretTest, RejectsInvalidColorOperands) {
   }
 }
 
-TEST(InterpretTest, RejectsColorOperatorsInsidePathObjects) {
+TEST(InterpretTest, AcceptsColorOperatorsInsidePathObjects) {
   const PageInterpretation page = InterpretContent("0 0 m 1 g 1 1 l f");
 
-  EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
+  EXPECT_EQ(BlockerCodes(page), Codes{});
   ASSERT_EQ(page.paints.size(), 1);
   EXPECT_EQ(page.paints[0].fill_source, 0);
 }
@@ -536,6 +567,28 @@ TEST(InterpretTest, RecordsExecutedShadingsAndRenderingState) {
   EXPECT_EQ(page.shadings[1].kind, "pattern");
   EXPECT_EQ(page.shadings[1].resource, "/P0");
   EXPECT_EQ(page.shadings[1].pattern_object, pattern.getObjGen().getObj());
+}
+
+TEST(InterpretTest, RecordsDirectShadingsOfIndirectPatterns) {
+  TestPdf pdf;
+  const QPDFObjectHandle pattern = pdf.Pdf().makeIndirectObject(
+      pdf.Parse("<< /PatternType 2 /Shading << /ShadingType 2 "
+                "/ColorSpace /DeviceRGB /Coords [0 0 10 10] >> >>"));
+  const QPDFObjectHandle resources = pdf.Parse("<< /Pattern << >> >>");
+  resources.getKey("/Pattern").replaceKey("/P0", pattern);
+  resources.getKey("/Pattern")
+      .replaceKey(
+          "/P1",
+          pdf.Parse("<< /PatternType 2 /Shading << /ShadingType 2 >> >>"));
+  pdf.AddPage({"/Pattern cs /P0 scn 0 0 10 10 re f /P1 scn 0 0 1 1 re f"},
+              resources);
+
+  const PageInterpretation page = pdf.Interpret();
+
+  EXPECT_EQ(BlockerCodes(page), Codes({"UNSUPPORTED_SHADING"}));
+  ASSERT_EQ(page.shadings.size(), 1);
+  EXPECT_EQ(page.shadings[0].shading_object, 0);
+  EXPECT_EQ(page.shadings[0].pattern_object, pattern.getObjGen().getObj());
 }
 
 TEST(InterpretTest, RejectsInvalidShadingOperandsAndResources) {

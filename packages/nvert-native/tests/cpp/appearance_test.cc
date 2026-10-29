@@ -117,7 +117,7 @@ TEST(AppearanceTest, RunsAppearancesInAnnotationAndEntryOrder) {
 TEST(AppearanceTest, StartsFromTheDefaultStateWithItsOwnResources) {
   AnnotatedPdf pdf("1 0 0 rg 1 w");
   pdf.Annotate(Entries({{"/N", pdf.Appearance("0 0 1 1 re f")}}));
-  pdf.Annotate(Entries({{"/N", pdf.Appearance("BT /F1 9 Tf (a) Tj ET")}}));
+  pdf.Annotate(Entries({{"/N", pdf.Appearance("/G0 gs 0 0 1 1 re f")}}));
 
   const PageInterpretation page = pdf.Interpret();
 
@@ -188,8 +188,8 @@ TEST(AppearanceTest, NeverRecordsTheBackgroundCandidate) {
 
 TEST(AppearanceTest, BlocksGroupsAndRecursion) {
   AnnotatedPdf pdf;
-  pdf.Annotate(Entries(
-      {{"/N", pdf.Appearance("", "<< /Group << /CS /DeviceCMYK >> >>")}}));
+  pdf.Annotate(
+      Entries({{"/N", pdf.Appearance("", "<< /Group << /CS /DeviceN >> >>")}}));
   QPDFObjectHandle recursive =
       pdf.Appearance("/Fm Do", "<< /Resources << /XObject << >> >> >>");
   recursive.getDict()
@@ -211,7 +211,7 @@ TEST(AppearanceTest, CapsRecordedGroupBlockers) {
   AnnotatedPdf pdf;
   for (std::size_t index = 0; index < kMaxRecordedBlockers + 1; ++index) {
     pdf.Annotate(Entries(
-        {{"/N", pdf.Appearance("", "<< /Group << /CS /DeviceCMYK >> >>")}}));
+        {{"/N", pdf.Appearance("", "<< /Group << /CS /DeviceN >> >>")}}));
   }
 
   InterpretLimits limits = DefaultLimits();

@@ -317,7 +317,8 @@ source_modules = [
 ]
 forbidden_modules = [
     "nvert.services.pdf_v2.annotations", "nvert.services.pdf_v2.appearances",
-    "nvert.services.pdf_v2.images", "nvert.services.pdf_v2.inline_images",
+    "nvert.services.pdf_v2.blends", "nvert.services.pdf_v2.images",
+    "nvert.services.pdf_v2.inline_images",
 ]
 # The verifier reads TransformPlan from the planner, which imports these modules.
 allow_indirect_imports = true

@@ -5,18 +5,24 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Literal
 
-from nvert.services.pdf_v2.annotations import plan_annotations
+from nvert.services.pdf_v2.annotations import AnnotationEdits, plan_annotations
 from nvert.services.pdf_v2.background import (
     PageBackground,
     canvas_failure,
     canvas_program,
     classify,
 )
+from nvert.services.pdf_v2.blends import plan_blends
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue, format_number, parse_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
-from nvert.services.pdf_v2.images import plan_images
-from nvert.services.pdf_v2.inline_images import InlineEdit, plan_inline_images
+from nvert.services.pdf_v2.images import ImageEdits, ImageFailure, plan_images
+from nvert.services.pdf_v2.inline_images import (
+    InlineEdit,
+    InlineEdits,
+    InlineFailure,
+    plan_inline_images,
+)
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.native import (
     NativeColorOp,
@@ -509,9 +515,15 @@ class _PagePlanner:
             return "text"
         return paint.kind
 
-    def _shading_pattern(self, paint: NativePaint) -> bool:
-        return any(
-            use.kind == "pattern" and use.operator_span == paint.operator_span
+    def _shading_channel(self, paint: NativePaint, source: int) -> bool:
+        """Report whether a channel paints a shading pattern, which shading edits recolor."""
+        if source < 0:
+            return False
+        op = self._page.color_ops[source]
+        return op.family == "Pattern" and any(
+            use.kind == "pattern"
+            and use.operator_span == paint.operator_span
+            and use.resource == op.resource
             for use in self._page.shadings
         )
 
@@ -547,14 +559,18 @@ class _PagePlanner:
         changes: dict[_UseKey, tuple[ColorValue, ColorValue]] = {}
         changed_paints: set[int] = set()
         for index, paint in enumerate(self._page.paints):
-            if self._shading_pattern(paint):
+            # A stroke may still change where only the fill paints a shading pattern.
+            channels = [
+                key for key in self._channels(paint) if not self._shading_channel(paint, key[1])
+            ]
+            if not channels and self._channels(paint):
                 continue
             self._tally.paints += 1
             selected = self._selector.selects(self._role(paint)) and (
                 self._only is None or index in self._only
             )
             self._tally.paints_selected += selected
-            for key in self._channels(paint):
+            for key in channels:
                 groups[key].append((index, selected))
                 change = self._collect_channel(paint, key, selected)
                 if change is not None:
@@ -754,6 +770,27 @@ def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> li
     return blockers
 
 
+def _page_object_uses(page: NativePage) -> set[ObjectRef]:
+    """Return the images, shadings, patterns, and blend states that one page uses."""
+    uses = {
+        ObjectRef(image.object_number, image.generation)
+        for image in page.images
+        if image.object_number
+    }
+    for use in page.shadings:
+        uses.add(ObjectRef(*use.shading))
+        if use.pattern is not None:
+            uses.add(ObjectRef(*use.pattern))
+    for blend in page.blends:
+        owner = page.invocations[blend.invocation]
+        uses.add(
+            ObjectRef(*blend.state)
+            if blend.state is not None
+            else ObjectRef(owner.object_number, owner.generation)
+        )
+    return uses
+
+
 def _unselected_uses(
     inventory: DocumentInventory,
     pages: tuple[NativePage, ...],
@@ -763,13 +800,7 @@ def _unselected_uses(
     for page in pages:
         if page.page_index in selected:
             continue
-        unselected_uses.update(
-            ObjectRef(image.object_number, image.generation)
-            for image in page.images
-            if image.object_number
-        )
-        for use in page.shadings:
-            unselected_uses.add(ObjectRef(*use.shading))
+        unselected_uses.update(_page_object_uses(page))
     for page_index, annotations in enumerate(inventory.page_annotations):
         if page_index in selected:
             continue
@@ -924,6 +955,51 @@ class _Pages:
             return
         tagged = self.inventory.catalog_features.structure_tree
         self.canvases.append((page.page_index, canvas_program(geometry, color, tagged=tagged)))
+
+
+def _object_blockers(
+    images: ImageEdits, inline: InlineEdits, annotations: AnnotationEdits
+) -> list[PlanBlocker]:
+    """Report image, inline image, and annotation failures as plan blockers."""
+    failures: list[ImageFailure | InlineFailure] = [*images.failures, *inline.failures]
+    blockers = [
+        PlanBlocker(
+            RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM,
+            item.page_index,
+            item.ref,
+            item.offset,
+            item.message,
+        )
+        for item in failures
+    ]
+    blockers.extend(
+        PlanBlocker(
+            RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
+            item.page_index,
+            item.ref,
+            None,
+            item.message,
+        )
+        for item in annotations.failures
+    )
+    return blockers
+
+
+def _located_blocker(
+    pages: tuple[NativePage, ...],
+    code: RejectionCode,
+    page_index: int | None,
+    span_index: int | None,
+    message: str,
+) -> PlanBlocker:
+    """Locate a blocker at a native span when the page and span are known."""
+    if page_index is None or span_index is None:
+        return PlanBlocker(code, page_index, None, None, message)
+    page = pages[page_index]
+    span = page.spans[span_index]
+    return PlanBlocker(
+        code, page_index, _ref(span), span.offset, message, _invocation_path(page, span_index)
+    )
 
 
 def _background_blocker(page: NativePage, background: PageBackground, message: str) -> PlanBlocker:
@@ -1096,38 +1172,16 @@ def _plan_strict_bytes(
             grouped_inline[edit.page_index].append(edit)
         pages.inline_edits = {index: tuple(edits) for index, edits in grouped_inline.items()}
         annotation_result = plan_annotations(source, inventory, operation, policy)
+        blend_result = plan_blends(source, inventory, operation, policy, chosen)
+        blockers.extend(
+            _located_blocker(
+                native.pages, item.code, item.page_index, item.span_index, item.message
+            )
+            for item in blend_result.failures
+        )
         images_recolored = image_result.recolored
         inline_recolored = len(inline_result.edits)
-        blockers.extend(
-            PlanBlocker(
-                RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM,
-                item.page_index,
-                item.ref,
-                item.offset,
-                item.message,
-            )
-            for item in image_result.failures
-        )
-        blockers.extend(
-            PlanBlocker(
-                RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM,
-                item.page_index,
-                item.ref,
-                item.offset,
-                item.message,
-            )
-            for item in inline_result.failures
-        )
-        blockers.extend(
-            PlanBlocker(
-                RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
-                item.page_index,
-                item.ref,
-                None,
-                item.message,
-            )
-            for item in annotation_result.failures
-        )
+        blockers.extend(_object_blockers(image_result, inline_result, annotation_result))
         _plan_selected_pages(pages, native.pages, selected)
         blockers.extend(
             _selection_blockers(
@@ -1138,6 +1192,7 @@ def _plan_strict_bytes(
                     *shading_result.revisions,
                     *image_result.revisions,
                     *annotation_result.revisions,
+                    *blend_result.revisions,
                 ),
                 shading_result.revisions,
             )
@@ -1154,8 +1209,12 @@ def _plan_strict_bytes(
                 *shading_result.revisions,
                 *image_result.revisions,
                 *annotation_result.revisions,
+                *blend_result.revisions,
             )
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
+            # XFA-aware viewers would show the original form over a recolored document.
+            if annotation_result.form is not None and (revisions or object_revisions or canvases):
+                object_revisions = (*object_revisions, annotation_result.form)
             affected = tuple(
                 sorted(
                     {
@@ -1163,6 +1222,7 @@ def _plan_strict_bytes(
                         *shading_result.affected_pages,
                         *image_result.affected_pages,
                         *annotation_result.affected_pages,
+                        *blend_result.affected_pages,
                         *(index for index, _ in pages.canvases),
                     }
                 )

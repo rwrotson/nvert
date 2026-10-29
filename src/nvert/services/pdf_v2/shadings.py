@@ -30,7 +30,15 @@ from nvert.services.pdf_v2.types import (
     ObjectRef,
     ObjectRevision,
 )
-from nvert.services.pdf_v2.writer import _entry, _object_entries, _open_source, _raw_entries_at
+from nvert.services.pdf_v2.writer import (
+    _entry,
+    _object_entries,
+    _open_source,
+    _raw_array_items,
+    _raw_dict,
+    _raw_entries_at,
+    _referenced_value,
+)
 
 _MESH_TYPES = frozenset({4, 5, 6, 7})
 _BITS_COMPONENT = frozenset({1, 2, 4, 8, 12, 16})
@@ -137,19 +145,6 @@ def _range_values(values: list[Decimal], target: tuple[Decimal, ...] | None) -> 
     ]
 
 
-def _raw_dict(entries: tuple[tuple[bytes, bytes], ...], changes: dict[str, bytes]) -> bytes:
-    seen: set[str] = set()
-    values = []
-    for key, original in entries:
-        name = key.decode("latin-1")
-        values.append(key + b" " + changes.get(name, original))
-        seen.add(name)
-    values.extend(
-        name.encode("latin-1") + b" " + value for name, value in changes.items() if name not in seen
-    )
-    return b"<< " + b" ".join(values) + b" >>"
-
-
 class ShadingPlanner:
     """Build exact object revisions from independently resolved shading resources."""
 
@@ -170,6 +165,8 @@ class ShadingPlanner:
         self._shading_refs: set[ObjectRef] = set()
         self._shading_parents: set[ObjectRef] = set()
         self._function_refs: set[ObjectRef] = set()
+        # Shading patterns whose direct shading may own the functions it references.
+        self._nested_patterns: set[ObjectRef] = set()
 
     def _read(self, stream: StreamObject) -> bytes:
         ref = stream.indirect_reference
@@ -250,7 +247,7 @@ class ShadingPlanner:
         elif data.kind == _EXPONENTIAL:
             changes.update(self._exponential_change(data.entries, data.request))
         elif data.kind == _STITCHING:
-            self._stitching_children(data.value, data.request)
+            changes.update(self._stitching_children(data, data.request))
         elif data.kind == _CALCULATOR:
             self._calculator_data(data.value, data.ref, data.request)
         else:
@@ -289,15 +286,33 @@ class ShadingPlanner:
             "/C1": _array(_map_values(_number_array(last, request.outputs), request.target)),
         }
 
-    def _stitching_children(self, function: DictionaryObject, request: _FunctionRequest) -> None:
-        children = function.get("/Functions")
-        if not isinstance(children, ArrayObject) or any(
-            not isinstance(child, IndirectObject) for child in children
-        ):
-            raise _unsupported("stitching function needs indirect children")
+    def _stitching_children(
+        self, data: _FunctionData, request: _FunctionRequest
+    ) -> dict[str, bytes]:
+        """Plan each child; direct children are rewritten inside the /Functions array."""
+        children = data.value.get("/Functions")
+        if isinstance(children, IndirectObject):
+            # The shared array is owned like a function, so its other users must be selected.
+            self._function_refs.add(ObjectRef(children.idnum, children.generation))
+            children = children.get_object()
+        raw = _entry(data.entries, "/Functions")
+        # Rewritten direct children replace an indirect array with a direct one.
+        raw = None if raw is None else _referenced_value(self._snapshot, raw)
+        if not isinstance(children, ArrayObject) or raw is None or not raw.startswith(b"["):
+            raise _unsupported("stitching function children are not an array")
+        items = _raw_array_items(raw)
+        if len(items) != len(children):
+            raise ShadingError(RejectionCode.PARSER_DISAGREEMENT, "stitching children differ")
         child_request = _FunctionRequest(1, request.outputs, request.target, request.depth + 1)
-        for child in children:
-            self._function(child, b"", child_request)
+        updated = []
+        for child, item in zip(children, items, strict=True):
+            if not isinstance(child, IndirectObject) and not item.startswith(b"<<"):
+                raise _unsupported("stitching function child is not a dictionary")
+            inline = self._function(child, item, child_request)
+            updated.append(item if inline is None else inline)
+        if updated == list(items):
+            return {}
+        return {"/Functions": b"[" + b" ".join(updated) + b"]"}
 
     def _calculator_data(
         self, function: DictionaryObject, ref: ObjectRef | None, request: _FunctionRequest
@@ -357,17 +372,11 @@ class ShadingPlanner:
         if not isinstance(entry, IndirectObject):
             raise _unsupported("shading resource is not indirect")
         if use.kind == "pattern":
-            if use.pattern != (entry.idnum, entry.generation):
-                raise ShadingError(RejectionCode.PARSER_DISAGREEMENT, "shading pattern differs")
-            pattern = entry.get_object()
-            if (
-                not isinstance(pattern, DictionaryObject)
-                or pattern.get("/PatternType") != _SHADING_PATTERN
-            ):
-                raise _unsupported("shading pattern is invalid")
-            entry = pattern.raw_get("/Shading")
-            if not isinstance(entry, IndirectObject):
-                raise _unsupported("pattern shading is not indirect")
+            pattern_ref, nested = self._pattern_shading(use, entry)
+            if not isinstance(nested, IndirectObject):
+                # A direct shading is revised through its pattern.
+                return pattern_ref, nested
+            entry = nested
         ref = ObjectRef(entry.idnum, entry.generation)
         if use.shading != (ref.number, ref.generation):
             raise ShadingError(RejectionCode.PARSER_DISAGREEMENT, "shading resource differs")
@@ -375,6 +384,27 @@ class ShadingPlanner:
         if not isinstance(shading, DictionaryObject):
             raise _unsupported("shading is not a dictionary")
         return ref, shading
+
+    @staticmethod
+    def _pattern_shading(
+        use: NativeShading, entry: IndirectObject
+    ) -> tuple[ObjectRef, IndirectObject | DictionaryObject]:
+        """Return a shading pattern and its indirect or direct shading."""
+        if use.pattern != (entry.idnum, entry.generation):
+            raise ShadingError(RejectionCode.PARSER_DISAGREEMENT, "shading pattern differs")
+        pattern = entry.get_object()
+        if (
+            not isinstance(pattern, DictionaryObject)
+            or pattern.get("/PatternType") != _SHADING_PATTERN
+        ):
+            raise _unsupported("shading pattern is invalid")
+        shading = pattern.raw_get("/Shading")
+        direct = isinstance(shading, DictionaryObject) and not isinstance(shading, StreamObject)
+        if direct and use.shading == (0, 0):
+            return ObjectRef(entry.idnum, entry.generation), shading
+        if not isinstance(shading, IndirectObject):
+            raise _unsupported("pattern shading is not indirect")
+        return ObjectRef(entry.idnum, entry.generation), shading
 
     def _space(
         self, resources: DictionaryObject, shading: DictionaryObject
@@ -407,13 +437,27 @@ class ShadingPlanner:
             )
         return channels, value.components
 
+    def _shading_entries(self, ref: ObjectRef, nested: bool) -> tuple[tuple[bytes, bytes], ...]:
+        """Return the raw entries of a shading object or of a pattern's direct shading."""
+        entries = _object_entries(self._snapshot, ref)
+        if not nested:
+            return entries
+        raw = _entry(entries, "/Shading")
+        if raw is None or not raw.startswith(b"<<"):
+            raise _unsupported("pattern shading is not a direct dictionary")
+        return _raw_entries_at(raw, 0)
+
     def _transform(self, page: NativePage, use: NativeShading) -> ObjectRef:
-        if use.intent == "AbsoluteColorimetric" or use.overprint or use.transparent:
-            raise _unsupported("shading rendering state is not qualified")
+        # Constant alpha, soft masks, and groups composite affinely, overprint has no effect
+        # in Gray and RGB, and Device spaces ignore the rendering intent.
         resources = self._resources(page, use)
         ref, shading = self._resolve(page, use)
-        self._shading_refs.add(ref)
-        self._shading_parents.add(self._shading_parent(page, use, resources))
+        nested = use.shading == (0, 0)
+        if nested:
+            self._nested_patterns.add(ref)
+        else:
+            self._shading_refs.add(ref)
+            self._shading_parents.add(self._shading_parent(page, use, resources))
         channels, target = self._space(resources, shading)
         kind = shading.get("/ShadingType")
         if not isinstance(kind, int) or kind not in range(1, 8):
@@ -421,7 +465,7 @@ class ShadingPlanner:
         data = _ShadingData(
             ref,
             shading,
-            _object_entries(self._snapshot, ref),
+            self._shading_entries(ref, nested),
             kind,
             channels,
             target,
@@ -432,6 +476,8 @@ class ShadingPlanner:
         changes = self._mesh_change(data) if kind in _MESH_TYPES else {}
         changes.update(self._function_entry(data))
         changes.update(self._background_change(data))
+        if nested and changes:
+            changes = {"/Shading": _raw_dict(data.entries, changes)}
         self._merge(ref, changes)
         return ref
 
@@ -542,7 +588,7 @@ class ShadingPlanner:
 
     def _check_function_ownership(self) -> None:
         """Reject a rewritten function that another PDF feature also references."""
-        allowed = self._function_refs | self._shading_refs
+        allowed = self._function_refs | self._shading_refs | self._nested_patterns
         for parent in self._inventory.reachable_refs:
             refs = self._references(self._object(parent))
             shared = refs & self._function_refs if parent not in allowed else set()
