@@ -9,6 +9,12 @@ from nvert.services.errors import ServiceError
 from nvert.services.pdf_v2.errors import PdfV2Error, RejectionCode, VerificationError
 from nvert.utils.output import OutputFormat, error_json
 
+_HINTS = {
+    RejectionCode.MISSING_SOURCE_PROFILE: (
+        "Pass --cmyk-profile PATH, or --cmyk-conversion formula to accept approximate colors."
+    ),
+}
+
 
 class ServiceErrorCommand(TyperCommand):
     """Report service errors on stderr and exit with their exit code."""
@@ -36,13 +42,16 @@ class PdfV2ErrorGroup(TyperGroup):
             return super().invoke(ctx)
         except PdfV2Error as error:
             app_context = ctx.find_object(AppContext)
+            hint = _HINTS.get(error.code)
             if app_context is not None and app_context.output_format == OutputFormat.json:
-                typer.echo(
-                    json.dumps({"error": {"code": error.code.value, "message": str(error)}}),
-                    err=True,
-                )
+                payload = {"code": error.code.value, "message": str(error)}
+                if hint is not None:
+                    payload["hint"] = hint
+                typer.echo(json.dumps({"error": payload}), err=True)
             else:
                 typer.echo(f"Error [{error.code.value}]: {error}", err=True)
+                if hint is not None:
+                    typer.echo(f"Hint: {hint}", err=True)
             if isinstance(error, VerificationError):
                 code = 5
             elif error.code in {

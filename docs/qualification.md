@@ -165,3 +165,12 @@ quarter-turn rotation are now placed like the other engines, and PDF.js loads it
 image decoders, without which CCITT, JBIG2, and JPX images rendered blank. A render worker killed
 mid-write now leaves no partial result archive. The run and its report stay under the ignored
 local corpus directory.
+
+The opt-in `--cmyk-conversion formula` was measured on 2026-10-29 against the 171 full-tier files
+rejected only for `MISSING_SOURCE_PROFILE`, on the first page and the same five engines at 144 DPI.
+The formula let 62 of them publish; 85 stopped at `UNSUPPORTED_COLOR_CHANGE`, mostly overprint and
+color space changes, and 24 at other existing blockers. Fifty of the 62 matched the expected
+pixels in every engine. The other 12 matched exactly only in MuPDF, which runs with ICC disabled
+and uses the formula itself; PDFium, Poppler, PDF.js, and PDFKit each convert DeviceCMYK their own
+way and differed from the expected pixels by up to 71 levels. This confirms that formula results
+are approximate outside formula-based renderers.

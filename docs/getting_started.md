@@ -52,8 +52,9 @@ uv run nvert --show-completion
 
 `nvert INPUT` and the V1 `--images decode|pixels` modes are no longer CLI forms. V2 uses
 `--images skip|recolor`; recoloring is verified and unsupported requested edits are rejected.
-The current CLI also supports `--dry-run`, `--report`, `--overwrite`, and `--cmyk-profile` on
-relevant color commands. Reports are versioned JSON and cannot overwrite an existing file without
+The current CLI also supports `--dry-run`, `--report`, `--overwrite`, `--cmyk-profile`, and
+`--cmyk-conversion formula` on relevant color commands. The formula converts DeviceCMYK without a
+source profile approximately and marks the result as approximate. Reports are versioned JSON and cannot overwrite an existing file without
 `--overwrite`. Page selection and partial output remain in development.
 
 `--password-file` reads a UTF-8 password, removing one trailing newline;

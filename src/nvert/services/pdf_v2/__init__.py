@@ -7,6 +7,7 @@ from nvert.services.pdf_v2.lexical import validate_decoded_page_spans, validate_
 from nvert.services.pdf_v2.operations import (
     Background,
     CanvasPolicy,
+    CmykConversion,
     ColorOperation,
     ImagePolicy,
     Invert,
@@ -55,6 +56,7 @@ __all__ = [
     "Background",
     "CanvasPolicy",
     "CatalogFeatures",
+    "CmykConversion",
     "ColorOperation",
     "ColorValue",
     "DocumentInventory",

@@ -18,9 +18,10 @@ from nvert.services.pdf_v2.colors import ColorValue, parse_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
 from nvert.services.pdf_v2.native import NativeColorOp, NativePage
-from nvert.services.pdf_v2.operations import PaintOperation
+from nvert.services.pdf_v2.operations import CmykConversion, PaintOperation
 from nvert.services.pdf_v2.profiles import SCREEN_TOLERANCE, ProfileRejection, ScreenTable
 from nvert.services.pdf_v2.spaces import (
+    CMYK_FORMULA,
     BaseColor,
     CieSpace,
     CieSpec,
@@ -87,7 +88,10 @@ class SpaceBuilder:
     """Build color spaces from one independent reader, caching streams and spaces."""
 
     def __init__(
-        self, decoder: IndependentContentDecoder, cmyk_profile: bytes | None = None
+        self,
+        decoder: IndependentContentDecoder,
+        cmyk_profile: bytes | None = None,
+        cmyk_conversion: CmykConversion = "profile",
     ) -> None:
         self._decoder = decoder
         self._streams: dict[ObjectRef, bytes] = {}
@@ -95,19 +99,22 @@ class SpaceBuilder:
         self._spaces: dict[int, Space | SpaceError] = {}
         self._defaults: dict[tuple[int, DeviceFamily], DeviceSpace | SpaceError] = {}
         self._supplied = cmyk_profile
+        self._conversion = cmyk_conversion
         self._extra: dict[CieSpec, bytes] = {}
         self._cmyk: CieSpec | None = None
         self._cmyk_resolved = False
 
     @property
     def cmyk(self) -> CieSpec | None:
-        """Return the document's CMYK profile: the output intent's, else the supplied one."""
+        """Return the document's CMYK space: the output intent's, the supplied, or the formula."""
         if not self._cmyk_resolved:
             self._cmyk_resolved = True
             self._cmyk = self._output_intent()
             if self._cmyk is None and self._supplied is not None:
                 self._cmyk = CieSpec("icc", 4, (), None, hashlib.sha256(self._supplied).hexdigest())
                 self._extra[self._cmyk] = self._supplied
+            if self._cmyk is None and self._conversion == "formula":
+                self._cmyk = CMYK_FORMULA
         return self._cmyk
 
     def _output_intent(self) -> CieSpec | None:
@@ -324,13 +331,14 @@ class ColorResolver:
         *,
         canvas: ColorValue | None = None,
         cmyk_profile: bytes | None = None,
+        cmyk_conversion: CmykConversion = "profile",
     ) -> ColorResolver:
         """Resolve every color op, convert its colors, and encode the operation's targets.
 
         A canvas color is also encoded in each page's DefaultRGB space.
         """
         resolver = cls(decoder, policy)
-        builder = SpaceBuilder(decoder, cmyk_profile)
+        builder = SpaceBuilder(decoder, cmyk_profile, cmyk_conversion)
         resolver._builder = builder
         for page in pages:
             resolver._resolve_page(page, builder)

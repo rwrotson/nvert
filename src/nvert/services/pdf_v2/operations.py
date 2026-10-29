@@ -15,6 +15,8 @@ def _check_rgb8(value: RGB8) -> None:
 
 type CanvasPolicy = Literal["invert", "preserve"]
 type ImagePolicy = Literal["skip", "recolor"]
+# How DeviceCMYK colors without a source profile convert: rejected, or by the ISO 32000 formula.
+type CmykConversion = Literal["profile", "formula"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,6 +124,7 @@ class TransformPolicy:
     max_pages_per_worker: int = 32
     # A CMYK ICC profile for DeviceCMYK colors without DefaultCMYK or an output intent.
     cmyk_profile: bytes | None = field(default=None, repr=False)
+    cmyk_conversion: CmykConversion = "profile"
 
     def __post_init__(self) -> None:
         if self.images not in ("skip", "recolor"):
@@ -136,5 +139,7 @@ class TransformPolicy:
             raise ValueError("partial mode must be a boolean")
         if self.cmyk_profile is not None and type(self.cmyk_profile) is not bytes:
             raise ValueError("CMYK profile must be bytes")
+        if self.cmyk_conversion not in ("profile", "formula"):
+            raise ValueError("CMYK conversion must be 'profile' or 'formula'")
         if type(self.max_pages_per_worker) is not int or self.max_pages_per_worker <= 0:
             raise ValueError("worker page chunk must be a positive integer")

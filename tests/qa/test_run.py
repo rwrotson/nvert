@@ -590,6 +590,30 @@ def test_invert_check_plans_with_the_run_image_policy(
     assert policies == [images]
 
 
+def test_formula_run_has_its_own_identity_and_converts_cmyk(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    root = tmp_path / "corpus"
+    _lock_fixture(root, make_pdf(b"0 0 0 1 k 0 0 10 10 re f\n"))
+
+    strict = run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+    formula = run_corpus(
+        root, tier="smoke", checks=("structure",), jobs=1, cmyk_conversion="formula"
+    )
+
+    assert strict != formula
+    statuses = [
+        {
+            record["check"]: record["status"]
+            for record in map(json.loads, path.read_text().splitlines())
+        }
+        for path in (strict, formula)
+    ]
+    assert [item["invert"] for item in statuses] == ["REJECTED", "PASS"]
+    with pytest.raises(ValueError, match="CMYK conversion"):
+        run_corpus(root, tier="smoke", checks=("structure",), cmyk_conversion="naive")  # type: ignore[arg-type]  # checks the runtime guard
+
+
 def test_run_rejects_an_unknown_image_policy(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="image policy"):
         run_corpus(tmp_path, tier="smoke", checks=("structure",), images="decode")  # type: ignore[arg-type]  # checks the runtime guard

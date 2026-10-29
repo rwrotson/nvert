@@ -1524,8 +1524,8 @@ def _check_contract(
         IndependentContentDecoder(candidate, inventories[1], policy=policy),
     )
     builders = (
-        SpaceBuilder(decoders[0], plan.cmyk_profile),
-        SpaceBuilder(decoders[1], plan.cmyk_profile),
+        SpaceBuilder(decoders[0], plan.cmyk_profile, plan.cmyk_conversion),
+        SpaceBuilder(decoders[1], plan.cmyk_profile, plan.cmyk_conversion),
     )
     changed = {revision.stream for revision in plan.revisions}
     changed_objects = {revision.ref for revision in plan.object_revisions}

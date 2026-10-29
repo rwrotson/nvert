@@ -28,6 +28,7 @@ from nvert.services.pdf_v2.native import (
 )
 from nvert.services.pdf_v2.operations import (
     Background,
+    CmykConversion,
     ColorOperation,
     ImagePolicy,
     Invert,
@@ -40,7 +41,7 @@ from nvert.services.pdf_v2.profiles import ColorProfile, profile_of
 from nvert.services.pdf_v2.resolve import ColorResolver, numeric_spans, paint_target
 from nvert.services.pdf_v2.routing import PatchKey, RoutedPage, route_streams
 from nvert.services.pdf_v2.shadings import plan_shadings
-from nvert.services.pdf_v2.spaces import CieSpec, Components, SpaceError
+from nvert.services.pdf_v2.spaces import CMYK_FORMULA, CieSpec, Components, SpaceError
 from nvert.services.pdf_v2.types import (
     ContentRevision,
     DocumentInventory,
@@ -52,6 +53,8 @@ from nvert.services.pdf_v2.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+_CMYK_CHANNELS = 4
 
 PLAN_SCHEMA_VERSION = 9
 _INITIAL = -1
@@ -80,6 +83,9 @@ _SPACE_ASSUMPTIONS = {
     "cmyk": "CMYK colors are converted with Little CMS {version} through their DefaultCMYK,"
     " embedded, output intent, or supplied profile, using the relative colorimetric intent"
     " without black-point compensation; overprint scopes keep them unchanged",
+    "cmyk_formula": "DeviceCMYK colors without a source profile are converted with the ISO 32000"
+    " DeviceCMYK to DeviceRGB formula; this approximates viewers that convert CMYK through a"
+    " profile, which can show different colors",
 }
 
 type Channel = Literal["fill", "stroke"]
@@ -149,6 +155,9 @@ class TransformPlan:
     profiles: tuple[ColorProfile, ...]
     # The supplied CMYK profile, which verification needs to convert the same colors.
     cmyk_profile: bytes | None = field(repr=False)
+    cmyk_conversion: CmykConversion
+    # Whether a selected color was converted by an approximation, the DeviceCMYK formula.
+    approximate: bool
     revisions: tuple[ContentRevision, ...]
     object_revisions: tuple[ObjectRevision, ...]
     # Clones and copy-on-write resources that route selected invocations to edited copies.
@@ -552,7 +561,9 @@ class _PagePlanner:
         if paint.intent == "RelativeColorimetric" or not specs:
             return
         absolute = paint.intent == "AbsoluteColorimetric"
-        if absolute or any(spec.channels == 4 for spec in specs):  # noqa: PLR2004 - CMYK LUTs
+        # CMYK profiles are LUTs whose intents differ; the CMYK formula has no intent.
+        lut = any(spec.kind == "icc" and spec.channels == _CMYK_CHANNELS for spec in specs)
+        if absolute or lut:
             self._block(
                 RejectionCode.UNSUPPORTED_COLOR_SPACE,
                 paint.operator_span,
@@ -1010,6 +1021,7 @@ def _color_resolver(
         _paint_operation(operation),
         canvas=None if canvas is None else ColorValue.from_rgb8(canvas, "DeviceRGB"),
         cmyk_profile=policy.cmyk_profile,
+        cmyk_conversion=policy.cmyk_conversion,
     )
 
 
@@ -1028,12 +1040,14 @@ def _space_kinds(tally: _Tally) -> list[str]:
     kinds = []
     if any(spec.kind == "icc" for spec in tally.specs):
         kinds.append("icc")
-    if any(spec.kind != "icc" for spec in tally.specs):
+    if any(spec.kind not in ("icc", "cmyk_formula") for spec in tally.specs):
         kinds.append("cie")
     if tally.colorants:
         kinds.append("colorant")
-    if any(spec.channels == 4 for spec in tally.specs):  # noqa: PLR2004 - CMYK profiles
+    if any(spec.kind == "icc" and spec.channels == _CMYK_CHANNELS for spec in tally.specs):
         kinds.append("cmyk")
+    if CMYK_FORMULA in tally.specs:
+        kinds.append("cmyk_formula")
     return kinds
 
 
@@ -1240,6 +1254,8 @@ def _plan_strict_bytes(
         lcms_version=lcms_version,
         profiles=_profiles(tally.specs),
         cmyk_profile=policy.cmyk_profile,
+        cmyk_conversion=policy.cmyk_conversion,
+        approximate=CMYK_FORMULA in tally.specs,
         revisions=revisions,
         object_revisions=object_revisions,
         isolation=isolation,
@@ -1303,6 +1319,7 @@ def plan_bytes(
                 skipped_pages=tuple(sorted(skipped)),
                 skipped_blockers=tuple(diagnostics),
                 assumptions=(),
+                approximate=False,
                 profiles=(),
                 revisions=(),
                 object_revisions=(),

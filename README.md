@@ -51,6 +51,7 @@ nvert invert input.pdf --allow-partial --report partial.json
 | `--report` | — | unset | Write a versioned JSON inventory, plan, or result report |
 | `--overwrite` | — | off | Replace an existing output after verification |
 | `--cmyk-profile` | — | unset | Supply a CMYK ICC profile when required |
+| `--cmyk-conversion` | — | `profile` | `formula` converts unprofiled DeviceCMYK approximately |
 | `--password-file` | — | unset | Read a UTF-8 PDF password from a file |
 | `--password-prompt` | — | off | Read a PDF password from an interactive terminal |
 | `--output-format` | `-f` | `text` | `text` (Rich) or `json` (stdout) |
@@ -61,6 +62,13 @@ nvert invert input.pdf --allow-partial --report partial.json
 The old `nvert INPUT` form and `--images decode|pixels` belong to V1. The new `recolor` policy
 checks image transformations and rejects unsupported cases; it is not equivalent to either V1
 mode. There is no V1 fallback.
+
+DeviceCMYK colors need a source profile: the page's `DefaultCMYK`, the document's CMYK output
+intent, or `--cmyk-profile`. Without one, the request is rejected with `MISSING_SOURCE_PROFILE`.
+`--cmyk-conversion formula` instead converts such colors with the ISO 32000 DeviceCMYK to DeviceRGB
+formula. Viewers that convert CMYK through a profile can show different colors, so the result is
+marked approximate: `"approximate": true` in JSON output and `approximate_colors` in the report.
+It cannot be combined with `--cmyk-profile`, and a document profile still takes precedence.
 
 `--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner
 checks the entire document for shared resources, then transforms only the requested pages.

@@ -1,5 +1,6 @@
 import re
 from collections.abc import Callable
+from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
 
@@ -17,6 +18,7 @@ from nvert.services.pdf_v2 import (
     verify_transform,
 )
 from nvert.services.pdf_v2.patches import apply_content_patches
+from nvert.services.pdf_v2.profiles import formula_cmyk, formula_screen
 from nvert.services.pdf_v2.writer import append_content_batch_revision
 
 type Builder = Callable[[pikepdf.Pdf], object]
@@ -76,6 +78,9 @@ def _codes(plan: TransformPlan) -> list[RejectionCode]:
 
 def _with(profile: bytes) -> TransformPolicy:
     return TransformPolicy(cmyk_profile=profile)
+
+
+_FORMULA = TransformPolicy(cmyk_conversion="formula")
 
 
 def test_device_cmyk_without_a_profile_is_rejected() -> None:
@@ -250,3 +255,121 @@ def test_profiles_without_an_inverse_table_still_convert(cmyk_profile: bytes) ->
     plan = plan_bytes(source, _INVERT, _with(profile))
 
     assert _edited(source, plan) == b"1 1 1 rg 0 0 10 10 re f"
+
+
+def _decimals(*values: str) -> tuple[Decimal, ...]:
+    return tuple(Decimal(value) for value in values)
+
+
+@pytest.mark.parametrize(
+    ("cmyk", "rgb"),
+    [
+        (("0", "0", "0", "1"), ("0", "0", "0")),
+        (("0", "0", "0", "0"), ("1", "1", "1")),
+        (("0.2", "0.4", "0", "0.1"), ("0.7", "0.5", "0.9")),
+        (("0.7", "0", "0", "0.6"), ("0", "0.4", "0.4")),
+    ],
+)
+def test_the_cmyk_formula_matches_iso_32000(cmyk: tuple[str, ...], rgb: tuple[str, ...]) -> None:
+    assert formula_screen(_decimals(*cmyk)) == _decimals(*rgb)
+
+
+@pytest.mark.parametrize(
+    ("rgb", "cmyk"),
+    [
+        (("1", "1", "1"), ("0", "0", "0", "0")),
+        (("0", "0", "0"), ("0", "0", "0", "1")),
+        (("0.3", "0.5", "0.1"), ("0.2", "0", "0.4", "0.5")),
+    ],
+)
+def test_the_formula_inverse_removes_all_gray(rgb: tuple[str, ...], cmyk: tuple[str, ...]) -> None:
+    encoded = formula_cmyk(_decimals(*rgb))
+
+    assert encoded == _decimals(*cmyk)
+    assert formula_screen(encoded) == _decimals(*rgb)
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        (
+            b"0 0 0 1 k 0 0 10 10 re f 0 1 1 0 K 0 0 m 5 5 l S",
+            b"0 0 0 0 k 0 0 10 10 re f 1 0 0 0 K 0 0 m 5 5 l S",
+        ),
+        (b"0 0 0 0 k 0 0 10 10 re f", b"0 0 0 1 k 0 0 10 10 re f"),
+        (b"0.2 0.4 0 0.1 k 0 0 10 10 re f", b"0.2 0 0.4 0.5 k 0 0 10 10 re f"),
+    ],
+)
+def test_the_formula_converts_device_cmyk_without_a_profile(
+    content: bytes, expected: bytes
+) -> None:
+    source = _pdf(content)
+
+    plan = plan_bytes(source, _INVERT, _FORMULA)
+
+    assert _edited(source, plan) == expected
+    assert plan.approximate
+    assert plan.cmyk_conversion == "formula"
+    assert plan.profiles == ()
+    assert any("ISO 32000" in item for item in plan.assumptions)
+    assert not any("Little CMS" in item and "CMYK" in item for item in plan.assumptions)
+
+
+def test_profiles_take_precedence_over_the_formula(
+    cmyk_profile: bytes, icc_profile: Profile
+) -> None:
+    def default(pdf: pikepdf.Pdf) -> object:
+        return pikepdf.Array([pikepdf.Name.ICCBased, pdf.make_stream(cmyk_profile, N=4)])
+
+    intent = _pdf(b"0 0 0 0.5 k 0 0 10 10 re f", intent=cmyk_profile)
+    space = _pdf(b"/DeviceCMYK cs 0 0 0 0.5 sc 0 0 10 10 re f", spaces={"/DefaultCMYK": default})
+    supplied = _pdf(b"0 0 0 1 k 0 0 10 10 re f")
+    both = TransformPolicy(cmyk_profile=cmyk_profile, cmyk_conversion="formula")
+
+    for source, policy in ((intent, _FORMULA), (space, _FORMULA), (supplied, both)):
+        plan = plan_bytes(source, _INVERT, policy)
+        _edited(source, plan)
+        assert not plan.approximate
+        assert not any("ISO 32000" in item for item in plan.assumptions)
+
+
+def test_the_formula_has_no_rendering_intent() -> None:
+    source = _pdf(b"/Perceptual ri 0 0 0 1 k 0 0 10 10 re f")
+
+    assert _edited(source, plan_bytes(source, _INVERT, _FORMULA)) == (
+        b"/Perceptual ri 0 0 0 0 k 0 0 10 10 re f"
+    )
+
+
+def test_indexed_cmyk_entries_convert_with_the_formula() -> None:
+    def indexed(_pdf: pikepdf.Pdf) -> object:
+        palette = pikepdf.String(b"\0\0\0\xff\0\0\0\0")
+        return pikepdf.Array([pikepdf.Name.Indexed, pikepdf.Name.DeviceCMYK, 1, palette])
+
+    source = _pdf(b"/Ix cs 0 sc 0 0 10 10 re f", spaces={"/Ix": indexed})
+
+    assert _edited(source, plan_bytes(source, _INVERT, _FORMULA)) == b"/Ix cs 1 sc 0 0 10 10 re f"
+
+
+def test_overprint_keeps_formula_colors_unchanged() -> None:
+    states = {"/Op": pikepdf.Dictionary(op=True)}
+    source = _pdf(b"0 0 0 1 k /Op gs 0 0 10 10 re f", states=states)
+
+    plan = plan_bytes(source, _INVERT, _FORMULA)
+
+    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+
+
+def test_apply_transform_verifies_formula_colors(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    source.write_bytes(_pdf(b"0.2 0.4 0 0.1 k 0 0 10 10 re f"))
+    plan = plan_bytes(source.read_bytes(), _INVERT, _FORMULA)
+
+    result = apply_transform(source, plan, tmp_path / "output.pdf")
+
+    assert result.status == "complete"
+
+
+def test_cmyk_conversion_must_be_known() -> None:
+    with pytest.raises(ValueError, match="CMYK conversion"):
+        TransformPolicy(cmyk_conversion="naive")  # type: ignore[arg-type]

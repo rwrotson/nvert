@@ -48,6 +48,13 @@ class Images(StrEnum):
     recolor = "recolor"
 
 
+class CmykConversion(StrEnum):
+    """Choose how DeviceCMYK colors without a source profile convert."""
+
+    profile = "profile"
+    formula = "formula"
+
+
 class Target(StrEnum):
     """Choose the paint kinds assigned a color by the set command."""
 
@@ -214,6 +221,14 @@ def _inventory_for_report(
         raise
 
 
+def _require_one_cmyk_source(profile: Path | None, conversion: CmykConversion) -> None:
+    if profile is not None and conversion == CmykConversion.formula:
+        raise BadParameter(
+            "--cmyk-profile and --cmyk-conversion formula are mutually exclusive",
+            param_hint="--cmyk-conversion",
+        )
+
+
 def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication choice
     ctx: Context,
     source: Path,
@@ -231,8 +246,10 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     password_prompt: bool = False,
     pages: str | None = None,
     allow_partial: bool = False,
+    cmyk_conversion: CmykConversion = CmykConversion.profile,
 ) -> None:
     app_context = cast(AppContext, ctx.obj)
+    _require_one_cmyk_source(cmyk_profile, cmyk_conversion)
     destination = output or _default_output(source, suffix)
     _require_partial_report(allow_partial, report)
     report_existed = report is not None and report.exists()
@@ -251,6 +268,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
             pages=selected_pages,
             allow_partial=allow_partial,
             cmyk_profile=_profile(cmyk_profile),
+            cmyk_conversion=cmyk_conversion.value,
         )
         plan = plan_transform(source, operation, policy)
     except PdfV2Error as error:
@@ -280,6 +298,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         "changed_pages": len(plan.affected_pages),
         "skipped_pages": len(plan.skipped_pages),
         "images": images.value,
+        "approximate": plan.approximate,
     }
     published = None
     if not dry_run:
@@ -310,6 +329,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         text_render=lambda: app_context.console.print(
             f"{'Planned' if dry_run else 'Saved'}"
             f"{' partial' if plan.partial else ''}: [bold]{escape(str(destination))}[/bold]"
+            f"{' (approximate CMYK colors)' if plan.approximate else ''}"
         ),
     )
     _exit_if_partial(published)
@@ -351,6 +371,9 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
     images: Annotated[Images, Option("--images")] = Images.skip,
     canvas: Annotated[Canvas, Option("--canvas")] = Canvas.invert,
     cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
+    cmyk_conversion: Annotated[CmykConversion, Option("--cmyk-conversion")] = (
+        CmykConversion.profile
+    ),
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
@@ -375,6 +398,7 @@ def invert(  # noqa: PLR0913 - Typer declares each command option as a parameter
         password_prompt=password_prompt,
         pages=pages,
         allow_partial=allow_partial,
+        cmyk_conversion=cmyk_conversion,
     )
 
 
@@ -421,6 +445,9 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
     tolerance: Annotated[int, Option("--tolerance", min=0, max=255)] = 0,
     images: Annotated[Images, Option("--images")] = Images.skip,
     cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
+    cmyk_conversion: Annotated[CmykConversion, Option("--cmyk-conversion")] = (
+        CmykConversion.profile
+    ),
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
@@ -445,6 +472,7 @@ def replace(  # noqa: PLR0913 - Typer declares each command option as a paramete
         password_prompt=password_prompt,
         pages=pages,
         allow_partial=allow_partial,
+        cmyk_conversion=cmyk_conversion,
     )
 
 
@@ -457,6 +485,9 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
     output: Annotated[Path | None, Option("--output", "-o")] = None,
     images: Annotated[Images, Option("--images")] = Images.skip,
     cmyk_profile: Annotated[Path | None, Option("--cmyk-profile")] = None,
+    cmyk_conversion: Annotated[CmykConversion, Option("--cmyk-conversion")] = (
+        CmykConversion.profile
+    ),
     dry_run: Annotated[bool, Option("--dry-run")] = False,
     overwrite: Annotated[bool, Option("--overwrite")] = False,
     report: Annotated[Path | None, Option("--report")] = None,
@@ -488,4 +519,5 @@ def set_color(  # noqa: PLR0913 - Typer declares each command option as a parame
         password_prompt=password_prompt,
         pages=pages,
         allow_partial=allow_partial,
+        cmyk_conversion=cmyk_conversion,
     )

@@ -445,7 +445,11 @@ For unprofiled `DeviceRGB`, use the documented screen assumption of sRGB; for un
 `DeviceGray`, use the corresponding neutral screen gray assumption. Record these assumptions in
 the report. They are a chosen screen policy, not a claim that device colors inherently define sRGB.
 Unprofiled CMYK requires an applicable source profile or an explicit `--cmyk-profile`; never use
-the V1 CMYK/RGB arithmetic as a fallback. Conflicting or invalid profiles are blockers.
+the V1 CMYK/RGB arithmetic as a fallback. Conflicting or invalid profiles are blockers. The one
+exception is opt-in: `--cmyk-conversion formula` converts DeviceCMYK that has no source profile
+with the ISO 32000 DeviceCMYK to DeviceRGB formula and writes inverses with full gray removal. It
+is never a default, never overrides a document or supplied profile, and marks the plan, CLI
+result, and report as approximate, because profile-based viewers show those colors differently.
 
 Use a bundled, licensed, hashed sRGB ICC profile when new color resources are necessary. Add it
 only to the affected resource scope. Never globally change `DefaultRGB` or `DefaultCMYK` to force
@@ -3179,6 +3183,12 @@ drift beyond the two-level tolerance on dark inverses, unclipped oversized CropB
 engines, PDFium soft-mask coverage, a Poppler Cairo knockout bug, a damaged JBIG2 stencil that
 only MuPDF draws, and one scan edge column. `docs/qualification.md` records the counts. Manual
 viewers and observed Linux and Windows CI runs remain open.
+CMYK and protocol follow-ups (2026-10-29): An ICCBased space with a nondefault Range now reaches
+the planner as `UNSUPPORTED_COLOR_SPACE` instead of failing the native worker protocol. DeviceCMYK
+without a source profile stays rejected by default, and the CLI error now names `--cmyk-profile`
+and the new opt-in `--cmyk-conversion formula`. The formula publishes 62 of the 171 corpus files
+that lacked a profile; only MuPDF renders all of them exactly, so the plan, CLI result, and report
+mark such output approximate.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

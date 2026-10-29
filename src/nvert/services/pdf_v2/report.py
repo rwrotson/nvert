@@ -32,7 +32,7 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 5
+REPORT_SCHEMA_VERSION = 6
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -124,8 +124,10 @@ def transform_report(
             "selector": asdict(plan.selector),
             "pages": [page + 1 for page in plan.requested_pages],
             "allow_partial": plan.allow_partial,
+            "cmyk_conversion": plan.cmyk_conversion,
         },
         "assumptions": list(plan.assumptions),
+        "approximate_colors": plan.approximate,
         "effective_versions": {
             "input": inventory.effective_version,
             "output": output_inventory.effective_version if output_inventory is not None else None,
@@ -234,11 +236,13 @@ def failure_report(
                 "selector": asdict(policy.selector),
                 "pages": [page + 1 for page in policy.pages] if policy.pages is not None else None,
                 "allow_partial": policy.allow_partial,
+                "cmyk_conversion": policy.cmyk_conversion,
             }
             if policy is not None
             else None
         ),
         "assumptions": [],
+        "approximate_colors": False,
         "effective_versions": {"input": None, "output": None},
         "dependencies": {
             **{name: version(name) for name in _DEPENDENCIES},

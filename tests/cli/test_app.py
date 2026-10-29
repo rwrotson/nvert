@@ -381,6 +381,85 @@ def test_missing_cmyk_profile_blocks_requested_paint(make_pdf: PdfFactory) -> No
     assert not source.with_name("cmyk_inverted.pdf").exists()
 
 
+def test_missing_cmyk_profile_error_hints_at_both_options(make_pdf: PdfFactory) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
+
+    text = runner.invoke(app, ["invert", str(source)])
+    structured = runner.invoke(app, ["-f", "json", "invert", str(source)])
+
+    assert "Hint:" in text.stderr
+    assert "--cmyk-conversion formula" in text.stderr
+    error = json.loads(structured.stderr)["error"]
+    assert error["code"] == "MISSING_SOURCE_PROFILE"
+    assert "--cmyk-profile" in error["hint"]
+
+
+def test_other_errors_have_no_hint(sample_pdf: Path, tmp_path: Path) -> None:
+    destination = tmp_path / "out.pdf"
+    destination.write_bytes(b"existing")
+
+    result = runner.invoke(app, ["-f", "json", "invert", str(sample_pdf), "-o", str(destination)])
+
+    assert "hint" not in json.loads(result.stderr)["error"]
+
+
+@pytest.mark.parametrize("command", [["invert"], ["set", "--color", "#ff0000"]])
+def test_cmyk_formula_marks_output_as_approximate(
+    make_pdf: PdfFactory, tmp_path: Path, command: list[str]
+) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
+    report = tmp_path / "report.json"
+    arguments = [*command, str(source), "--cmyk-conversion", "formula"]
+
+    structured = runner.invoke(app, ["-f", "json", *arguments, "--report", str(report)])
+    text = runner.invoke(app, [*arguments, "--overwrite", "-o", str(tmp_path / "text.pdf")])
+
+    assert structured.exit_code == 0, structured.output
+    assert json.loads(structured.stdout)["approximate"] is True
+    payload = json.loads(report.read_text())
+    assert payload["approximate_colors"] is True
+    assert payload["policy"]["cmyk_conversion"] == "formula"
+    assert text.exit_code == 0, text.output
+    # Rich wraps the long temporary path, so compare with collapsed whitespace.
+    assert "(approximate CMYK colors)" in " ".join(text.stdout.split())
+
+
+def test_exact_output_is_not_marked_approximate(sample_pdf: Path, tmp_path: Path) -> None:
+    report = tmp_path / "report.json"
+
+    result = runner.invoke(app, ["-f", "json", "invert", str(sample_pdf), "--report", str(report)])
+
+    assert json.loads(result.stdout)["approximate"] is False
+    payload = json.loads(report.read_text())
+    assert payload["approximate_colors"] is False
+    assert payload["policy"]["cmyk_conversion"] == "profile"
+
+
+def test_cmyk_profile_and_formula_are_exclusive(sample_pdf: Path, tmp_path: Path) -> None:
+    profile = tmp_path / "cmyk.icc"
+    profile.write_bytes(b"profile")
+
+    result = runner.invoke(
+        app,
+        [
+            "replace",
+            str(sample_pdf),
+            "--from",
+            "#404040",
+            "--to",
+            "#ffffff",
+            "--cmyk-profile",
+            str(profile),
+            "--cmyk-conversion",
+            "formula",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "mutually exclusive" in result.output
+    assert not sample_pdf.with_name("sample_replaced.pdf").exists()
+
+
 def test_existing_output_requires_overwrite(sample_pdf: Path, tmp_path: Path) -> None:
     destination = tmp_path / "out.pdf"
     destination.write_bytes(b"existing")
@@ -425,7 +504,7 @@ def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> No
     result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 5
+    assert payload["schema_version"] == 6
     assert payload["kind"] == "inspection"
     assert payload["inventory"]["page_count"] == 1
     assert "password" not in report.read_text()
@@ -464,7 +543,7 @@ def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Pa
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 5
+    assert payload["schema_version"] == 6
     assert payload["status"] == "complete"
     assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
     assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
@@ -523,7 +602,7 @@ def test_parser_failure_writes_redacted_report(
     assert result.exit_code == 3, result.output
     assert not result.stdout
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 5
+    assert payload["schema_version"] == 6
     assert payload["kind"] == ("inspection" if command == "inspect" else "transform")
     assert payload["status"] == "rejected"
     assert payload["input_sha256"] is None
@@ -657,7 +736,7 @@ def test_publication_failure_writes_redacted_report(
     assert result.exit_code == exit_code
     assert not destination.exists()
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 5
+    assert payload["schema_version"] == 6
     assert payload["status"] == "rejected"
     assert payload["output_sha256"] is None
     assert payload["preservation"]["verified"] is False

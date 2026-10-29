@@ -21,7 +21,8 @@ from nvert.services.pdf_v2.errors import RejectionCode
 from nvert.services.pdf_v2.functions import FunctionError, PdfFunction, parse_function
 from nvert.services.pdf_v2.types import ObjectRef
 
-type CieKind = Literal["icc", "calgray", "calrgb", "lab"]
+# "cmyk_formula" is the ISO 32000 DeviceCMYK conversion, computed without a profile.
+type CieKind = Literal["icc", "calgray", "calrgb", "lab", "cmyk_formula"]
 type DeviceFamily = Literal["DeviceGray", "DeviceRGB", "DeviceCMYK"]
 type Components = tuple[Decimal, ...]
 type StreamDecoder = Callable[[ObjectRef], bytes]
@@ -79,6 +80,9 @@ class CieSpec:
             min(max(value, low), high)
             for value, (low, high) in zip(components, self.bounds(), strict=True)
         )
+
+
+CMYK_FORMULA = CieSpec("cmyk_formula", 4)
 
 
 @dataclass(frozen=True, slots=True)

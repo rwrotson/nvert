@@ -5,8 +5,8 @@ from decimal import ROUND_HALF_EVEN, Decimal
 
 from nvert.services.pdf_v2.colors import ColorValue, clamp
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
-from nvert.services.pdf_v2.native import NativeColorResult, color_request, convert_profile_colors
-from nvert.services.pdf_v2.spaces import CieSpec, Components
+from nvert.services.pdf_v2.native import color_request, convert_profile_colors
+from nvert.services.pdf_v2.spaces import CMYK_FORMULA, CieSpec, Components
 from nvert.services.pdf_v2.types import InspectionPolicy, ObjectRef
 
 # A written CIE-based color reproduces its screen target within a quarter of an 8-bit step, so
@@ -17,6 +17,7 @@ _PLACES = Decimal("0.000001")
 # Colorant rounding can put a color for an in-gamut screen color slightly outside its range;
 # the written value is clamped and must still pass the round-trip check. Relative to the range.
 _GAMUT_SLACK = Decimal("0.001")
+_ONE = Decimal(1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,15 +67,15 @@ class ScreenTable:
             pending = sorted(value for value in clamped if (spec, value) not in self._screen)
             if pending:
                 conversions[spec] = pending
-        for spec, inputs, result in self._convert(conversions, to_screen=True):
-            for value, screen in zip(inputs, result.values, strict=True):
+        for spec, inputs, values in self._convert(conversions, to_screen=True):
+            for value, screen in zip(inputs, values, strict=True):
                 self._screen[(spec, value)] = ColorValue(
-                    spec.screen_family, tuple(clamp(_decimal(item)) for item in screen)
+                    spec.screen_family, tuple(clamp(item) for item in screen)
                 )
 
     def _convert(
         self, requests: Mapping[CieSpec, list[Components]], *, to_screen: bool
-    ) -> list[tuple[CieSpec, list[Components], NativeColorResult]]:
+    ) -> list[tuple[CieSpec, list[Components], list[Components]]]:
         """Convert colors; a failed forward conversion rejects its space.
 
         A failed inverse conversion, such as a profile without a BToA table, only leaves its
@@ -83,6 +84,12 @@ class ScreenTable:
         specs = [
             spec for spec, values in requests.items() if spec not in self.rejections and values
         ]
+        converted: list[tuple[CieSpec, list[Components], list[Components]]] = []
+        if CMYK_FORMULA in specs:
+            specs.remove(CMYK_FORMULA)
+            convert = formula_screen if to_screen else formula_cmyk
+            inputs = requests[CMYK_FORMULA]
+            converted.append((CMYK_FORMULA, inputs, [convert(value) for value in inputs]))
         results = convert_profile_colors(
             [
                 color_request(
@@ -97,14 +104,14 @@ class ScreenTable:
             ],
             self.policy,
         )
-        converted = []
         for spec, result in zip(specs, results, strict=True):
             if result.rejection:
                 code, _, message = result.rejection.partition(":")
                 if to_screen:
                     self.rejections[spec] = ProfileRejection(RejectionCode(code), message.strip())
                 continue
-            converted.append((spec, requests[spec], result))
+            values = [tuple(_decimal(item) for item in value) for value in result.values]
+            converted.append((spec, requests[spec], values))
         return converted
 
     def screen(self, spec: CieSpec, components: Components) -> ColorValue | None:
@@ -136,8 +143,8 @@ class ScreenTable:
     ) -> dict[CieSpec, list[tuple[Components, Components]]]:
         """Pair each target with source components rounded for writing, when in range."""
         pairs: dict[CieSpec, list[tuple[Components, Components]]] = defaultdict(list)
-        for spec, targets, result in self._convert(pending, to_screen=False):
-            for target, encoded in zip(targets, result.values, strict=True):
+        for spec, targets, values in self._convert(pending, to_screen=False):
+            for target, encoded in zip(targets, values, strict=True):
                 written = _written(spec, encoded)
                 if written is not None:
                     pairs[spec].append((target, written))
@@ -146,10 +153,10 @@ class ScreenTable:
     def _check(self, pairs: Mapping[CieSpec, list[tuple[Components, Components]]]) -> None:
         """Accept a written encoding only when its screen color reproduces the target."""
         requests = {spec: [written for _, written in items] for spec, items in pairs.items()}
-        for spec, _, result in self._convert(requests, to_screen=True):
-            for (target, written), screen in zip(pairs[spec], result.values, strict=True):
+        for spec, _, values in self._convert(requests, to_screen=True):
+            for (target, written), screen in zip(pairs[spec], values, strict=True):
                 if all(
-                    abs(_decimal(actual) - expected) <= SCREEN_TOLERANCE
+                    abs(actual - expected) <= SCREEN_TOLERANCE
                     for actual, expected in zip(screen, target, strict=True)
                 ):
                     self._encoded[(spec, ColorValue(spec.screen_family, target))] = written
@@ -159,9 +166,21 @@ class ScreenTable:
         return self._encoded.get((spec, target))
 
 
-def _written(spec: CieSpec, encoded: tuple[float, ...]) -> Components | None:
+def formula_screen(cmyk: Components) -> Components:
+    """Return the RGB color of DeviceCMYK under the ISO 32000 conversion formula."""
+    cyan, magenta, yellow, black = cmyk
+    return tuple(_ONE - min(_ONE, value + black) for value in (cyan, magenta, yellow))
+
+
+def formula_cmyk(rgb: Components) -> Components:
+    """Return DeviceCMYK that shows an RGB color under the formula, with full gray removal."""
+    brightest = max(rgb)
+    return (*(brightest - value for value in rgb), _ONE - brightest)
+
+
+def _written(spec: CieSpec, encoded: Components) -> Components | None:
     """Round in-range source components to the places written into content."""
-    values = [_decimal(item) for item in encoded]
+    values = list(encoded)
     bounds = spec.bounds()
     if any(
         value < low - _GAMUT_SLACK * (high - low) or value > high + _GAMUT_SLACK * (high - low)
