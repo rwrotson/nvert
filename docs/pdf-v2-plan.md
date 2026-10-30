@@ -640,7 +640,7 @@ Initial diagnostic families include `MISSING_SOURCE_PROFILE`, `AMBIGUOUS_BACKGRO
 `RESOURCE_LIMIT`, and `PRESERVATION_CHECK_FAILED`. Diagnostics must explain which selected paint cannot be transformed.
 
 Stage 1 implements the input, writer, and publication codes in
-`nvert.services.pdf_v2.errors.RejectionCode`. Add new diagnostic families to that enumeration.
+`nvert.services.pdf.errors.RejectionCode`. Add new diagnostic families to that enumeration.
 
 ## 8. CLI and compatibility
 

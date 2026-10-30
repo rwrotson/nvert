@@ -210,7 +210,11 @@ def publication_failure_report(
             "object": None,
             "offset": None,
             "invocation_path": None,
-            "message": "PDF transformation failed before verified publication",
+            "message": (
+                f"PDF published at {error.published_path}; durability is unconfirmed"
+                if isinstance(error, PublicationError) and error.published_path is not None
+                else "PDF transformation failed before verified publication"
+            ),
             "disposition": "rejected",
             "verification_check": error.check if isinstance(error, VerificationError) else None,
         }

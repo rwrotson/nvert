@@ -411,6 +411,35 @@ def test_publication_rejects_oversized_source_before_loading_it(
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
+@pytest.mark.parametrize("kind", ["directory", "fifo"])
+def test_publication_rejects_nonregular_input_before_open(tmp_path: Path, kind: str) -> None:
+    source = tmp_path / "input"
+    if kind == "directory":
+        source.mkdir()
+    else:
+        os.mkfifo(source)
+    destination = tmp_path / "output.pdf"
+
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, "0" * 64, None)
+
+    assert error.value.code == RejectionCode.INPUT_IO
+    assert not destination.exists()
+
+
+def test_publication_accepts_symlink_to_regular_input(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    alias = tmp_path / "alias.pdf"
+    alias.symlink_to(source)
+    destination = tmp_path / "output.pdf"
+
+    publish_comment_probe(alias, destination, _hash(source), None)
+
+    assert destination.read_bytes() == source.read_bytes()
+
+
 def test_publication_rejects_source_growth_during_initial_read(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -812,6 +841,8 @@ def test_directory_sync_failure_reporting(
         with pytest.raises(PublicationError, match="directory sync failed") as error:
             publish_comment_probe(source, destination, _hash(source), None)
         assert error.value.code == code
+        assert error.value.published_path == destination
+        assert "durability is unconfirmed" in str(error.value)
     # The entry is visible before the directory sync; only its durability is unconfirmed.
     assert destination.read_bytes() == source.read_bytes()
     assert not list(tmp_path.glob(".nvert-*.tmp"))

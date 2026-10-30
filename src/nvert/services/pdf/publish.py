@@ -8,8 +8,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Literal
 
-from nvert.services.pdf.errors import PublicationError, RejectionCode
-from nvert.services.pdf.inspect import inspect_bytes
+from nvert.services.pdf.errors import InspectionError, PublicationError, RejectionCode
+from nvert.services.pdf.inspect import inspect_bytes, open_regular_input
 from nvert.services.pdf.planner import TransformPlan
 from nvert.services.pdf.types import (
     ContentRevision,
@@ -55,13 +55,16 @@ _OUTPUT_MODE = 0o666
 _UNSUPPORTED_DIRECTORY_SYNC = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
 
 
-def _sync_directory(directory_fd: int) -> None:
+def _sync_directory(directory_fd: int, destination: Path) -> None:
     try:
         os.fsync(directory_fd)
     except OSError as error:
         if error.errno not in _UNSUPPORTED_DIRECTORY_SYNC:
             raise PublicationError(
-                RejectionCode.OUTPUT_IO, f"output published but directory sync failed: {error}"
+                RejectionCode.OUTPUT_IO,
+                f"output published at {destination}; directory sync failed "
+                f"and durability is unconfirmed: {error}",
+                published_path=destination,
             ) from error
 
 
@@ -114,7 +117,7 @@ def _publish_bytes(
             )
             os.unlink(temporary, dir_fd=directory_fd)
         temporary = None
-        _sync_directory(directory_fd)
+        _sync_directory(directory_fd, destination)
     finally:
         try:
             if temporary is not None:
@@ -188,7 +191,7 @@ def _publish_verified(
     _check_destination(source, destination, overwrite)
     try:
         initial_destination_parent = destination.parent.stat()
-        with source.open("rb") as stream:
+        with open_regular_input(source) as stream:
             initial = os.fstat(stream.fileno())
             if initial.st_size > policy.max_input_bytes:
                 raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
@@ -214,6 +217,10 @@ def _publish_verified(
                 _check_destination(source, destination, overwrite)
 
             _publish_bytes(destination, candidate, overwrite, before_publish)
+    except InspectionError as error:
+        if error.code != RejectionCode.INPUT_IO:
+            raise
+        raise PublicationError(error.code, str(error)) from error
     except OSError as error:
         raise PublicationError(
             RejectionCode.OUTPUT_IO, f"cannot publish output: {error}"

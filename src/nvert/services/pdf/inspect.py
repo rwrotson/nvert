@@ -1,5 +1,9 @@
 import hashlib
+import os
 import re
+import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
 from typing import BinaryIO, Literal
@@ -541,6 +545,21 @@ def _check_input(source: Path, policy: InspectionPolicy) -> None:
     _check_size(size, policy)
 
 
+@contextmanager
+def open_regular_input(source: Path) -> Iterator[BinaryIO]:
+    """Open a regular input without blocking if its path changes to a FIFO."""
+    try:
+        if not stat.S_ISREG(source.stat().st_mode):
+            raise InspectionError(RejectionCode.INPUT_IO, "input is not a regular file")
+        descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError as error:
+        raise InspectionError(RejectionCode.INPUT_IO, f"cannot open input: {error}") from error
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise InspectionError(RejectionCode.INPUT_IO, "input is not a regular file")
+        yield stream
+
+
 def _header_version(stream: BinaryIO) -> str:
     header = stream.read(len(b"%PDF-1.0"))
     if len(header) != len(b"%PDF-1.0") or not header.startswith(b"%PDF-"):
@@ -696,7 +715,7 @@ def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> Do
     policy = policy or InspectionPolicy()
     _check_input(source, policy)
     try:
-        with source.open("rb") as stream:
+        with open_regular_input(source) as stream:
             snapshot = stream.read(policy.max_input_bytes + 1)
     except OSError as error:
         raise InspectionError(RejectionCode.INPUT_IO, f"cannot read input: {error}") from error

@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import StrEnum
+from pathlib import Path
 from typing import Literal
 
 import pikepdf
@@ -98,6 +99,12 @@ class VerificationError(PdfError):
 
 class PublicationError(PdfError):
     """Describe a rejected or failed atomic publication."""
+
+    def __init__(
+        self, code: RejectionCode, message: str, *, published_path: Path | None = None
+    ) -> None:
+        super().__init__(code, message)
+        self.published_path = published_path
 
 
 # Third-party parsers signal malformed input through these types as well as their own bases.

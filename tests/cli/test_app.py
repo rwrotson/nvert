@@ -747,6 +747,44 @@ def test_publication_failure_writes_redacted_report(
     assert "private candidate bytes" not in report.read_text()
 
 
+def test_published_output_sync_failure_is_explicit_in_cli_and_report(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "failure.json"
+
+    def fail(*_args: object, **_kwargs: object) -> None:
+        destination.write_bytes(sample_pdf.read_bytes())
+        raise PublicationError(
+            RejectionCode.OUTPUT_IO,
+            f"output published at {destination}; durability is unconfirmed",
+            published_path=destination,
+        )
+
+    monkeypatch.setattr(report_module, "apply_transform", fail)
+    result = runner.invoke(
+        app,
+        [
+            "--output-format",
+            "json",
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+        ],
+    )
+
+    assert result.exit_code == 6
+    assert destination.exists()
+    assert json.loads(result.stderr)["error"]["published_path"] == str(destination)
+    assert json.loads(result.stderr)["error"]["durability_unconfirmed"] is True
+    assert (
+        "durability is unconfirmed" in json.loads(report.read_text())["diagnostics"][0]["message"]
+    )
+
+
 def test_publication_failure_preserves_previous_report(
     sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -5,7 +5,7 @@ import typer
 from typer.core import TyperGroup
 
 from nvert.cli.context import AppContext
-from nvert.services.pdf.errors import PdfError, RejectionCode, VerificationError
+from nvert.services.pdf.errors import PdfError, PublicationError, RejectionCode, VerificationError
 from nvert.utils.output import OutputFormat
 
 _HINTS = {
@@ -13,6 +13,16 @@ _HINTS = {
         "Pass --cmyk-profile PATH, or --cmyk-conversion formula to accept approximate colors."
     ),
 }
+
+
+def _json_error(error: PdfError, hint: str | None) -> dict[str, object]:
+    payload: dict[str, object] = {"code": error.code.value, "message": str(error)}
+    if isinstance(error, PublicationError) and error.published_path is not None:
+        payload["published_path"] = str(error.published_path)
+        payload["durability_unconfirmed"] = True
+    if hint is not None:
+        payload["hint"] = hint
+    return {"error": payload}
 
 
 class PdfErrorGroup(TyperGroup):
@@ -26,10 +36,7 @@ class PdfErrorGroup(TyperGroup):
             app_context = ctx.find_object(AppContext)
             hint = _HINTS.get(error.code)
             if app_context is not None and app_context.output_format == OutputFormat.json:
-                payload = {"code": error.code.value, "message": str(error)}
-                if hint is not None:
-                    payload["hint"] = hint
-                typer.echo(json.dumps({"error": payload}), err=True)
+                typer.echo(json.dumps(_json_error(error, hint)), err=True)
             else:
                 typer.echo(f"Error [{error.code.value}]: {error}", err=True)
                 if hint is not None:

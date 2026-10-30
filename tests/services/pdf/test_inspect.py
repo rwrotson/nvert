@@ -1,4 +1,5 @@
 import hashlib
+import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import cast
@@ -1015,7 +1016,9 @@ def test_inventory_rejects_indirect_non_dictionary_annotation(
     assert error.value.code == "MALFORMED_INPUT"
 
 
-@pytest.mark.parametrize(("name", "message"), [("missing.pdf", "cannot stat"), ("", "cannot read")])
+@pytest.mark.parametrize(
+    ("name", "message"), [("missing.pdf", "cannot stat"), ("", "not a regular file")]
+)
 def test_inventory_reports_unreadable_input_path(tmp_path: Path, name: str, message: str) -> None:
     with pytest.raises(InspectionError, match=message) as error:
         inspect_document(tmp_path / name)
@@ -1031,3 +1034,17 @@ def test_inventory_rejects_encryption_disagreement(make_pdf: Callable[..., Path]
     ):
         inspect_document(make_pdf())
     assert error.value.code == "PARSER_DISAGREEMENT"
+
+
+@pytest.mark.parametrize("kind", ["directory", "fifo"])
+def test_inspection_rejects_nonregular_input_before_open(tmp_path: Path, kind: str) -> None:
+    source = tmp_path / "input"
+    if kind == "directory":
+        source.mkdir()
+    else:
+        os.mkfifo(source)
+
+    with pytest.raises(InspectionError) as error:
+        inspect_document(source)
+
+    assert error.value.code == "INPUT_IO"
