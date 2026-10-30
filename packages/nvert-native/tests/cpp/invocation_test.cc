@@ -230,7 +230,7 @@ TEST(InvocationTest, RunsSoftMasksOnceInTheProtectedRole) {
   InvocationPdf pdf;
   const QPDFObjectHandle shared = pdf.Form("/Fm", "0 0 1 1 re f");
   const QPDFObjectHandle group = pdf.Pdf().Stream(
-      "0 g 0 0 1 1 re f /Fm Do /Sh sh foo BT /T 1 Tf (a) Tj ET /M gs",
+      "0 g 0 0 1 1 re f /Fm Do /Sh sh foo BT /T 1 Tf (a) Tj ET",
       "<< /Subtype /Form >>");
   pdf.Type3("/T", {{"/a", "0 0 d0 1 g 0 0 1 1 re f"}});
   QPDFObjectHandle states = pdf.Category("/ExtGState");
@@ -399,7 +399,7 @@ TEST(InvocationTest, RejectsSoftMasksInsideGlyphs) {
             Codes({"UNSUPPORTED_TYPE3_FONT"}));
 }
 
-TEST(InvocationTest, SoftMaskInsideItsOwnGroupRunsOnce) {
+TEST(InvocationTest, RejectsSoftMaskInsideItsOwnGroup) {
   InvocationPdf pdf;
   const QPDFObjectHandle group =
       pdf.Pdf().Stream("/M gs", "<< /Subtype /Form >>");
@@ -409,7 +409,7 @@ TEST(InvocationTest, SoftMaskInsideItsOwnGroupRunsOnce) {
 
   const PageInterpretation page = pdf.Interpret("/M gs");
 
-  EXPECT_TRUE(page.blockers.empty());
+  EXPECT_EQ(BlockerCodes(page), Codes({"INVALID_CONTENT"}));
   EXPECT_EQ(page.invocations.size(), 2);
 }
 

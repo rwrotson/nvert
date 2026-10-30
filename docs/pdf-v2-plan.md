@@ -2463,6 +2463,10 @@ invocation stack is rejected as `INVALID_CONTENT`. Repeated non-recursive uses o
 valid. The native interpreter and independent contract verifier both reject the cycle instead of
 omitting its protected content.
 
+Follow-up: structural recursion inside protected soft-mask content also produces `INVALID_CONTENT`
+at planning time. Ordinary paint blockers in masks remain suppressed; direct and nested mask cycles
+and recursive Form calls in masks have regression fixtures.
+
 Post-review reliability work (2026-10-17): corpus run identity now includes the native extension,
 native sources, renderer code, and oracle tolerances. A SQLite resume index avoids rereading a
 large JSONL run, and report generation streams its records. `UNSTABLE`, `RENDER_UNAVAILABLE`, and

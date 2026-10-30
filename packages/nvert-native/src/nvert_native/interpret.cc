@@ -775,8 +775,8 @@ class ContentInterpreter {
   }
 
   void AddBlocker(const std::string& code, std::int64_t span,
-                  const std::string& message) {
-    if (protected_) return;
+                  const std::string& message, bool allow_protected = false) {
+    if (protected_ && !allow_protected) return;
     ++result_->blocker_count;
     if (result_->blockers.size() < kMaxRecordedBlockers) {
       result_->blockers.push_back(
@@ -787,6 +787,11 @@ class ContentInterpreter {
   void Block(const std::string& code, std::size_t span,
              const std::string& message) {
     AddBlocker(code, static_cast<std::int64_t>(span), message);
+  }
+
+  void BlockStructuralCycle(std::size_t span, const std::string& message) {
+    AddBlocker("INVALID_CONTENT", static_cast<std::int64_t>(span), message,
+               true);
   }
 
   // The span that locates a condition of the whole invocation: the Do or
@@ -1626,7 +1631,7 @@ class ContentInterpreter {
     const QPDFObjGen id = form.getObjGen();
     if (std::ranges::find(context_->active_forms, id) !=
         context_->active_forms.end()) {
-      Block("INVALID_CONTENT", operator_span, "recursive Form invocation");
+      BlockStructuralCycle(operator_span, "recursive Form invocation");
       return;
     }
     const QPDFObjectHandle dictionary = form.getDict();
@@ -1695,7 +1700,7 @@ class ContentInterpreter {
     const QPDFObjGen id = group.getObjGen();
     if (std::ranges::find(context_->active_forms, id) !=
         context_->active_forms.end()) {
-      Block("INVALID_CONTENT", operator_span, "recursive soft-mask invocation");
+      BlockStructuralCycle(operator_span, "recursive soft-mask invocation");
       return;
     }
     if (!context_->soft_masks.insert({id, invocation_}).second) {

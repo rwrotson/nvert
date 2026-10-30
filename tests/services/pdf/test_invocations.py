@@ -431,6 +431,36 @@ def test_soft_mask_cycle_is_rejected_by_planner_and_contract(nested: bool) -> No
         _model(source)
 
 
+@pytest.mark.parametrize(
+    ("kind", "message"),
+    [
+        ("self_mask", "recursive soft-mask invocation"),
+        ("ancestor_mask", "recursive soft-mask invocation"),
+        ("form", "content invocation is recursive or too deep"),
+    ],
+)
+def test_protected_content_cycles_are_rejected_by_planner_and_contract(
+    kind: str, message: str
+) -> None:
+    document = _Document()
+    if kind == "ancestor_mask":
+        document.form("/Inner", b"/M gs")
+        group = document.form("/Outer", b"/Inner Do")
+    elif kind == "form":
+        group = document.form("/Outer", b"/Outer Do")
+    else:
+        group = document.form("/Outer", b"/M gs")
+    document.soft_mask("/M", group)
+    document.page(b"/M gs 0.2 g 0 0 1 1 re f")
+    source = document.save()
+
+    plan = plan_bytes(source, _PRESERVE)
+
+    assert RejectionCode.INVALID_CONTENT in _codes(plan)
+    with pytest.raises(VerificationError, match=message):
+        _model(source)
+
+
 def _image(document: _Document, name: str, *, mask: bool) -> None:
     document.resources.XObject[name] = document.pdf.make_stream(
         b"\x00",
