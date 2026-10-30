@@ -15,6 +15,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.colors import ColorFamily, ColorValue, parse_number
+from nvert.services.pdf_v2.entries import resolved_get
 
 _DA_LIMIT = 4096
 _DA_WHITESPACE = b"\x00\t\n\f\r "
@@ -117,10 +118,10 @@ _RECT_ITEMS = 4
 
 def invisible_annotation(node: DictionaryObject) -> bool:
     """Report whether viewers never draw an annotation: hidden flags or a zero-area /Rect."""
-    flags = node.get("/F")
+    flags = resolved_get(node, "/F")
     if isinstance(flags, NumberObject) and int(flags) & _INVISIBLE_FLAGS:
         return True
-    rect = node.get("/Rect")
+    rect = resolved_get(node, "/Rect")
     if isinstance(rect, IndirectObject):
         rect = rect.get_object()
     if not isinstance(rect, ArrayObject) or len(rect) != _RECT_ITEMS:
@@ -141,7 +142,7 @@ def regenerates_appearances(form: DictionaryObject) -> bool:
     """Report whether viewers regenerate field appearances; only a false flag rules it out."""
     if "/NeedAppearances" not in form:
         return False
-    flag = form.get("/NeedAppearances")
+    flag = resolved_get(form, "/NeedAppearances")
     return not isinstance(flag, BooleanObject) or bool(flag.value)
 
 

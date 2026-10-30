@@ -13,6 +13,7 @@ import pikepdf
 
 from nvert.services.pdf_v2.errors import InspectionError, PdfV2Error
 from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
+from nvert_qa.classify import classify_page
 from nvert_qa.corpus.inspect import inspect_candidate
 from nvert_qa.corpus.run import TransformRejectedError, canvas_pages, publish_check
 from nvert_qa.corpus.store import (
@@ -168,7 +169,12 @@ def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[st
     if tier == "T3":
         result: TierResult = drift_tier(*renders["pdfium"], *renders["mupdf"])
     elif tier == "T2":
-        result = color_tier(*renders[engines[0]], canvas=canvas, exclude_edges=True)
+        # As in corpus runs, only independently classified simple pages must match; pages with
+        # images or other unclassified content are observed, so they never reproduce a failure.
+        observe = not classify_page(original, 0).simple
+        result = color_tier(
+            *renders[engines[0]], canvas=canvas, exclude_edges=True, observe=observe
+        )
     else:
         before, after = renders[engines[0]]
         result = (

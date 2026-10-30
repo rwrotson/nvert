@@ -10,6 +10,7 @@ from pypdf import PdfReader, apply_configuration
 from pypdf.errors import LimitReachedError
 from pypdf.generic import ArrayObject, DictionaryObject, IndirectObject, NullObject, StreamObject
 
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
 from nvert.services.pdf_v2.inspect import inspect_bytes
 from nvert.services.pdf_v2.layout import PDF_WHITESPACE
@@ -159,7 +160,7 @@ def _strict_ascii85(data: bytes, limit: int) -> bytes:
 
 
 def _filter_parameters(stream: StreamObject, count: int) -> tuple[DictionaryObject, ...]:
-    raw = stream.get("/DecodeParms")
+    raw = resolved_get(stream, "/DecodeParms")
     if isinstance(raw, IndirectObject):
         raw = raw.get_object()
     if count > 1 and raw is not None and not isinstance(raw, ArrayObject):
@@ -322,7 +323,8 @@ def _decode_lzw(data: bytes, parameters: DictionaryObject, budget: _Budget) -> b
 
 def _decode_jpeg(data: bytes, parameters: DictionaryObject, budget: _Budget) -> bytes:
     if parameters and (
-        set(parameters) != {"/ColorTransform"} or parameters.get("/ColorTransform") not in (0, 1)
+        set(parameters) != {"/ColorTransform"}
+        or resolved_get(parameters, "/ColorTransform") not in (0, 1)
     ):
         raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "JPEG parameters are not qualified")
     if not data.startswith(b"\xff\xd8") or not data.endswith(b"\xff\xd9"):
@@ -335,7 +337,7 @@ def _decode_jpeg(data: bytes, parameters: DictionaryObject, budget: _Budget) -> 
                     raise InspectionError(
                         RejectionCode.UNSUPPORTED_FILTER, "JPEG sample format is not qualified"
                     )
-                transform = parameters.get("/ColorTransform")
+                transform = resolved_get(parameters, "/ColorTransform")
                 if image.mode == "L" and transform == 1:
                     raise InspectionError(
                         RejectionCode.UNSUPPORTED_FILTER, "JPEG color transform is not qualified"
@@ -416,14 +418,14 @@ def _decode_single_filter(
 
 
 def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None:
-    filters = stream.get("/Filter")
+    filters = resolved_get(stream, "/Filter")
     if filters is None:
-        if stream.get("/DecodeParms") is not None:
+        if resolved_get(stream, "/DecodeParms") is not None:
             raise InspectionError(
                 RejectionCode.UNSUPPORTED_FILTER, "parameters require a content filter"
             )
         return None
-    if _is_jpeg_stream(stream) and stream.get("/Subtype") != "/Image":
+    if _is_jpeg_stream(stream) and resolved_get(stream, "/Subtype") != "/Image":
         raise InspectionError(RejectionCode.UNSUPPORTED_FILTER, "JPEG content is not qualified")
     names = (
         tuple(str(item) for item in filters)
@@ -439,7 +441,7 @@ def _validate_filter_data(stream: StreamObject, budget: _Budget) -> bytes | None
 
 
 def _is_jpeg_stream(stream: StreamObject) -> bool:
-    filters = stream.get("/Filter")
+    filters = resolved_get(stream, "/Filter")
     names = (
         tuple(str(item) for item in filters)
         if isinstance(filters, ArrayObject)

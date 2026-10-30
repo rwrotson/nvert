@@ -5,6 +5,8 @@ from dataclasses import dataclass
 
 from pypdf.generic import ArrayObject, DictionaryObject, NumberObject, PdfObject, StreamObject
 
+from nvert.services.pdf_v2.entries import resolved_get
+
 # Bounds on untrusted function definitions and their evaluation.
 MAX_INPUTS = 4
 MAX_OUTPUTS = 32
@@ -45,15 +47,15 @@ def _function_kind(value: object) -> int:
     return int(value)
 
 
-def _numbers(value: PdfObject | None, name: str, count: int | None = None) -> list[float]:
-    resolved = value.get_object() if value is not None else None
+def _numbers(value: object, name: str, count: int | None = None) -> list[float]:
+    resolved = value.get_object() if isinstance(value, PdfObject) else value
     if not isinstance(resolved, ArrayObject) or (count is not None and len(resolved) != count):
         raise FunctionError(f"function {name} is invalid")
     return [_finite_number(item.get_object(), name) for item in resolved]
 
 
-def _integers(value: PdfObject | None, name: str, count: int) -> list[int]:
-    resolved = value.get_object() if value is not None else None
+def _integers(value: object, name: str, count: int) -> list[int]:
+    resolved = value.get_object() if isinstance(value, PdfObject) else value
     if not isinstance(resolved, ArrayObject) or len(resolved) != count:
         raise FunctionError(f"function {name} is invalid")
     numbers = [item.get_object() for item in resolved]
@@ -133,10 +135,10 @@ def parse_function(value: PdfObject, read: StreamReader, depth: int = 0) -> PdfF
     function = value.get_object()
     if not isinstance(function, DictionaryObject):
         raise FunctionError("function is not a dictionary or stream")
-    kind = _function_kind(function.get("/FunctionType"))
-    domain = tuple(_pairs(_numbers(function.get("/Domain"), "Domain"), "Domain"))
+    kind = _function_kind(resolved_get(function, "/FunctionType"))
+    domain = tuple(_pairs(_numbers(resolved_get(function, "/Domain"), "Domain"), "Domain"))
     bounds = (
-        tuple(_pairs(_numbers(function.get("/Range"), "Range"), "Range"))
+        tuple(_pairs(_numbers(resolved_get(function, "/Range"), "Range"), "Range"))
         if "/Range" in function
         else None
     )
@@ -170,9 +172,9 @@ def _sampled(
     if not isinstance(function, StreamObject):
         raise FunctionError("sampled function is not a stream")
     outputs = _require_range(bounds)
-    sizes = _integers(function.get("/Size"), "Size", len(domain))
-    bits = function.get("/BitsPerSample")
-    order = function.get("/Order", 1)
+    sizes = _integers(resolved_get(function, "/Size"), "Size", len(domain))
+    bits = resolved_get(function, "/BitsPerSample")
+    order = resolved_get(function, "/Order", 1)
     if (
         not isinstance(bits, int)
         or isinstance(bits, bool)
@@ -251,7 +253,7 @@ def _exponential(
         raise FunctionError("exponential function must have one input")
     first = _numbers(function["/C0"], "C0") if "/C0" in function else [0.0]
     last = _numbers(function["/C1"], "C1") if "/C1" in function else [1.0]
-    exponent = function.get("/N")
+    exponent = resolved_get(function, "/N")
     if len(first) != len(last) or not 1 <= len(first) <= MAX_OUTPUTS:
         raise FunctionError("exponential function is invalid")
     power = _finite_number(exponent, "exponent")
@@ -276,8 +278,7 @@ def _stitching(
     read: StreamReader,
     depth: int,
 ) -> PdfFunction:
-    parts = function.get("/Functions")
-    parts = parts.get_object() if parts is not None else None
+    parts = resolved_get(function, "/Functions")
     if (
         len(domain) != 1
         or not isinstance(parts, ArrayObject)
@@ -285,8 +286,8 @@ def _stitching(
     ):
         raise FunctionError("stitching function is invalid")
     functions = [parse_function(part, read, depth + 1) for part in parts]
-    limits = _numbers(function.get("/Bounds"), "Bounds", len(functions) - 1)
-    encode = _numbers(function.get("/Encode"), "Encode", 2 * len(functions))
+    limits = _numbers(resolved_get(function, "/Bounds"), "Bounds", len(functions) - 1)
+    encode = _numbers(resolved_get(function, "/Encode"), "Encode", 2 * len(functions))
     low, high = domain[0]
     edges = [low, *limits, high]
     if any(edges[index] > edges[index + 1] for index in range(len(edges) - 1)):

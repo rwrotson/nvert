@@ -297,3 +297,23 @@ def test_streams_that_only_libqpdf_recovers_are_rejected_before_writing(
     with pytest.raises(InspectionError, match="incomplete Flate data") as raised:
         plan_bytes(source, Invert(), TransformPolicy(pages=pages))
     assert raised.value.code is RejectionCode.MALFORMED_INPUT
+
+
+def test_inline_images_in_named_color_spaces_are_preserved_but_not_recolored(
+    tmp_path: Path, content_pdf: Build
+) -> None:
+    def resources(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        return pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(R1=pikepdf.Name.DeviceRGB))
+
+    content = (
+        b"0.2 g 0 0 1 1 re f q 10 0 0 10 0 0 cm BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 102030> EI Q"
+    )
+    source = content_pdf(content, resources=resources)
+
+    output = _published(tmp_path, source, Invert(canvas="preserve"))
+    with pikepdf.open(BytesIO(output)) as pdf:
+        published = b"".join(item.read_bytes() for item in pdf.pages[0].obj.Contents)
+    assert published == content.replace(b"0.2 g", b"0.8 g", 1)
+
+    recolor = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in recolor.blockers}

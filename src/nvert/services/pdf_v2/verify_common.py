@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from pypdf.generic import BooleanObject, StreamObject
 
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import VerificationError
 from nvert.services.pdf_v2.operations import Invert, PaintOperation, SetColor
 from nvert.services.pdf_v2.spaces import Space, SpaceError
@@ -28,7 +29,7 @@ class PaintColor:
 
 def stencil_mask(xobject: StreamObject) -> bool:
     """Report whether an image XObject is a stencil mask."""
-    mask = xobject.get("/ImageMask")
+    mask = resolved_get(xobject, "/ImageMask")
     # pypdf's BooleanObject is truthy even when false; compare its value.
     return isinstance(mask, BooleanObject) and mask.value is True
 

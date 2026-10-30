@@ -47,7 +47,7 @@ uv run --group qa poe qa-check # local renderer checks; never in CI
 uv run --group qa poe release-matrix --with-poppler --with-pdfjs --with-pdfkit --with-300-dpi # build qa/pdfkit/render.swift first; --export-dir qa-reports/viewer-fixtures-YYYY-MM-DD
 uv run --group qa poe corpus-fetch --tier smoke --seed 0 --local-dir test_files # add --max-gib N to cap
 uv run --group qa poe corpus-select --tier smoke --seed 0
-uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6), --images recolor, --engines pdfium,mupdf,poppler,pdfjs
+uv run --group qa poe corpus-run --tier smoke --checks structure,render # --jobs N (default 6), --images recolor, --engines pdfium,mupdf,poppler,pdfjs, --sha-file FILE (subset of the lock)
 uv run --group qa poe corpus-report ~/.cache/nvert-corpus/runs/<run>.jsonl [--previous <run>.jsonl]
 uv run --group qa poe corpus-minimize <sha256> <page> --check noop --tier T0 --engine pdfium --dpi 72
 
@@ -196,6 +196,8 @@ comment that explains why.
 All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
 
 The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is what every CLI command uses; V1 (`services/pdf/`) is library code only and is never a CLI fallback: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches; with `images="recolor"` it also recolors qualified image and inline image samples (`pdf_v2/images.py`, `pdf_v2/inline_images.py`), and it recolors annotation appearance streams through the same page planner (the native interpreter runs them as `appearance` invocations) and typed annotation colors (`pdf_v2/annotations.py`). `apply_transform` appends, verifies (`verify_transform` with `verify_images`, `verify_inline`, and `verify_annotations`), and publishes one incremental revision. The verifier must not import the planner's image and annotation modules (an import-linter contract); shared syntax lives in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`. Never route V2 failures through V1.
+
+pypdf's `DictionaryObject.get` is `dict.get` and returns indirect references unresolved. In `pdf_v2`, read pypdf dictionaries with `resolved_get` or, when the reference itself matters, `unresolved_get` from `pdf_v2/entries.py`; `tests/services/pdf_v2/test_entries.py` rejects `.get("/...")`. Inline image key, color space, filter, and depth names come from one native table (`kInlineKeys` and siblings in `scan.h`, exposed as `_core.inline_header_names` and read by `inline_syntax.py` through `native.inline_header_names`); `test_inline_agreement.py` checks that both parsers accept the same headers.
 
 ### Configuration via Environment Variables
 

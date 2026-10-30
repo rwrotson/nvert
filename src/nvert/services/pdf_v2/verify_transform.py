@@ -26,6 +26,7 @@ from pypdf.generic import (
 from nvert.services.pdf_v2.blend_syntax import INVERSION_DUALS
 from nvert.services.pdf_v2.colors import ColorValue, format_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import InspectionError, VerificationError, parser_errors_as
 from nvert.services.pdf_v2.functions import FunctionError, parse_function
 from nvert.services.pdf_v2.inline_syntax import (
@@ -225,7 +226,7 @@ def _dictionary(value: object) -> DictionaryObject | None:
 
 
 def _own_resources(owner: DictionaryObject, inherited: DictionaryObject) -> DictionaryObject:
-    resources = _dictionary(owner.get("/Resources"))
+    resources = _dictionary(resolved_get(owner, "/Resources"))
     return inherited if resources is None else resources
 
 
@@ -291,7 +292,7 @@ def _pattern_color(
     """Return the color that scn selects: base components, then a tiling pattern name."""
     if not operands or not isinstance(operands[-1], NameObject):
         raise fail("pattern color has no pattern name")
-    entry = _indirect_entry(_dictionary(resources.get("/Pattern")), operands[-1])
+    entry = _indirect_entry(_dictionary(resolved_get(resources, "/Pattern")), operands[-1])
     space = current.space
     count = channels(space) if isinstance(space, PatternSpace) else 0
     components = _numbers(operands[:-1], count, None if raw is None else raw[:-1])
@@ -310,7 +311,7 @@ def _exact_operands(
 
 def _type3_font(value: PdfObject | None) -> DictionaryObject | None:
     font = _dictionary(value)
-    return font if font is not None and font.get("/Subtype") == "/Type3" else None
+    return font if font is not None and resolved_get(font, "/Subtype") == "/Type3" else None
 
 
 def _string_bytes(value: PdfObject) -> bytes:
@@ -336,8 +337,8 @@ def _shown_codes(operands: list[PdfObject], operator: bytes) -> bytes:
 
 
 def _difference_names(font: DictionaryObject) -> dict[int, str]:
-    encoding = _dictionary(font.get("/Encoding"))
-    differences = encoding.get("/Differences") if encoding is not None else None
+    encoding = _dictionary(resolved_get(font, "/Encoding"))
+    differences = resolved_get(encoding, "/Differences") if encoding is not None else None
     names: dict[int, str] = {}
     code = -1
     for item in differences if isinstance(differences, ArrayObject) else ():
@@ -366,7 +367,7 @@ def _present(dictionary: DictionaryObject, key: str) -> bool:
 
 
 def _opaque_image(xobject: StreamObject, state: _State) -> bool:
-    alpha = xobject.get("/SMaskInData")
+    alpha = resolved_get(xobject, "/SMaskInData")
     in_data = alpha is None or (
         isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and alpha == 0
     )
@@ -382,9 +383,9 @@ def _opaque_image(xobject: StreamObject, state: _State) -> bool:
 def _form_state(xobject: StreamObject, scope: _Scope, state: _State) -> _State:
     """Apply a Form's matrix, /BBox clip, and optional and group membership."""
     result = state.copy()
-    matrix_value = xobject.get("/Matrix")
+    matrix_value = resolved_get(xobject, "/Matrix")
     matrix = IDENTITY if matrix_value is None else _six(matrix_value)
-    box = _four(xobject.get("/BBox"))
+    box = _four(resolved_get(xobject, "/BBox"))
     ctm = compose(matrix, state.ctm) if matrix is not None else None
     if state.known and ctm is not None and box is not None and finite(ctm):
         bbox = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
@@ -392,12 +393,12 @@ def _form_state(xobject: StreamObject, scope: _Scope, state: _State) -> _State:
     else:
         result.known = False
     result.optional = scope.optional(state) or _present(xobject, "/OC")
-    result.grouped = state.grouped or _dictionary(xobject.get("/Group")) is not None
+    result.grouped = state.grouped or _dictionary(resolved_get(xobject, "/Group")) is not None
     return result
 
 
-def _six(value: PdfObject) -> Matrix | None:
-    resolved = value.get_object()
+def _six(value: object) -> Matrix | None:
+    resolved = value.get_object() if isinstance(value, PdfObject) else value
     # Array elements may be indirect numbers, which a Form's /Matrix and /BBox allow.
     items = (
         numbers([item.get_object() for item in resolved], 6)
@@ -407,8 +408,8 @@ def _six(value: PdfObject) -> Matrix | None:
     return None if items is None else (items[0], items[1], items[2], items[3], items[4], items[5])
 
 
-def _four(value: PdfObject | None) -> tuple[float, float, float, float] | None:
-    resolved = value.get_object() if value is not None else None
+def _four(value: object) -> tuple[float, float, float, float] | None:
+    resolved = value.get_object() if isinstance(value, PdfObject) else value
     # Array elements may be indirect numbers, which a Form's /Matrix and /BBox allow.
     items = (
         numbers([item.get_object() for item in resolved], 4)
@@ -498,7 +499,9 @@ class _PageModel:
     ) -> None:
         """Model the page Contents and everything they execute, after a planned canvas."""
         reader = self._decoder.reader
-        resources = _dictionary(reader.pages[page_index].get("/Resources")) or DictionaryObject()
+        resources = (
+            _dictionary(resolved_get(reader.pages[page_index], "/Resources")) or DictionaryObject()
+        )
         self.streams.update(inventory.page_contents[page_index].streams)
         operations, decoded = _page_operations(
             reader, self._decoder, page_index, skip_first=skip_canvas
@@ -523,7 +526,9 @@ class _PageModel:
                 stream = _dictionary(
                     IndirectObject(use.stream.number, use.stream.generation, reader)
                 )
-                own = _dictionary(stream.get("/Resources")) if stream is not None else None
+                own = (
+                    _dictionary(resolved_get(stream, "/Resources")) if stream is not None else None
+                )
                 resources = own or DictionaryObject()
                 black = self._initial_black(resources)
                 self._black = black
@@ -609,17 +614,19 @@ class _PageModel:
             self._show_or_shade(scope, state, operands, operator)
 
     def _inline_image(self, scope: _Scope, state: _State, operands: object) -> None:
-        if scope.uncolored:
+        settings = operands.get("settings") if isinstance(operands, dict) else None
+        mask = (
+            resolved_get(settings, "/IM", resolved_get(settings, "/ImageMask"))
+            if isinstance(settings, DictionaryObject)
+            else None
+        )
+        stencil = isinstance(mask, BooleanObject) and mask.value
+        # A stencil paints with the inherited fill color, so an uncolored glyph may hold one.
+        if scope.uncolored and not stencil:
             raise fail("image inside an uncolored glyph")
         if not scope.protected:
             square = unit_square(state.ctm) if state.known else None
-            settings = operands.get("settings") if isinstance(operands, dict) else None
-            mask = (
-                settings.get("/IM", settings.get("/ImageMask"))
-                if isinstance(settings, DictionaryObject)
-                else None
-            )
-            if isinstance(mask, BooleanObject) and mask.value:
+            if stencil:
                 self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
             else:
                 self._mark(
@@ -640,7 +647,7 @@ class _PageModel:
             self._show(scope, state, operands, operator)
 
     def _shade(self, scope: _Scope, state: _State, name: NameObject) -> None:
-        entry = _indirect_entry(_dictionary(scope.resources.get("/Shading")), name)
+        entry = _indirect_entry(_dictionary(resolved_get(scope.resources, "/Shading")), name)
         shading = _dictionary(entry)
         if shading is None:
             raise fail("shading resource is invalid")
@@ -724,7 +731,7 @@ class _PageModel:
         reader = self._decoder.reader
         reference = IndirectObject(color.pattern.number, color.pattern.generation, reader)
         cell = _dictionary(reference) or DictionaryObject()
-        if cell.get("/PatternType") == _SHADING_PATTERN:
+        if resolved_get(cell, "/PatternType") == _SHADING_PATTERN:
             shading_ref = cell.raw_get("/Shading")
             # A direct shading is identified, and revised, through its pattern.
             identity = color.pattern
@@ -790,10 +797,10 @@ class _PageModel:
         if "/SMask" in graphics:
             mask_name = graphics["/SMask"]
             state.soft_mask = not (isinstance(mask_name, NameObject) and mask_name == "/None")
-        font = graphics.get("/Font")
+        font = resolved_get(graphics, "/Font")
         if isinstance(font, ArrayObject) and font:
             state.font = _type3_font(font[0])
-        mask = _dictionary(graphics.get("/SMask"))
+        mask = _dictionary(resolved_get(graphics, "/SMask"))
         if mask is None:
             return
         if scope.glyph:
@@ -811,7 +818,7 @@ class _PageModel:
     def _blend_state(self, scope: _Scope, graphics: DictionaryObject, name: PdfObject) -> None:
         if "/BM" not in graphics:
             return
-        states = _dictionary(scope.resources.get("/ExtGState"))
+        states = _dictionary(resolved_get(scope.resources, "/ExtGState"))
         entry = states.raw_get(name) if states is not None and name in states else None
         if isinstance(entry, IndirectObject):
             roles = self.protected_blend_states if scope.protected else self.blend_states
@@ -820,11 +827,11 @@ class _PageModel:
     def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
         if len(operands) != 1 or not isinstance(operands[0], NameObject):
             raise fail("XObject operand is invalid")
-        entry = _indirect_entry(_dictionary(scope.resources.get("/XObject")), operands[0])
+        entry = _indirect_entry(_dictionary(resolved_get(scope.resources, "/XObject")), operands[0])
         xobject = entry.get_object()
         if not isinstance(xobject, StreamObject):
             raise fail("XObject is not a stream")
-        if xobject.get("/Subtype") == "/Image":
+        if resolved_get(xobject, "/Subtype") == "/Image":
             (self.protected_images if scope.protected else self.images).add(_ref(entry))
             square = unit_square(state.ctm) if state.known else None
             if stencil_mask(xobject):
@@ -835,7 +842,7 @@ class _PageModel:
                 opaque = _opaque_image(xobject, state)
                 self._mark(scope, state, None, "image", square, opaque=opaque)
             return
-        if xobject.get("/Subtype") != "/Form" or scope.glyph:
+        if resolved_get(xobject, "/Subtype") != "/Form" or scope.glyph:
             raise fail("unsupported XObject invocation")
         resources = _own_resources(xobject, scope.resources)
         form_scope = _Scope(resources, protected=scope.protected)
@@ -873,7 +880,7 @@ class _PageModel:
         name = _difference_names(font).get(code)
         if name is None:
             raise fail("Type 3 code has no glyph name")
-        entry = _indirect_entry(_dictionary(font.get("/CharProcs")), name)
+        entry = _indirect_entry(_dictionary(resolved_get(font, "/CharProcs")), name)
         key = (_ref(entry), scope.invocation, self._font_identity(font), scope.protected)
         if key not in self._glyphs:
             resources = _own_resources(font, scope.resources)
@@ -1096,9 +1103,9 @@ def _shading_refs(shading: _Shading) -> set[ObjectRef]:
             pending.extend(value)
         elif (
             isinstance(value, DictionaryObject)
-            and value.get("/FunctionType") == _STITCHING_FUNCTION
+            and resolved_get(value, "/FunctionType") == _STITCHING_FUNCTION
         ):
-            pending.append(value.get("/Functions"))
+            pending.append(resolved_get(value, "/Functions"))
     return refs
 
 
@@ -1106,8 +1113,8 @@ def _function_values(
     shading: _Shading, decoder: IndependentContentDecoder, inputs: tuple[float, ...]
 ) -> tuple[float, ...]:
     """Evaluate a shading's functions with this reader's decoded stream bytes."""
-    entry = shading.value.get("/Function")
-    if entry is None:
+    entry = resolved_get(shading.value, "/Function")
+    if not isinstance(entry, PdfObject):
         raise fail("shading has no function")
 
     def read(stream: StreamObject) -> bytes:
@@ -1128,10 +1135,10 @@ def _check_shading_background(
     second: DictionaryObject,
     target: tuple[Decimal, ...] | None,
 ) -> None:
-    original = first.get("/Background")
+    original = resolved_get(first, "/Background")
     if original is None:
         return
-    updated = second.get("/Background")
+    updated = resolved_get(second, "/Background")
     if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
         raise fail("shading background differs")
     for index, (old, new) in enumerate(zip(original, updated, strict=True)):
@@ -1148,13 +1155,13 @@ def _check_mesh_decode(
 ) -> None:
     if decoders[0].decode_stream(before.ref) != decoders[1].decode_stream(after.ref):
         raise fail("mesh packed data changed")
-    original = before.value.get("/Decode")
-    updated = after.value.get("/Decode")
+    original = resolved_get(before.value, "/Decode")
+    updated = resolved_get(after.value, "/Decode")
     if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
         raise fail("mesh Decode differs")
     for index, (old, new) in enumerate(zip(original, updated, strict=True)):
         expected = float(old)
-        if before.value.get("/Function") is None and index >= _MESH_COORDINATE_VALUES:
+        if resolved_get(before.value, "/Function") is None and index >= _MESH_COORDINATE_VALUES:
             channel = (index - _MESH_COORDINATE_VALUES) // 2
             expected = 1 - expected if target is None else float(target[channel])
         if abs(float(new) - expected) > _TOLERANCE:
@@ -1168,8 +1175,8 @@ def _check_shading_function(
     target: tuple[Decimal, ...] | None,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
 ) -> None:
-    original = before.value.get("/Function")
-    if original is None:
+    original = resolved_get(before.value, "/Function")
+    if not isinstance(original, PdfObject):
         return
     function = original[0] if isinstance(original, ArrayObject) else original
 
@@ -1216,7 +1223,7 @@ def _same_raw_entry(first: PdfObject, second: PdfObject) -> bool:
     return first == second
 
 
-def _function_array(value: PdfObject | None, count: int) -> tuple[float, ...]:
+def _function_array(value: object, count: int) -> tuple[float, ...]:
     if not isinstance(value, ArrayObject) or len(value) != count:
         raise fail("shading function numeric array differs")
     try:
@@ -1252,13 +1259,13 @@ def _check_function_range(
     channels: int,
     target: tuple[Decimal, ...] | None,
 ) -> None:
-    original = first.get("/Range")
+    original = resolved_get(first, "/Range")
     if original is None:
-        if second.get("/Range") is not None:
+        if resolved_get(second, "/Range") is not None:
             raise fail("shading function gained a range")
         return
     old = _function_array(original, 2 * channels)
-    new = _function_array(second.get("/Range"), 2 * channels)
+    new = _function_array(resolved_get(second, "/Range"), 2 * channels)
     _check_mapped_values(old, new, target, range_values=True)
 
 
@@ -1288,9 +1295,9 @@ def _check_sampled_function(
     channels: int,
     target: tuple[Decimal, ...] | None,
 ) -> None:
-    original_decode = first.get("/Decode", first.get("/Range"))
+    original_decode = resolved_get(first, "/Decode", resolved_get(first, "/Range"))
     old = _function_array(original_decode, 2 * channels)
-    new = _function_array(second.get("/Decode"), 2 * channels)
+    new = _function_array(resolved_get(second, "/Decode"), 2 * channels)
     _check_mapped_values(old, new, target, pairs=True)
 
 
@@ -1314,8 +1321,8 @@ def _check_stitching_children(
     target: tuple[Decimal, ...] | None,
     depth: int,
 ) -> None:
-    children = first.get("/Functions")
-    updated = second.get("/Functions")
+    children = resolved_get(first, "/Functions")
+    updated = resolved_get(second, "/Functions")
     children = children.get_object() if isinstance(children, IndirectObject) else children
     updated = updated.get_object() if isinstance(updated, IndirectObject) else updated
     if (
@@ -1339,8 +1346,8 @@ def _function_pair(
     updated = second.get_object()
     if not isinstance(original, DictionaryObject) or not isinstance(updated, DictionaryObject):
         raise fail("shading function dictionary differs")
-    kind = original.get("/FunctionType")
-    if not isinstance(kind, int) or kind != updated.get("/FunctionType"):
+    kind = resolved_get(original, "/FunctionType")
+    if not isinstance(kind, int) or kind != resolved_get(updated, "/FunctionType"):
         raise fail("shading function type differs")
     return original, updated, kind
 
@@ -1404,7 +1411,7 @@ def _compare_shading(
         return
     if isinstance(plan.operation, Background):
         return
-    channels = 1 if first.get("/ColorSpace") == "/DeviceGray" else 3
+    channels = 1 if resolved_get(first, "/ColorSpace") == "/DeviceGray" else 3
     target = (
         ColorValue.from_rgb8(
             plan.operation.target, "DeviceGray" if channels == 1 else "DeviceRGB"
@@ -1413,7 +1420,7 @@ def _compare_shading(
         else None
     )
     _check_shading_background(first, second, target)
-    if first.get("/ShadingType") in _MESH_TYPES:
+    if resolved_get(first, "/ShadingType") in _MESH_TYPES:
         _check_mesh_decode(before, after, target, decoders)
     if "/Function" in first:
         _check_function_structure(
@@ -1473,7 +1480,7 @@ def _canvas_space(
     decoder: IndependentContentDecoder, builder: SpaceBuilder, page_index: int
 ) -> DeviceSpace:
     """Return DeviceRGB with the DefaultRGB space of a candidate page, if any."""
-    resources = _dictionary(decoder.reader.pages[page_index].get("/Resources"))
+    resources = _dictionary(resolved_get(decoder.reader.pages[page_index], "/Resources"))
     try:
         return builder.device(resources, "DeviceRGB")
     except SpaceError as error:
@@ -1567,7 +1574,7 @@ def _check_calculator_revisions(
         value = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
         if (
             not isinstance(value, StreamObject)
-            or value.get("/FunctionType") != _CALCULATOR_FUNCTION
+            or resolved_get(value, "/FunctionType") != _CALCULATOR_FUNCTION
         ):
             continue
         function = parse_function(value, read)
@@ -1580,7 +1587,7 @@ def _check_calculator_revisions(
             raise fail("calculator program differs from affine rewrite")
 
 
-def _blend_names(value: PdfObject | None) -> tuple[str, ...]:
+def _blend_names(value: object) -> tuple[str, ...]:
     if isinstance(value, NameObject):
         return (str(value),)
     if isinstance(value, ArrayObject) and all(isinstance(item, NameObject) for item in value):
@@ -1614,13 +1621,13 @@ def _check_blend_revisions(
             if key != "/BM"
         ):
             raise fail("blend graphics state changed outside its blend mode")
-        modes = _blend_names(before.get("/BM"))
+        modes = _blend_names(resolved_get(before, "/BM"))
         expected = (
             tuple(INVERSION_DUALS.get(mode, "") for mode in modes)
             if swaps and ref in states and ref not in protected
             else modes
         )
-        if _blend_names(after.get("/BM")) != expected:
+        if _blend_names(resolved_get(after, "/BM")) != expected:
             raise fail("blend mode differs from the operation contract")
     return revised
 
@@ -1641,9 +1648,9 @@ def _check_state_blends(before: PdfObject, after: PdfObject, *, swaps: bool) -> 
         raise fail("blend graphics state changed outside its blend mode")
     if "/BM" not in before:
         return
-    modes = _blend_names(before.get("/BM"))
+    modes = _blend_names(resolved_get(before, "/BM"))
     expected = tuple(INVERSION_DUALS.get(mode, "") for mode in modes) if swaps else modes
-    if _blend_names(after.get("/BM")) != expected:
+    if _blend_names(resolved_get(after, "/BM")) != expected:
         raise fail("blend mode differs from the operation contract")
 
 
@@ -1691,8 +1698,8 @@ def _check_stream_blend_revisions(
             raise fail("resource revision is outside inverted content")
         before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
         after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
-        first = _dictionary(before.get("/Resources")) if before is not None else None
-        second = _dictionary(after.get("/Resources")) if after is not None else None
+        first = _dictionary(resolved_get(before, "/Resources")) if before is not None else None
+        second = _dictionary(resolved_get(after, "/Resources")) if after is not None else None
         if first is None or second is None:
             raise fail("revised resources are not dictionaries")
         _check_resource_blends(first, second, swaps=swaps)

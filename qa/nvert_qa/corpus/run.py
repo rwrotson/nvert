@@ -196,6 +196,7 @@ _FAILING = frozenset(
     {"FAIL", "CRASH", "ENGINE_MISMATCH", "RENDER_UNAVAILABLE", "UNSTABLE", "TIMEOUT"}
 )
 DEFAULT_JOBS = 6
+_SHA256_HEX_LENGTH = 64
 
 type _Renders = dict[str, list[RenderResult]]
 
@@ -794,12 +795,14 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
     images: ImagePolicy = "skip",
     engines: tuple[str, ...] = ENGINE_NAMES,
     cmyk_conversion: CmykConversion = "profile",
+    subset: frozenset[str] | None = None,
 ) -> Path:
     """Run resumable structural and render checks on a selected corpus."""
     _validate_run_options(checks, jobs, max_pages_per_file, images, engines)
     if cmyk_conversion not in ("profile", "formula"):
         raise ValueError("CMYK conversion must be profile or formula")
     lock, entries = _load_lock(root, tier)
+    entries = _subset_entries(entries, subset)
     lock_sha256 = hashlib.sha256(lock).hexdigest()
     dpis = (72, 144) if tier == "smoke" else (144,)
     identity: dict[str, object] = {
@@ -810,13 +813,7 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
         "dpis": dpis if "render" in checks else (),
         "max_pages_per_file": max_pages_per_file,
     }
-    # Skip runs keep their earlier identity, so they resume and compare as before.
-    if images != "skip":
-        identity["images"] = images
-    if engines != ENGINE_NAMES:
-        identity["engines"] = engines
-    if cmyk_conversion != "profile":
-        identity["cmyk_conversion"] = cmyk_conversion
+    identity.update(_optional_identity(images, engines, cmyk_conversion, subset))
     run_sha256 = hashlib.sha256(canonical_json(identity)).hexdigest()
     path = root / "runs" / f"{run_sha256}.jsonl"
     options = RunOptions(
@@ -846,6 +843,36 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
     return path
 
 
+def _subset_entries(
+    entries: tuple[Candidate, ...], subset: frozenset[str] | None
+) -> tuple[Candidate, ...]:
+    """Keep the lock entries a file subset names; every named file must be in the lock."""
+    if subset is None:
+        return entries
+    if not subset or subset - {item.sha256 for item in entries}:
+        raise ValueError("the file subset must name files of the selected lock")
+    return tuple(item for item in entries if item.sha256 in subset)
+
+
+def _optional_identity(
+    images: ImagePolicy,
+    engines: tuple[str, ...],
+    cmyk_conversion: CmykConversion,
+    subset: frozenset[str] | None,
+) -> dict[str, object]:
+    # Default options stay out of the identity, so earlier runs resume and compare as before.
+    identity: dict[str, object] = {}
+    if images != "skip":
+        identity["images"] = images
+    if engines != ENGINE_NAMES:
+        identity["engines"] = engines
+    if cmyk_conversion != "profile":
+        identity["cmyk_conversion"] = cmyk_conversion
+    if subset is not None:
+        identity["subset_sha256"] = hashlib.sha256("\n".join(sorted(subset)).encode()).hexdigest()
+    return identity
+
+
 def _validate_run_options(
     checks: tuple[str, ...],
     jobs: int,
@@ -862,6 +889,21 @@ def _validate_run_options(
     supported = {*ENGINE_NAMES, *OPTIONAL_ENGINE_NAMES}
     if not engines or len(set(engines)) != len(engines) or set(engines) - supported:
         raise ValueError("engines must be distinct supported renderer names")
+
+
+def read_sha_file(path: Path) -> frozenset[str]:
+    """Read SHA-256 hashes, one per line; blank lines and # comments are ignored."""
+    hashes = set()
+    for line in path.read_text(encoding="utf-8").splitlines():
+        value = line.split("#", 1)[0].strip().lower()
+        if not value:
+            continue
+        if len(value) != _SHA256_HEX_LENGTH or any(
+            char not in "0123456789abcdef" for char in value
+        ):
+            raise ValueError(f"invalid SHA-256 in file subset: {value[:16]}")
+        hashes.add(value)
+    return frozenset(hashes)
 
 
 def _run_failed(path: Path) -> bool:
@@ -883,8 +925,12 @@ def main() -> None:
     parser.add_argument("--images", choices=("skip", "recolor"), default="skip")
     parser.add_argument("--engines", default=",".join(ENGINE_NAMES))
     parser.add_argument("--cmyk-conversion", choices=("profile", "formula"), default="profile")
+    parser.add_argument(
+        "--sha-file", type=Path, help="run only the files named, one SHA-256 per line"
+    )
     args = parser.parse_args()
     try:
+        subset = None if args.sha_file is None else read_sha_file(args.sha_file)
         path = run_corpus(
             args.corpus_dir,
             tier=args.tier,
@@ -894,8 +940,9 @@ def main() -> None:
             images=args.images,
             engines=tuple(args.engines.split(",")),
             cmyk_conversion=args.cmyk_conversion,
+            subset=subset,
         )
-    except (CorpusError, ValueError) as error:
+    except (CorpusError, ValueError, OSError) as error:
         code = error.code if isinstance(error, CorpusError) else "RUN_INVALID"
         print(f"{code}: {error}", file=sys.stderr)  # noqa: T201 - local CLI diagnostic
         raise SystemExit(1) from error

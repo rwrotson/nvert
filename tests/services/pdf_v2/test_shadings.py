@@ -376,3 +376,45 @@ def test_shadings_resolve_inherited_and_indirect_resources(content_pdf: Build, c
     assert not plan.rejected, plan.blockers
     assert plan.object_revisions
     verify_transform(source, _candidate(source, plan), plan)
+
+
+def _pattern_and_binding(content_pdf: Build, *, in_form_defaults: bool) -> bytes:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_indirect(
+            pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1)
+        )
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=function,
+            )
+        )
+        pattern = pdf.make_indirect(pikepdf.Dictionary(PatternType=2, Shading=shading))
+        binding = pdf.make_indirect(pikepdf.Dictionary(Unused=shading))
+        if in_form_defaults:
+            pdf.Root.AcroForm = pikepdf.Dictionary(
+                Fields=pikepdf.Array(), DR=pikepdf.Dictionary(Shading=binding)
+            )
+            return pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=pattern))
+        return pikepdf.Dictionary(Pattern=pikepdf.Dictionary(P0=pattern), Shading=binding)
+
+    return content_pdf(b"/Pattern cs /P0 scn 0 0 50 50 re f", resources=resources)
+
+
+def test_unused_shading_bindings_do_not_block_a_used_shading(content_pdf: Build) -> None:
+    source = _pattern_and_binding(content_pdf, in_form_defaults=False)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_shading_bound_in_form_default_resources_is_rejected(content_pdf: Build) -> None:
+    source = _pattern_and_binding(content_pdf, in_form_defaults=True)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in {item.code for item in plan.blockers}

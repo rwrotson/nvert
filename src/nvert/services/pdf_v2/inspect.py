@@ -17,6 +17,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.crypt import authenticate
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import (
     PARSER_ERRORS,
     InspectionError,
@@ -284,9 +285,9 @@ def _resource_streams(
         if not isinstance(value, StreamObject):
             continue
         kind: Literal["form", "tiling_pattern"]
-        if value.get("/Subtype") == "/Form":
+        if resolved_get(value, "/Subtype") == "/Form":
             kind = "form"
-        elif value.get("/PatternType") == 1:
+        elif resolved_get(value, "/PatternType") == 1:
             kind = "tiling_pattern"
         else:
             continue
@@ -320,7 +321,7 @@ def _type3_fonts(value: PdfObject) -> list[DictionaryObject]:
     while pending:
         item = pending.pop()
         if isinstance(item, DictionaryObject):
-            if item.get("/Subtype") == "/Type3":
+            if resolved_get(item, "/Subtype") == "/Type3":
                 fonts.append(item)
             pending.extend(item.raw_get(key) for key in item)
         elif isinstance(item, ArrayObject):
@@ -527,7 +528,7 @@ def _header_version(stream: BinaryIO) -> str:
 
 
 def _check_catalog_version(reader: PdfFileReader) -> None:
-    version = reader.root.get("/Version")
+    version = resolved_get(reader.root, "/Version")
     if version is not None and _CATALOG_VERSION.fullmatch(str(version)) is None:
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "invalid catalog version")
 

@@ -14,6 +14,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.colors import ColorValue, format_number
+from nvert.services.pdf_v2.entries import resolved_get, unresolved_get
 from nvert.services.pdf_v2.errors import RejectionCode
 from nvert.services.pdf_v2.functions import FunctionError, parse_function, parse_program
 from nvert.services.pdf_v2.native import NativePage, NativeShading
@@ -225,7 +226,7 @@ class ShadingPlanner:
             raise _unsupported("function is not a dictionary")
         ref = self._function_ref(value, function)
         entries = _object_entries(self._snapshot, ref) if ref else _raw_entries_at(raw, 0)
-        kind = function.get("/FunctionType")
+        kind = resolved_get(function, "/FunctionType")
         if not isinstance(kind, int):
             raise _unsupported("function type is invalid")
         changes = self._function_changes(_FunctionData(kind, function, entries, request, ref))
@@ -296,7 +297,7 @@ class ShadingPlanner:
         self, data: _FunctionData, request: _FunctionRequest
     ) -> dict[str, bytes]:
         """Plan each child; direct children are rewritten inside the /Functions array."""
-        children = data.value.get("/Functions")
+        children = unresolved_get(data.value, "/Functions")
         if isinstance(children, IndirectObject):
             # The shared array is owned like a function, so its other users must be selected.
             self._function_refs.add(ObjectRef(children.idnum, children.generation))
@@ -423,7 +424,7 @@ class ShadingPlanner:
         pattern = entry.get_object()
         if (
             not isinstance(pattern, DictionaryObject)
-            or pattern.get("/PatternType") != _SHADING_PATTERN
+            or resolved_get(pattern, "/PatternType") != _SHADING_PATTERN
         ):
             raise _unsupported("shading pattern is invalid")
         shading = pattern.raw_get("/Shading")
@@ -487,7 +488,7 @@ class ShadingPlanner:
             self._shading_refs.add(ref)
             self._shading_parents.add(self._shading_parent(page, use, resources))
         channels, target = self._space(resources, shading)
-        kind = shading.get("/ShadingType")
+        kind = resolved_get(shading, "/ShadingType")
         if not isinstance(kind, int) or kind not in range(1, 8):
             raise _unsupported("shading type is invalid")
         data = _ShadingData(
@@ -530,13 +531,13 @@ class ShadingPlanner:
         if not isinstance(shading, StreamObject):
             raise _unsupported("mesh shading is not a stream")
         if (
-            shading.get("/BitsPerCoordinate") not in _BITS_COORDINATE
-            or shading.get("/BitsPerComponent") not in _BITS_COMPONENT
+            resolved_get(shading, "/BitsPerCoordinate") not in _BITS_COORDINATE
+            or resolved_get(shading, "/BitsPerComponent") not in _BITS_COMPONENT
         ):
             raise _unsupported("mesh bit widths are unsupported")
-        if data.kind in (4, 6, 7) and shading.get("/BitsPerFlag") not in (2, 4, 8):
+        if data.kind in (4, 6, 7) and resolved_get(shading, "/BitsPerFlag") not in (2, 4, 8):
             raise _unsupported("mesh flag width is unsupported")
-        vertices_per_row = shading.get("/VerticesPerRow")
+        vertices_per_row = resolved_get(shading, "/VerticesPerRow")
         if data.kind == _LATTICE_MESH and (
             not isinstance(vertices_per_row, int) or vertices_per_row < _MIN_VERTICES_PER_ROW
         ):
@@ -617,9 +618,43 @@ class ShadingPlanner:
                 pending.extend(item)
         return found
 
+    def _binding_containers(self) -> set[ObjectRef]:
+        """Return page, Form, and pattern resource dictionaries and their shading categories.
+
+        Native interpretation records every executed use, so a binding that no content executes
+        cannot render; AcroForm /DR resources stay excluded because viewers may regenerate
+        appearances from them.
+        """
+        containers: set[ObjectRef] = set()
+        owners = [
+            (item.page if item.dictionary is None else item.dictionary, item.dictionary)
+            for item in self._inventory.page_resources
+        ] + [
+            (item.stream if item.dictionary is None else item.dictionary, item.dictionary)
+            for item in self._inventory.resource_streams
+        ]
+        for container, dictionary in owners:
+            containers.add(container)
+            owner = self._object(container)
+            resources = (
+                owner
+                if dictionary is not None
+                else resolved_get(owner, "/Resources")
+                if isinstance(owner, DictionaryObject)
+                else None
+            )
+            if not isinstance(resources, DictionaryObject):
+                continue
+            for category in ("/Shading", "/Pattern"):
+                value = unresolved_get(resources, category)
+                if isinstance(value, IndirectObject):
+                    containers.add(ObjectRef(value.idnum, value.generation))
+        return containers
+
     def _check_function_ownership(self) -> None:
         """Reject a rewritten function that another PDF feature also references."""
         allowed = self._function_refs | self._shading_refs | self._nested_patterns
+        bindings = self._binding_containers()
         for parent in self._inventory.reachable_refs:
             refs = self._references(self._object(parent))
             shared = refs & self._function_refs if parent not in allowed else set()
@@ -629,7 +664,11 @@ class ShadingPlanner:
                     RejectionCode.UNSAFE_RESOURCE_ISOLATION,
                     f"function {function} is shared outside a shading",
                 )
-            shadings = refs & self._shading_refs if parent not in self._shading_parents else set()
+            shadings = (
+                refs & self._shading_refs
+                if parent not in self._shading_parents and parent not in bindings
+                else set()
+            )
             if shadings:
                 shading = min(shadings, key=lambda ref: ref.number)
                 raise ShadingError(

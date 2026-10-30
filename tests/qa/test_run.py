@@ -617,3 +617,31 @@ def test_formula_run_has_its_own_identity_and_converts_cmyk(
 def test_run_rejects_an_unknown_image_policy(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="image policy"):
         run_corpus(tmp_path, tier="smoke", checks=("structure",), images="decode")  # type: ignore[arg-type]  # checks the runtime guard
+
+
+def test_run_subset_has_its_own_identity_and_rejects_unknown_files(
+    tmp_path: Path, make_pdf: Callable[..., Path]
+) -> None:
+    root = tmp_path / "corpus"
+    candidate = _lock_fixture(root, make_pdf(b"0 0 10 10 re f\n"))
+    default = run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+    subset = run_corpus(
+        root, tier="smoke", checks=("structure",), jobs=1, subset=frozenset({candidate.sha256})
+    )
+
+    assert subset != default
+    assert candidate.sha256 in subset.read_text()
+    with pytest.raises(ValueError, match="subset"):
+        run_corpus(root, tier="smoke", checks=("structure",), jobs=1, subset=frozenset({"0" * 64}))
+    with pytest.raises(ValueError, match="subset"):
+        run_corpus(root, tier="smoke", checks=("structure",), jobs=1, subset=frozenset())
+
+
+def test_sha_file_ignores_comments_and_rejects_invalid_hashes(tmp_path: Path) -> None:
+    listing = tmp_path / "files.txt"
+    listing.write_text(f"# rerun\n{'A' * 64}  # upper case\n\n{'b' * 64}\n", encoding="utf-8")
+
+    assert run.read_sha_file(listing) == frozenset({"a" * 64, "b" * 64})
+    listing.write_text("not-a-hash\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="invalid SHA-256"):
+        run.read_sha_file(listing)

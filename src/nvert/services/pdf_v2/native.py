@@ -1,7 +1,8 @@
 import logging
 from dataclasses import dataclass
+from functools import cache
 
-from nvert_native import InterpretPolicy, ScanPolicy
+from nvert_native import InterpretPolicy, ScanPolicy, _core
 from nvert_native.isolated import (
     ColorRequest,
     ColorResult,
@@ -25,6 +26,55 @@ from nvert.services.pdf_v2.operations import TransformPolicy
 from nvert.services.pdf_v2.types import DocumentInventory, InspectionPolicy, ObjectRef
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class InlineHeaderNames:
+    """Hold the inline image names the native scanner accepts, by full name."""
+
+    keys: dict[str, str]
+    color_spaces: dict[str, tuple[str, int]]
+    filters: dict[str, str]
+    bit_depths: frozenset[int]
+
+
+def _names(value: object) -> list[tuple[str, str, int]]:
+    if not isinstance(value, list) or not all(
+        isinstance(item, tuple)
+        and len(item) == 3  # noqa: PLR2004 - abbreviation, name, and channels
+        and isinstance(item[0], str)
+        and isinstance(item[1], str)
+        and isinstance(item[2], int)
+        for item in value
+    ):
+        raise TypeError("native inline name table is malformed")
+    return value
+
+
+@cache
+def inline_header_names() -> InlineHeaderNames:
+    """Return the native scanner's inline image name table, keyed by both spellings."""
+    table = _core.inline_header_names()
+    depths = table["bit_depths"]
+    if not isinstance(depths, list) or not all(isinstance(item, int) for item in depths):
+        raise TypeError("native inline bit depth table is malformed")
+
+    def spellings(name: str) -> dict[str, str]:
+        return {
+            spelling: full for short, full, _ in _names(table[name]) for spelling in (short, full)
+        }
+
+    return InlineHeaderNames(
+        keys=spellings("keys"),
+        color_spaces={
+            spelling: (full, channels)
+            for short, full, channels in _names(table["color_spaces"])
+            for spelling in (short, full)
+        },
+        filters=spellings("filters"),
+        bit_depths=frozenset(item for item in depths if isinstance(item, int)),
+    )
+
 
 # The planner reads native records through these aliases; only this module imports nvert_native.
 type NativeSpan = IsolatedSpan

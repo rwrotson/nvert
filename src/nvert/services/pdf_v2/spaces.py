@@ -17,6 +17,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf_v2.colors import ColorFamily, clamp
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import RejectionCode
 from nvert.services.pdf_v2.functions import FunctionError, PdfFunction, parse_function
 from nvert.services.pdf_v2.types import ObjectRef
@@ -267,11 +268,11 @@ def resolve_color(space: Space, components: Components) -> BaseColor | None:
 # Building spaces from independently parsed PDF objects.
 
 
-def _resolve(value: PdfObject | None) -> PdfObject | None:
-    return value.get_object() if value is not None else None
+def _resolve(value: object) -> PdfObject | None:
+    return value.get_object() if isinstance(value, PdfObject) else None
 
 
-def _numbers(value: PdfObject | None, count: int, message: str) -> tuple[float, ...]:
+def _numbers(value: object, count: int, message: str) -> tuple[float, ...]:
     resolved = _resolve(value)
     if not isinstance(resolved, ArrayObject) or len(resolved) != count:
         raise _unsupported(message)
@@ -286,7 +287,7 @@ def _numbers(value: PdfObject | None, count: int, message: str) -> tuple[float, 
     return tuple(numbers)
 
 
-def _number(value: PdfObject | None, default: float, message: str) -> float:
+def _number(value: object, default: float, message: str) -> float:
     resolved = _resolve(value)
     if resolved is None:
         return default
@@ -317,9 +318,9 @@ def _cie_dictionary(value: ArrayObject, family: str) -> DictionaryObject:
 
 def _cie_space(value: ArrayObject, family: str) -> CieSpace:
     dictionary = _cie_dictionary(value, family)
-    white = _numbers(dictionary.get("/WhitePoint"), 3, f"{family} WhitePoint")
+    white = _numbers(resolved_get(dictionary, "/WhitePoint"), 3, f"{family} WhitePoint")
     if family == "/CalGray":
-        gamma = _number(dictionary.get("/Gamma"), 1.0, "CalGray Gamma")
+        gamma = _number(resolved_get(dictionary, "/Gamma"), 1.0, "CalGray Gamma")
         return CieSpace(CieSpec("calgray", 1, (*white, gamma)))
     if family == "/CalRGB":
         gammas = (
@@ -344,7 +345,7 @@ def _cie_space(value: ArrayObject, family: str) -> CieSpace:
 def _icc_space(value: ArrayObject, decode: StreamDecoder) -> CieSpace:
     entry = value[1] if len(value) == 2 else None  # noqa: PLR2004 - family and stream
     stream = _resolve(entry)
-    count = stream.get("/N") if isinstance(stream, StreamObject) else None
+    count = resolved_get(stream, "/N") if isinstance(stream, StreamObject) else None
     if (
         entry is None
         or not isinstance(stream, StreamObject)
@@ -510,7 +511,7 @@ def default_space(
 
     DeviceCMYK without DefaultCMYK uses the document's CMYK profile.
     """
-    spaces = _resolve(resources.get("/ColorSpace")) if resources is not None else None
+    spaces = _resolve(resolved_get(resources, "/ColorSpace")) if resources is not None else None
     key = _DEFAULT_KEYS[family]
     if not isinstance(spaces, DictionaryObject) or key not in spaces:
         return _device(f"/{family}", cmyk)

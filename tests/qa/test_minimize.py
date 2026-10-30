@@ -112,3 +112,24 @@ def test_publication_predicate_does_not_fail_on_clean_page(
     predicate = failure_predicate("comment", "T0", "pdfium", 72)
     assert not predicate(extract_page(source.read_bytes(), 0))
     assert digest
+
+
+def test_t2_reproduces_only_on_simple_pages(make_pdf: Callable[..., Path]) -> None:
+    simple = make_pdf(b"0 0 1 rg 10 10 20 20 re f", name="simple.pdf").read_bytes()
+
+    def image(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        sample = pikepdf.Stream(pdf, b"\x40" * 4)
+        sample.Type, sample.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+        sample.Width, sample.Height, sample.BitsPerComponent = 2, 2, 8
+        sample.ColorSpace = pikepdf.Name.DeviceGray
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=sample))
+
+    with_image = make_pdf(
+        b"q 50 0 0 50 0 0 cm /Im Do Q 0 0 1 rg 100 100 20 20 re f",
+        name="image.pdf",
+        resources=image,
+    ).read_bytes()
+
+    # An unchanged output is never the inversion, so a strict T2 comparison fails.
+    assert _tier("T2", simple, simple, 72, ("pdfium",))
+    assert not _tier("T2", with_image, with_image, 72, ("pdfium",))

@@ -3225,6 +3225,15 @@ and xref offsets may point at whitespace before an object. A CLI replay of the 4
 files that reached inversion publishes 3,767 and rejects 728 with no verification failure; the 15
 earlier passes now rejected hold dynamic XFA forms. The 250,000-token limit stays because a
 600,000-token trial mostly reached the worker RSS limit instead.
+Reader hardening (2026-10-30): pypdf dictionary reads in `pdf_v2` go through `resolved_get` or
+`unresolved_get`, guarded by a source test; inline header names come from one native table that
+both parsers read, with an agreement test; `corpus-run --sha-file` reruns a lock subset and
+`corpus-minimize` applies the corpus T2 rule. Inline stencils in uncolored Type 3 glyphs, unused
+page or Form `/Shading` bindings of a used shading, and filtered inline images in named color
+spaces now qualify. The full-tier replay publishes 3,795 of 4,495 files with no verification
+failure; the 28 new publications pass T1, T2, and T3 in PDFium and MuPDF. ICCBased shadings stay
+rejected (the standard sRGB profile is 0.002 from screen sRGB) and the token limit stays until the
+verifier parses content as a stream.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

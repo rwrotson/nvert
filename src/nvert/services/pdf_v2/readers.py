@@ -8,6 +8,7 @@ from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PasswordType, PdfReader
 from pypdf.generic import IndirectObject, StreamObject
 
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import PARSER_ERRORS
 from nvert.services.pdf_v2.types import ObjectRef
 
@@ -46,7 +47,9 @@ def _self_declared_xref_generations(data: bytes, password: str) -> tuple[ObjectR
         for generation, entries in reader.xref.items():
             for number, offset in entries.items() if generation else ():
                 value = reader.get_object(IndirectObject(number, generation, reader))
-                is_xref = isinstance(value, StreamObject) and value.get("/Type") == "/XRef"
+                is_xref = (
+                    isinstance(value, StreamObject) and resolved_get(value, "/Type") == "/XRef"
+                )
                 if offset not in sections or not is_xref:
                     return ()
                 refs.append(ObjectRef(number, generation))

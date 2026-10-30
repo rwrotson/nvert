@@ -439,6 +439,42 @@ TEST(ScanTest, ScansInlineStencilsThatStateOneBit) {
   }
 }
 
+TEST(ScanTest, ScansFilteredInlineImagesInNamedColorSpaces) {
+  for (const std::string& content :
+       {std::string("BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 78> EI"),
+        std::string("BI /W 1 /H 1 /ColorSpace /R1 /BPC 8 /F /AHx ID 78> EI")}) {
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto image = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(image, spans.end()) << content;
+    EXPECT_EQ(image->raw, "78>");
+  }
+  for (const std::string& content : {
+           std::string("BI /W 1 /H 1 /CS /R1 /BPC 8 ID x EI"),
+           std::string(
+               "BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx /D [1 0] ID 78> EI"),
+           std::string(
+               "BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx /DP null ID 78> EI"),
+           std::string("BI /W 1 /CS /R1 /BPC 8 /F /AHx ID 78> EI"),
+           std::string("BI /H 1 /CS /R1 /BPC 8 /F /AHx ID 78> EI"),
+           std::string("BI /W 1 /H 1 /CS /R1 /F /AHx ID 78> EI"),
+           std::string("BI /W 8 /H 1 /CS /R1 /IM true /F /AHx ID 0f> EI"),
+           std::string("BI /W 8 /H 1 /IM true /CS /R1 /F /AHx ID 0f> EI"),
+           std::string("BI /W 1 /H 1 /CS /R1 /CS /G /BPC 8 /F /AHx ID 78> EI"),
+           std::string("BI /W 1 /H 1 /CS /R1 /CS /R2 /BPC 8 /F /AHx ID 78> EI"),
+           std::string("BI /W 1 /H 1 /CS /R1 /CS [/I /G 0 <00>] /BPC 8 /F /AHx "
+                       "ID 78> EI"),
+           std::string("BI /W 1 /H 1 /CS /Indexed /BPC 8 /F /AHx ID 78> EI"),
+       }) {
+    EXPECT_NE(ErrorMessage([&content] {
+                ScanOne(content);
+              }).find("UNSUPPORTED_INLINE_IMAGE"),
+              std::string::npos)
+        << content;
+  }
+}
+
 TEST(ScanTest, ScansInlineDecodeArray) {
   const std::string content = "BI /W 1 /H 1 /CS /G /BPC 8 /D [1 0] ID x EI";
   const std::vector<LexicalSpan> spans = ScanOne(content);

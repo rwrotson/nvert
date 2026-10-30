@@ -20,6 +20,7 @@ from nvert.services.pdf_v2.appearance_syntax import (
     regenerates_appearances,
 )
 from nvert.services.pdf_v2.colors import RGB8, ColorFamily, ColorValue
+from nvert.services.pdf_v2.entries import resolved_get, unresolved_get
 from nvert.services.pdf_v2.operations import (
     Background,
     ColorOperation,
@@ -133,7 +134,7 @@ def _form_regenerates(reader: PdfReader) -> bool:
 
 def _acroform(reader: PdfReader) -> DictionaryObject | None:
     root = reader.trailer["/Root"]
-    form = root.get("/AcroForm") if isinstance(root, DictionaryObject) else None
+    form = resolved_get(root, "/AcroForm") if isinstance(root, DictionaryObject) else None
     if isinstance(form, IndirectObject):
         form = form.get_object()
     return form if isinstance(form, DictionaryObject) else None
@@ -149,7 +150,7 @@ def _field_parent(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, Di
     failure = trigger_failure(parent)
     if failure is not None:
         raise ValueError(f"widget parent: {failure}")
-    kids = parent.get("/Kids")
+    kids = resolved_get(parent, "/Kids")
     if not isinstance(kids, ArrayObject) or not any(
         isinstance(item, IndirectObject)
         and (item.idnum, item.generation) == (ref.number, ref.generation)
@@ -164,7 +165,7 @@ def _field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     seen = {ref}
     text_field = False
     for _ in range(_MAX_FIELD_DEPTH):
-        field_type = current.get("/FT")
+        field_type = resolved_get(current, "/FT")
         if field_type not in (None, *_TEXT_FIELDS):
             raise ValueError("widget field tree must be text or choice")
         text_field |= field_type in _TEXT_FIELDS
@@ -189,7 +190,7 @@ def _registered_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef | None
             return current_ref
         parent_ref = current.raw_get("/Parent")
         parent = parent_ref.get_object() if isinstance(parent_ref, IndirectObject) else None
-        kids = parent.get("/Kids") if isinstance(parent, DictionaryObject) else None
+        kids = resolved_get(parent, "/Kids") if isinstance(parent, DictionaryObject) else None
         if not isinstance(kids, ArrayObject) or not _lists(kids, current_ref):
             return None
         current_ref, current = _field_parent(current, current_ref)
@@ -211,7 +212,7 @@ def _naming_parents(node: DictionaryObject) -> bool:
     """Report whether every ancestor of a field only contributes a partial field name."""
     current = node
     for _ in range(_MAX_FIELD_DEPTH):
-        parent = current.get("/Parent")
+        parent = unresolved_get(current, "/Parent")
         parent = parent.get_object() if isinstance(parent, IndirectObject) else None
         if not isinstance(parent, DictionaryObject):
             return True
@@ -223,9 +224,9 @@ def _naming_parents(node: DictionaryObject) -> bool:
 
 def _named_field_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
     """Qualify a terminal field whose ancestors only contribute partial field names."""
-    if node.get("/FT") not in (*_TEXT_FIELDS, "/Btn"):
+    if resolved_get(node, "/FT") not in (*_TEXT_FIELDS, "/Btn"):
         raise ValueError("widget must be a merged text, choice, or button field")
-    if node.get("/FT") == "/Btn":
+    if resolved_get(node, "/FT") == "/Btn":
         _qualified_button(node, node)
     root = _registered_root(node, ref)
     if root is None:
@@ -243,9 +244,9 @@ def _drawn_root(node: DictionaryObject, ref: ObjectRef) -> ObjectRef:
             _qualified_button(root, node)
             return root_ref
         return _field_root(node, ref)
-    if node.get("/FT") not in (*_TEXT_FIELDS, "/Btn", "/Sig"):
+    if resolved_get(node, "/FT") not in (*_TEXT_FIELDS, "/Btn", "/Sig"):
         raise ValueError("widget must be a merged text, choice, button, or signature field")
-    if node.get("/FT") == "/Btn":
+    if resolved_get(node, "/FT") == "/Btn":
         _qualified_button(node, node)
     return ref
 
@@ -259,7 +260,7 @@ def _widget_field(
     annotation that no viewer regenerates.
     """
     form = _acroform(reader)
-    fields = form.get("/Fields") if form is not None else None
+    fields = resolved_get(form, "/Fields") if form is not None else None
     if appearance:
         root_ref = _registered_root(node, ref)
         if (
@@ -322,12 +323,12 @@ def _button_root(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, Dic
     current, current_ref = node, ref
     seen = {ref}
     for _ in range(_MAX_FIELD_DEPTH):
-        if current.get("/FT") not in (None, "/Btn"):
+        if resolved_get(current, "/FT") not in (None, "/Btn"):
             raise ValueError("widget field tree is not a static button")
         if current is not node and any(key in current for key in ("/Subtype", "/AP")):
             raise ValueError("widget button parent is not a plain field")
         if "/Parent" not in current:
-            if current.get("/FT") != "/Btn":
+            if resolved_get(current, "/FT") != "/Btn":
                 raise ValueError("widget field tree has no button field type")
             return current_ref, current
         if "/Ff" in current or (
@@ -346,7 +347,7 @@ def _inherited_field_type(node: DictionaryObject) -> object | None:
     current = node
     for _ in range(_MAX_FIELD_DEPTH):
         if "/FT" in current:
-            field_type: object = current.get("/FT")
+            field_type: object = resolved_get(current, "/FT")
             return field_type
         parent_ref = current.raw_get("/Parent") if "/Parent" in current else None
         if not isinstance(parent_ref, IndirectObject):
@@ -376,8 +377,8 @@ def _inherited_flags(node: DictionaryObject) -> int:
 
 def _viewer_drawn_color(node: DictionaryObject, *, marked: bool) -> str | None:
     """Return why a viewer-drawn widget shows colors that /MK recoloring cannot invert."""
-    style = node.get("/BS")
-    if isinstance(style, DictionaryObject) and style.get("/S") in ("/B", "/I"):
+    style = resolved_get(node, "/BS")
+    if isinstance(style, DictionaryObject) and resolved_get(style, "/S") in ("/B", "/I"):
         return "widget border shades derive from its colors"
     if _inherited_field_type(node) != "/Btn":
         return None
@@ -385,7 +386,7 @@ def _viewer_drawn_color(node: DictionaryObject, *, marked: bool) -> str | None:
     if _inherited_flags(node) & _PUSHBUTTON_FLAG:
         return "widget border shades derive from its colors"
     # Without /DA, viewers draw the check or radio mark in their default color.
-    if marked or node.get("/AS") == "/Off":
+    if marked or resolved_get(node, "/AS") == "/Off":
         return None
     return "widget button mark keeps the viewer color"
 
@@ -668,7 +669,7 @@ def _form_revision(
     form = _acroform(reader)
     if form is None or "/XFA" not in form:
         return None, None
-    fields = form.get("/Fields")
+    fields = resolved_get(form, "/Fields")
     if not isinstance(fields, ArrayObject) or not fields:
         return None, AnnotationFailure(None, None, "dynamic XFA form has no AcroForm fields")
     root = reader.trailer.raw_get("/Root")

@@ -22,33 +22,38 @@ from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import _apply_predictor, decode_plain_filter, strict_flate
 from nvert.services.pdf_v2.errors import InspectionError
 from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, decode_lzw, inline_lzw_length
+from nvert.services.pdf_v2.native import inline_header_names
 
 WHITESPACE = b"\x00\t\n\f\r "
 DELIMITERS = WHITESPACE + b"()<>[]{}/%"
-type InlineFamily = ColorFamily | Literal["DeviceCMYK", "Indexed"]
+# "Named" is a color space resource; its images are located and preserved, never recolored.
+type InlineFamily = ColorFamily | Literal["DeviceCMYK", "Indexed", "Named"]
 
+# Both inline parsers read their key, color space, filter, and depth names from one native table.
+_NAMES = inline_header_names()
 _CHANNELS: dict[str, tuple[InlineFamily, int]] = {
-    "/G": ("DeviceGray", 1),
-    "/DeviceGray": ("DeviceGray", 1),
-    "/RGB": ("DeviceRGB", 3),
-    "/DeviceRGB": ("DeviceRGB", 3),
-    "/CMYK": ("DeviceCMYK", 4),
-    "/DeviceCMYK": ("DeviceCMYK", 4),
+    spelling: (cast(InlineFamily, full[1:]), channels)
+    for spelling, (full, channels) in _NAMES.color_spaces.items()
+    if channels
 }
-_PARAMETERS = frozenset(
-    {"/W", "/Width", "/H", "/Height", "/BPC", "/BitsPerComponent", "/CS", "/ColorSpace"}
-    | {"/F", "/Filter", "/IM", "/ImageMask", "/D", "/Decode", "/DP", "/DecodeParms"}
-    | {"/I", "/Interpolate"}
+_INDEXED = frozenset(
+    spelling for spelling, (full, _) in _NAMES.color_spaces.items() if full == "/Indexed"
 )
+_PARAMETERS = frozenset(_NAMES.keys)
+_BIT_DEPTHS = _NAMES.bit_depths
 _DECODE_PARAMETER_KEYS = frozenset(
     {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent", "/EarlyChange"}
 )
-PLAIN_FILTERS = frozenset(
-    {"/AHx", "/ASCIIHexDecode", "/A85", "/ASCII85Decode", "/RL", "/RunLengthDecode"}
-)
-FLATE_FILTERS = frozenset({"/Fl", "/FlateDecode"})
-LZW_FILTERS = frozenset({"/LZW", "/LZWDecode"})
-DCT_FILTERS = frozenset({"/DCT", "/DCTDecode"})
+
+
+def _filter_spellings(*names: str) -> frozenset[str]:
+    return frozenset(spelling for spelling, full in _NAMES.filters.items() if full in names)
+
+
+PLAIN_FILTERS = _filter_spellings("/ASCIIHexDecode", "/ASCII85Decode", "/RunLengthDecode")
+FLATE_FILTERS = _filter_spellings("/FlateDecode")
+LZW_FILTERS = _filter_spellings("/LZWDecode")
+DCT_FILTERS = _filter_spellings("/DCTDecode")
 _COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS | DCT_FILTERS
 _MIN_FILTER_CHAIN_LENGTH = 1
 _MIN_ALIGNED_FILTERS = 2
@@ -320,7 +325,7 @@ def _indexed_space(space: ArrayObject) -> tuple[InlineFamily, int]:
     if (
         len(space) != _INDEXED_ELEMENTS
         or not isinstance(space[0], NameObject)
-        or str(space[0]) not in ("/I", "/Indexed")
+        or str(space[0]) not in _INDEXED
         or not isinstance(space[1], NameObject)
         or not isinstance(space[2], NumberObject)
         or not 0 <= space[2] <= _MAX_INDEX
@@ -346,6 +351,33 @@ def _check_interpolation(settings: dict[str, PdfObject]) -> None:
     interpolate = _single(settings, "/I", "/Interpolate")
     if interpolate is not None and not isinstance(interpolate, BooleanObject):
         raise ValueError("inline image parameters are unsupported")
+
+
+def _named_space(
+    space: PdfObject, raw_filter: PdfObject | None, decode: PdfObject | None, parameters: object
+) -> bool:
+    # As in the native scanner: without a component count, only filtered data that delimits
+    # itself, without channel-dependent /Decode or /DecodeParms, can be located.
+    return (
+        isinstance(space, NameObject)
+        and str(space) not in _NAMES.color_spaces
+        and raw_filter is not None
+        and decode is None
+        and parameters is None
+    )
+
+
+def _selected_space(
+    space: PdfObject, raw_filter: PdfObject | None, decode: PdfObject | None, parameters: object
+) -> tuple[InlineFamily, int]:
+    selected = (
+        _indexed_space(space) if isinstance(space, ArrayObject) else _CHANNELS.get(str(space))
+    )
+    if selected is not None:
+        return selected
+    if _named_space(space, raw_filter, decode, parameters):
+        return ("Named", 0)
+    raise ValueError("inline image color space is unsupported")
 
 
 def _format(
@@ -390,17 +422,28 @@ def _format(
         or not isinstance(bits, NumberObject)
         or width <= 0
         or height <= 0
-        or bits not in (1, 2, 4, 8)
+        or bits not in _BIT_DEPTHS
         or not isinstance(space, (NameObject, ArrayObject))
         or set(settings) - _PARAMETERS
     ):
         raise ValueError("inline image parameters are unsupported")
-    selected = (
-        _indexed_space(space) if isinstance(space, ArrayObject) else _CHANNELS.get(str(space))
-    )
-    if selected is None:
-        raise ValueError("inline image color space is unsupported")
-    family, channels = selected
+    family, channels = _selected_space(space, raw_filter, decode, parameters)
+    if family == "Named":
+        filters = _filters(raw_filter)
+        return (
+            "Named",
+            0,
+            int(bits),
+            int(width),
+            int(height),
+            0,
+            filters,
+            False,
+            False,
+            False,
+            (),
+            None,
+        )
     decoded_map = _decode_present(decode, channels)
     decode_reversals = (
         _decode_reversals(decode, channels) if isinstance(decode, ArrayObject) else ()

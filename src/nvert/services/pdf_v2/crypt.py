@@ -3,6 +3,7 @@ from typing import Literal
 from pyhanko.pdf_utils.crypt import AuthStatus
 from pyhanko.pdf_utils.reader import PdfFileReader
 
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.types import EncryptionInventory
 
@@ -20,16 +21,20 @@ def _unsupported(message: str) -> InspectionError:
 
 
 def _qualified_method(encrypt: dict[str, object]) -> _Method:
-    if str(encrypt.get("/Filter")) != "/Standard":
+    if str(resolved_get(encrypt, "/Filter")) != "/Standard":
         raise _unsupported("only the standard security handler is qualified")
-    filters = encrypt.get("/CF")
-    crypt_filter = filters.get("/StdCF") if isinstance(filters, dict) else None
-    method = crypt_filter.get("/CFM") if isinstance(crypt_filter, dict) else None
-    key = (int(str(encrypt.get("/V"))), int(str(encrypt.get("/R"))), str(method))
+    filters = resolved_get(encrypt, "/CF")
+    crypt_filter = resolved_get(filters, "/StdCF") if isinstance(filters, dict) else None
+    method = resolved_get(crypt_filter, "/CFM") if isinstance(crypt_filter, dict) else None
+    key = (
+        int(str(resolved_get(encrypt, "/V"))),
+        int(str(resolved_get(encrypt, "/R"))),
+        str(method),
+    )
     names = {str(encrypt.get(name, "/StdCF")) for name in ("/StmF", "/StrF", "/EFF")}
     if key not in _QUALIFIED_METHODS or names != {"/StdCF"}:
         raise _unsupported("unqualified encryption method")
-    if str(encrypt.get("/EncryptMetadata", "True")).lower() != "true":
+    if str(resolved_get(encrypt, "/EncryptMetadata", "True")).lower() != "true":
         raise _unsupported("unencrypted metadata is not qualified")
     return _QUALIFIED_METHODS[key]
 

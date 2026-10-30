@@ -14,6 +14,7 @@ from pypdf.generic import (
 
 from nvert.services.pdf_v2.colors import ColorFamily
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.operations import Background, Invert, PaintOperation, SetColor
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.planner import TransformPlan
@@ -47,7 +48,7 @@ _IMAGE_DCT_FILTERS = frozenset({"/DCTDecode", "/DCT"})
 def is_image_revision(decoder: IndependentContentDecoder, ref: ObjectRef) -> bool:
     """Report whether a revised object is an Image XObject."""
     value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
-    return isinstance(value, StreamObject) and value.get("/Subtype") == "/Image"
+    return isinstance(value, StreamObject) and resolved_get(value, "/Subtype") == "/Image"
 
 
 def _image_integer_parameter_is(
@@ -63,7 +64,7 @@ def _check_flate_image_parameters(
     allowed = {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent"}
     if lzw:
         allowed.add("/EarlyChange")
-    predictor = entry.get("/Predictor", 1)
+    predictor = resolved_get(entry, "/Predictor", 1)
     if not isinstance(predictor, int) or isinstance(predictor, bool):
         raise fail("revised image predictor is unqualified")
     if predictor == 1:
@@ -111,7 +112,7 @@ def _check_image_filter_parameters(
 
 
 def _check_dct_parameters(entry: DictionaryObject) -> None:
-    if entry and (set(entry) != {"/ColorTransform"} or entry.get("/ColorTransform") != 0):
+    if entry and (set(entry) != {"/ColorTransform"} or resolved_get(entry, "/ColorTransform") != 0):
         raise fail("revised JPEG parameters are unqualified")
 
 
@@ -123,7 +124,7 @@ def _qualified_image_filter(
     *,
     jpeg_gray: bool = False,
 ) -> None:
-    value = source.get("/Filter")
+    value = resolved_get(source, "/Filter")
     if value is None:
         if "/DecodeParms" in source:
             raise fail("unfiltered image has decoder parameters")
@@ -140,7 +141,7 @@ def _qualified_image_filter(
     )
     if not (single or chained):
         raise fail("revised image has an unqualified filter chain")
-    parameters = source.get("/DecodeParms")
+    parameters = resolved_get(source, "/DecodeParms")
     if parameters is None:
         return
     values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
@@ -153,7 +154,7 @@ def _qualified_image_filter(
 def _image_palette(
     source: StreamObject, decoder: IndependentContentDecoder | None
 ) -> tuple[ColorFamily, int, bytes] | None:
-    space = source.get("/ColorSpace")
+    space = resolved_get(source, "/ColorSpace")
     if (
         not isinstance(space, ArrayObject)
         or len(space) != _INDEXED_SPACE_LENGTH
@@ -193,10 +194,10 @@ def _image_palette(
 def _image_format(
     source: StreamObject, decoder: IndependentContentDecoder | None = None
 ) -> tuple[ColorFamily, int, int, tuple[int, bytes] | None, tuple[int, int] | None]:
-    space = source.get("/ColorSpace")
+    space = resolved_get(source, "/ColorSpace")
     palette = _image_palette(source, decoder) if isinstance(space, ArrayObject) else None
     family = str(space)
-    bits = source.get("/BitsPerComponent")
+    bits = resolved_get(source, "/BitsPerComponent")
     if (
         (palette is None and family not in ("/DeviceGray", "/DeviceRGB"))
         or not isinstance(bits, int)
@@ -209,7 +210,7 @@ def _image_format(
     if any(key in source for key in ("/Alternates", "/OPI")):
         raise fail("revised image has alternate or proxy versions")
     channels = 1 if palette is not None or family == "/DeviceGray" else 3
-    width, height = source.get("/Width"), source.get("/Height")
+    width, height = resolved_get(source, "/Width"), resolved_get(source, "/Height")
     if (
         not isinstance(width, int)
         or isinstance(width, bool)
@@ -258,9 +259,9 @@ def _check_matte_metadata(
     if "/Matte" in mask:
         channels = (
             1
-            if source.get("/ColorSpace") == "/DeviceGray"
+            if resolved_get(source, "/ColorSpace") == "/DeviceGray"
             else 3
-            if source.get("/ColorSpace") == "/DeviceRGB"
+            if resolved_get(source, "/ColorSpace") == "/DeviceRGB"
             else 0
         )
         matte = mask.raw_get("/Matte")
@@ -288,22 +289,22 @@ def _image_soft_mask(source: StreamObject) -> ObjectRef | None:
     mask = raw.get_object()
     if not isinstance(mask, StreamObject):
         raise fail("revised image soft mask is not a stream")
-    width = mask.get("/Width")
+    width = resolved_get(mask, "/Width")
     if not isinstance(width, int) or isinstance(width, bool):
         raise fail("revised image soft mask width is invalid")
-    height = mask.get("/Height")
+    height = resolved_get(mask, "/Height")
     if not isinstance(height, int) or isinstance(height, bool):
         raise fail("revised image soft mask height is invalid")
-    bits = mask.get("/BitsPerComponent")
+    bits = resolved_get(mask, "/BitsPerComponent")
     if (
-        mask.get("/Subtype") != "/Image"
+        resolved_get(mask, "/Subtype") != "/Image"
         or stencil_mask(mask)
-        or mask.get("/ColorSpace") != "/DeviceGray"
+        or resolved_get(mask, "/ColorSpace") != "/DeviceGray"
         or not isinstance(bits, int)
         or isinstance(bits, bool)
         or bits not in (1, 2, 4, _IMAGE_BITS, 16)
-        or mask.get("/Width") != source.get("/Width")
-        or height != source.get("/Height")
+        or resolved_get(mask, "/Width") != resolved_get(source, "/Width")
+        or height != resolved_get(source, "/Height")
         or any(key in mask for key in ("/Mask", "/SMask", "/SMaskInData"))
     ):
         raise fail("revised image soft mask format is unqualified")
@@ -324,18 +325,18 @@ def _image_explicit_mask(source: StreamObject) -> ObjectRef | None:
     mask = raw.get_object()
     if not isinstance(mask, StreamObject):
         raise fail("revised image explicit mask is not a stream")
-    marker = mask.get("/ImageMask")
-    width, height = mask.get("/Width"), mask.get("/Height")
+    marker = resolved_get(mask, "/ImageMask")
+    width, height = resolved_get(mask, "/Width"), resolved_get(mask, "/Height")
     if (
-        mask.get("/Subtype") != "/Image"
+        resolved_get(mask, "/Subtype") != "/Image"
         or not isinstance(marker, BooleanObject)
         or not marker.value
         or not isinstance(width, int)
         or isinstance(width, bool)
         or not isinstance(height, int)
         or isinstance(height, bool)
-        or width != source.get("/Width")
-        or height != source.get("/Height")
+        or width != resolved_get(source, "/Width")
+        or height != resolved_get(source, "/Height")
         or any(
             key in mask
             for key in (
@@ -465,7 +466,11 @@ def _check_image_mask_pixels(
     mask = IndirectObject(mask_ref.number, mask_ref.generation, decoders[0].reader).get_object()
     if not isinstance(mask, StreamObject):
         raise fail("revised image soft mask is not a stream")
-    width, height, bits = mask.get("/Width"), mask.get("/Height"), mask.get("/BitsPerComponent")
+    width, height, bits = (
+        resolved_get(mask, "/Width"),
+        resolved_get(mask, "/Height"),
+        resolved_get(mask, "/BitsPerComponent"),
+    )
     if not isinstance(width, int) or not isinstance(height, int) or not isinstance(bits, int):
         raise fail("revised image soft mask dimensions are invalid")
     mask_before, mask_after = (decoder.decode_stream(mask_ref) for decoder in decoders)
@@ -495,7 +500,7 @@ def _check_explicit_mask_pixels(
     mask = IndirectObject(mask_ref.number, mask_ref.generation, decoders[0].reader).get_object()
     if not isinstance(mask, StreamObject):
         raise fail("revised image explicit mask is not a stream")
-    width, height = mask.get("/Width"), mask.get("/Height")
+    width, height = resolved_get(mask, "/Width"), resolved_get(mask, "/Height")
     if not isinstance(width, int) or not isinstance(height, int):
         raise fail("revised image explicit mask dimensions are invalid")
     before, after = (decoder.decode_stream(mask_ref) for decoder in decoders)
@@ -553,7 +558,7 @@ def _check_image_color_key(
     expected = tuple((_MAX_CODE - high, _MAX_CODE - low) for low, high in ranges)
     if (
         not isinstance(operation, Invert)
-        or image.source.get("/ColorSpace") not in ("/DeviceGray", "/DeviceRGB")
+        or resolved_get(image.source, "/ColorSpace") not in ("/DeviceGray", "/DeviceRGB")
         or revised != expected
     ):
         raise fail("revised image color key transparency differs")
@@ -590,7 +595,7 @@ def _check_packed_image_color_key(
     expected = tuple((max_code - high, max_code - low) for low, high in ranges)
     if (
         not isinstance(operation, Invert)
-        or image.source.get("/ColorSpace") != "/DeviceGray"
+        or resolved_get(image.source, "/ColorSpace") != "/DeviceGray"
         or revised != expected
     ):
         raise fail("revised image color key transparency differs")
@@ -657,10 +662,10 @@ def _check_image_pixels(
 
 
 def _rgb_dct(source: StreamObject) -> bool:
-    raw = source.get("/Filter")
+    raw = resolved_get(source, "/Filter")
     names = tuple(str(item) for item in raw) if isinstance(raw, ArrayObject) else (str(raw),)
     return (
-        source.get("/ColorSpace") == "/DeviceRGB"
+        resolved_get(source, "/ColorSpace") == "/DeviceRGB"
         and bool(names)
         and names[-1] in _IMAGE_DCT_FILTERS
         and (
@@ -671,11 +676,11 @@ def _rgb_dct(source: StreamObject) -> bool:
 
 
 def _rgb_dct_size(source: StreamObject) -> tuple[int, int]:
-    width, height = source.get("/Width"), source.get("/Height")
+    width, height = resolved_get(source, "/Width"), resolved_get(source, "/Height")
     valid = all(
         (
-            source.get("/Subtype") == "/Image",
-            source.get("/BitsPerComponent") == _IMAGE_BITS,
+            resolved_get(source, "/Subtype") == "/Image",
+            resolved_get(source, "/BitsPerComponent") == _IMAGE_BITS,
             isinstance(width, int) and not isinstance(width, bool) and width > 0,
             isinstance(height, int) and not isinstance(height, bool) and height > 0,
             not any(key in source for key in ("/Matte", "/SMaskInData", "/Alternates", "/OPI")),
@@ -689,13 +694,13 @@ def _rgb_dct_size(source: StreamObject) -> tuple[int, int]:
 
 
 def _check_rgb_dct_parameters(source: StreamObject) -> None:
-    raw_filter = source.get("/Filter")
+    raw_filter = resolved_get(source, "/Filter")
     names = (
         tuple(str(item) for item in raw_filter)
         if isinstance(raw_filter, ArrayObject)
         else (str(raw_filter),)
     )
-    parameters = source.get("/DecodeParms")
+    parameters = resolved_get(source, "/DecodeParms")
     if parameters is None:
         return
     values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
@@ -711,7 +716,11 @@ def _check_rgb_dct_parameters(source: StreamObject) -> None:
     if not isinstance(item, NullObject) and (
         not isinstance(item, DictionaryObject)
         or (
-            item and (set(item) != {"/ColorTransform"} or item.get("/ColorTransform") not in (0, 1))
+            item
+            and (
+                set(item) != {"/ColorTransform"}
+                or resolved_get(item, "/ColorTransform") not in (0, 1)
+            )
         )
     ):
         raise fail("RGB JPEG parameters are unqualified")
@@ -755,7 +764,7 @@ def _check_rgb_dct_opaque_mask(decoder: IndependentContentDecoder, ref: ObjectRe
     mask = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
     if not isinstance(mask, StreamObject) or any(_image_decode(mask, indexed=False, channels=1)):
         raise fail("RGB JPEG soft mask requires full opacity")
-    bits, width = mask.get("/BitsPerComponent"), mask.get("/Width")
+    bits, width = resolved_get(mask, "/BitsPerComponent"), resolved_get(mask, "/Width")
     if not isinstance(bits, int) or not isinstance(width, int):
         raise fail("RGB JPEG soft mask format is unqualified")
     decoded = decoder.decode_stream(ref)

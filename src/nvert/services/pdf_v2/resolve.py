@@ -16,6 +16,7 @@ from pypdf.generic import (
 
 from nvert.services.pdf_v2.colors import ColorValue, parse_number
 from nvert.services.pdf_v2.decode import IndependentContentDecoder
+from nvert.services.pdf_v2.entries import resolved_get, unresolved_get
 from nvert.services.pdf_v2.errors import PARSER_ERRORS, InspectionError, RejectionCode
 from nvert.services.pdf_v2.native import NativeColorOp, NativePage
 from nvert.services.pdf_v2.operations import CmykConversion, PaintOperation
@@ -70,7 +71,7 @@ def _dictionary(value: object) -> DictionaryObject | None:
 
 
 def _own_resources(owner: DictionaryObject | None, inherited: Resources) -> Resources:
-    resources = _dictionary(owner.get("/Resources")) if owner is not None else None
+    resources = _dictionary(resolved_get(owner, "/Resources")) if owner is not None else None
     return inherited if resources is None else resources
 
 
@@ -120,19 +121,18 @@ class SpaceBuilder:
     def _output_intent(self) -> CieSpec | None:
         """Return the one CMYK destination profile of the output intents, if there is one."""
         try:
-            root = _dictionary(self._decoder.reader.trailer.get("/Root"))
-            intents = root.get("/OutputIntents") if root is not None else None
-            intents = intents.get_object() if intents is not None else None
+            root = _dictionary(resolved_get(self._decoder.reader.trailer, "/Root"))
+            intents = resolved_get(root, "/OutputIntents") if root is not None else None
         except PARSER_ERRORS:
             return None
         specs = set()
         for intent in intents if isinstance(intents, ArrayObject) else []:
             entry = _dictionary(intent)
-            profile = entry.get("/DestOutputProfile") if entry is not None else None
+            profile = unresolved_get(entry, "/DestOutputProfile") if entry is not None else None
             if not isinstance(profile, IndirectObject):
                 continue
             stream = profile.get_object()
-            if isinstance(stream, StreamObject) and stream.get("/N") == 4:  # noqa: PLR2004 - CMYK
+            if isinstance(stream, StreamObject) and resolved_get(stream, "/N") == 4:  # noqa: PLR2004 - CMYK
                 ref = ObjectRef(profile.idnum, profile.generation)
                 specs.add(CieSpec("icc", 4, (), ref, hashlib.sha256(self.decode(ref)).hexdigest()))
         return specs.pop() if len(specs) == 1 else None
@@ -182,7 +182,9 @@ class SpaceBuilder:
             return self.device(resources, _DEVICE_NAMES[name])
         if name == b"/Pattern":
             return PatternSpace()
-        spaces = _dictionary(resources.get("/ColorSpace")) if resources is not None else None
+        spaces = (
+            _dictionary(resolved_get(resources, "/ColorSpace")) if resources is not None else None
+        )
         value = lookup_name(spaces, name)
         if value is None:
             raise SpaceError(RejectionCode.MISSING_RESOURCE, "missing color space resource")
@@ -377,7 +379,7 @@ class ColorResolver:
         assert self._builder is not None  # noqa: S101 - set before pages are resolved
         reader = self._builder.reader
         try:
-            resources = _dictionary(reader.pages[page.page_index].get("/Resources"))
+            resources = _dictionary(resolved_get(reader.pages[page.page_index], "/Resources"))
         except PARSER_ERRORS as error:
             raise InspectionError(RejectionCode.MALFORMED_INPUT, "cannot read page") from error
         scopes: list[Resources] = []
@@ -569,11 +571,11 @@ def _selected_space(
 
 def _glyph_resources(parent: Resources, glyph: IndirectObject) -> Resources:
     """Return the resources of the Type 3 font that owns a glyph, or None if ambiguous."""
-    fonts = _dictionary(parent.get("/Font")) if parent is not None else None
+    fonts = _dictionary(resolved_get(parent, "/Font")) if parent is not None else None
     owners = []
     for value in (fonts or DictionaryObject()).values():
         font = _dictionary(value)
-        procs = _dictionary(font.get("/CharProcs")) if font is not None else None
+        procs = _dictionary(resolved_get(font, "/CharProcs")) if font is not None else None
         if procs is not None and any(
             isinstance(proc, IndirectObject)
             and (proc.idnum, proc.generation) == (glyph.idnum, glyph.generation)

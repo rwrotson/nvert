@@ -317,6 +317,24 @@ NB_MODULE(_core, module) {
       .def_ro("background", &PageInterpretation::background)
       .def_ro("images", &PageInterpretation::images);
   module.def("inspect_file", &nvert_native::InspectFile, nb::arg("path"));
+  module.def("inline_header_names", [] {
+    const auto names = [](const auto& table) {
+      nb::list items;
+      for (const nvert_native::InlineName& entry : table) {
+        items.append(nb::make_tuple(std::string(entry.abbreviation),
+                                    std::string(entry.name), entry.channels));
+      }
+      return items;
+    };
+    nb::list depths;
+    for (const int depth : nvert_native::kInlineBitDepths) depths.append(depth);
+    nb::dict table;
+    table["keys"] = names(nvert_native::kInlineKeys);
+    table["color_spaces"] = names(nvert_native::kInlineColorSpaces);
+    table["filters"] = names(nvert_native::kInlineFilters);
+    table["bit_depths"] = depths;
+    return table;
+  });
   module.def("scan_stream", &nvert_native::ScanStream, nb::arg("path"),
              nb::arg("object_number"), nb::arg("generation"),
              nb::arg("max_decoded_bytes"), nb::arg("max_tokens"));

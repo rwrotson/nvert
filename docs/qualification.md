@@ -125,7 +125,10 @@ The corpus runner repeats each original in separate workers and compares every a
 with its own output. T3 drift checks every pair of selected engines; a failed render skips only
 the affected pairs. Engine selection and binary hashes are part of the run identity, so changing
 the selection starts a separate resumable JSONL run. The four-engine path has a local synthetic
-end-to-end test, and a five-engine fixture passes all ten pairwise T3 checks.
+end-to-end test, and a five-engine fixture passes all ten pairwise T3 checks. `--sha-file FILE`
+reruns only the lock files it names, one SHA-256 per line; the subset is part of the run identity.
+`corpus-minimize` applies the same T2 rule as the corpus run: only pages that the independent
+classifier marks simple must match, so a skipped image never reproduces a T2 failure.
 
 A local five-engine run on 2026-10-27 covered the first page of each of the 300 locked smoke PDFs
 at 72 and 144 DPI with `--images skip`. It recorded 129 PASS files, 160 REJECTED files,
@@ -246,3 +249,22 @@ rejections are `MISSING_SOURCE_PROFILE` (232), `RESOURCE_LIMIT` (184), `UNSUPPOR
 and `UNSUPPORTED_INLINE_IMAGE` (43, mostly CCITT data and named color spaces). Raising the
 250,000-token page limit to 600,000 mostly turned `RESOURCE_LIMIT: content tokens` into the
 512 MiB worker RSS limit (5 of 8 sampled files), so the limit stays.
+
+A third pass on 2026-10-30 hardened the readers and removed further gaps. Every pypdf dictionary read
+in the V2 engine now names whether it resolves an indirect reference (`resolved_get`) or keeps it
+(`unresolved_get`), and a test forbids the bare `dict.get` form that had hidden indirect
+`/CharProcs` and shading resources. Both inline image parsers take their key, color space, filter,
+and bit depth names from one native table, and a shared header list checks that they agree.
+Inline stencil masks may appear in uncolored Type 3 glyphs, where they paint with the text color
+(16 files); a shading used through a pattern may also be bound, unused, in a page or Form
+`/Shading` dictionary, though not in AcroForm `/DR` (8 files); and filtered inline images may name
+a color space resource, which keeps them preserved but not recolored (4 files). The replay of the
+4,495 full-tier files now publishes 3,795 and rejects 700, with no verification failure and no
+file that published before changing its result. The 28 newly published files pass T1, T2, and T3
+in PDFium and MuPDF (`corpus-run --sha-file`).
+
+Two measured limits remain. The standard `sRGB IEC61966-2.1` ICC profile differs from screen sRGB
+by up to 0.002, twice the 0.001 screen tolerance, so ICCBased shadings are still not rewritten
+exactly. Worker token limits stay at 250,000: the parent verifier already reached 440 MiB at about
+283,000 tokens, because it parses each instruction independently, so raising the limit needs a
+streaming verifier first.

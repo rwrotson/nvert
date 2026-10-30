@@ -8,6 +8,7 @@ from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
 from pypdf.generic import BooleanObject, IndirectObject, NameObject
 
+from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
 from nvert.services.pdf_v2.types import Box, ObjectRef, PageGeometry, PageGroup
 
@@ -114,8 +115,8 @@ def _unit(value: object) -> float | None:
 def _group(value: object) -> PageGroup | None:
     if not isinstance(value, dict):
         return None
-    space = _resolve(value.get("/CS"))
-    knockout = _resolve(value.get("/K"))
+    space = _resolve(resolved_get(value, "/CS"))
+    knockout = _resolve(resolved_get(value, "/K"))
     if isinstance(knockout, BooleanObject):
         knocks_out = knockout.value
     else:
@@ -138,7 +139,7 @@ def _group_space(space: object) -> tuple[str | None, int | None]:
     components = None
     if str(family) == "/ICCBased" and len(space) == _ICC_SPACE_LENGTH:
         stream = _resolve(space[1])
-        count = _resolve(stream.get("/N")) if isinstance(stream, dict) else None
+        count = _resolve(resolved_get(stream, "/N")) if isinstance(stream, dict) else None
         if isinstance(count, int) and not isinstance(count, bool):
             components = int(count)
     return str(family), components
@@ -146,12 +147,12 @@ def _group_space(space: object) -> tuple[str | None, int | None]:
 
 def _view(entries: dict[str, object]) -> _View:
     return _View(
-        media=_float_box(entries.get("/MediaBox")),
-        crop=_float_box(entries.get("/CropBox")),
+        media=_float_box(resolved_get(entries, "/MediaBox")),
+        crop=_float_box(resolved_get(entries, "/CropBox")),
         crop_present="/CropBox" in entries,
-        rotate=_rotation(entries.get("/Rotate", 0)),
-        unit=_unit(entries.get("/UserUnit", 1)),
-        group=_group(entries.get("/Group")),
+        rotate=_rotation(resolved_get(entries, "/Rotate", 0)),
+        unit=_unit(resolved_get(entries, "/UserUnit", 1)),
+        group=_group(resolved_get(entries, "/Group")),
     )
 
 
@@ -210,9 +211,9 @@ def _page_geometry(
     view = _view(exact)
     if not _agree(view, _view(other)):
         raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "page geometry differs")
-    media = _exact_box(exact.get("/MediaBox"))
-    crop = _exact_box(exact.get("/CropBox"))
-    unit = _number(exact.get("/UserUnit", 1))
+    media = _exact_box(resolved_get(exact, "/MediaBox"))
+    crop = _exact_box(resolved_get(exact, "/CropBox"))
+    unit = _number(resolved_get(exact, "/UserUnit", 1))
     if (
         media is None
         or view.media is None

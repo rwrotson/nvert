@@ -10,6 +10,8 @@ from pypdf.generic import (
     TextStringObject,
 )
 
+from nvert.services.pdf_v2.entries import resolved_get
+
 # Actions that navigate, submit, reset, or show fields without running a script.
 _STATIC_ACTIONS = frozenset(
     {"/GoTo", "/GoToR", "/GoToE", "/URI", "/Named", "/ResetForm", "/SubmitForm", "/Hide", "/Thread"}
@@ -67,10 +69,10 @@ def script_failure(script: bytes) -> str | None:
 
 
 def _action_failure(action: DictionaryObject) -> str | None:
-    kind = action.get("/S")
+    kind = resolved_get(action, "/S")
     try:
         if kind == "/JavaScript":
-            return script_failure(_script(action.get("/JS")))
+            return script_failure(_script(resolved_get(action, "/JS")))
     except ValueError as error:
         return str(error)
     if kind not in _STATIC_ACTIONS:
@@ -97,14 +99,14 @@ def actions_failure(*roots: object) -> str | None:
         failure = _action_failure(value)
         if failure is not None:
             return failure
-        pending.append(value.get("/Next"))
+        pending.append(resolved_get(value, "/Next"))
     return None
 
 
 def trigger_failure(node: DictionaryObject) -> str | None:
     """Return why the /A action or /AA triggers of a dictionary could recolor content."""
-    triggers = _resolved(node.get("/AA"))
-    roots: list[object] = [node.get("/A")] if "/A" in node else []
+    triggers = _resolved(resolved_get(node, "/AA"))
+    roots: list[object] = [resolved_get(node, "/A")] if "/A" in node else []
     if triggers is not None:
         if not isinstance(triggers, DictionaryObject):
             return "additional actions are not a dictionary"
@@ -117,10 +119,10 @@ def _name_tree_values(node: object, depth: int = 0) -> list[object]:
     if not isinstance(node, DictionaryObject) or depth > _MAX_NAME_TREE_DEPTH:
         raise ValueError("JavaScript name tree is invalid")
     values: list[object] = []
-    names = _resolved(node.get("/Names"))
+    names = _resolved(resolved_get(node, "/Names"))
     if isinstance(names, ArrayObject):
         values.extend(names[1::2])
-    kids = _resolved(node.get("/Kids"))
+    kids = _resolved(resolved_get(node, "/Kids"))
     if isinstance(kids, ArrayObject):
         for kid in kids:
             values.extend(_name_tree_values(kid, depth + 1))
@@ -130,16 +132,16 @@ def _name_tree_values(node: object, depth: int = 0) -> list[object]:
 def document_failure(root: DictionaryObject, pages: Sequence[DictionaryObject]) -> str | None:
     """Return why document, form, or page scripts could recolor annotations, or None."""
     roots: list[object] = []
-    opening = _resolved(root.get("/OpenAction"))
+    opening = _resolved(resolved_get(root, "/OpenAction"))
     if isinstance(opening, DictionaryObject):
         roots.append(opening)
-    names = _resolved(root.get("/Names"))
+    names = _resolved(resolved_get(root, "/Names"))
     if isinstance(names, DictionaryObject) and "/JavaScript" in names:
         try:
-            roots.extend(_name_tree_values(names.get("/JavaScript")))
+            roots.extend(_name_tree_values(resolved_get(names, "/JavaScript")))
         except ValueError as error:
             return str(error)
-    for node in (root, _resolved(root.get("/AcroForm")), *pages):
+    for node in (root, _resolved(resolved_get(root, "/AcroForm")), *pages):
         failure = trigger_failure(node) if isinstance(node, DictionaryObject) else None
         if failure is not None:
             return failure

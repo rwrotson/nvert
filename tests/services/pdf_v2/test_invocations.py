@@ -580,3 +580,29 @@ def test_writer_bounds_the_output_of_an_invoked_stream() -> None:
         )
 
     assert error.value.code == RejectionCode.RESOURCE_LIMIT
+
+
+def test_inline_stencils_in_uncolored_glyphs_take_the_text_color() -> None:
+    document = _Document()
+    glyph = document.type3(
+        "/T", b"750 0 0 0 1 1 d1 q 1 0 0 1 0 0 cm BI /IM true /W 8 /H 1 ID \x0f EI Q"
+    )
+    page = document.page(b"0.2 g BT /T 1 Tf (a) Tj ET")
+    source = document.save()
+
+    plan = plan_bytes(source, _PRESERVE)
+
+    assert not plan.rejected, plan.blockers
+    assert _edits(source, plan) == {page.read_bytes(): b"0.8 g BT /T 1 Tf (a) Tj ET"}
+    assert glyph.read_bytes() not in _edits(source, plan)
+    _verified(source, plan)
+
+
+def test_sampled_inline_images_in_uncolored_glyphs_stay_blocked() -> None:
+    document = _Document()
+    document.type3("/T", b"750 0 0 0 1 1 d1 BI /W 1 /H 1 /CS /G /BPC 8 ID x EI")
+    document.page(b"0.2 g BT /T 1 Tf (a) Tj ET")
+
+    plan = plan_bytes(document.save(), _PRESERVE)
+
+    assert RejectionCode.UNSUPPORTED_TYPE3_FONT in {blocker.code for blocker in plan.blockers}

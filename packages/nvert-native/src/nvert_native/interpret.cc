@@ -1580,7 +1580,12 @@ class ContentInterpreter {
   }
 
   void ExecuteInlineImage(std::size_t operator_span) {
-    if (glyph_mode_ == GlyphMode::kUncolored) {
+    const bool stencil = InlineStencil(
+        operator_span, result_->invocations[invocation_].first_span +
+                           result_->invocations[invocation_].span_count);
+    // A stencil mask paints with the inherited fill color, so an uncolored
+    // glyph may hold one, as it may hold an /ImageMask XObject.
+    if (glyph_mode_ == GlyphMode::kUncolored && !stencil) {
       Block("UNSUPPORTED_TYPE3_FONT", operator_span,
             "image in an uncolored glyph");
       return;
@@ -1589,9 +1594,6 @@ class ContentInterpreter {
     ++result_->images_skipped;
     const Box bbox = UnitSquare(current_.ctm);
     const bool has_bbox = current_.geometry_known && AllFinite(bbox);
-    const bool stencil = InlineStencil(
-        operator_span, result_->invocations[invocation_].first_span +
-                           result_->invocations[invocation_].span_count);
     if (stencil) {
       if (current_.fill.family == "Pattern") {
         Block("UNSUPPORTED_PATTERN", operator_span, "pattern inline stencil");
