@@ -9,6 +9,7 @@ import pikepdf
 import pytest
 
 from nvert.services.pdf import (
+    InspectionPolicy,
     Invert,
     PaintSelector,
     RejectionCode,
@@ -38,6 +39,22 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
         isolation=plan.isolation,
         canvases=plan.canvases,
     )
+
+
+def test_candidate_uses_output_byte_limit(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, _INVERT)
+    assert not plan.rejected
+    candidate = _candidate(source, plan)
+    assert len(candidate) > len(source)
+    policy = InspectionPolicy(max_input_bytes=len(source), max_output_bytes=len(candidate))
+
+    verify_transform(source, candidate, plan, policy=policy)
+
+    with pytest.raises(VerificationError, match="output byte limit"):
+        verify_transform(
+            source, candidate, plan, policy=replace(policy, max_output_bytes=len(candidate) - 1)
+        )
 
 
 def _with_patches(plan: TransformPlan, patches: tuple[ContentPatch, ...]) -> TransformPlan:

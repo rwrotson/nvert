@@ -1,7 +1,7 @@
 import hashlib
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from io import BytesIO
 
 import pikepdf
@@ -1231,7 +1231,11 @@ def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-on
         report = _verify_candidate(source, candidate, planned, policy)
     if expected:
         try:
-            check_page_content_output(candidate, set(expected), policy=policy)
+            check_page_content_output(
+                candidate,
+                set(expected),
+                policy=replace(policy, max_input_bytes=policy.max_output_bytes),
+            )
         except InspectionError as error:
             raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report
@@ -1250,7 +1254,11 @@ def verify_comment_candidate(
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
         report = _verify_candidate(source, candidate, _Expected({edited: expected}), policy)
     try:
-        check_page_content_output(candidate, {edited}, policy=policy)
+        check_page_content_output(
+            candidate,
+            {edited},
+            policy=replace(policy, max_input_bytes=policy.max_output_bytes),
+        )
     except InspectionError as error:
         raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report

@@ -188,6 +188,36 @@ def test_partial_mode_stops_when_a_blocker_persists(
     assert plan.skipped_pages == (1,)
 
 
+def test_partial_mode_prepares_source_once(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = content_pdf(pages=((b"0.2 g 0 0 1 1 re f",), (b"0 0 0 1 k 0 0 1 1 re f",)))
+    calls = {"inspect": 0, "interpret": 0, "decode": 0}
+    for name, key in (
+        ("inspect_bytes", "inspect"),
+        ("interpret_document", "interpret"),
+        ("_independent_decoder", "decode"),
+    ):
+        original = getattr(planner, name)
+
+        def counted(
+            *args: object,
+            _original: Callable[..., object] = original,
+            _key: str = key,
+            **kwargs: object,
+        ) -> object:
+            calls[_key] += 1
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(planner, name, counted)
+
+    plan = plan_bytes(source, Invert(), TransformPolicy(allow_partial=True))
+
+    assert plan.partial
+    assert plan.skipped_pages == (1,)
+    assert calls == {"inspect": 1, "interpret": 1, "decode": 1}
+
+
 def test_one_setter_controlling_text_and_paths_is_edited_once(content_pdf: Build) -> None:
     source = content_pdf(b"0.25 g BT /F1 12 Tf (x) Tj ET 0 0 10 10 re f")
 

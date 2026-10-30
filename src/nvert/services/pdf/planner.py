@@ -26,6 +26,7 @@ from nvert.services.pdf.inline_images import (
 from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.native import (
     NativeColorOp,
+    NativeInterpretation,
     NativePage,
     NativePaint,
     NativeSpan,
@@ -1148,12 +1149,35 @@ def _plan_selected_pages(
             pages.routed.append(_routed_page(page, []))
 
 
+@dataclass(slots=True)
+class _PreparedSource:
+    inventory: DocumentInventory
+    native: NativeInterpretation | None = None
+    decoder: IndependentContentDecoder | None = None
+
+    def interpretation(self, source: bytes, policy: TransformPolicy) -> NativeInterpretation:
+        """Interpret the immutable source once across partial planning rounds."""
+        if self.native is None:
+            self.native = interpret_document(source, self.inventory, policy)
+        return self.native
+
+    def content_decoder(self, source: bytes, policy: TransformPolicy) -> IndependentContentDecoder:
+        """Check and open source streams once across partial planning rounds."""
+        if self.decoder is None:
+            native = self.interpretation(source, policy)
+            self.decoder = _independent_decoder(source, self.inventory, policy, native.pages)
+        return self.decoder
+
+
 def _plan_strict_bytes(
-    source: bytes, operation: ColorOperation, policy: TransformPolicy | None = None
+    source: bytes,
+    operation: ColorOperation,
+    policy: TransformPolicy,
+    prepared: _PreparedSource | None = None,
 ) -> TransformPlan:
     """Plan a color transformation of an immutable PDF snapshot."""
-    policy = policy or TransformPolicy()
-    inventory = inspect_bytes(source, policy.inspection)
+    prepared = prepared or _PreparedSource(inspect_bytes(source, policy.inspection))
+    inventory = prepared.inventory
     selected_pages, selected = _selected_pages(inventory, policy)
     tally = _Tally()
     blockers = _input_blockers(inventory, policy)
@@ -1167,7 +1191,7 @@ def _plan_strict_bytes(
     affected: tuple[int, ...] = ()
     pages = _Pages(inventory, operation, policy, tally, ColorResolver(None, policy.inspection))
     if not blockers:
-        native = interpret_document(source, inventory, policy)
+        native = prepared.interpretation(source, policy)
         chosen = _selected_native_pages(native.pages, selected)
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
         shading_result, shading_failures = plan_shadings(
@@ -1186,7 +1210,7 @@ def _plan_strict_bytes(
                 )
             )
         # One independent reader serves every planning stage; the verifier opens its own.
-        decoder = _independent_decoder(source, inventory, policy, native.pages)
+        decoder = prepared.content_decoder(source, policy)
         pages.colors = _color_resolver(decoder, policy, chosen, operation)
         image_result = plan_images(decoder, inventory, chosen, operation, policy)
         inline_result = plan_inline_images(decoder, inventory, chosen, operation, policy)
@@ -1315,7 +1339,12 @@ def plan_bytes(
     """Plan strict or page-atomic partial edits for an immutable PDF snapshot."""
     selected = policy or TransformPolicy()
     strict_policy = replace(selected, allow_partial=False)
-    plan = _plan_strict_bytes(source, operation, strict_policy)
+    prepared = (
+        _PreparedSource(inspect_bytes(source, strict_policy.inspection))
+        if selected.allow_partial
+        else None
+    )
+    plan = _plan_strict_bytes(source, operation, strict_policy, prepared)
     if not selected.allow_partial:
         return plan
     if not plan.rejected:
@@ -1366,7 +1395,9 @@ def plan_bytes(
                 counts=PlanCounts(),
                 blockers=(),
             )
-        plan = _plan_strict_bytes(source, operation, replace(strict_policy, pages=remaining))
+        plan = _plan_strict_bytes(
+            source, operation, replace(strict_policy, pages=remaining), prepared
+        )
     return replace(
         plan,
         allow_partial=True,

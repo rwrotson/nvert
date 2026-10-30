@@ -27,7 +27,12 @@ from nvert.services.pdf.blend_syntax import INVERSION_DUALS
 from nvert.services.pdf.colors import ColorValue, format_number
 from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.entries import resolved_get
-from nvert.services.pdf.errors import InspectionError, VerificationError, parser_errors_as
+from nvert.services.pdf.errors import (
+    InspectionError,
+    RejectionCode,
+    VerificationError,
+    parser_errors_as,
+)
 from nvert.services.pdf.functions import FunctionError, parse_function
 from nvert.services.pdf.inline_syntax import (
     WHITESPACE,
@@ -1734,14 +1739,15 @@ def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
     source_inventory = inspect_bytes(source, policy)
+    candidate_policy = replace(policy, max_input_bytes=policy.max_output_bytes)
     # An unchanged plan verifies the source against itself; its frozen inventory is reused.
     inventories = (
         source_inventory,
-        source_inventory if candidate == source else inspect_bytes(candidate, policy),
+        source_inventory if candidate == source else inspect_bytes(candidate, candidate_policy),
     )
     decoders = (
         IndependentContentDecoder(source, inventories[0], policy=policy),
-        IndependentContentDecoder(candidate, inventories[1], policy=policy),
+        IndependentContentDecoder(candidate, inventories[1], policy=candidate_policy),
     )
     builders = (
         SpaceBuilder(decoders[0], plan.cmyk_profile, plan.cmyk_conversion),
@@ -1856,6 +1862,12 @@ def verify_transform(
 ) -> VerificationReport:
     """Check a candidate against the plan's byte edits and the operation's color contract."""
     policy = policy or InspectionPolicy()
+    if len(candidate) > policy.max_output_bytes:
+        raise VerificationError(
+            "candidate exceeds output byte limit",
+            check="document",
+            code=RejectionCode.RESOURCE_LIMIT,
+        )
     if plan.rejected:
         raise VerificationError("a rejected plan cannot be verified", check="plan")
     digest = hashlib.sha256(source).hexdigest()

@@ -22,7 +22,8 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 4. The planner returns an edit plan or blockers. The publisher checks the output independently before atomic publication.
    With `--pages`, the planner keeps every page in shared-resource routing and edits only selected
    pages; the verifier checks unselected pages against their original colors. With
-   `--allow-partial`, page-local blockers remove entire pages before replanning; global resource
+   `--allow-partial`, page-local blockers remove entire pages before replanning with the same
+   source inventory, native interpretation, and content decoder; global resource
    blockers and malformed page trees still reject the request.
 5. The command renders a result with `render_output()`: JSON on stdout for `--output-format json`, Rich text otherwise.
 
@@ -92,6 +93,7 @@ engine.
    state, so the page planner edits appearances like Forms. One `IndependentContentDecoder` serves
    every planning stage.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
+   Verification applies `max_input_bytes` to the source and `max_output_bytes` to the candidate.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.
    `verify_images.py`, `verify_inline.py`, and `verify_annotations.py` check image pixels, inline
