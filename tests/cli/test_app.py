@@ -305,6 +305,49 @@ def test_partial_mode_rejects_shared_image_without_output(tmp_path: Path) -> Non
     assert payload["diagnostics"][0]["code"] == "UNSAFE_RESOURCE_ISOLATION"
 
 
+def _scan(make_pdf: Callable[..., Path], make_image: Callable[..., pikepdf.Stream]) -> Path:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = make_image(pdf, b"\xff", width=1, height=1)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    return make_pdf(b"q 612 0 0 792 0 0 cm /Im Do Q", resources=resources)
+
+
+def test_preserved_opaque_scans_are_reported(
+    make_pdf: Callable[..., Path], make_image: Callable[..., pikepdf.Stream], tmp_path: Path
+) -> None:
+    source = _scan(make_pdf, make_image)
+    report = tmp_path / "plan.json"
+
+    result = runner.invoke(
+        app, ["-f", "json", "invert", str(source), "--dry-run", "--report", str(report)]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["opaque_image_pages"] == [1]
+    assert json.loads(report.read_text())["background"] == {
+        "canvases": 1,
+        "recolored": 0,
+        "opaque_image_pages": [1],
+    }
+    text = runner.invoke(app, ["invert", str(source), "--dry-run"])
+    # Rich wraps long lines at the terminal width.
+    assert "opaque images keep their colors on page(s) 1" in " ".join(text.stdout.split())
+
+
+def test_recolored_scans_are_not_reported_as_preserved(
+    make_pdf: Callable[..., Path], make_image: Callable[..., pikepdf.Stream]
+) -> None:
+    source = _scan(make_pdf, make_image)
+
+    result = runner.invoke(
+        app, ["-f", "json", "invert", str(source), "--dry-run", "--images", "recolor"]
+    )
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout)["opaque_image_pages"] == []
+
+
 def test_json_result_has_verified_hashes(sample_pdf: Path, tmp_path: Path) -> None:
     destination = tmp_path / "dark.pdf"
     result = runner.invoke(
@@ -504,7 +547,7 @@ def test_inspect_writes_versioned_report(sample_pdf: Path, tmp_path: Path) -> No
     result = runner.invoke(app, ["inspect", str(sample_pdf), "--report", str(report)])
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 9
+    assert payload["schema_version"] == 10
     assert payload["kind"] == "inspection"
     assert payload["inventory"]["page_count"] == 1
     assert "password" not in report.read_text()
@@ -543,7 +586,7 @@ def test_transform_report_matches_verified_output(sample_pdf: Path, tmp_path: Pa
     )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 9
+    assert payload["schema_version"] == 10
     assert payload["status"] == "complete"
     assert payload["input_sha256"] == hashlib.sha256(sample_pdf.read_bytes()).hexdigest()
     assert payload["output_sha256"] == hashlib.sha256(destination.read_bytes()).hexdigest()
@@ -602,7 +645,7 @@ def test_parser_failure_writes_redacted_report(
     assert result.exit_code == 3, result.output
     assert not result.stdout
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 9
+    assert payload["schema_version"] == 10
     assert payload["kind"] == ("inspection" if command == "inspect" else "transform")
     assert payload["status"] == "rejected"
     assert payload["input_sha256"] is None
@@ -736,7 +779,7 @@ def test_publication_failure_writes_redacted_report(
     assert result.exit_code == exit_code
     assert not destination.exists()
     payload = json.loads(report.read_text())
-    assert payload["schema_version"] == 9
+    assert payload["schema_version"] == 10
     assert payload["status"] == "rejected"
     assert payload["output_sha256"] is None
     assert payload["preservation"]["verified"] is False

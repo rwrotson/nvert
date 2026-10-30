@@ -182,6 +182,13 @@ class TransformPlan:
         return bool(self.blockers)
 
     @property
+    def opaque_image_pages(self) -> tuple[int, ...]:
+        """Return the pages whose preserved opaque images cover the page and hide any canvas."""
+        if self.images != "skip":
+            return ()
+        return tuple(item.page_index for item in self.backgrounds if item.opaque_image)
+
+    @property
     def partial(self) -> bool:
         """Report whether a verified plan skips requested pages."""
         return bool(self.skipped_pages) and not self.rejected
@@ -1340,7 +1347,11 @@ def _plan_strict_bytes(
             resource_copies=len(isolation.copies),
             canvases=len(canvases),
             backgrounds_recolored=pages.backgrounds_recolored if not blockers else 0,
-            opaque_image_pages=sum(item.opaque_image for item in pages.backgrounds),
+            opaque_image_pages=(
+                sum(item.opaque_image for item in pages.backgrounds)
+                if policy.images == "skip"
+                else 0
+            ),
         ),
         blockers=tuple(blockers),
     )

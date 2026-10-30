@@ -66,6 +66,10 @@ formula. Viewers that convert CMYK through a profile can show different colors, 
 marked approximate: `"approximate": true` in JSON output and `approximate_colors` in the report.
 It cannot be combined with `--cmyk-profile`, and a document profile still takes precedence.
 
+With `--images skip`, an opaque image that covers a page keeps its colors, and a black canvas
+beneath it stays hidden. Such pages are listed in `opaque_image_pages` in JSON output and in the
+report's `background` section, together with the added canvases and recolored backgrounds.
+
 `--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner
 checks the entire document for shared resources, then transforms only the requested pages.
 If a direct color object is shared with an unselected page, the request is rejected.

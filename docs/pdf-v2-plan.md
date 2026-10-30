@@ -2605,7 +2605,10 @@ with known bounds and Form `/BBox` clips, intersected; an unbounded clipping pat
 bounds) and reports them on each direct `ShadingUse`; the worker protocol rejects bounds on
 pattern shadings. A direct shading outside soft masks, glyphs, and annotations whose bounds are
 unknown or cover the visible box makes the page ambiguous in both models. The corpus runner reads
-canvas pages once per file instead of once per render chunk.
+canvas pages once per file instead of once per render chunk. The opaque-image limitation was counted but never shown, and was
+counted under `--images recolor` too; the CLI result and the report (schema 10, `background`
+section with canvases, recolored backgrounds, and pages) now list the pages whose preserved opaque
+images hide the canvas, only when images are skipped.
 
 ### Stage 5: complex colors and exact gradients
 

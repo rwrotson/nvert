@@ -32,7 +32,7 @@ from nvert.services.pdf.publish import (
 )
 from nvert.services.pdf.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 9
+REPORT_SCHEMA_VERSION = 10
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -169,6 +169,12 @@ def transform_report(
             "skipped_pages": [page + 1 for page in plan.skipped_pages],
         },
         "images": {"policy": plan.images, "excluded_count": plan.counts.images_skipped},
+        # A preserved opaque image hides the canvas beneath it; that page keeps the image colors.
+        "background": {
+            "canvases": plan.counts.canvases,
+            "recolored": plan.counts.backgrounds_recolored,
+            "opaque_image_pages": [page + 1 for page in plan.opaque_image_pages],
+        },
         "changed_objects": _changed_objects(plan, result),
         "preservation": {
             "verified": verification is not None,

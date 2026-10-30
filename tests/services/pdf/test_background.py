@@ -15,6 +15,7 @@ from nvert.services.pdf import (
     PageCanvas,
     Replace,
     TransformPlan,
+    TransformPolicy,
     apply_transform,
     inspect_bytes,
     plan_bytes,
@@ -283,6 +284,17 @@ def test_opaque_images_are_reported_and_hide_the_canvas() -> None:
     assert plan.counts.opaque_image_pages == 1
     assert plan.counts.canvases == 1
     _verified(scan, plan)
+
+
+def test_recolored_opaque_images_are_not_reported_as_preserved() -> None:
+    scan = _pdf(b"q 100 0 0 100 0 0 cm /Im Do Q", resources=_image())
+
+    plan = plan_bytes(scan, Invert(), TransformPolicy(images="recolor"))
+
+    assert plan.backgrounds[0].opaque_image
+    assert plan.opaque_image_pages == ()
+    assert plan.counts.opaque_image_pages == 0
+    assert plan_bytes(scan, Invert()).opaque_image_pages == (0,)
 
 
 @pytest.mark.parametrize("entries", [{"SMask": None}, {"SMaskInData": 1}])

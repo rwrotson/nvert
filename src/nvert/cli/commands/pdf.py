@@ -76,6 +76,14 @@ _HEX_COLOR_LENGTH = 7
 _SIGNATURE_NOTE = " (signatures no longer cover the output)"
 
 
+def _opaque_image_note(pages: list[int]) -> str:
+    """Name the pages whose preserved opaque images keep their colors over a hidden canvas."""
+    if not pages:
+        return ""
+    listed = ", ".join(str(page) for page in pages)
+    return f" (opaque images keep their colors on page(s) {listed})"
+
+
 def _color(value: str) -> tuple[int, int, int]:
     if len(value) != _HEX_COLOR_LENGTH or not value.startswith("#"):
         raise BadParameter("color must be #RRGGBB")
@@ -301,6 +309,8 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         "changed_pages": len(plan.affected_pages),
         "skipped_pages": len(plan.skipped_pages),
         "images": images.value,
+        # Pages whose opaque images are preserved over any canvas, 1-based.
+        "opaque_image_pages": [page + 1 for page in plan.opaque_image_pages],
         "approximate": plan.approximate,
         # Embedded signatures cover only their own revision, so they no longer cover the output.
         "signatures_invalidated": inventory is not None and inventory.signed and not dry_run,
@@ -336,6 +346,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
             f"{' partial' if plan.partial else ''}: [bold]{escape(str(destination))}[/bold]"
             f"{' (approximate CMYK colors)' if plan.approximate else ''}"
             f"{_SIGNATURE_NOTE if result['signatures_invalidated'] else ''}"
+            f"{_opaque_image_note([page + 1 for page in plan.opaque_image_pages])}"
         ),
     )
     _exit_if_partial(published)
