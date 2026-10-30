@@ -128,7 +128,11 @@ def _drawn_boxes(
 
 
 def geometry_tier(
-    original: RenderedPage, output: RenderedPage, *, background_added: bool = False
+    original: RenderedPage,
+    output: RenderedPage,
+    *,
+    background_added: bool = False,
+    require_coverage: bool = False,
 ) -> TierResult:
     """Check coverage, text, and available vector operation boxes."""
     if not _same_identity(original, output):
@@ -147,7 +151,7 @@ def geometry_tier(
         for first, second in zip(old_boxes, new_boxes, strict=True)
     ):
         return TierResult("T1", "FAIL", reason="vector operation boxes differ")
-    if background_added:
+    if background_added or require_coverage:
         # Engines antialias a page-sized fill where a pixel lies partly beyond the page edge.
         inside = on_page(output)
         alpha = output.rgba[:, :, 3].astype(np.int16)

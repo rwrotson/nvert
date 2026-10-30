@@ -365,6 +365,19 @@ def test_knockout_page_groups_reject_the_canvas() -> None:
     assert "knockout" in plan.blockers[0].message
 
 
+def test_contract_rejects_canvas_under_knockout_page_group() -> None:
+    source = _pdf(
+        b"0 g",
+        page={"/Group": pikepdf.Dictionary(S=pikepdf.Name.Transparency, K=True)},
+    )
+    baseline = _pdf(b"0 g")
+    accepted = plan_bytes(baseline, Invert())
+    rejected = plan_bytes(source, Invert())
+    forged = replace(rejected, blockers=(), canvases=accepted.canvases)
+
+    assert "knockout" in _contract_failure(source, forged)
+
+
 # Inversion canvas
 
 

@@ -387,6 +387,14 @@ def test_color_tier_distinguishes_canvas_modes() -> None:
     assert color_tier(original, without_canvas).status == "FAIL"
 
 
+def test_inversion_coverage_fails_when_the_canvas_is_missing() -> None:
+    original = _page((0, 0, 0, 0))
+    missing = _page((0, 0, 0, 0))
+
+    assert geometry_tier(original, missing, require_coverage=True).status == "FAIL"
+    assert color_tier(original, missing).status == "FAIL"
+
+
 def test_classifier_observes_images_but_not_image_masks(
     make_pdf: Callable[..., Path], make_image: Callable[..., pikepdf.Stream]
 ) -> None:

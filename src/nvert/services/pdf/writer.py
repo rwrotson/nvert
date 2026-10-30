@@ -586,19 +586,20 @@ def _page_updates(
     """Replace each changed page dictionary once with its new /Resources and /Contents."""
     copies = {copy.new for copy in isolation.copies}
     pages = snapshot.inventory.page_refs
+    page_indexes = {page: index for index, page in enumerate(pages)}
     changes: dict[ObjectRef, dict[str, generic.PdfObject]] = {}
     for update in isolation.updates:
-        if update.page not in pages or update.resources not in copies:
+        if update.page not in page_indexes or update.resources not in copies:
             raise WriterError(RejectionCode.INVALID_PLAN, "resource update is not a planned page")
         if "/Resources" in changes.setdefault(update.page, {}):
             raise WriterError(RejectionCode.INVALID_PLAN, "resource update repeats a page")
         changes[update.page]["/Resources"] = _reference(update.resources)
     for canvas in canvases:
-        if canvas.page not in pages:
+        if canvas.page not in page_indexes:
             raise WriterError(RejectionCode.INVALID_PLAN, "canvas is not on a page")
         if "/Contents" in changes.setdefault(canvas.page, {}):
             raise WriterError(RejectionCode.INVALID_PLAN, "canvas repeats a page")
-        index = pages.index(canvas.page)
+        index = page_indexes[canvas.page]
         changes[canvas.page]["/Contents"] = _contents_value(snapshot, index, canvas.stream)
     revised: list[tuple[ObjectRef, generic.PdfObject]] = []
     for page, replaced in changes.items():

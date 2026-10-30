@@ -322,12 +322,14 @@ def _compare_output(
         if "T0" in tiers:
             records.append(run.compared(check, engine, identity_tier(*pair), pair))
         if "T1" in tiers:
-            result = geometry_tier(*pair, background_added=canvas)
+            result = geometry_tier(
+                *pair, background_added=canvas, require_coverage=check == "invert"
+            )
             records.append(run.compared(check, engine, result, pair))
         if "T2" in tiers:
             # Only independently classified simple pages must match; others are observed.
             observe = "SIMPLE" not in run.flags
-            result = color_tier(*pair, canvas=canvas, exclude_edges=True, observe=observe)
+            result = color_tier(*pair, canvas=True, exclude_edges=True, observe=observe)
             records.append(run.compared(check, engine, result, pair))
     if "T3" in tiers:
         records.extend(_drift_records(run, check, originals, outputs))

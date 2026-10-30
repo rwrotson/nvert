@@ -1511,6 +1511,24 @@ def _check_canvas(
 ) -> None:
     if geometry is None:
         raise fail("a page without valid boxes has a canvas")
+    group = geometry.group
+    if group is not None:
+        space = group.space if group.space_present else "/DeviceRGB"
+        if group.knockout:
+            raise fail("a knockout page group cannot contain a canvas")
+        if space == "/ICCBased":
+            supported = group.components in (1, 3, 4)
+        else:
+            supported = space in {"/DeviceRGB", "/DeviceGray", "/DeviceCMYK", "/CalRGB", "/CalGray"}
+        if not supported:
+            raise fail("the page group cannot show the canvas color")
+        if space not in {"/DeviceRGB", "/DeviceGray"} and color not in {(0, 0, 0), (255, 255, 255)}:
+            raise fail("the page group cannot show the canvas color exactly")
+        gray = space in {"/DeviceGray", "/CalGray"} or (
+            space == "/ICCBased" and group.components == 1
+        )
+        if gray and len(set(color)) != 1:
+            raise fail("the gray page group cannot show a colored canvas")
     content = ContentStream(None, decoder.reader)
     content.set_data(decoder.decode_stream(canvas.stream))
     check_canvas_program(content, geometry, color, tagged=tagged)

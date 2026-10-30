@@ -505,8 +505,8 @@ controls normal display. Mark new background content as an artifact where approp
 balanced graphics-state isolation around this new background stream; the prohibition on `q`/`Q`
 around text-show operations does not prohibit a separate background prelude.
 
-The background operation replaces a proven white background with the requested color, or supplies
-that color for an implicit white canvas. A proven nonwhite background is not an implicit white one.
+The background operation replaces any proven explicit background with the requested color, or
+supplies that color for an implicit white canvas.
 Ambiguous classification is a blocker rather than a reason to add an ineffective fill.
 
 Inversion also supplies black for implicit white canvas by default. `--canvas preserve` disables

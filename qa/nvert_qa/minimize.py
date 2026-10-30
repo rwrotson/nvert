@@ -172,15 +172,13 @@ def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[st
         # As in corpus runs, only independently classified simple pages must match; pages with
         # images or other unclassified content are observed, so they never reproduce a failure.
         observe = not classify_page(original, 0).simple
-        result = color_tier(
-            *renders[engines[0]], canvas=canvas, exclude_edges=True, observe=observe
-        )
+        result = color_tier(*renders[engines[0]], canvas=True, exclude_edges=True, observe=observe)
     else:
         before, after = renders[engines[0]]
         result = (
             identity_tier(before, after)
             if tier == "T0"
-            else geometry_tier(before, after, background_added=canvas)
+            else geometry_tier(before, after, background_added=canvas, require_coverage=True)
         )
     return result.status == "FAIL"
 
