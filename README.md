@@ -102,9 +102,12 @@ Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or des
 `5` verification failure, and `6` I/O or worker failure. With `-f json`, V2 errors carry a stable
 `code` and `message` on stderr.
 
-Native PDF work runs in bounded child processes. On macOS, the default 512 MiB RSS limit is
-monitored and checked after exit; it can reject an over-limit worker but does not prevent a brief
-memory peak. A hard address-space limit is unavailable on the tested macOS host.
+Native PDF work runs in bounded child processes with a hard 512 MiB allocation budget. On macOS an
+accounted malloc zone refuses allocations beyond it, including those of libqpdf, Little CMS, and
+large Python objects; Linux adds 1 GiB of address-space headroom for the interpreter and shared
+libraries in `RLIMIT_AS`; Windows puts each worker in a job object with a process memory limit. A
+sampled RSS check remains as a backstop for memory that the budget does not count, such as Python's
+small-object arenas.
 
 Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 

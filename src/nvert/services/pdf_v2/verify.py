@@ -376,10 +376,24 @@ def _allowed_image_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set
         return set()
     if original.get("/ColorSpace") == "/DeviceRGB" and _rgb_dct_filter(original.get("/Filter")):
         return {"/Decode"}
+    if original.get("/ColorSpace") == "/DeviceGray" and original.get("/Filter") in (
+        "/CCITTFaxDecode",
+        "/CCF",
+        "/JBIG2Decode",
+    ):
+        return {"/Decode"}
     if original.get("/ColorSpace") in ("/DeviceGray", "/DeviceRGB") and isinstance(
         original.get("/Mask"), pikepdf.Array
     ):
         return {"/Mask"}
+    space = original.get("/ColorSpace")
+    if (
+        isinstance(space, pikepdf.Array)
+        and len(space) > 0
+        and space[0] in ("/ICCBased", "/CalGray", "/CalRGB")
+    ):
+        # A CIE image is rewritten as 16-bit screen color; verify_images checks its samples.
+        return {"/ColorSpace", "/BitsPerComponent"}
     return set()
 
 

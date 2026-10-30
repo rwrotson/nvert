@@ -3002,11 +3002,19 @@ Stage 6 acceptance above is complete; all seven extensions remain open:
   JPEG samples. ASCII85, ASCIIHex, and RunLength wrappers around qualified RGB JPEGs also preserve
   the encoded bytes; DeviceGray wrappers decode to Flate. `/ColorTransform 0` qualifies only for edits through `/Decode`, which preserve the
   JPEG samples; other color DCT operations remain blocked until their decoder semantics match the
-  rendered source.
-- [ ] Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
+  rendered source. One-bit DeviceGray CCITT and JBIG2 images now invert through `/Decode` alone,
+  with their encoded data, filter, and parameters byte-identical; other operations, masks, and JPX
+  (whose `/Decode` viewers ignore) remain blocked.
+- [x] Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
+  Eight-bit ICCBased (one or three components), CalGray, and CalRGB images are rewritten as 16-bit
+  DeviceGray or DeviceRGB screen colors, because 8-bit CIE samples cannot meet the 0.001 screen
+  tolerance; the verifier converts each distinct source color independently. `/Decode`, color
+  keys, Lab, and images with more than 65,536 distinct colors remain blocked.
 - [ ] Recolor Image XObjects in shared or nested Form XObjects, with resource isolation (12).
   Repeated and nested invocations, inherited resources, and multiple safe Form owners now qualify.
-  Appearance or protected roles still need isolation.
+  Images in annotation appearances qualify when every annotation that shows the appearance is
+  selected; protection now follows the image's own invocation, so a soft mask elsewhere on the page
+  no longer blocks it, while images that define a mask stay unchanged.
 - [ ] Qualify more soft-mask formats, other image-stream masks, `/Matte`, and embedded alpha with explicit
   checks that coverage and premultiplied colors remain correct (7). Fully opaque soft masks
   with `/Matte` now qualify at 1, 2, 4, 8, or 16 bits per component; nonopaque matte still blocks
@@ -3234,6 +3242,12 @@ spaces now qualify. The full-tier replay publishes 3,795 of 4,495 files with no 
 failure; the 28 new publications pass T1, T2, and T3 in PDFium and MuPDF. ICCBased shadings stay
 rejected (the standard sRGB profile is 0.002 from screen sRGB) and the token limit stays until the
 verifier parses content as a stream.
+Worker memory and image qualification (2026-10-30): native workers enforce a hard allocation budget
+equal to the 512 MiB RSS limit: an accounted malloc zone on macOS, `RLIMIT_AS` with 1 GiB of headroom
+on Linux, and a job object on Windows (untested on Windows). Eight-bit ICCBased, CalGray, and CalRGB
+images are rewritten as 16-bit screen color, images in owned annotation appearances recolor, and
+1-bit CCITT and JBIG2 images invert through `/Decode`. The five-engine full-tier run records 3,757
+PASS, 1,152 REJECTED, and 91 FAIL files; every new FAIL is renderer behavior.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify

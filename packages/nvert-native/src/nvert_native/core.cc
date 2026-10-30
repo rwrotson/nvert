@@ -19,6 +19,7 @@
 
 #include "nvert_native/color.h"
 #include "nvert_native/interpret.h"
+#include "nvert_native/memory.h"
 #include "nvert_native/scan.h"
 
 namespace nb = nanobind;
@@ -317,6 +318,8 @@ NB_MODULE(_core, module) {
       .def_ro("background", &PageInterpretation::background)
       .def_ro("images", &PageInterpretation::images);
   module.def("inspect_file", &nvert_native::InspectFile, nb::arg("path"));
+  module.def("set_allocation_budget", &nvert_native::SetAllocationBudget,
+             nb::arg("budget"));
   module.def("inline_header_names", [] {
     const auto names = [](const auto& table) {
       nb::list items;

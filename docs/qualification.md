@@ -77,8 +77,10 @@ of the linked libraries, licenses, extension, and archives. The Linux wheel uses
 libraries from the build environment. A Windows Server 2022 lane is also configured with
 checksum-verified qpdf and Little CMS source builds and external DLLs. Neither the Linux nor
 Windows lane has yet been observed passing in CI.
-The Windows native worker uses a parent wall-clock deadline and sampled process working-set bytes.
-That path has not yet been qualified on Windows and does not provide a hard memory limit.
+The Windows native worker uses a parent wall-clock deadline, sampled process working-set bytes,
+and a job object with a process memory limit. That path has not yet been qualified on Windows.
+On macOS the hard allocation budget is an accounted malloc zone, tested by GoogleTest for every zone
+function and by a worker that a 64 MiB budget stops from allocating 512 MiB.
 
 Run the matrix locally with the optional QA dependencies:
 
@@ -268,3 +270,16 @@ by up to 0.002, twice the 0.001 screen tolerance, so ICCBased shadings are still
 exactly. Worker token limits stay at 250,000: the parent verifier already reached 440 MiB at about
 283,000 tokens, because it parses each instruction independently, so raising the limit needs a
 streaming verifier first.
+
+A five-engine run of the 5,000 full-tier files on 2026-10-30 (first page, 144 DPI, PDFium 156.0.8076.0,
+MuPDF 1.28.2, Poppler 26.10.0, PDF.js 6.4.299, PDFKit 1451.5.3) recorded 3,757 PASS, 1,152 REJECTED,
+and 91 FAIL files; 3,795 inversions published and verified, matching the CLI replay, so the hard
+512 MiB worker allocation budget turned no earlier publication into a rejection. Of 110 FAIL records,
+95 are T3 drift between engines, 9 T1, and 6 T2; the other FAIL files have no original render in at
+least one engine. Sixteen files fail that did not before, all of them newly published: thirteen only
+drift between engines, and the three with T1 or T2 records reduce to renderer behavior already seen
+or new to this run: PDFKit antialiasing one level off on a blended page, a CropBox of 14,402 points
+over a 4-point MediaBox that Poppler, PDF.js, and PDFKit do not clip, and MuPDF knocking out the
+backdrop under text filled with a shading pattern, which leaves the glyph area at the same partial
+alpha in the original and the output.
+

@@ -5,7 +5,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from nvert_native import ScanPolicy, inspect_file, scan_page
+from nvert_native import ScanPolicy, _core, inspect_file, scan_page
 
 
 def _apply_cpu_limit(seconds: int) -> None:
@@ -20,13 +20,88 @@ def _apply_cpu_limit(seconds: int) -> None:
         raise RuntimeError("WORKER_LIMIT_UNAVAILABLE: cannot enforce CPU limit") from error
 
 
-def _apply_memory_limit(limit: int) -> None:
-    try:
-        import resource  # noqa: PLC0415 - optional POSIX module is loaded only in the worker
+# Address space also holds the interpreter, shared libraries, and allocator reservations that the
+# allocation budget does not count, so RLIMIT_AS gets this much room above it.
+_ADDRESS_SPACE_HEADROOM = 1024 * 1024 * 1024
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
 
-        resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+
+def _apply_memory_limit(limit: int) -> None:
+    """Enforce a hard allocation budget with the platform's mechanism."""
+    try:
+        if sys.platform == "darwin":
+            # macOS has no RLIMIT_AS; an accounted malloc zone bounds native and Python allocations.
+            if not _core.set_allocation_budget(limit):
+                raise OSError("accounted allocator is unavailable")
+        elif sys.platform == "win32":
+            _apply_job_memory_limit(limit)
+        else:
+            import resource  # noqa: PLC0415 - optional POSIX module is loaded only in the worker
+
+            total = limit + _ADDRESS_SPACE_HEADROOM
+            resource.setrlimit(resource.RLIMIT_AS, (total, total))
     except (AttributeError, ImportError, OSError, ValueError) as error:
         raise RuntimeError("WORKER_LIMIT_UNAVAILABLE: cannot enforce memory limit") from error
+
+
+def _apply_job_memory_limit(limit: int) -> None:
+    """Put this worker in a job object whose committed memory may not exceed the limit."""
+    if sys.platform != "win32":
+        raise OSError("job objects exist only on Windows")
+    import ctypes  # noqa: PLC0415 - Windows-only foreign function access
+    from ctypes import wintypes  # noqa: PLC0415 - Windows-only foreign function access
+
+    class _BasicLimits(ctypes.Structure):
+        _fields_ = (
+            ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("PerJobUserTimeLimit", wintypes.LARGE_INTEGER),
+            ("LimitFlags", wintypes.DWORD),
+            ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t),
+            ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t),
+            ("PriorityClass", wintypes.DWORD),
+            ("SchedulingClass", wintypes.DWORD),
+        )
+
+    class _IoCounters(ctypes.Structure):
+        _fields_ = tuple(
+            (name, ctypes.c_ulonglong)
+            for name in (
+                "ReadOperationCount",
+                "WriteOperationCount",
+                "OtherOperationCount",
+                "ReadTransferCount",
+                "WriteTransferCount",
+                "OtherTransferCount",
+            )
+        )
+
+    class _ExtendedLimits(ctypes.Structure):
+        _fields_ = (
+            ("BasicLimitInformation", _BasicLimits),
+            ("IoInfo", _IoCounters),
+            ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t),
+            ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        )
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise OSError(ctypes.get_last_error(), "cannot create a job object")
+    limits = _ExtendedLimits()
+    limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_PROCESS_MEMORY
+    limits.ProcessMemoryLimit = limit
+    if not kernel32.SetInformationJobObject(
+        job,
+        _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+        ctypes.byref(limits),
+        ctypes.sizeof(limits),
+    ) or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
+        raise OSError(ctypes.get_last_error(), "cannot limit worker memory")
 
 
 def _scan_response(

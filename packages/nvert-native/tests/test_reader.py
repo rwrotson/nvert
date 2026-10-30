@@ -14,6 +14,7 @@ from typing import Literal
 import pytest
 from nvert_native import (
     ScanPolicy,
+    _core,
     _worker,
     inspect_file,
     isolated,
@@ -607,14 +608,16 @@ def test_worker_rejects_unavailable_cpu_limit(monkeypatch: pytest.MonkeyPatch) -
         _worker._apply_cpu_limit(7)
 
 
-def test_worker_sets_memory_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_worker_sets_address_space_limit_with_headroom(monkeypatch: pytest.MonkeyPatch) -> None:
     resource = pytest.importorskip("resource")
     calls: list[tuple[int, tuple[int, int]]] = []
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(resource, "setrlimit", lambda kind, limits: calls.append((kind, limits)))
 
     _worker._apply_memory_limit(512 * 1024 * 1024)
 
-    assert calls == [(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))]
+    total = 512 * 1024 * 1024 + _worker._ADDRESS_SPACE_HEADROOM
+    assert calls == [(resource.RLIMIT_AS, (total, total))]
 
 
 def test_worker_rejects_unavailable_memory_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -623,10 +626,71 @@ def test_worker_rejects_unavailable_memory_limit(monkeypatch: pytest.MonkeyPatch
     def reject_limit(_kind: int, _limits: tuple[int, int]) -> None:
         raise ValueError("limit unavailable")
 
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.setattr(resource, "setrlimit", reject_limit)
 
     with pytest.raises(RuntimeError, match="WORKER_LIMIT_UNAVAILABLE: cannot enforce memory"):
         _worker._apply_memory_limit(512 * 1024 * 1024)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_macos_worker_uses_the_accounted_allocator(
+    monkeypatch: pytest.MonkeyPatch, available: bool
+) -> None:
+    calls: list[int] = []
+
+    def set_budget(budget: int) -> bool:
+        calls.append(budget)
+        return available
+
+    monkeypatch.setattr(sys, "platform", "darwin")
+    monkeypatch.setattr(_core, "set_allocation_budget", set_budget)
+
+    if available:
+        _worker._apply_memory_limit(1024)
+    else:
+        with pytest.raises(RuntimeError, match="WORKER_LIMIT_UNAVAILABLE"):
+            _worker._apply_memory_limit(1024)
+    assert calls == [1024]
+
+
+def test_windows_worker_uses_a_job_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[int] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(_worker, "_apply_job_memory_limit", calls.append)
+
+    _worker._apply_memory_limit(2048)
+
+    assert calls == [2048]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="job objects are exercised on Windows")
+def test_job_objects_are_unavailable_elsewhere() -> None:
+    with pytest.raises(OSError, match="only on Windows"):
+        _worker._apply_job_memory_limit(2048)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="the accounted allocator exists on macOS")
+def test_budget_stops_a_worker_allocation_beyond_it(tmp_path: Path) -> None:
+    source = tmp_path / "worker-input.pdf"
+    result = tmp_path / "worker-result.json"
+    source.write_bytes(b"test input")
+    script = (
+        "import sys\n"
+        "from nvert_native import _worker\n"
+        "_worker.run_bounded(sys.argv[1], sys.argv[2], (30, 64 * 1024 * 1024, 4096), sys.argv[3],"
+        " lambda digest: {'status': 'ok', 'size': len(bytearray(512 * 1024 * 1024))})\n"
+    )
+    digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    subprocess.run(  # noqa: S603 - fixed interpreter and script
+        [sys.executable, "-c", script, str(source), digest, str(result)], check=True, timeout=60
+    )
+
+    assert json.loads(result.read_text()) == {
+        "status": "rejected",
+        "message": "WORKER_MEMORY_LIMIT: worker ran out of memory",
+    }
 
 
 def test_worker_reports_memory_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -671,6 +735,8 @@ def test_worker_command_forwards_memory_limit(tmp_path: Path) -> None:
     command = isolated._command(tmp_path / "input.pdf", 0, policy, tmp_path / "out.json", "abc")
 
     assert command[9] == str(policy.max_memory_bytes)
+    assert WorkerPolicy().memory_budget == WorkerPolicy().max_rss_bytes
+    assert WorkerPolicy(max_rss_bytes=None).memory_budget == 0
 
 
 def test_worker_applies_requested_memory_limit(

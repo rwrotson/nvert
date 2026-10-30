@@ -546,6 +546,11 @@ class IndependentContentDecoder:
         self._inventory = inventory
 
     @property
+    def policy(self) -> InspectionPolicy:
+        """Return the limits this decoder applies."""
+        return self._policy
+
+    @property
     def reader(self) -> PdfReader:
         """Return the independent reader opened on the decoder's snapshot."""
         return self._reader

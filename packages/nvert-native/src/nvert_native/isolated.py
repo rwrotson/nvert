@@ -83,6 +83,14 @@ class WorkerPolicy:
         if self.max_result_bytes < _MIN_RESULT_BYTES:
             raise ValueError("worker result limit must be at least 256 bytes")
 
+    @property
+    def memory_budget(self) -> int:
+        """Return the hard allocation budget a worker enforces, or 0 for none.
+
+        An explicit max_memory_bytes wins; otherwise the RSS limit is also the hard budget.
+        """
+        return self.max_memory_bytes or self.max_rss_bytes or 0
+
 
 @dataclass(frozen=True, slots=True)
 class IsolatedSpan:
@@ -121,7 +129,7 @@ def _command(
         str(policy.scan.max_tokens),
         str(policy.scan.max_streams),
         str(policy.max_cpu_seconds),
-        str(policy.max_memory_bytes or 0),
+        str(policy.memory_budget),
         str(policy.max_result_bytes),
         expected_sha256,
         str(result),
@@ -507,7 +515,7 @@ def _interpret_command(
         str(limits.max_form_depth),
         str(limits.max_invocations),
         str(policy.max_cpu_seconds),
-        str(policy.max_memory_bytes or 0),
+        str(policy.memory_budget),
         str(policy.max_result_bytes),
         expected_sha256,
         str(result),
@@ -1613,7 +1621,7 @@ def _color_command(path: Path, policy: WorkerPolicy, result: Path, digest: str) 
         "nvert_native._color_worker",
         str(path),
         str(policy.max_cpu_seconds),
-        str(policy.max_memory_bytes or 0),
+        str(policy.memory_budget),
         str(policy.max_result_bytes),
         digest,
         str(result),

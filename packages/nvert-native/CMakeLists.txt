@@ -48,6 +48,7 @@ endif()
 add_library(nvert_native_engine STATIC
   src/nvert_native/color.cc
   src/nvert_native/interpret.cc
+  src/nvert_native/memory.cc
   src/nvert_native/scan.cc
 )
 set_target_properties(nvert_native_engine PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -82,6 +83,7 @@ if(NVERT_NATIVE_TESTS)
     tests/cpp/geometry_test.cc
     tests/cpp/interpret_test.cc
     tests/cpp/invocation_test.cc
+    tests/cpp/memory_test.cc
     tests/cpp/scan_test.cc
     tests/cpp/test_pdf.cc
   )

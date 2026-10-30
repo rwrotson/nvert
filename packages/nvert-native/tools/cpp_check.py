@@ -14,6 +14,7 @@ SOURCES = ("src/nvert_native", "tests/cpp")
 COVERED = (
     "src/nvert_native/color.cc",
     "src/nvert_native/interpret.cc",
+    "src/nvert_native/memory.cc",
     "src/nvert_native/scan.cc",
 )
 # Minimum source-based coverage percentages for the engine sources.

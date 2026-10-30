@@ -18,6 +18,8 @@ from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.operations import Background, Invert, PaintOperation, SetColor
 from nvert.services.pdf_v2.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf_v2.planner import TransformPlan
+from nvert.services.pdf_v2.profiles import SCREEN_TOLERANCE, ScreenTable
+from nvert.services.pdf_v2.spaces import CieSpace, CieSpec, SpaceError, build_base_space
 from nvert.services.pdf_v2.types import (
     DocumentInventory,
     ObjectRef,
@@ -31,6 +33,7 @@ from nvert.services.pdf_v2.verify_common import (
 )
 
 _MAX_CODE = 255
+_WIDE_MAX = 65_535
 _IMAGE_BITS = 8
 _WIDE_MASK_BITS = 16
 _DECODE_PAIR_TOLERANCE = 0.00000001
@@ -631,13 +634,172 @@ def _image_expectation(
     return _ImageExpectation(source, before, expected, channels, packed)
 
 
+def _profile_spec(source: StreamObject, decoder: IndependentContentDecoder) -> CieSpec | None:
+    space = resolved_get(source, "/ColorSpace")
+    if not isinstance(space, ArrayObject):
+        return None
+    try:
+        base = build_base_space(space, decoder.decode_stream)
+    except SpaceError:
+        return None
+    if (
+        not isinstance(base, CieSpace)
+        or base.spec.kind not in ("icc", "calgray", "calrgb")
+        or base.spec.channels not in (1, 3)
+    ):
+        return None
+    return base.spec
+
+
+def _check_profile_format(source: StreamObject, candidate: StreamObject, channels: int) -> int:
+    """Check the 8-bit CIE source and its 16-bit device rewrite; return the pixel count."""
+    family = "/DeviceGray" if channels == 1 else "/DeviceRGB"
+    width, height = resolved_get(source, "/Width"), resolved_get(source, "/Height")
+    if (
+        resolved_get(source, "/BitsPerComponent") != _IMAGE_BITS
+        or any(
+            key in source for key in ("/Decode", "/Matte", "/SMaskInData", "/Alternates", "/OPI")
+        )
+        or isinstance(resolved_get(source, "/Mask"), ArrayObject)
+        or not isinstance(width, int)
+        or not isinstance(height, int)
+        or width <= 0
+        or height <= 0
+    ):
+        raise fail("revised profile image has an unqualified source format")
+    if (
+        resolved_get(candidate, "/ColorSpace") != family
+        or resolved_get(candidate, "/BitsPerComponent") != _WIDE_MASK_BITS
+        or "/Decode" in candidate
+        or resolved_get(candidate, "/Width") != width
+        or resolved_get(candidate, "/Height") != height
+    ):
+        raise fail("revised profile image is not a 16-bit device image")
+    return width * height
+
+
+def _check_wide_samples(
+    before: bytes, after: bytes, channels: int, expected: dict[bytes, tuple[Decimal, ...]]
+) -> None:
+    for index, offset in enumerate(range(0, len(before), channels)):
+        actual = after[2 * offset : 2 * (offset + channels)]
+        values = [
+            Decimal(int.from_bytes(actual[item : item + 2], "big")) / _WIDE_MAX
+            for item in range(0, len(actual), 2)
+        ]
+        wanted = expected[before[offset : offset + channels]]
+        if any(abs(a - b) > SCREEN_TOLERANCE for a, b in zip(values, wanted, strict=True)):
+            raise fail(f"revised profile image pixel {index} differs from the operation")
+
+
+def _check_profile_image(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    operation: PaintOperation,
+) -> bool:
+    """Check a CIE image rewritten as 16-bit screen color; False if it is not one."""
+    source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+    candidate = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
+    if not isinstance(source, StreamObject) or not isinstance(candidate, StreamObject):
+        return False
+    spec = _profile_spec(source, decoders[0])
+    if spec is None:
+        return False
+    channels = spec.channels
+    pixels = _check_profile_format(source, candidate, channels)
+    before = decoders[0].decode_stream(ref)
+    after = decoders[1].decode_stream(ref)
+    if len(before) != pixels * channels or len(after) != 2 * len(before):
+        raise fail("revised profile image sample count differs")
+    samples = {before[offset : offset + channels] for offset in range(0, len(before), channels)}
+    sources = {sample: tuple(Decimal(item) / _MAX_CODE for item in sample) for sample in samples}
+    table = ScreenTable(decoders[0].policy)
+    profile = decoders[0].decode_stream(spec.stream) if spec.stream is not None else b""
+    table.load({spec: list(sources.values())}, {spec: profile} if profile else {})
+    family = "DeviceGray" if channels == 1 else "DeviceRGB"
+    expected: dict[bytes, tuple[Decimal, ...]] = {}
+    for sample, components in sources.items():
+        screen = table.screen(spec, components)
+        if screen is None:
+            raise fail("revised profile image colors have no screen color")
+        target = expected_color(PaintColor(family, screen.components), operation)
+        if target.family != family:
+            raise fail("revised profile image target leaves its family")
+        expected[sample] = target.components
+    _check_wide_samples(before, after, channels, expected)
+    _check_masks(decoders, ref, source, pixels)
+    return True
+
+
+def _check_masks(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    source: StreamObject,
+    pixels: int,
+) -> None:
+    mask_ref = _image_soft_mask(source)
+    explicit_ref = _image_explicit_mask(source)
+    if mask_ref is not None:
+        _check_image_mask_pixels(decoders, ref, mask_ref, pixels)
+    if explicit_ref is not None:
+        _check_explicit_mask_pixels(decoders, ref, explicit_ref, pixels)
+
+
+def _check_bilevel_decode(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    operation: PaintOperation,
+) -> bool:
+    """Check a 1-bit CCITT or JBIG2 image inverted only through /Decode.
+
+    The existing-object check already requires identical encoded data, filter, and parameters.
+    """
+    original = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+    if not isinstance(original, StreamObject) or str(resolved_get(original, "/Filter")) not in (
+        "/CCITTFaxDecode",
+        "/CCF",
+        "/JBIG2Decode",
+    ):
+        return False
+    updated = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
+    if (
+        not isinstance(updated, StreamObject)
+        or not isinstance(operation, Invert)
+        or resolved_get(original, "/ColorSpace") != "/DeviceGray"
+        or resolved_get(original, "/BitsPerComponent") != 1
+        or any(key in original for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
+    ):
+        raise fail("CCITT or JBIG2 image revision is unqualified")
+    before = _bilevel_decode(original)
+    if _bilevel_decode(updated) != (before[1], before[0]):
+        raise fail("CCITT or JBIG2 Decode mapping does not invert the image")
+    return True
+
+
+def _bilevel_decode(stream: StreamObject) -> tuple[float, float]:
+    decode = resolved_get(stream, "/Decode")
+    if decode is None:
+        return (0.0, 1.0)
+    if (
+        not isinstance(decode, ArrayObject)
+        or len(decode) != 2  # noqa: PLR2004 - one pair for one gray component
+        or any(not isinstance(item, (int, float)) for item in decode)
+    ):
+        raise fail("CCITT or JBIG2 Decode mapping is invalid")
+    return (float(decode[0]), float(decode[1]))
+
+
 def _check_image_pixels(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
     operation: PaintOperation,
 ) -> None:
     """Check an image's decoded samples against the requested color operation."""
-    if _check_rgb_dct_decode(decoders, ref, operation):
+    if (
+        _check_rgb_dct_decode(decoders, ref, operation)
+        or _check_bilevel_decode(decoders, ref, operation)
+        or _check_profile_image(decoders, ref, operation)
+    ):
         return
     image = _image_expectation(decoders[0], ref, operation)
     mask_ref = _image_soft_mask(image.source)
