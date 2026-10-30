@@ -815,12 +815,17 @@ class _PageModel:
         entry = _indirect_entry(mask, "/G")
         ref = _ref(entry)
         key = (ref, scope.invocation)
-        if key in self._masks or ref in self._active:
+        if self._mask_seen(key):
             return
         self._masks.add(key)
         group = _dictionary(entry) or DictionaryObject()
         resources = _own_resources(group, scope.resources)
         self._enter(ref, _Scope(resources, protected=True), _State())
+
+    def _mask_seen(self, key: tuple[ObjectRef, int]) -> bool:
+        if key[0] in self._active:
+            raise fail("recursive soft-mask invocation")
+        return key in self._masks
 
     def _blend_state(self, scope: _Scope, graphics: DictionaryObject, name: PdfObject) -> None:
         if "/BM" not in graphics:

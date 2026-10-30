@@ -2458,6 +2458,11 @@ soft mask. `uv run poe check` (1,107 tests, 98.95% branch coverage; 64 GoogleTes
 line, 96.08% branch, and 100% function coverage under ASan and UBSan), 159 standalone native
 Python tests, and `uv run --group qa poe qa-check` (82 tests) pass.
 
+Stage 3 review correction: a soft-mask group that refers to a Form already executing on the
+invocation stack is rejected as `INVALID_CONTENT`. Repeated non-recursive uses of one group remain
+valid. The native interpreter and independent contract verifier both reject the cycle instead of
+omitting its protected content.
+
 Post-review reliability work (2026-10-17): corpus run identity now includes the native extension,
 native sources, renderer code, and oracle tolerances. A SQLite resume index avoids rereading a
 large JSONL run, and report generation streams its records. `UNSTABLE`, `RENDER_UNAVAILABLE`, and

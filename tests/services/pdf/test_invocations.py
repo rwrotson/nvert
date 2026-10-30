@@ -412,6 +412,25 @@ def _model(source: bytes) -> _PageModel:
     return model
 
 
+@pytest.mark.parametrize("nested", [False, True])
+def test_soft_mask_cycle_is_rejected_by_planner_and_contract(nested: bool) -> None:
+    document = _Document()
+    if nested:
+        document.form("/Inner", b"/M gs 0.2 g 0 0 1 1 re f")
+        group = document.form("/Outer", b"/Inner Do")
+    else:
+        group = document.form("/Outer", b"/M gs 0.2 g 0 0 1 1 re f")
+    document.soft_mask("/M", group)
+    document.page(b"/Outer Do")
+    source = document.save()
+
+    plan = plan_bytes(source, _PRESERVE)
+
+    assert RejectionCode.INVALID_CONTENT in _codes(plan)
+    with pytest.raises(VerificationError, match="recursive soft-mask invocation"):
+        _model(source)
+
+
 def _image(document: _Document, name: str, *, mask: bool) -> None:
     document.resources.XObject[name] = document.pdf.make_stream(
         b"\x00",

@@ -1694,8 +1694,11 @@ class ContentInterpreter {
     }
     const QPDFObjGen id = group.getObjGen();
     if (std::ranges::find(context_->active_forms, id) !=
-            context_->active_forms.end() ||
-        !context_->soft_masks.insert({id, invocation_}).second) {
+        context_->active_forms.end()) {
+      Block("INVALID_CONTENT", operator_span, "recursive soft-mask invocation");
+      return;
+    }
+    if (!context_->soft_masks.insert({id, invocation_}).second) {
       return;
     }
     RunForm("soft_mask", "", group, operator_span, GraphicsState{}, true);
