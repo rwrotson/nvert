@@ -1821,8 +1821,8 @@ Acceptance:
 - Metadata, text, geometry, unrelated objects, and stream-array structure remain unchanged.
 - Tests cover `/Size`, generations, nulls, sparse IDs, high-precision numbers, prior revisions,
   classic/xref-stream/hybrid organization, encrypted cases, and source/output path safety.
-- Unsupported encryption, signed input, malformed input, and resource limits produce explicit
-  inspectable rejection without output.
+- Unqualified encryption, malformed input, and resource limits produce explicit inspectable
+  rejection without output; signed input is reported and published after its signed revision.
 - Independent verifier mutation tests catch unauthorized changes.
 - Native build, type boundaries, and existing quality gates pass. Record concrete native dependency
   pins and resource-limit defaults before marking the stage complete.
@@ -2008,8 +2008,9 @@ qualified handling:
 - Encryption (2 files: AES-128 V4/R4 and AES-256 V5/R6, empty user password, restrictive
   permissions). By user decision, an input that opens with `InspectionPolicy.password` (default
   empty) is edited like an unencrypted one, regardless of permission flags. Only the standard
-  handler with `StdCF` AESV2/AESV3 and encrypted metadata is qualified; RC4, other handlers, and
-  wrong passwords reject as `UNSUPPORTED_ENCRYPTION`. pyHanko encrypts the new revision with the
+  handler with `StdCF` AESV2/AESV3 and encrypted metadata was qualified at this point; RC4, other
+  handlers, and wrong passwords rejected as `UNSUPPORTED_ENCRYPTION`. The later structure-level
+  qualification below expands this set. pyHanko encrypts the new revision with the
   document key, the `/Encrypt` reference and `/ID[0]` are protected, and the password is excluded
   from the policy's `repr`.
 - Input size (1 file, 154 MiB). Inspection and output defaults are now 256 MiB, defined once in
@@ -2023,7 +2024,8 @@ qualified handling:
   rejects that orphaned generation in a consistency check that runs after every xref section was
   parsed strictly. `readers.strict_pyhanko_reader` reopens such a file without that check only when
   every higher-generation entry, read by strict pypdf, is an `/XRef` stream at a `startxref` offset
-  and the error names one of them; it then restores `strict` so object reads stay strict.
+  and the error names one of them; it then restores `strict` so object reads stay strict. Later
+  qualification also accepts ordinary higher-generation objects with consistent references.
   Inspection rejects the file as `PARSER_DISAGREEMENT` if any such object number is referenced and
   records the entries as `self_declared_xref_generations`. The residual is that pyHanko's free-list
   and size-monotonicity checks are skipped for these files; strict pypdf, qpdf, and the verifier's

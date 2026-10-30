@@ -14,7 +14,7 @@ _STRUCTURAL_TOKEN = re.compile(
 )
 
 
-def match_object_header(data: bytes, offset: int) -> re.Match[bytes] | None:
+def match_object_header(data: bytes | bytearray, offset: int) -> re.Match[bytes] | None:
     """Match an object header at an xref offset, after whitespace that readers skip."""
     while offset < len(data) and data[offset] in PDF_WHITESPACE:
         offset += 1
@@ -42,7 +42,7 @@ def body_end(data: bytes, max_trailing_bytes: int) -> int | None:
     return end
 
 
-def final_startxref(data: bytes, end: int) -> int | None:
+def final_startxref(data: bytes | bytearray, end: int) -> int | None:
     """Return the offset named by the last startxref before `end`, if it ends the file there."""
     pointer = STARTXREF_TAIL.fullmatch(data, max(data.rfind(b"startxref", 0, end), 0), end)
     return None if pointer is None else int(pointer.group(1))

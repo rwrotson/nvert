@@ -2,6 +2,7 @@ import re
 from collections.abc import Iterator
 from contextlib import contextmanager
 from io import BytesIO
+from threading import RLock
 from typing import BinaryIO, Literal
 
 from pyhanko.pdf_utils import xref as pyhanko_xref
@@ -14,7 +15,7 @@ from pypdf.generic import IndirectObject, StreamObject
 
 from nvert.services.pdf_v2.entries import resolved_get
 from nvert.services.pdf_v2.errors import PARSER_ERRORS
-from nvert.services.pdf_v2.layout import body_end, match_object_header
+from nvert.services.pdf_v2.layout import body_end, final_startxref, match_object_header
 from nvert.services.pdf_v2.types import ObjectRef
 
 _ORPHANED_GENERATION = re.compile(
@@ -30,6 +31,9 @@ _OPTIONAL_SPACE = re.compile(
 )
 _DEAD_ZERO_ENTRY = b"0000000000 65536 f"
 _CHECK_FREED_REFS = pyhanko_xref._check_freed_refs  # wrapped by _tolerant_freed_refs
+_XREF_READ_LOCK = RLock()
+_PREV = re.compile(rb"/Prev\s+(\d+)\b")
+_XREF_STM = re.compile(rb"/XRefStm\s+(\d+)\b")
 
 
 def strict_pypdf_reader(source: bytes | BinaryIO, password: str = "") -> PdfReader:
@@ -54,6 +58,8 @@ def _table_entries(data: bytearray, start: int) -> tuple[list[tuple[int, int]], 
     while (subsection := _SUBSECTION.match(data, cursor)) is not None:
         first, count = int(subsection[1]), int(subsection[2])
         cursor = subsection.end()
+        if count > (len(data) - cursor) // _ENTRY_LENGTH:
+            return [], len(data) + 1
         for index in range(count):
             entries.append((first + index, cursor))
             cursor += _ENTRY_LENGTH
@@ -65,6 +71,11 @@ def _trailer_span(data: bytearray, start: int) -> tuple[int, int] | None:
     cursor = start + len(b"trailer")
     while cursor < len(data) and data[cursor] in b"\x00\t\n\x0c\r ":
         cursor += 1
+    return _dictionary_span(data, cursor)
+
+
+def _dictionary_span(data: bytearray, cursor: int) -> tuple[int, int] | None:
+    """Return the byte range of a direct dictionary."""
     if not data.startswith(b"<<", cursor):
         return None
     depth, index = 0, cursor
@@ -78,6 +89,48 @@ def _trailer_span(data: bytearray, start: int) -> tuple[int, int] | None:
         else:
             index += 1
     return None
+
+
+def _xref_links(data: bytearray, offset: int) -> tuple[bool, tuple[int, ...]]:
+    table = _XREF_TABLE.match(data, offset)
+    if table is not None:
+        entries, end = _table_entries(data, table.end())
+        if not entries or end > len(data):
+            return False, ()
+        trailer = data.find(b"trailer", end)
+        span = (
+            _trailer_span(data, trailer)
+            if trailer >= 0 and not bytes(data[end:trailer]).strip()
+            else None
+        )
+    else:
+        header = match_object_header(data, offset)
+        if header is None:
+            return False, ()
+        start = data.find(b"<<", header.end())
+        span = _dictionary_span(data, start) if start >= 0 else None
+    if span is None:
+        return False, ()
+    dictionary = data[span[0] : span[1]]
+    patterns = (_PREV, _XREF_STM) if table is not None else (_PREV,)
+    return table is not None, tuple(
+        int(match[1]) for pattern in patterns if (match := pattern.search(dictionary))
+    )
+
+
+def _xref_tables(data: bytearray) -> Iterator[int]:
+    """Visit classic xref tables reachable from the final revision."""
+    pending = [final_startxref(data, len(data))]
+    seen: set[int] = set()
+    while pending:
+        offset = pending.pop()
+        if offset is None or offset in seen or offset < 0 or offset >= len(data):
+            continue
+        seen.add(offset)
+        is_table, links = _xref_links(data, offset)
+        pending.extend(links)
+        if is_table:
+            yield offset
 
 
 def _raise_trailer_size(data: bytearray, table_end: int, highest: int) -> None:
@@ -128,13 +181,16 @@ def normalized_for_strict_parsing(source: bytes) -> bytes:
     number are rewritten in place; every other strict check still applies to the result.
     """
     data = bytearray(_parsed_part(source))
-    for table in _XREF_TABLE.finditer(data):
+    for table_offset in _xref_tables(data):
+        table = _XREF_TABLE.match(data, table_offset)
+        if table is None:
+            continue
         entries, end = _table_entries(data, table.end())
         if not entries or end > len(data):
             continue
-        for number, offset in entries:
-            if number == 0 and bytes(data[offset : offset + 18]) == _DEAD_ZERO_ENTRY:
-                data[offset + 11 : offset + 16] = b"65535"
+        for number, entry_offset in entries:
+            if number == 0 and bytes(data[entry_offset : entry_offset + 18]) == _DEAD_ZERO_ENTRY:
+                data[entry_offset + 11 : entry_offset + 16] = b"65535"
         _raise_trailer_size(data, end, max(number for number, _ in entries))
     return bytes(data)
 
@@ -155,11 +211,13 @@ def _later_dead_frees_as_generation_one(
 
 @contextmanager
 def _tolerant_freed_refs() -> Iterator[None]:
-    pyhanko_xref._check_freed_refs = _later_dead_frees_as_generation_one
-    try:
-        yield
-    finally:
-        pyhanko_xref._check_freed_refs = _CHECK_FREED_REFS
+    with _XREF_READ_LOCK:
+        previous = pyhanko_xref._check_freed_refs
+        pyhanko_xref._check_freed_refs = _later_dead_frees_as_generation_one
+        try:
+            yield
+        finally:
+            pyhanko_xref._check_freed_refs = previous
 
 
 def latest_trailer(reader: PdfFileReader) -> DictionaryObject:
@@ -181,12 +239,15 @@ def _misnumbered_table(data: bytes) -> bool:
     generation in it can stem from the shifted numbers rather than from the producer.
     """
     buffer = bytearray(data)
-    for table in _XREF_TABLE.finditer(data):
+    for table_offset in _xref_tables(buffer):
+        table = _XREF_TABLE.match(buffer, table_offset)
+        if table is None:
+            continue
         entries, end = _table_entries(buffer, table.end())
         if end > len(data):
             return True
-        for number, offset in entries:
-            entry = data[offset : offset + 18]
+        for number, entry_offset in entries:
+            entry = data[entry_offset : entry_offset + 18]
             if not entry.endswith(b" n"):
                 continue
             header = match_object_header(data, int(entry[:10]))

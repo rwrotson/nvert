@@ -1,11 +1,13 @@
 import hashlib
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from io import BytesIO
 from pathlib import Path
 from typing import cast
 
 import pikepdf
 import pytest
+from pyhanko.pdf_utils import xref as pyhanko_xref
 from pyhanko.pdf_utils.misc import PdfStrictReadError
 from pypdf import PdfReader
 
@@ -118,3 +120,46 @@ def test_tables_numbered_off_by_one_are_detected() -> None:
 
     assert not readers._misnumbered_table(data)
     assert readers._misnumbered_table(shifted)
+
+
+def test_xref_text_inside_a_stream_is_not_normalized() -> None:
+    content = b"xref\n0 1\n0000000000 65536 f \ntrailer\n<< /Size 0 >>\n"
+    with pikepdf.new() as pdf:
+        page = pdf.add_blank_page(page_size=(10, 10))
+        page.Contents = pdf.make_stream(content)
+        output = BytesIO()
+        pdf.save(
+            output, compress_streams=False, object_stream_mode=pikepdf.ObjectStreamMode.disable
+        )
+    source = output.getvalue()
+
+    assert readers.normalized_for_strict_parsing(source) == source
+
+
+def test_truncated_xref_count_does_not_allocate_declared_entries() -> None:
+    entries, end = readers._table_entries(bytearray(b"0 1000000000\n"), 0)
+
+    assert entries == []
+    assert end > len(b"0 1000000000\n")
+
+
+def test_nested_xref_reader_context_restores_outer_check() -> None:
+    original = pyhanko_xref._check_freed_refs
+    with readers._tolerant_freed_refs():
+        with readers._tolerant_freed_refs():
+            pass
+        assert pyhanko_xref._check_freed_refs is readers._later_dead_frees_as_generation_one
+    assert pyhanko_xref._check_freed_refs is original
+
+
+def test_parallel_reader_calls_restore_global_check(
+    xref_stream_pdf: Callable[..., bytes],
+) -> None:
+    source = xref_stream_pdf(xref_generation=1)
+    original = pyhanko_xref._check_freed_refs
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(lambda _: strict_pyhanko_reader(BytesIO(source))[1], range(8)))
+
+    assert results == [(ObjectRef(5, 1),)] * 8
+    assert pyhanko_xref._check_freed_refs is original
