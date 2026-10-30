@@ -13,6 +13,7 @@ from nvert.services.pdf_v2 import (
     RejectionCode,
     TransformPolicy,
     apply_transform,
+    inspect_document,
     plan_bytes,
 )
 from nvert.services.pdf_v2.errors import InspectionError, WriterError
@@ -317,3 +318,136 @@ def test_inline_images_in_named_color_spaces_are_preserved_but_not_recolored(
 
     recolor = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in recolor.blockers}
+
+
+def _one_page() -> bytes:
+    return _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R >>",
+        _stream(b"", b"0.2 g 0 0 50 50 re f"),
+    )
+
+
+def _inspects(tmp_path: Path, data: bytes) -> bool:
+    path = tmp_path / "input.pdf"
+    path.write_bytes(data)
+    try:
+        inspect_document(path)
+    except InspectionError as error:
+        code = error.code
+    else:
+        return True
+    assert code is RejectionCode.MALFORMED_INPUT
+    return False
+
+
+def test_dead_entry_zero_generation_is_accepted_only_for_object_zero(tmp_path: Path) -> None:
+    data = _one_page()
+    assert data.count(b"0000000000 65535 f") == 1
+
+    assert _inspects(tmp_path, data.replace(b"0000000000 65535 f", b"0000000000 65536 f"))
+    first = data.index(b" 00000 n ")
+    other = data[: first - 10] + data[first - 10 : first] + b" 65536 n " + data[first + 9 :]
+    assert not _inspects(tmp_path, other)
+    _published(tmp_path, data.replace(b"0000000000 65535 f", b"0000000000 65536 f"))
+
+
+@pytest.mark.parametrize(("header", "effective"), [(b"%PDF-1.9", "1.7"), (b"%PDF-2.9", "2.0")])
+def test_undefined_header_versions_read_as_the_latest_known(
+    tmp_path: Path, header: bytes, effective: str
+) -> None:
+    path = tmp_path / "input.pdf"
+    path.write_bytes(header + _one_page()[len(header) :])
+
+    assert inspect_document(path).effective_version == effective
+
+
+def test_garbage_header_versions_stay_rejected(tmp_path: Path) -> None:
+    assert not _inspects(tmp_path, b"%PDF-x.4" + _one_page()[8:])
+
+
+@pytest.mark.parametrize("ending", [b"", b"%EOF\n", b"EOF\n", b"%\n"])
+def test_a_missing_or_misspelled_eof_marker_is_accepted(tmp_path: Path, ending: bytes) -> None:
+    data = _one_page()
+    assert data.endswith(b"%%EOF\n")
+
+    _published(tmp_path, data[: -len(b"%%EOF\n")] + ending)
+
+
+def test_a_truncated_file_stays_rejected(tmp_path: Path) -> None:
+    data = _one_page()
+
+    assert not _inspects(tmp_path, data[: data.rindex(b"startxref")])
+
+
+def test_short_appended_web_pages_are_accepted_but_object_fragments_are_not(tmp_path: Path) -> None:
+    data = _one_page()
+    page = b"<!DOCTYPE html><html><p>An object of interest streams here.</p></html>\n" * 10
+
+    assert len(page) < 1024
+    _published(tmp_path, data + page)
+    assert not _inspects(tmp_path, data + b"\r\n12 0 obj\r<< /S /GoTo >>\rendobj\r")
+    # qpdf finds startxref only in the last kilobyte, so a longer tail stays rejected.
+    assert not _inspects(tmp_path, data + page * 2)
+
+
+def test_later_revisions_may_free_objects_for_generation_zero(tmp_path: Path) -> None:
+    data = _one_page()
+    previous = data.rindex(b"\nxref") + 1
+    section = len(data)
+    update = (
+        b"xref\n0 1\n0000000000 65535 f \n5 1\n0000000000 00000 f \n"
+        b"trailer\n<< /Root 1 0 R /Size 6 /Prev %d >>\nstartxref\n%d\n%%%%EOF\n"
+        % (previous, section)
+    )
+
+    _published(tmp_path, data + update)
+
+
+def _with_annotations(annotations: bytes) -> bytes:
+    return _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots ["
+        + annotations
+        + b"] >>",
+        _stream(b"", b"0.2 g 0 0 50 50 re f"),
+        _stream(b"/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"0.2 g 0 0 10 10 re f"),
+    )
+
+
+def test_direct_links_that_draw_nothing_are_left_in_place(tmp_path: Path) -> None:
+    link = b"<< /Type /Annot /Subtype /Link /Rect [0 0 10 10] /Border [0 0 0] >>"
+    source = _with_annotations(link)
+
+    output = _published(tmp_path, source, Invert(canvas="preserve"))
+
+    with pikepdf.open(BytesIO(output)) as pdf:
+        assert pdf.pages[0].Annots[0].Subtype == pikepdf.Name.Link
+
+
+def test_direct_annotations_that_could_draw_stay_rejected(tmp_path: Path) -> None:
+    circle = b"<< /Type /Annot /Subtype /Circle /Rect [0 0 10 10] /AP << /N 5 0 R >> >>"
+
+    assert not _inspects(tmp_path, _with_annotations(circle))
+
+
+def test_appearance_states_that_name_no_stream_are_skipped(tmp_path: Path) -> None:
+    widget = (
+        b"<< /Type /Annot /Subtype /Square /Rect [0 0 10 10] /AS /On"
+        b" /AP << /N << /On 5 0 R /Off /null >> >> >>"
+    )
+    source = _raw_pdf(
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 4 0 R /Annots [6 0 R] >>",
+        _stream(b"", b"0.2 g 0 0 50 50 re f"),
+        _stream(b"/Type /XObject /Subtype /Form /BBox [0 0 10 10]", b"0.2 g 0 0 10 10 re f"),
+        widget,
+    )
+
+    output = _published(tmp_path, source, Invert(canvas="preserve"))
+
+    with pikepdf.open(BytesIO(output)) as pdf:
+        assert pdf.pages[0].Annots[0].AP.N.On.read_bytes() == b"0.8 g 0 0 10 10 re f"

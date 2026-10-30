@@ -12,6 +12,7 @@ from pypdf.generic import (
     DictionaryObject,
     IndirectObject,
     NameObject,
+    NullObject,
     PdfObject,
     StreamObject,
 )
@@ -45,12 +46,16 @@ from nvert.services.pdf_v2.types import (
     PageResources,
     ResourceBinding,
     ResourceStream,
+    SignatureInventory,
 )
 
 # AssertionError is narrowed to pyHanko input checks by `require_parser_failure`.
 _INSPECTION_FAILURES: tuple[type[Exception], ...] = (OSError, *PARSER_ERRORS, AssertionError)
-_VERSION = re.compile(r"(?:1\.[0-7]|2\.0)\Z")
-_CATALOG_VERSION = re.compile(r"/(?:1\.[0-7]|2\.0)\Z")
+# Producers write versions that ISO 32000 never defined, such as 1.8, 1.9, or 2.9; readers treat
+# them as the latest known version of their major number.
+_VERSION = re.compile(r"[12]\.\d\Z")
+_CATALOG_VERSION = re.compile(r"/[12]\.\d\Z")
+_LATEST_MINOR = {1: 7, 2: 0}
 _RESOURCE_CATEGORIES = (
     "/ColorSpace",
     "/ExtGState",
@@ -428,8 +433,23 @@ def _appearance_uses(reader: PdfReader, appearance: DictionaryObject) -> tuple[A
                 stream=_appearance_stream_ref(reader, value.raw_get(state)),
             )
             for state in sorted(value)
+            # A state named by a name or null has no stream to draw; the interpreter skips it too.
+            if not isinstance(value.raw_get(state), (NameObject, NullObject))
         )
     return tuple(uses)
+
+
+def _inert_direct_annotation(value: PdfObject) -> bool:
+    """Report a direct annotation without an appearance or color entry, which draws nothing.
+
+    Such annotations, typically links without a border color, are left where they are; one that
+    could draw is still rejected because it cannot be revised on its own.
+    """
+    return (
+        isinstance(value, DictionaryObject)
+        and not isinstance(value, IndirectObject)
+        and not any(key in value for key in ("/AP", "/C", "/IC", "/DA", "/MK", "/BS"))
+    )
 
 
 def _annotation_inventory(reader: PdfReader, value: PdfObject) -> AnnotationInventory:
@@ -498,7 +518,11 @@ def _page_annotations(
             PageAnnotations(
                 page=page,
                 array=array_ref,
-                annotations=tuple(_annotation_inventory(reader, item) for item in annotations),
+                annotations=tuple(
+                    _annotation_inventory(reader, item)
+                    for item in annotations
+                    if not _inert_direct_annotation(item)
+                ),
             )
         )
     return tuple(result)
@@ -533,6 +557,36 @@ def _check_catalog_version(reader: PdfFileReader) -> None:
         raise InspectionError(RejectionCode.MALFORMED_INPUT, "invalid catalog version")
 
 
+def _entry(dictionary: object, key: str) -> object:
+    # pyHanko's dictionaries resolve references on item access only, like pypdf's.
+    return dictionary[key] if isinstance(dictionary, dict) and key in dictionary else None
+
+
+def _docmdp_permission(root: object) -> int | None:
+    signature = _entry(_entry(root, "/Perms"), "/DocMDP")
+    if signature is None:
+        return None
+    references = _entry(signature, "/Reference")
+    for reference in references if isinstance(references, list) else ():
+        permission = _entry(_entry(reference, "/TransformParams"), "/P")
+        if isinstance(permission, int):
+            # pyHanko's numbers keep a document reference; the inventory holds a plain int.
+            return int(permission)
+    # A DocMDP signature without /P grants the default permission level 2.
+    return 2
+
+
+def _signature_inventory(reader: PdfFileReader) -> SignatureInventory | None:
+    signatures = reader.embedded_signatures
+    if not signatures:
+        return None
+    return SignatureInventory(
+        count=len(signatures),
+        docmdp_permission=_docmdp_permission(reader.root),
+        locked_fields=any("/Lock" in signature.sig_field for signature in signatures),
+    )
+
+
 def _check_encryption_agreement(
     primary: PdfFileReader, independent: PdfReader, encryption: EncryptionInventory | None
 ) -> None:
@@ -556,10 +610,11 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
         primary, self_declared = strict_pyhanko_reader(stream, policy.password)
         encryption = authenticate(primary, policy.password)
         _check_catalog_version(primary)
-        version = ".".join(map(str, primary.input_version))
+        major, minor = primary.input_version
+        version = f"{major}.{min(minor, _LATEST_MINOR.get(major, minor))}"
         revisions = primary.total_revisions
         has_xref_stream = primary.has_xref_stream or primary.xrefs.hybrid_xrefs_present
-        signed = bool(primary.embedded_signatures)
+        signatures = _signature_inventory(primary)
         stream.seek(0)
         independent = strict_pypdf_reader(stream, policy.password)
         _check_encryption_agreement(primary, independent, encryption)
@@ -613,7 +668,8 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             revision_count=revisions,
             has_xref_stream=has_xref_stream,
             encryption=encryption,
-            signed=signed,
+            signed=signatures is not None,
+            signatures=signatures,
             next_object_number=next_number,
         )
     except InspectionError:

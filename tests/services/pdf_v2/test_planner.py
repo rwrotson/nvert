@@ -545,10 +545,8 @@ def test_local_restoration_handles_stencil_masks(content_pdf: Build) -> None:
     assert plan.counts.images_skipped == 1
 
 
-def test_signed_input_is_rejected_before_interpretation(
-    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = content_pdf(b"0 g")
+def test_signed_input_is_planned(content_pdf: Build, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = content_pdf(b"0 g 0 0 1 1 re f")
 
     def signed(data: bytes, policy: InspectionPolicy) -> DocumentInventory:
         return replace(inspect_bytes(data, policy), signed=True)
@@ -557,8 +555,8 @@ def test_signed_input_is_rejected_before_interpretation(
 
     plan = plan_bytes(source, Invert())
 
-    assert _codes(plan) == [RejectionCode.SIGNED_INPUT]
-    assert plan.qpdf_version == ""
+    assert RejectionCode.SIGNED_INPUT not in _codes(plan)
+    assert not plan.rejected, plan.blockers
 
 
 def test_password_protected_input_is_rejected() -> None:

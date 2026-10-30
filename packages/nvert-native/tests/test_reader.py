@@ -1089,7 +1089,8 @@ def test_corpus_probe_reports_noop_rejections_and_continues(tmp_path: Path) -> N
     plain = tmp_path / "plain.pdf"
     malformed = tmp_path / "malformed.pdf"
     _make_pdf(plain, b"1 0 0 rg\n")
-    malformed.write_bytes(plain.read_bytes().replace(b"/Size 5", b"/Size 0"))
+    # A garbage header version stays malformed; a too-small trailer /Size is now accepted.
+    malformed.write_bytes(b"%PDF-x" + plain.read_bytes()[len(b"%PDF-x") :])
     script = Path(__file__).parents[1] / "tools" / "corpus_probe.py"
 
     process = subprocess.run(  # noqa: S603 - fixed local script argv, no shell

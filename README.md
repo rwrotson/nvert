@@ -95,7 +95,16 @@ when the report path was unused; an existing report is retained on failed `--ove
 The password options are mutually exclusive and never take a password value on the command line.
 The file may end with one newline. V2 can inspect qualified encrypted PDFs with credentials;
 transforming a PDF that requires a nonempty password currently returns
-`UNSUPPORTED_ENCRYPTION` without an output file.
+`UNSUPPORTED_ENCRYPTION` without an output file. Files encrypted with RC4 (40- or 128-bit),
+AESV2, or AESV3 that open with an empty user password are transformed, and the appended revision
+is encrypted with the document's own key.
+
+Signed PDFs are transformed by appending a revision after the signed bytes, which stay unchanged.
+The signatures then cover only the revision they signed, not the output, and a certification
+(DocMDP) signature becomes invalid in viewers. Text output notes this, JSON output sets
+`"signatures_invalidated": true`, and the report records the signature count, the DocMDP
+permission, and whether a signature locks form fields; widget colors of locked fields are not
+changed.
 
 Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or destination,
 `3` unsupported or malformed input, `4` verified partial output published with a report,

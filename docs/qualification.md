@@ -15,7 +15,7 @@ when their dependencies can be isolated.
 | Images | `--images skip` preserves image data. `recolor` handles qualified lossless, inline, mask, and Gray/RGB JPEG cases while checking samples and coverage. | JPX, CCITT, JBIG2, many filter chains, nonopaque matte masks, and other unqualified image cases block recoloring. |
 | Annotations | Appearance streams are interpreted and recolored like Forms, together with the annotation's typed colors (`/C`, `/IC`, `/MK`, `/DA`) and rich text colors (`/DS`, `/RC`, `/RV`), also in encrypted files. `/NeedAppearances true` is accepted under the rules for viewer-drawn colors, a static XFA form is removed in favor of its AcroForm fields, and actions are accepted unless a script names colors, icons, or rich text, or builds code at run time. | Dynamic XFA forms, color-changing scripts, CMYK `/DA` colors without a source profile, rich text named colors and properties other than `color`, rich text inherited from a parent field, beveled or inset widget borders, and appearances shared by uses that need different edits block the edit. |
 | Transparency | Constant alpha, soft masks, and groups in device, calibrated, and ICCBased spaces. Inversion swaps blend modes for their duals (Multiply and Screen, Darken and Lighten, ColorDodge and ColorBurn) and keeps self-dual modes. | Difference, SoftLight, and Exclusion, blend modes in CMYK groups, and inversions that keep the canvas or select only some paints block the edit. A CMYK or calibrated page group takes only a black or white canvas. |
-| Credentials and signatures | Qualified encrypted PDFs can be inspected with a supplied password. Signed PDFs can be inspected. | Transformation requiring a nonempty password is blocked. A transformed PDF is not claimed to preserve signature validity. |
+| Credentials and signatures | Qualified encrypted PDFs (RC4 40- and 128-bit, AESV2, AESV3, any consistently named crypt filter, encrypted or unencrypted metadata) can be inspected with a supplied password and transformed when the user password is empty. Signed PDFs, including certified ones, are transformed after their signed revision, with a report warning. | Transformation requiring a nonempty password is blocked. Signatures do not cover the output, and widget colors of FieldMDP-locked fields are not changed. |
 
 This table describes the qualified subset; it does not promise that every document using a listed
 feature can be changed. The planner checks the actual object graph and reports a stable blocker
@@ -282,4 +282,18 @@ or new to this run: PDFKit antialiasing one level off on a blended page, a CropB
 over a 4-point MediaBox that Poppler, PDF.js, and PDFKit do not clip, and MuPDF knocking out the
 backdrop under text filled with a shading pattern, which leaves the glyph area at the same partial
 alpha in the original and the output.
+
+Structure-level qualification (2026-10-30) revisited the 505 full-tier files rejected before
+inversion. RC4 encryption (40- and 128-bit, and RC4 crypt filters), consistently renamed crypt
+filters, and unencrypted metadata are qualified; signed and certified files are published after
+their signed revision with a report warning; and readers tolerate only byte-checked benign xref
+quirks: entry 0 written as generation 65536, a trailer /Size below the table's highest object,
+objects freed for generation 0 in later revisions, PDF versions 1.8 to 2.9, a missing or
+misspelled final %%EOF, inert text of up to 1 KiB after it, appearance states named by a name or
+null, and direct annotations that draw nothing. An orphaned generation is accepted only when its
+number lives in no other generation and every reference names it: one file whose page lived in two
+generations rendered other annotations in MuPDF, which takes the newest definition, and is now
+rejected. A CLI replay of all 5,000 files publishes 3,992 (197 more) with no verification failure
+and no earlier publication changed; the newly published files pass T1, T2, and T3 in PDFium and
+MuPDF. Longer tails stay rejected because qpdf looks for startxref only in the last kilobyte.
 

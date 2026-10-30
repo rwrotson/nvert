@@ -759,12 +759,6 @@ def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> li
                 )
             )
         seen.add(page)
-    if inventory.signed:
-        blockers.append(
-            PlanBlocker(
-                RejectionCode.SIGNED_INPUT, None, None, None, "signed input is inspect-only"
-            )
-        )
     if inventory.encrypted and policy.inspection.password:
         blockers.append(
             PlanBlocker(

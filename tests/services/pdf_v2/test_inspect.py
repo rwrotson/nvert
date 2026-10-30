@@ -74,7 +74,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 12
+    assert result.schema_version == 13
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -590,16 +590,23 @@ def test_inventory_rejects_non_array_annotations(
     assert error.value.code == "MALFORMED_INPUT"
 
 
-def test_inventory_rejects_direct_annotation(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
+def test_inventory_skips_inert_direct_annotations_and_rejects_drawing_ones(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
     source = make_pdf()
-    malformed = tmp_path / "direct-annot.pdf"
+    inert = tmp_path / "direct-link.pdf"
+    drawing = tmp_path / "direct-colored-link.pdf"
     with pikepdf.open(source) as pdf:
         pdf.pages[0].Annots = pikepdf.Array([pikepdf.Dictionary(Subtype=pikepdf.Name.Link)])
-        pdf.save(malformed)
+        pdf.save(inert)
+        pdf.pages[0].Annots = pikepdf.Array(
+            [pikepdf.Dictionary(Subtype=pikepdf.Name.Link, C=pikepdf.Array([1, 0, 0]))]
+        )
+        pdf.save(drawing)
 
+    assert inspect_document(inert).page_annotations[0].annotations == ()
     with pytest.raises(InspectionError, match="annotation is not indirect") as error:
-        inspect_document(malformed)
-
+        inspect_document(drawing)
     assert error.value.code == "MALFORMED_INPUT"
 
 
@@ -672,8 +679,9 @@ def test_inventory_records_all_named_appearance_states(
     )
 
 
-def test_inventory_rejects_non_stream_appearance_state(
-    make_pdf: Callable[..., Path], tmp_path: Path
+@pytest.mark.parametrize(("state", "accepted"), [(pikepdf.Name.Bad, True), (5, False)])
+def test_inventory_skips_name_states_and_rejects_other_non_stream_states(
+    make_pdf: Callable[..., Path], tmp_path: Path, state: object, accepted: bool
 ) -> None:
     source = make_pdf()
     malformed = tmp_path / "bad-appearance-state.pdf"
@@ -681,15 +689,18 @@ def test_inventory_rejects_non_stream_appearance_state(
         annotation = pdf.make_indirect(
             pikepdf.Dictionary(
                 Subtype=pikepdf.Name.Stamp,
-                AP=pikepdf.Dictionary(N=pikepdf.Dictionary(On=pikepdf.Name.Bad)),
+                AP=pikepdf.Dictionary(N=pikepdf.Dictionary(On=state)),
             )
         )
         pdf.pages[0].Annots = pikepdf.Array([annotation])
         pdf.save(malformed)
 
+    if accepted:
+        (inventory,) = inspect_document(malformed).page_annotations[0].annotations
+        assert inventory.appearances == ()
+        return
     with pytest.raises(InspectionError, match="appearance stream is not indirect") as error:
         inspect_document(malformed)
-
     assert error.value.code == "MALFORMED_INPUT"
 
 

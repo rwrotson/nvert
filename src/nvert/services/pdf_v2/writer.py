@@ -352,8 +352,6 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         authenticate(reader, policy.password)
     except InspectionError as error:
         raise WriterError(error.code, str(error)) from error
-    if reader.embedded_signatures:
-        raise WriterError(RejectionCode.SIGNED_INPUT, "signed input is inspect-only")
     _require_qpdf_source(source, policy.password)
     next_number = _validate_source_layout(source, int(reader.trailer["/Size"]), policy)
     try:

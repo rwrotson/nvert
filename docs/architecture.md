@@ -50,7 +50,8 @@ The V2 engine in `services/pdf_v2/` makes verifiable incremental edits. The expl
 use this engine. The retained V1 processor is not used by the CLI.
 
 1. `inspect_bytes` builds an inventory with independent readers (pyHanko and pypdf) and rejects
-   malformed, signed-only, or oversized input.
+   malformed or oversized input. It records embedded signatures, which a published revision no
+   longer covers, and tolerates only byte-checked benign xref quirks (`readers.py`).
 2. `native.interpret_document` runs the C++ interpreter of `nvert-native` in bounded worker
    processes. It returns each page's lexical spans, color instructions, paint uses, and blockers;
    it is the only module that imports `nvert_native`.

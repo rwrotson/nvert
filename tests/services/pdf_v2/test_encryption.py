@@ -7,7 +7,7 @@ from typing import Literal
 import pikepdf
 import pytest
 
-from nvert.services.pdf_v2 import inspect_document
+from nvert.services.pdf_v2 import Invert, apply_transform, inspect_document, plan_transform
 from nvert.services.pdf_v2.errors import InspectionError, RejectionCode, WriterError
 from nvert.services.pdf_v2.publish import PublicationOptions, publish_comment_probe
 from nvert.services.pdf_v2.readers import strict_pypdf_reader
@@ -80,27 +80,81 @@ def test_encryption_inherited_from_an_earlier_trailer_is_rejected(
         append_comment_revision(data, ref, hashlib.sha256(data).hexdigest())
 
 
-def test_unqualified_encryption_method_is_rejected(tmp_path: Path) -> None:
-    source, ref = _encrypted(
-        tmp_path, pikepdf.Encryption(owner="owner", user="", R=3, aes=False, metadata=False)
-    )
+@pytest.mark.parametrize(
+    ("encryption", "expected"),
+    [
+        (
+            pikepdf.Encryption(owner="owner", user="", R=2, aes=False, metadata=False),
+            EncryptionInventory("RC4", 2),
+        ),
+        (
+            pikepdf.Encryption(owner="owner", user="", R=3, aes=False, metadata=False),
+            EncryptionInventory("RC4", 3),
+        ),
+        (
+            pikepdf.Encryption(owner="owner", user="", R=4, aes=False, metadata=False),
+            EncryptionInventory("RC4", 4),
+        ),
+        (
+            pikepdf.Encryption(owner="owner", user="", R=4, aes=True, metadata=False),
+            EncryptionInventory("AESV2", 4),
+        ),
+    ],
+)
+def test_rc4_and_unencrypted_metadata_are_edited_with_the_document_key(
+    tmp_path: Path, encryption: pikepdf.Encryption, expected: EncryptionInventory
+) -> None:
+    source, ref = _encrypted(tmp_path, encryption)
     original = source.read_bytes()
+    destination = tmp_path / "output.pdf"
+
+    assert inspect_document(source).encryption == expected
+    publish_comment_probe(source, destination, hashlib.sha256(original).hexdigest(), ref)
+
+    output = destination.read_bytes()
+    assert output.startswith(original)
+    assert DIAGNOSTIC_COMMENT.strip() not in output[len(original) :]
+    with pikepdf.open(destination) as pdf:
+        assert expected.revision == pdf.encryption.R
+        assert pdf.pages[0].Contents.read_bytes().endswith(DIAGNOSTIC_COMMENT)
+
+
+@pytest.mark.parametrize("revision", [2, 3, 4])
+def test_rc4_documents_are_inverted_and_verified(
+    tmp_path: Path, revision: Literal[2, 3, 4]
+) -> None:
+    source, _ = _encrypted(
+        tmp_path, pikepdf.Encryption(owner="owner", user="", R=revision, aes=False, metadata=False)
+    )
+    destination = tmp_path / "output.pdf"
+
+    plan = plan_transform(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    result = apply_transform(source, plan, destination)
+
+    assert result.status == "complete"
+    with pikepdf.open(destination) as pdf:
+        assert pdf.pages[0].Contents.read_bytes() == _CONTENT.replace(b"1 0 0 rg", b"0 1 1 rg")
+
+
+def test_a_consistently_renamed_crypt_filter_is_qualified(tmp_path: Path) -> None:
+    source, _ = _encrypted(tmp_path, pikepdf.Encryption(owner="owner", user="", R=6, aes=True))
+    data = source.read_bytes()
+    source.write_bytes(data.replace(b"/StdCF", b"/AnyCF"))
+
+    assert inspect_document(source).encryption == EncryptionInventory("AESV3", 6)
+
+
+def test_different_stream_and_string_filters_are_rejected(tmp_path: Path) -> None:
+    source, _ = _encrypted(tmp_path, pikepdf.Encryption(owner="owner", user="", R=6, aes=True))
+    data = source.read_bytes()
+    marker = re.search(rb"/StrF\s*/StdCF", data)
+    assert marker is not None
+    source.write_bytes(data.replace(marker.group(), marker.group().replace(b"/StdCF", b"/AnyCF")))
 
     with pytest.raises(InspectionError, match="unqualified encryption method") as error:
         inspect_document(source)
     assert error.value.code == RejectionCode.UNSUPPORTED_ENCRYPTION
-    with pytest.raises(WriterError, match="unqualified encryption method"):
-        append_comment_revision(original, ref, hashlib.sha256(original).hexdigest())
-
-
-def test_unencrypted_metadata_is_rejected(tmp_path: Path) -> None:
-    source, _ = _encrypted(
-        tmp_path,
-        pikepdf.Encryption(owner="owner", user="", R=4, aes=True, metadata=False),
-    )
-
-    with pytest.raises(InspectionError, match="unencrypted metadata"):
-        inspect_document(source)
 
 
 def test_non_standard_security_handler_is_rejected(tmp_path: Path) -> None:

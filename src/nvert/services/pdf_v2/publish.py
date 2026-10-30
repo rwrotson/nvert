@@ -201,10 +201,9 @@ def _publish_verified(
                     RejectionCode.SOURCE_CHANGED, "input differs from the planned hash"
                 )
             _check_snapshot(source, stream, initial, digest)
-            inventory = inspect_bytes(original, policy)
+            # Re-inspecting the snapshot rejects an input that stopped qualifying since planning.
+            inspect_bytes(original, policy)
             _check_snapshot(source, stream, initial, digest)
-            if inventory.signed:
-                raise PublicationError(RejectionCode.SIGNED_INPUT, "signed input is inspect-only")
             candidate = produce(original, digest)
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)

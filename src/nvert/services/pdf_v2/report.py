@@ -32,7 +32,7 @@ from nvert.services.pdf_v2.publish import (
 )
 from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 7
+REPORT_SCHEMA_VERSION = 8
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -128,6 +128,8 @@ def transform_report(
         },
         "assumptions": list(plan.assumptions),
         "approximate_colors": plan.approximate,
+        # Embedded signatures cover only the revision they signed, never the appended one.
+        "signatures": asdict(inventory.signatures) if inventory.signatures is not None else None,
         "effective_versions": {
             "input": inventory.effective_version,
             "output": output_inventory.effective_version if output_inventory is not None else None,

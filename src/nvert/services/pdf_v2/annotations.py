@@ -705,6 +705,13 @@ def _script_failure(
     return AnnotationFailure(None, None, f"document script: {failure}") if failure else None
 
 
+def _unlocked(revision: ObjectRevision | None, locked: bool) -> ObjectRevision | None:
+    """Refuse a widget revision while a signature's FieldMDP /Lock guards form fields."""
+    if revision is not None and locked and {"/MK", "/DA"} & {name for name, _ in revision.entries}:
+        raise ValueError("a signature locks form field changes")
+    return revision
+
+
 def plan_annotations(
     source: bytes, inventory: DocumentInventory, operation: ColorOperation, policy: TransformPolicy
 ) -> AnnotationEdits:
@@ -718,6 +725,7 @@ def plan_annotations(
     affected: set[int] = set()
     failures: list[AnnotationFailure] = []
     pages = policy.pages or range(len(inventory.page_annotations))
+    locked = inventory.signatures is not None and inventory.signatures.locked_fields
     for page_index in pages:
         for annotation in inventory.page_annotations[page_index].annotations:
             node = IndirectObject(
@@ -729,7 +737,7 @@ def plan_annotations(
             if not selected and not has_rich_text(node, annotation.subtype):
                 continue
             try:
-                revision = _revision(reader, annotation, selected, context)
+                revision = _unlocked(_revision(reader, annotation, selected, context), locked)
             except ValueError as error:
                 failures.append(AnnotationFailure(page_index, annotation.ref, str(error)))
                 continue

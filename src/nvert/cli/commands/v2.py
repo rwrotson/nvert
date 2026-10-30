@@ -73,6 +73,9 @@ class Canvas(StrEnum):
 _HEX_COLOR_LENGTH = 7
 
 
+_SIGNATURE_NOTE = " (signatures no longer cover the output)"
+
+
 def _color(value: str) -> tuple[int, int, int]:
     if len(value) != _HEX_COLOR_LENGTH or not value.startswith("#"):
         raise BadParameter("color must be #RRGGBB")
@@ -299,6 +302,8 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         "skipped_pages": len(plan.skipped_pages),
         "images": images.value,
         "approximate": plan.approximate,
+        # Embedded signatures cover only their own revision, so they no longer cover the output.
+        "signatures_invalidated": inventory is not None and inventory.signed and not dry_run,
     }
     published = None
     if not dry_run:
@@ -330,6 +335,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
             f"{'Planned' if dry_run else 'Saved'}"
             f"{' partial' if plan.partial else ''}: [bold]{escape(str(destination))}[/bold]"
             f"{' (approximate CMYK colors)' if plan.approximate else ''}"
+            f"{_SIGNATURE_NOTE if result['signatures_invalidated'] else ''}"
         ),
     )
     _exit_if_partial(published)

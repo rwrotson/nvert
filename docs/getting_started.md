@@ -60,7 +60,8 @@ source profile approximately and marks the result as approximate. Reports are ve
 `--password-file` reads a UTF-8 password, removing one trailing newline;
 `--password-prompt` reads from an interactive terminal. These options are mutually exclusive.
 Passwords are never accepted as command-line values. Qualified encrypted PDFs can be inspected,
-but V2 currently rejects transformation when the input needs a nonempty password.
+but V2 currently rejects transformation when the input needs a nonempty password. Signed PDFs are
+transformed, and their signatures no longer cover the output.
 
 ## Development Commands
 

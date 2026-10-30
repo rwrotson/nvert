@@ -2,7 +2,7 @@ from dataclasses import dataclass, field, fields
 from decimal import Decimal
 from typing import Literal
 
-INVENTORY_SCHEMA_VERSION = 12
+INVENTORY_SCHEMA_VERSION = 13
 # Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
 _DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
@@ -126,6 +126,7 @@ class InspectionPolicy:
     max_page_streams: int = 64
     max_lzw_clear_codes: int = 1_024
     max_output_bytes: int = _DEFAULT_PDF_BYTES
+    # qpdf looks for startxref only in a file's last kilobyte, which bounds bytes after %%EOF.
     max_trailing_bytes: int = 1_024
     # User or owner password for an encrypted input; the empty password opens most books.
     password: str = field(default="", repr=False)
@@ -260,10 +261,21 @@ class PageAnnotations:
 
 
 @dataclass(frozen=True, slots=True)
+class SignatureInventory:
+    """Summarize embedded signatures, which no longer cover a published revision."""
+
+    count: int
+    # The /P permission of a DocMDP certification signature, or None without one.
+    docmdp_permission: int | None
+    # A signature field carries a FieldMDP /Lock dictionary.
+    locked_fields: bool
+
+
+@dataclass(frozen=True, slots=True)
 class EncryptionInventory:
     """Describe a qualified standard-security encryption opened with the policy password."""
 
-    method: Literal["AESV2", "AESV3"]
+    method: Literal["RC4", "AESV2", "AESV3"]
     revision: int
 
 
@@ -295,6 +307,7 @@ class DocumentInventory:
     has_xref_stream: bool
     encryption: EncryptionInventory | None
     signed: bool
+    signatures: SignatureInventory | None
     # The first object number a new revision may allocate.
     next_object_number: int
 

@@ -3248,6 +3248,9 @@ on Linux, and a job object on Windows (untested on Windows). Eight-bit ICCBased,
 images are rewritten as 16-bit screen color, images in owned annotation appearances recolor, and
 1-bit CCITT and JBIG2 images invert through `/Decode`. The five-engine full-tier run records 3,757
 PASS, 1,152 REJECTED, and 91 FAIL files; every new FAIL is renderer behavior.
+Structure-level qualification (2026-10-30): RC4 and renamed crypt filters, signed and certified input
+(with a report warning), and byte-checked benign xref quirks are accepted; the replay of all 5,000
+full-tier files publishes 3,992 with no verification failure.
 
 Integrate the explicit V2 command group, dry-run, JSON reports, partial mode, migration docs,
 platform wheels, local renderer qualification, and the published feature/viewer matrix. Qualify
