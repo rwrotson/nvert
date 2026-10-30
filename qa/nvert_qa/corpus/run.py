@@ -21,12 +21,12 @@ from pathlib import Path
 import pikepdf
 from nvert_native import _core
 
-from nvert.services.pdf_v2.errors import PdfV2Error
-from nvert.services.pdf_v2.inspect import inspect_document
-from nvert.services.pdf_v2.operations import CmykConversion, ImagePolicy, Invert, TransformPolicy
-from nvert.services.pdf_v2.planner import plan_transform
-from nvert.services.pdf_v2.publish import apply_transform, publish_comment_probe
-from nvert.services.pdf_v2.types import DocumentInventory, ObjectRef
+from nvert.services.pdf.errors import PdfError
+from nvert.services.pdf.inspect import inspect_document
+from nvert.services.pdf.operations import CmykConversion, ImagePolicy, Invert, TransformPolicy
+from nvert.services.pdf.planner import plan_transform
+from nvert.services.pdf.publish import apply_transform, publish_comment_probe
+from nvert.services.pdf.types import DocumentInventory, ObjectRef
 from nvert_qa.classify import PageClass, classify_pages
 from nvert_qa.corpus.store import (
     CORPUS_TIERS,
@@ -106,7 +106,7 @@ def _code_identity() -> dict[str, str]:
     digest = hashlib.sha256()
     for folder in (
         repository / "qa/nvert_qa",
-        repository / "src/nvert/services/pdf_v2",
+        repository / "src/nvert/services/pdf",
         repository / "packages/nvert-native/src/nvert_native",
     ):
         for path in sorted(folder.rglob("*")):
@@ -567,7 +567,7 @@ def _publish_invert(
         status = "PASS" if error.code == "UNCHANGED" else "REJECTED"
         records.append(_document(candidate, options, "invert", status, code=error.code))
         return None
-    except PdfV2Error as error:
+    except PdfError as error:
         records.append(_rejection(candidate, options, "invert", error))
         return None
     records.append(_document(candidate, options, "invert", "PASS"))
@@ -587,7 +587,7 @@ def _publish_outputs(
         inventory = inspect_document(source_path)
         records.append(_document(candidate, options, "inventory", "PASS"))
         noop = publish_check(source_path, candidate.sha256, inventory, "noop", folder)
-    except (CorpusError, PdfV2Error) as error:
+    except (CorpusError, PdfError) as error:
         records.append(_rejection(candidate, options, "structure", error))
         return None, outputs
     identical = noop.read_bytes() == source_path.read_bytes()
@@ -606,7 +606,7 @@ def _publish_outputs(
                 source_path, candidate.sha256, inventory, "comment", folder
             )
             records.append(_document(candidate, options, "comment", "PASS"))
-        except PdfV2Error as error:
+        except PdfError as error:
             records.append(_rejection(candidate, options, "comment", error))
     inverted = _publish_invert(candidate, options, source_path, folder, records)
     if inverted is not None:
@@ -615,7 +615,7 @@ def _publish_outputs(
 
 
 def _fallback_page_count(source: bytes) -> int:
-    """Count pages with pikepdf so a V2-rejected original still gets stability checks."""
+    """Count pages with pikepdf so a rejected original still gets stability checks."""
     with pikepdf.open(BytesIO(source)) as pdf:
         return len(pdf.pages)
 

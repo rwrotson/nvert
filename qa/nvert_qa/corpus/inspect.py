@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pikepdf
 
-from nvert.services.pdf_v2.errors import InspectionError
-from nvert.services.pdf_v2.inspect import inspect_bytes
+from nvert.services.pdf.errors import InspectionError
+from nvert.services.pdf.inspect import inspect_bytes
 from nvert_qa.corpus.store import MAX_PDF_BYTES, CorpusError, canonical_json, write_atomic
 
 _TIMEOUT_SECONDS = 90
@@ -190,11 +190,11 @@ def _light_features(data: bytes) -> tuple[str, set[str]]:
     return producer, features
 
 
-def _v2_features(data: bytes) -> set[str]:
+def _engine_features(data: bytes) -> set[str]:
     try:
         inventory = inspect_bytes(data)
     except InspectionError as error:
-        return {f"v2_reject:{error.code}"}
+        return {f"reject:{error.code}"}
     features = {
         "xref:stream_or_hybrid" if inventory.has_xref_stream else "xref:classic",
         "revision:incremental" if inventory.revision_count > 1 else "revision:single",
@@ -240,7 +240,7 @@ def _worker(path: Path, output: Path) -> None:
         features.update(light)
     except pikepdf.PdfError, RuntimeError, ValueError:
         features.add("light_reject")
-    features.update(_v2_features(data))
+    features.update(_engine_features(data))
     write_atomic(output, canonical_json({"producer": producer, "features": sorted(features)}))
 
 

@@ -17,11 +17,11 @@ from nvert_native.isolated import (
 
 
 def _verify_noop(path: Path, digest: str) -> tuple[dict[str, bool], dict[str, str]]:
-    from nvert.services.pdf_v2.errors import (  # noqa: PLC0415 - optional root check
+    from nvert.services.pdf.errors import (  # noqa: PLC0415 - optional root check
         InspectionError,
         PublicationError,
     )
-    from nvert.services.pdf_v2.publish import (  # noqa: PLC0415 - optional root check
+    from nvert.services.pdf.publish import (  # noqa: PLC0415 - optional root check
         publish_comment_probe,
         publish_content_revision,
     )

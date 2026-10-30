@@ -8,12 +8,12 @@ import pikepdf
 import pytest
 from typer.testing import CliRunner
 
-import nvert.cli.commands.v2 as v2_commands
-import nvert.services.pdf_v2.report as report_module
+import nvert.cli.commands.pdf as pdf_commands
+import nvert.services.pdf.report as report_module
 from nvert.cli.app import app
-from nvert.services.pdf_v2.errors import (
+from nvert.services.pdf.errors import (
     InspectionError,
-    PdfV2Error,
+    PdfError,
     PublicationError,
     RejectionCode,
     VerificationError,
@@ -29,7 +29,7 @@ def sample_pdf(make_pdf: PdfFactory) -> Path:
     return make_pdf(b"0.25 g 0 0 100 100 re f", name="sample.pdf")
 
 
-def test_root_help_lists_v2_commands() -> None:
+def test_root_help_lists_pdf_commands() -> None:
     result = runner.invoke(app, ["--help"])
     assert result.exit_code == 0
     for command in ("inspect", "background", "invert", "replace", "set"):
@@ -50,7 +50,7 @@ def test_version_and_authors_are_global_options() -> None:
         ("set", ["--target", "paths", "--color", "#202020"], "set"),
     ],
 )
-def test_v2_commands_publish_verified_output(
+def test_pdf_commands_publish_verified_output(
     sample_pdf: Path, command: str, args: list[str], suffix: str
 ) -> None:
     result = runner.invoke(app, [command, str(sample_pdf), *args])
@@ -366,7 +366,7 @@ def test_verification_failure_does_not_leave_output(
     def reject(*_args: object, **_kwargs: object) -> None:
         raise VerificationError("candidate changed protected data", check="document")
 
-    monkeypatch.setattr(v2_commands, "apply_transform", reject)
+    monkeypatch.setattr(pdf_commands, "apply_transform", reject)
     result = runner.invoke(app, ["invert", str(sample_pdf)])
     assert result.exit_code == 5
     assert "PRESERVATION_CHECK_FAILED" in result.stderr
@@ -662,7 +662,7 @@ def test_early_worker_failure_report_omits_error_payload(
     def reject(*_args: object, **_kwargs: object) -> None:
         raise InspectionError(RejectionCode.NATIVE_WORKER_FAILED, "private parser payload")
 
-    monkeypatch.setattr(v2_commands, "plan_transform", reject)
+    monkeypatch.setattr(pdf_commands, "plan_transform", reject)
     report = tmp_path / "failure.json"
     result = runner.invoke(app, ["invert", str(sample_pdf), *options, "--report", str(report)])
 
@@ -682,7 +682,7 @@ def test_early_failure_report_hashes_supplied_profile(
     def reject(*_args: object, **_kwargs: object) -> None:
         raise InspectionError(RejectionCode.NATIVE_WORKER_FAILED, "worker failed")
 
-    monkeypatch.setattr(v2_commands, "plan_transform", reject)
+    monkeypatch.setattr(pdf_commands, "plan_transform", reject)
     profile = tmp_path / "profile.icc"
     profile.write_bytes(b"private profile bytes")
     report = tmp_path / "failure.json"
@@ -719,7 +719,7 @@ def test_publication_failure_writes_redacted_report(
     sample_pdf: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    error: PdfV2Error,
+    error: PdfError,
     exit_code: int,
 ) -> None:
     destination = tmp_path / "dark.pdf"
@@ -789,7 +789,7 @@ def test_failed_rejection_report_does_not_mask_verifier_error(
         raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
 
     monkeypatch.setattr(report_module, "apply_transform", fail_transform)
-    monkeypatch.setattr(v2_commands, "write_report", fail_report)
+    monkeypatch.setattr(pdf_commands, "write_report", fail_report)
     result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
 
     assert result.exit_code == 5
@@ -805,7 +805,7 @@ def test_inventory_failure_after_planning_writes_early_report(
     def fail_inspection(*_args: object, **_kwargs: object) -> None:
         raise InspectionError(RejectionCode.SOURCE_CHANGED, "private input detail")
 
-    monkeypatch.setattr(v2_commands, "inspect_document", fail_inspection)
+    monkeypatch.setattr(pdf_commands, "inspect_document", fail_inspection)
     result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
 
     assert result.exit_code == 6

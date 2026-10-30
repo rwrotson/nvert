@@ -12,7 +12,7 @@ nav:
   - Home: index.md
   - Getting Started: getting_started.md
   - Architecture: architecture.md
-  - V2 Qualification: qualification.md
+  - Qualification: qualification.md
   - Configuration: configuration.md
   - Notes: notes.md
   - API Reference: reference/

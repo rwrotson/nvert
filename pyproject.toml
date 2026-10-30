@@ -304,21 +304,21 @@ name = "Only the native adapter imports the native engine"
 type = "forbidden"
 source_modules = ["nvert"]
 forbidden_modules = ["nvert_native"]
-ignore_imports = ["nvert.services.pdf_v2.native -> nvert_native"]
+ignore_imports = ["nvert.services.pdf.native -> nvert_native"]
 
 [[tool.importlinter.contracts]]
 name = "Transform verification does not reuse planner color edits"
 type = "forbidden"
 source_modules = [
-    "nvert.services.pdf_v2.verify", "nvert.services.pdf_v2.verify_annotations",
-    "nvert.services.pdf_v2.verify_background", "nvert.services.pdf_v2.verify_common",
-    "nvert.services.pdf_v2.verify_images", "nvert.services.pdf_v2.verify_inline",
-    "nvert.services.pdf_v2.verify_transform",
+    "nvert.services.pdf.verify", "nvert.services.pdf.verify_annotations",
+    "nvert.services.pdf.verify_background", "nvert.services.pdf.verify_common",
+    "nvert.services.pdf.verify_images", "nvert.services.pdf.verify_inline",
+    "nvert.services.pdf.verify_transform",
 ]
 forbidden_modules = [
-    "nvert.services.pdf_v2.annotations", "nvert.services.pdf_v2.appearances",
-    "nvert.services.pdf_v2.blends", "nvert.services.pdf_v2.images",
-    "nvert.services.pdf_v2.inline_images",
+    "nvert.services.pdf.annotations", "nvert.services.pdf.appearances",
+    "nvert.services.pdf.blends", "nvert.services.pdf.images",
+    "nvert.services.pdf.inline_images",
 ]
 # The verifier reads TransformPlan from the planner, which imports these modules.
 allow_indirect_imports = true

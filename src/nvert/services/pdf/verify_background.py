@@ -1,0 +1,288 @@
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Literal
+
+from pypdf.generic import ContentStream, FloatObject, NameObject, NumberObject, PdfObject
+
+from nvert.services.pdf.errors import VerificationError
+from nvert.services.pdf.types import PageGeometry
+
+# Deliberately independent of background.py so a classifier defect cannot certify itself.
+
+type Matrix = tuple[float, float, float, float, float, float]
+type FloatBox = tuple[float, float, float, float]
+type Classification = Literal["explicit", "implicit", "ambiguous"]
+
+IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+# The same gap a proof tolerates in default user space units (Section 6.3).
+_GAP = 1e-3
+# Canvas operands are written exactly; pypdf parses them as floats.
+_OPERAND_TOLERANCE = 1e-6
+_COVERING_KINDS = frozenset({"path_fill", "path_fill_stroke", "stencil_mask"})
+
+
+def _fail(message: str) -> VerificationError:
+    return VerificationError(message, check="canvas")
+
+
+def compose(first: Matrix, second: Matrix) -> Matrix:
+    """Return the matrix that applies `first`, then `second`."""
+    a, b, c, d, e, f = first
+    p, q, r, s, t, u = second
+    return (
+        a * p + b * r,
+        a * q + b * s,
+        c * p + d * r,
+        c * q + d * s,
+        e * p + f * r + t,
+        e * q + f * s + u,
+    )
+
+
+def transform(matrix: Matrix, x: float, y: float) -> tuple[float, float]:
+    """Map a point through a matrix."""
+    a, b, c, d, e, f = matrix
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def finite(values: Sequence[float]) -> bool:
+    """Report whether every value is finite."""
+    return all(math.isfinite(value) for value in values)
+
+
+def numbers(operands: Sequence[PdfObject], count: int) -> tuple[float, ...] | None:
+    """Read exactly `count` finite numeric operands."""
+    values = tuple(
+        float(item) for item in operands if isinstance(item, (NumberObject, FloatObject))
+    )
+    return values if len(values) == len(operands) == count and finite(values) else None
+
+
+def unit_square(matrix: Matrix) -> FloatBox | None:
+    """Return the bounds of the unit square under a matrix, if finite."""
+    points = [transform(matrix, x, y) for x, y in ((0, 0), (1, 0), (0, 1), (1, 1))]
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    box = (min(xs), min(ys), max(xs), max(ys))
+    return box if finite(box) else None
+
+
+@dataclass(slots=True)
+class PathShape:
+    """Collect the transformed bounds and shape of the path under construction."""
+
+    open: bool = False
+    valid: bool = False
+    bounds: list[float] | None = None
+    rects: int = 0
+    others: int = 0
+    rect: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+
+    def begin(self) -> None:
+        """Start a path object unless one is open."""
+        if not self.open:
+            self.open, self.valid, self.bounds, self.rects, self.others = True, True, None, 0, 0
+
+    def add(self, matrix: Matrix, operator: bytes, operands: Sequence[PdfObject]) -> None:
+        """Extend the path with one construction operator."""
+        self.begin()
+        if operator == b"re":
+            self.rects += 1
+            values = numbers(operands, 4)
+            if values is None:
+                self.valid = False
+                return
+            x, y, width, height = values
+            self.rect = (x, y, width, height)
+            points = [(x, y), (x + width, y), (x, y + height), (x + width, y + height)]
+        else:
+            self.others += 1
+            if operator == b"h":
+                return
+            count = {b"c": 6, b"v": 4, b"y": 4}.get(operator, 2)
+            values = numbers(operands, count)
+            if values is None:
+                self.valid = False
+                return
+            points = list(zip(values[::2], values[1::2], strict=True))
+        for x, y in points:
+            px, py = transform(matrix, x, y)
+            if self.bounds is None:
+                self.bounds = [px, py, px, py]
+            else:
+                self.bounds = [
+                    min(self.bounds[0], px),
+                    min(self.bounds[1], py),
+                    max(self.bounds[2], px),
+                    max(self.bounds[3], py),
+                ]
+
+    def close(self, *, known: bool) -> tuple[FloatBox | None, bool]:
+        """End the path; return its bounds and whether it is exactly one rectangle."""
+        if not self.open:
+            self.valid, self.bounds, self.rects, self.others = False, None, 0, 0
+        box = (
+            tuple(self.bounds)
+            if self.open and self.valid and known and self.bounds and finite(self.bounds)
+            else None
+        )
+        single = self.valid and self.rects == 1 and self.others == 0
+        self.open = False
+        return box, single  # type: ignore[return-value]
+
+
+@dataclass(frozen=True, slots=True)
+class FirstMark:
+    """The graphics conditions of a page's first visible mark."""
+
+    paint: int | None
+    fill: bool
+    known: bool
+    single_rect: bool
+    ctm: Matrix
+    rect: tuple[float, float, float, float]
+    clips: tuple[tuple[Matrix, FloatBox], ...]
+    clipped: bool
+    transparent: bool
+    optional: bool
+    grouped: bool
+
+
+@dataclass(frozen=True, slots=True)
+class Mark:
+    """One visible paint or image and its bounds in default user space."""
+
+    paint: int | None
+    kind: str
+    bounds: FloatBox | None
+    opaque: bool
+    glyph: bool
+
+
+@dataclass(slots=True)
+class Marks:
+    """The page's first mark and every mark that may cover the page."""
+
+    first: FirstMark | None = None
+    marks: list[Mark] = field(default_factory=list)
+
+
+def _inside(corners: list[tuple[float, float]], point: tuple[float, float]) -> bool:
+    first = (corners[1][0] - corners[0][0], corners[1][1] - corners[0][1])
+    second = (corners[3][0] - corners[0][0], corners[3][1] - corners[0][1])
+    if first[0] * second[1] - first[1] * second[0] == 0:
+        return False
+    signs = []
+    for index in range(4):
+        start, end = corners[index], corners[(index + 1) % 4]
+        edge_x, edge_y = end[0] - start[0], end[1] - start[1]
+        # Finite corners with nonzero area give every edge a nonzero finite length.
+        length = math.hypot(edge_x, edge_y)
+        signs.append((edge_x * (point[1] - start[1]) - edge_y * (point[0] - start[0])) / length)
+    # The quadrilateral is a parallelogram, so one orientation holds for every edge.
+    return all(value >= -_GAP for value in signs) or all(value <= _GAP for value in signs)
+
+
+def _rect_contains(matrix: Matrix, rect: FloatBox, box: FloatBox) -> bool:
+    x0, y0, x1, y1 = rect
+    corners = [transform(matrix, x, y) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))]
+    if not finite([value for corner in corners for value in corner]):
+        return False
+    return all(
+        _inside(corners, point)
+        for point in ((box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3]))
+    )
+
+
+def _bounds_contain(bounds: FloatBox, box: FloatBox) -> bool:
+    return (
+        bounds[0] - _GAP <= box[0]
+        and bounds[1] - _GAP <= box[1]
+        and bounds[2] + _GAP >= box[2]
+        and bounds[3] + _GAP >= box[3]
+    )
+
+
+def _proven(first: FirstMark | None, box: FloatBox) -> int | None:
+    if first is None or first.paint is None or not first.fill:
+        return None
+    x, y, width, height = first.rect
+    rect = (min(x, x + width), min(y, y + height), max(x, x + width), max(y, y + height))
+    if (
+        not first.known
+        or not first.single_rect
+        or first.clipped
+        or first.transparent
+        or first.optional
+        or first.grouped
+        or not _rect_contains(first.ctm, rect, box)
+        or not all(_rect_contains(matrix, clip, box) for matrix, clip in first.clips)
+    ):
+        return None
+    return first.paint
+
+
+def classify(marks: Marks, geometry: PageGeometry | None) -> tuple[Classification, int | None]:
+    """Classify a page background and return the proven background paint, if any."""
+    if geometry is None:
+        return "ambiguous", None
+    box = tuple(float(value) for value in geometry.crop_box)
+    visible: FloatBox = (box[0], box[1], box[2], box[3])
+    proven = _proven(marks.first, visible)
+    for mark in marks.marks:
+        if mark.glyph or mark.paint == proven:
+            continue
+        if mark.paint is None and not mark.opaque:
+            continue
+        if mark.paint is not None and mark.kind not in _COVERING_KINDS:
+            continue
+        if mark.bounds is None or _bounds_contain(mark.bounds, visible):
+            return "ambiguous", None
+    return ("explicit", proven) if proven is not None else ("implicit", None)
+
+
+def _close(actual: PdfObject, expected: Decimal) -> bool:
+    return isinstance(actual, (NumberObject, FloatObject)) and math.isclose(
+        float(actual), float(expected), rel_tol=_OPERAND_TOLERANCE, abs_tol=_OPERAND_TOLERANCE
+    )
+
+
+def _expected_canvas(
+    geometry: PageGeometry, color: tuple[int, int, int], *, tagged: bool
+) -> list[tuple[bytes, list[Decimal] | None]]:
+    """Return the canvas instructions and their numeric operands; None marks the artifact tag."""
+    x0, y0, x1, y1 = geometry.media_box
+    body: list[tuple[bytes, list[Decimal] | None]] = [
+        (b"rg", [Decimal(channel) / 255 for channel in color]),
+        (b"re", [x0, y0, x1 - x0, y1 - y0]),
+        (b"f", []),
+    ]
+    if tagged:
+        body = [(b"BMC", None), *body, (b"EMC", [])]
+    return [(b"q", []), *body, (b"Q", [])]
+
+
+def _operands_match(operands: list[PdfObject], values: list[Decimal] | None) -> bool:
+    if values is None:
+        return (
+            len(operands) == 1
+            and isinstance(operands[0], NameObject)
+            and operands[0] == "/Artifact"
+        )
+    return len(operands) == len(values) and all(
+        _close(actual, value) for actual, value in zip(operands, values, strict=True)
+    )
+
+
+def check_canvas_program(
+    content: ContentStream, geometry: PageGeometry, color: tuple[int, int, int], *, tagged: bool
+) -> None:
+    """Require a canvas to be one isolated MediaBox fill of the expected sRGB color."""
+    expected = _expected_canvas(geometry, color, tagged=tagged)
+    operations = content.operations
+    if [operator for _, operator in operations] != [operator for operator, _ in expected]:
+        raise _fail("canvas instructions differ from an isolated background fill")
+    for (operands, operator), (_, values) in zip(operations, expected, strict=True):
+        if not _operands_match(operands, values):
+            raise _fail(f"canvas {operator.decode()} operands differ")

@@ -128,11 +128,11 @@ def _classify(pdf: pikepdf.Pdf, page: int) -> PageClass:
 
 
 def classify_pages(pdf_bytes: bytes, pages: Sequence[int]) -> dict[int, PageClass]:
-    """Classify pages of one document using pikepdf without consulting the V2 planner."""
+    """Classify pages of one document using pikepdf without consulting the planner."""
     with pikepdf.open(BytesIO(pdf_bytes)) as pdf:
         return {page: _classify(pdf, page) for page in pages}
 
 
 def classify_page(pdf_bytes: bytes, page: int) -> PageClass:
-    """Classify one page using pikepdf without consulting the V2 planner."""
+    """Classify one page using pikepdf without consulting the planner."""
     return classify_pages(pdf_bytes, (page,))[page]

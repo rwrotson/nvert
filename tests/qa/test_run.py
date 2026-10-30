@@ -12,14 +12,14 @@ import pikepdf
 import pytest
 from nvert_native import _core
 
-from nvert.services.pdf_v2 import (
+from nvert.services.pdf import (
     ImagePolicy,
     Invert,
     TransformPlan,
     TransformPolicy,
     plan_transform,
 )
-from nvert.services.pdf_v2.errors import InspectionError, RejectionCode
+from nvert.services.pdf.errors import InspectionError, RejectionCode
 from nvert_qa.corpus import run
 from nvert_qa.corpus.run import run_corpus
 from nvert_qa.corpus.select import select_lock

@@ -33,7 +33,7 @@ from nvert_native.isolated import (
 from pypdf import PdfReader
 from pypdf.generic import IndirectObject, StreamObject
 
-from nvert.services.pdf_v2 import (
+from nvert.services.pdf import (
     inspect_bytes,
     validate_decoded_page_spans,
     validate_page_spans,

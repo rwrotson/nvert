@@ -5,20 +5,12 @@ The pages below are generated from public objects in `src/nvert/`.
 | Module | Purpose |
 |--------|---------|
 | `nvert.main` | Initialize logging and run the CLI |
-| `nvert.cli.app` | Register the V2 command group |
+| `nvert.cli.app` | Register the command group |
 | `nvert.cli.callbacks.meta` | Handle eager metadata options |
-| `nvert.cli.commands.v2` | Parse options and render V2 results |
+| `nvert.cli.commands.pdf` | Parse options and render inspection and transform results |
 | `nvert.cli.context` | Create the invocation context |
-| `nvert.cli.errors` | Report service errors and set exit codes |
-| `nvert.services.errors` | Define expected use-case failures |
-| `nvert.services.invert` | Run an inversion and choose the output path |
-| `nvert.services.registry` | Map file extensions to document processors |
-| `nvert.services.base` | Define the document processor protocol |
-| `nvert.services.modes` | Define image inversion modes |
-| `nvert.services.color` | Invert gray, RGB, and CMYK values |
-| `nvert.services.pdf.processor` | Walk PDF pages and XObjects |
-| `nvert.services.pdf.content` | Invert content stream color operators |
-| `nvert.services.pdf.images` | Invert image XObjects |
+| `nvert.cli.errors` | Report PDF errors and set exit codes |
+| `nvert.services.pdf` | Inspect PDFs and plan, verify, and publish color edits |
 | `nvert.config.settings` | Define and load application settings |
 | `nvert.utils.console` | Configure and share the Rich console |
 | `nvert.utils.log` | Configure console and file logging |

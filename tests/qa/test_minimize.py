@@ -69,7 +69,7 @@ def test_seeded_failure_reduces_to_one_page_and_unit(tmp_path: Path) -> None:
     report = json.loads((folder / "report.json").read_bytes())
     assert report["status"] == "MINIMIZED"
     assert report["units_after"] == 1
-    assert "v2_inventory" in report["inventory"]
+    assert "engine_inventory" in report["inventory"]
     assert (folder / "page.pdf").read_bytes() == result.data
 
 

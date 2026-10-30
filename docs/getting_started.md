@@ -50,8 +50,7 @@ uv run nvert --install-completion
 uv run nvert --show-completion
 ```
 
-`nvert INPUT` and the V1 `--images decode|pixels` modes are no longer CLI forms. V2 uses
-`--images skip|recolor`; recoloring is verified and unsupported requested edits are rejected.
+Images use `--images skip|recolor`; recoloring is verified and unsupported requested edits are rejected.
 The current CLI also supports `--dry-run`, `--report`, `--overwrite`, `--cmyk-profile`, and
 `--cmyk-conversion formula` on relevant color commands. The formula converts DeviceCMYK without a
 source profile approximately and marks the result as approximate. Reports are versioned JSON and cannot overwrite an existing file without
@@ -60,7 +59,7 @@ source profile approximately and marks the result as approximate. Reports are ve
 `--password-file` reads a UTF-8 password, removing one trailing newline;
 `--password-prompt` reads from an interactive terminal. These options are mutually exclusive.
 Passwords are never accepted as command-line values. Qualified encrypted PDFs can be inspected,
-but V2 currently rejects transformation when the input needs a nonempty password. Signed PDFs are
+but nvert currently rejects transformation when the input needs a nonempty password. Signed PDFs are
 transformed, and their signatures no longer cover the output.
 
 ## Development Commands
@@ -103,10 +102,6 @@ uv run cz changelog --dry-run
 ```
 
 Bump type is inferred from commits: `fix:` → patch · `feat:` → minor · `feat!:` / `BREAKING CHANGE:` → major.
-
-## Adding a Document Format
-
-See the [architecture guide](architecture.md#adding-a-document-format).
 
 ## Configuration
 

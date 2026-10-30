@@ -1,6 +1,6 @@
-# V2 qualification and viewer coverage
+# Qualification and viewer coverage
 
-V2 edits PDF objects and operators and verifies each published revision. `--dry-run` reports
+nvert edits PDF objects and operators and verifies each published revision. `--dry-run` reports
 whether the requested edit is supported before writing an output. The default is strict: an
 unsupported requested edit rejects the output. `--allow-partial --report` can skip whole pages
 when their dependencies can be isolated.
@@ -47,7 +47,7 @@ widths, encoding, and the rest of each glyph program. The soft-mask image fixtur
 RGB samples while preserving its four alpha samples. T2 is marked skipped for mixed-image,
 soft-mask image, annotation, alpha, pattern, shading, ICCBased and Indexed, and Type 3 inversion;
 these use independently drawn expected pixels. Solid, mixed, rotated, and shared-Form fixtures cover
-all four V2 color commands. All supported cases run at 72, 144, and 300 DPI in each available engine.
+all four color commands. All supported cases run at 72, 144, and 300 DPI in each available engine.
 
 | Viewer engine | 72 DPI | 144 DPI | 300 DPI | Scope |
 | --- | --- | --- | --- | --- |
@@ -253,7 +253,7 @@ and `UNSUPPORTED_INLINE_IMAGE` (43, mostly CCITT data and named color spaces). R
 512 MiB worker RSS limit (5 of 8 sampled files), so the limit stays.
 
 A third pass on 2026-10-30 hardened the readers and removed further gaps. Every pypdf dictionary read
-in the V2 engine now names whether it resolves an indirect reference (`resolved_get`) or keeps it
+in the engine now names whether it resolves an indirect reference (`resolved_get`) or keeps it
 (`unresolved_get`), and a test forbids the bare `dict.get` form that had hidden indirect
 `/CharProcs` and shading resources. Both inline image parsers take their key, color space, filter,
 and bit depth names from one native table, and a shared header list checks that they agree.

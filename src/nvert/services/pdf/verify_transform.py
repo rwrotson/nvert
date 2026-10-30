@@ -1,0 +1,1872 @@
+import hashlib
+import itertools
+import re
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field, replace
+from decimal import Decimal
+from io import BytesIO
+
+from pypdf import PdfReader
+from pypdf.generic import (
+    ArrayObject,
+    BooleanObject,
+    ByteStringObject,
+    ContentStream,
+    DictionaryObject,
+    FloatObject,
+    IndirectObject,
+    NameObject,
+    NullObject,
+    NumberObject,
+    PdfObject,
+    StreamObject,
+    TextStringObject,
+)
+
+from nvert.services.pdf.blend_syntax import INVERSION_DUALS
+from nvert.services.pdf.colors import ColorValue, format_number
+from nvert.services.pdf.decode import IndependentContentDecoder
+from nvert.services.pdf.entries import resolved_get
+from nvert.services.pdf.errors import InspectionError, VerificationError, parser_errors_as
+from nvert.services.pdf.functions import FunctionError, parse_function
+from nvert.services.pdf.inline_syntax import (
+    WHITESPACE,
+    inline_clear_codes,
+    read_inline_image,
+    read_operand,
+    read_word,
+    skip_comment,
+)
+from nvert.services.pdf.inspect import inspect_bytes
+from nvert.services.pdf.lzw import INLINE_MAX_CLEAR_CODES
+from nvert.services.pdf.operations import (
+    Background,
+    ColorOperation,
+    Invert,
+    PaintSelector,
+    SetColor,
+)
+from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.profiles import SCREEN_TOLERANCE, ScreenTable
+from nvert.services.pdf.resolve import SpaceBuilder, has_no_own_color, load_colors, screen_color
+from nvert.services.pdf.spaces import (
+    CieSpace,
+    DeviceFamily,
+    DeviceSpace,
+    IndexedSpace,
+    PatternSpace,
+    Space,
+    SpaceError,
+    channels,
+    cie_specs,
+    family_name,
+    initial_components,
+)
+from nvert.services.pdf.types import (
+    DocumentInventory,
+    InspectionPolicy,
+    ObjectRef,
+    PageCanvas,
+    PageGeometry,
+    VerificationReport,
+)
+from nvert.services.pdf.verify import verify_content_batch_candidate
+from nvert.services.pdf.verify_annotations import check_annotation_revisions
+from nvert.services.pdf.verify_background import (
+    IDENTITY,
+    Classification,
+    FirstMark,
+    Mark,
+    Marks,
+    Matrix,
+    PathShape,
+    check_canvas_program,
+    classify,
+    compose,
+    finite,
+    numbers,
+    unit_square,
+)
+from nvert.services.pdf.verify_common import (
+    PaintColor,
+    expected_color,
+    fail,
+    stencil_mask,
+    target_color,
+)
+from nvert.services.pdf.verify_images import check_image_revisions, is_image_revision
+from nvert.services.pdf.verify_inline import check_inline_images
+
+# pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
+_TOLERANCE = 1e-6
+_SHADING_PATTERN = 2
+_STITCHING_FUNCTION = 3
+_CALCULATOR_FUNCTION = 4
+_EXPONENTIAL_FUNCTION = 2
+_MAX_FUNCTION_DEPTH = 8
+_MESH_TYPES = frozenset({4, 5, 6, 7})
+_MESH_COORDINATE_VALUES = 4
+_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
+_COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
+_DEVICE_OPERATORS: dict[bytes, DeviceFamily] = {
+    b"g": "DeviceGray",
+    b"rg": "DeviceRGB",
+    b"k": "DeviceCMYK",
+}
+_COLOR_OPERATORS = frozenset(
+    {b"g", b"G", b"rg", b"RG", b"k", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"}
+)
+# Path-painting operators: paint kind, uses fill, uses stroke.
+_PATH_PAINTS = {
+    **dict.fromkeys((b"S", b"s"), ("path_stroke", False, True)),
+    **dict.fromkeys((b"f", b"F", b"f*"), ("path_fill", True, False)),
+    **dict.fromkeys((b"B", b"B*", b"b", b"b*"), ("path_fill_stroke", True, True)),
+}
+_TEXT_SHOWS = frozenset({b"Tj", b"TJ", b"'", b'"'})
+_PATH_CONSTRUCTION = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
+_CLIPPING_TEXT_MODE = 4
+_FILL_MODES = frozenset({0, 2, 4, 6})
+_STROKE_MODES = frozenset({1, 2, 5, 6})
+# Nested Form, soft-mask, and glyph executions; deeper content is not verified.
+_MAX_DEPTH = 12
+_MAX_CODE = 255
+
+type _Operation = tuple[list[PdfObject], bytes]
+type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
+
+
+_BLACK = PaintColor("DeviceGray", (Decimal(0),), DeviceSpace("DeviceGray"))
+# The color of the text that shows a Type 3 glyph, inside the glyph description.
+_INHERITED = PaintColor("Inherited", ())
+
+
+@dataclass(frozen=True, slots=True)
+class _Paint:
+    kind: str
+    fill: PaintColor | None
+    stroke: PaintColor | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Shading:
+    ref: ObjectRef
+    kind: str
+    value: DictionaryObject
+    protected: bool = False
+
+
+@dataclass(slots=True)
+class _State:
+    fill: PaintColor = _BLACK
+    stroke: PaintColor = _BLACK
+    render_mode: int = 0
+    # The selected font when it is a Type 3 font.
+    font: DictionaryObject | None = None
+    # Geometry facts for background classification.
+    ctm: Matrix = IDENTITY
+    known: bool = True
+    clips: tuple[tuple[Matrix, tuple[float, float, float, float]], ...] = ()
+    clipped: bool = False
+    fill_alpha: float = 1.0
+    soft_mask: bool = False
+    optional: bool = False
+    grouped: bool = False
+
+    def copy(self) -> _State:
+        return replace(self)
+
+
+@dataclass(slots=True)
+class _GlyphUse:
+    """Record which text colors a glyph description paints with."""
+
+    fill: bool = False
+    stroke: bool = False
+
+
+@dataclass(slots=True)
+class _Scope:
+    """Describe one executed content stream."""
+
+    resources: DictionaryObject
+    glyph: bool = False
+    uncolored: bool = False
+    # Soft-mask content defines coverage: its streams are compared, not its paints.
+    protected: bool = False
+    uses: _GlyphUse = field(default_factory=_GlyphUse)
+    invocation: int = 0
+    path: PathShape = field(default_factory=PathShape)
+    pending_clip: bool = False
+    text_clip: bool = False
+    # Open marked-content sequences; True for optional content.
+    marked: list[bool] = field(default_factory=list)
+
+    def optional(self, state: _State) -> bool:
+        """Report whether content at this point is optional content."""
+        return state.optional or any(self.marked)
+
+
+def _numbers(
+    operands: Sequence[PdfObject], count: int, raw: tuple[Decimal | None, ...] | None
+) -> tuple[Decimal, ...]:
+    if len(operands) != count or not all(
+        isinstance(item, (int, float)) and not isinstance(item, bool) for item in operands
+    ):
+        raise fail("color operator has invalid operands")
+    if raw is not None:
+        if len(raw) != count or any(item is None for item in raw):
+            raise fail("raw color operands differ from parsed operations")
+        return tuple(item for item in raw if item is not None)
+    return tuple(Decimal(str(item)) for item in operands)
+
+
+def _dictionary(value: object) -> DictionaryObject | None:
+    resolved = value.get_object() if isinstance(value, PdfObject) else None
+    return resolved if isinstance(resolved, DictionaryObject) else None
+
+
+def _own_resources(owner: DictionaryObject, inherited: DictionaryObject) -> DictionaryObject:
+    resources = _dictionary(resolved_get(owner, "/Resources"))
+    return inherited if resources is None else resources
+
+
+def _resource(resources: DictionaryObject, category: str, name: PdfObject) -> PdfObject | None:
+    entries = _dictionary(resources.get(category))
+    value = entries.get(name) if entries is not None else None
+    return value.get_object() if isinstance(value, PdfObject) else None
+
+
+def _resolved(resolve: Callable[[], Space]) -> Space | SpaceError:
+    try:
+        return resolve()
+    except SpaceError as error:
+        return error
+
+
+def _initial(space: Space | SpaceError) -> PaintColor:
+    if isinstance(space, SpaceError):
+        return PaintColor("Unresolved", (), space)
+    return PaintColor(family_name(space), initial_components(space), space)
+
+
+def _set_color(  # noqa: PLR0913 - one color operation and its context
+    state: _State,
+    resources: DictionaryObject,
+    operands: list[PdfObject],
+    operator: bytes,
+    *,
+    raw: tuple[Decimal | None, ...] | None,
+    spaces: SpaceBuilder,
+) -> None:
+    stroke = operator[:1].isupper()
+    current = state.stroke if stroke else state.fill
+    lower = operator.lower()
+    if lower in _DEVICE_OPERATORS:
+        family = _DEVICE_OPERATORS[lower]
+        space = _resolved(lambda: spaces.device(resources, family))
+        color = PaintColor(family, _numbers(operands, _COMPONENTS[family], raw), space)
+    elif lower == b"cs":
+        if len(operands) != 1 or not isinstance(operands[0], NameObject):
+            raise fail("color space operator has invalid operands")
+        name = operands[0].encode("utf-8", "surrogateescape")
+        color = _initial(_resolved(lambda: spaces.named(resources, name)))
+    elif isinstance(current.space, PatternSpace):
+        color = _pattern_color(current, resources, operands, raw)
+    else:
+        if current.space is None:
+            raise fail("glyph color uses the text color space")
+        count = len(operands) if isinstance(current.space, SpaceError) else channels(current.space)
+        color = PaintColor(current.family, _numbers(operands, count, raw), current.space)
+    if stroke:
+        state.stroke = color
+    else:
+        state.fill = color
+
+
+def _pattern_color(
+    current: PaintColor,
+    resources: DictionaryObject,
+    operands: list[PdfObject],
+    raw: tuple[Decimal | None, ...] | None,
+) -> PaintColor:
+    """Return the color that scn selects: base components, then a tiling pattern name."""
+    if not operands or not isinstance(operands[-1], NameObject):
+        raise fail("pattern color has no pattern name")
+    entry = _indirect_entry(_dictionary(resolved_get(resources, "/Pattern")), operands[-1])
+    space = current.space
+    count = channels(space) if isinstance(space, PatternSpace) else 0
+    components = _numbers(operands[:-1], count, None if raw is None else raw[:-1])
+    return PaintColor("Pattern", components, space, _ref(entry))
+
+
+def _exact_operands(
+    raw_colors: list[_RawColorOp] | None, index: int, operator: bytes
+) -> tuple[Decimal | None, ...] | None:
+    if raw_colors is None:
+        return None
+    if index >= len(raw_colors) or raw_colors[index][0] != operator:
+        raise fail("raw color operators differ from parsed operations")
+    return raw_colors[index][1]
+
+
+def _type3_font(value: PdfObject | None) -> DictionaryObject | None:
+    font = _dictionary(value)
+    return font if font is not None and resolved_get(font, "/Subtype") == "/Type3" else None
+
+
+def _string_bytes(value: PdfObject) -> bytes:
+    if isinstance(value, TextStringObject):
+        return value.original_bytes
+    if isinstance(value, ByteStringObject):
+        return bytes(value)
+    raise fail("text operand is not a string")
+
+
+def _shown_codes(operands: list[PdfObject], operator: bytes) -> bytes:
+    if operator == b"TJ":
+        if len(operands) != 1 or not isinstance(operands[0], ArrayObject):
+            raise fail("text array operand is invalid")
+        return b"".join(
+            _string_bytes(item)
+            for item in operands[0]
+            if isinstance(item, (TextStringObject, ByteStringObject))
+        )
+    if not operands:
+        raise fail("text operand is missing")
+    return _string_bytes(operands[-1])
+
+
+def _difference_names(font: DictionaryObject) -> dict[int, str]:
+    encoding = _dictionary(resolved_get(font, "/Encoding"))
+    differences = resolved_get(encoding, "/Differences") if encoding is not None else None
+    names: dict[int, str] = {}
+    code = -1
+    for item in differences if isinstance(differences, ArrayObject) else ():
+        if isinstance(item, NumberObject):
+            code = int(item)
+        elif isinstance(item, NameObject) and 0 <= code <= _MAX_CODE:
+            names[code] = str(item)
+            code += 1
+    return names
+
+
+def _indirect_entry(dictionary: DictionaryObject | None, key: str) -> IndirectObject:
+    entry = dictionary.raw_get(key) if dictionary is not None and key in dictionary else None
+    if not isinstance(entry, IndirectObject):
+        raise fail("invoked content is not an indirect stream")
+    return entry
+
+
+def _ref(entry: IndirectObject) -> ObjectRef:
+    return ObjectRef(entry.idnum, entry.generation)
+
+
+def _present(dictionary: DictionaryObject, key: str) -> bool:
+    value = dictionary.get(key)
+    return value is not None and not isinstance(value.get_object(), NullObject)
+
+
+def _opaque_image(xobject: StreamObject, state: _State) -> bool:
+    alpha = resolved_get(xobject, "/SMaskInData")
+    in_data = alpha is None or (
+        isinstance(alpha, (int, float)) and not isinstance(alpha, bool) and alpha == 0
+    )
+    return (
+        not _present(xobject, "/SMask")
+        and not _present(xobject, "/Mask")
+        and in_data
+        and state.fill_alpha >= 1
+        and not state.soft_mask
+    )
+
+
+def _form_state(xobject: StreamObject, scope: _Scope, state: _State) -> _State:
+    """Apply a Form's matrix, /BBox clip, and optional and group membership."""
+    result = state.copy()
+    matrix_value = resolved_get(xobject, "/Matrix")
+    matrix = IDENTITY if matrix_value is None else _six(matrix_value)
+    box = _four(resolved_get(xobject, "/BBox"))
+    ctm = compose(matrix, state.ctm) if matrix is not None else None
+    if state.known and ctm is not None and box is not None and finite(ctm):
+        bbox = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
+        result.ctm, result.clips = ctm, (*state.clips, (ctm, bbox))
+    else:
+        result.known = False
+    result.optional = scope.optional(state) or _present(xobject, "/OC")
+    result.grouped = state.grouped or _dictionary(resolved_get(xobject, "/Group")) is not None
+    return result
+
+
+def _six(value: object) -> Matrix | None:
+    resolved = value.get_object() if isinstance(value, PdfObject) else value
+    # Array elements may be indirect numbers, which a Form's /Matrix and /BBox allow.
+    items = (
+        numbers([item.get_object() for item in resolved], 6)
+        if isinstance(resolved, ArrayObject)
+        else None
+    )
+    return None if items is None else (items[0], items[1], items[2], items[3], items[4], items[5])
+
+
+def _four(value: object) -> tuple[float, float, float, float] | None:
+    resolved = value.get_object() if isinstance(value, PdfObject) else value
+    # Array elements may be indirect numbers, which a Form's /Matrix and /BBox allow.
+    items = (
+        numbers([item.get_object() for item in resolved], 4)
+        if isinstance(resolved, ArrayObject)
+        else None
+    )
+    return None if items is None else (items[0], items[1], items[2], items[3])
+
+
+def _geometry(scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes) -> bool:
+    """Track geometry state; return True for an operator that only affects it."""
+    if operator == b"cm":
+        values = numbers(operands, 6)
+        ctm = None if values is None else compose(_matrix(values), state.ctm)
+        if ctm is not None and finite(ctm):
+            state.ctm = ctm
+        else:
+            state.known = False
+    elif operator in _PATH_CONSTRUCTION:
+        scope.path.add(state.ctm, operator, operands)
+    elif operator in {b"W", b"W*"}:
+        scope.pending_clip = True
+    else:
+        return _sequence(scope, state, operands, operator)
+    return True
+
+
+def _sequence(scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes) -> bool:
+    """Track marked-content and text objects; return True for their operators."""
+    if operator in {b"BMC", b"BDC"}:
+        tag = operands[0] if operands else None
+        scope.marked.append(operator == b"BDC" and isinstance(tag, NameObject) and tag == "/OC")
+    elif operator == b"EMC":
+        if scope.marked:
+            scope.marked.pop()
+    elif operator in {b"BT", b"ET"}:
+        # Text shown in modes 4 to 7 adds to the clipping path at ET.
+        state.clipped = state.clipped or (operator == b"ET" and scope.text_clip)
+        scope.text_clip = False
+    else:
+        return False
+    return True
+
+
+class _PageModel:
+    """Model one page and every Form, soft mask, and glyph it executes, without native records."""
+
+    def __init__(
+        self, decoder: IndependentContentDecoder, spaces: SpaceBuilder, *, exact: bool
+    ) -> None:
+        self._decoder = decoder
+        self._spaces = spaces
+        self._exact = exact
+        self.instructions: list[_Operation] = []
+        # cs and CS operators whose color space does not resolve in their own resources.
+        self.unresolved_spaces = 0
+        self.paints: list[_Paint] = []
+        self.shadings: list[_Shading] = []
+        self.images: set[ObjectRef] = set()
+        self.protected_images: set[ObjectRef] = set()
+        self.shading_patterns: set[ObjectRef] = set()
+        self.streams: set[ObjectRef] = set()
+        self.protected: set[ObjectRef] = set()
+        # Indirect ExtGState dictionaries with a /BM entry, by protection role.
+        self.blend_states: set[ObjectRef] = set()
+        self.protected_blend_states: set[ObjectRef] = set()
+        self._active: list[ObjectRef] = []
+        self._glyphs: dict[tuple[ObjectRef, int, int, bool], _GlyphUse] = {}
+        self._masks: set[tuple[ObjectRef, int]] = set()
+        self._fonts: list[DictionaryObject] = []
+        self._next_invocation = 0
+        self.marks = Marks()
+        self._black = _BLACK
+        self._patterns: set[tuple[ObjectRef, int]] = set()
+        # Annotation appearances draw above the page, so they never classify its background.
+        self._annotations = False
+
+    def _font_identity(self, font: DictionaryObject) -> int:
+        for index, known in enumerate(self._fonts):
+            if known is font:
+                return index
+        self._fonts.append(font)
+        return len(self._fonts) - 1
+
+    def run_page(
+        self, inventory: DocumentInventory, page_index: int, *, skip_canvas: bool = False
+    ) -> None:
+        """Model the page Contents and everything they execute, after a planned canvas."""
+        reader = self._decoder.reader
+        resources = (
+            _dictionary(resolved_get(reader.pages[page_index], "/Resources")) or DictionaryObject()
+        )
+        self.streams.update(inventory.page_contents[page_index].streams)
+        operations, decoded = _page_operations(
+            reader, self._decoder, page_index, skip_first=skip_canvas
+        )
+        black = self._initial_black(resources)
+        self._black = black
+        self._run(operations, decoded, _Scope(resources), _State(black, black))
+        self._run_annotations(inventory, page_index)
+
+    def _initial_black(self, resources: DictionaryObject) -> PaintColor:
+        return _initial(_resolved(lambda: self._spaces.device(resources, "DeviceGray")))
+
+    def _run_annotations(self, inventory: DocumentInventory, page_index: int) -> None:
+        """Model each annotation appearance from the default state over its own resources."""
+        reader = self._decoder.reader
+        self._annotations = True
+        for annotation in inventory.page_annotations[page_index].annotations:
+            ref = annotation.ref
+            node = _dictionary(IndirectObject(ref.number, ref.generation, reader))
+            optional = node is not None and _present(node, "/OC")
+            for use in annotation.appearances:
+                stream = _dictionary(
+                    IndirectObject(use.stream.number, use.stream.generation, reader)
+                )
+                own = (
+                    _dictionary(resolved_get(stream, "/Resources")) if stream is not None else None
+                )
+                resources = own or DictionaryObject()
+                black = self._initial_black(resources)
+                self._black = black
+                # Marks are not recorded, so the appearance geometry is not modeled.
+                initial = _State(black, black, known=False, optional=optional)
+                self._enter(use.stream, _Scope(resources), initial)
+
+    def _enter(self, ref: ObjectRef, scope: _Scope, state: _State) -> None:
+        if ref in self._active or len(self._active) >= _MAX_DEPTH:
+            raise fail("content invocation is recursive or too deep")
+        (self.protected if scope.protected else self.streams).add(ref)
+        decoded = self._decoder.decode_stream(ref)
+        content = ContentStream(None, self._decoder.reader)
+        content.set_data(decoded)
+        self._next_invocation += 1
+        scope.invocation = self._next_invocation
+        self._active.append(ref)
+        self._run(content.operations, decoded, scope, state)
+        self._active.pop()
+
+    def _run(
+        self, operations: list[_Operation], decoded: bytes, scope: _Scope, state: _State
+    ) -> None:
+        raw_colors = _raw_color_ops(decoded) if self._exact and not scope.protected else None
+        stack: list[_State] = []
+        color_index = 0
+        for operands, operator in operations:
+            if operator in _COLOR_OPERATORS:
+                raw = (
+                    None if scope.protected else _exact_operands(raw_colors, color_index, operator)
+                )
+                self._color(scope, state, (operands, operator), raw)
+                color_index += 1
+                continue
+            if not scope.protected:
+                self.instructions.append(
+                    ([] if operator == b"INLINE IMAGE" else operands, operator)
+                )
+            if operator == b"q":
+                stack.append(state.copy())
+            elif operator == b"Q" and stack:
+                state = stack.pop()
+            else:
+                self._execute(scope, state, operands, operator)
+        if raw_colors is not None and color_index != len(raw_colors):
+            raise fail("raw color operators differ from parsed operations")
+
+    def _color(
+        self,
+        scope: _Scope,
+        state: _State,
+        operation: _Operation,
+        raw: tuple[Decimal | None, ...] | None,
+    ) -> None:
+        if scope.protected:
+            return
+        if scope.uncolored:
+            raise fail("uncolored glyph sets a color")
+        operands, operator = operation
+        _set_color(state, scope.resources, operands, operator, raw=raw, spaces=self._spaces)
+        if operator.lower() == b"cs":
+            current = state.stroke if operator == b"CS" else state.fill
+            self.unresolved_spaces += isinstance(current.space, SpaceError)
+
+    def _execute(
+        self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+    ) -> None:
+        if _geometry(scope, state, operands, operator) or self._paint(scope, state, operator):
+            return
+        if operator == b"Tr" and len(operands) == 1 and isinstance(operands[0], NumberObject):
+            state.render_mode = int(operands[0])
+        elif operator == b"Tf" and operands:
+            state.font = _type3_font(_resource(scope.resources, "/Font", operands[0]))
+        elif operator == b"gs" and len(operands) == 1:
+            self._graphics_state(scope, state, operands[0])
+        elif operator == b"d1" and scope.glyph:
+            scope.uncolored = True
+        elif operator == b"Do":
+            self._xobject(scope, state, operands)
+        elif operator == b"INLINE IMAGE":
+            self._inline_image(scope, state, operands)
+        else:
+            self._show_or_shade(scope, state, operands, operator)
+
+    def _inline_image(self, scope: _Scope, state: _State, operands: object) -> None:
+        settings = operands.get("settings") if isinstance(operands, dict) else None
+        mask = (
+            resolved_get(settings, "/IM", resolved_get(settings, "/ImageMask"))
+            if isinstance(settings, DictionaryObject)
+            else None
+        )
+        stencil = isinstance(mask, BooleanObject) and mask.value
+        # A stencil paints with the inherited fill color, so an uncolored glyph may hold one.
+        if scope.uncolored and not stencil:
+            raise fail("image inside an uncolored glyph")
+        if not scope.protected:
+            square = unit_square(state.ctm) if state.known else None
+            if stencil:
+                self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
+            else:
+                self._mark(
+                    scope,
+                    state,
+                    None,
+                    "image",
+                    square,
+                    opaque=state.fill_alpha >= 1 and not state.soft_mask,
+                )
+
+    def _show_or_shade(
+        self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+    ) -> None:
+        if operator == b"sh" and len(operands) == 1 and isinstance(operands[0], NameObject):
+            self._shade(scope, state, operands[0])
+        elif operator in _TEXT_SHOWS:
+            self._show(scope, state, operands, operator)
+
+    def _shade(self, scope: _Scope, state: _State, name: NameObject) -> None:
+        entry = _indirect_entry(_dictionary(resolved_get(scope.resources, "/Shading")), name)
+        shading = _dictionary(entry)
+        if shading is None:
+            raise fail("shading resource is invalid")
+        self.shadings.append(_Shading(_ref(entry), "shading", shading, scope.protected))
+        self._mark(scope, state, None, "shading", None)
+
+    def _paint(self, scope: _Scope, state: _State, operator: bytes) -> bool:
+        """End a path with a painting or no-op operator; return False for other operators."""
+        if operator in _PATH_PAINTS:
+            kind, fill, stroke = _PATH_PAINTS[operator]
+            bounds, single = scope.path.close(known=state.known)
+            paint = (state.fill if fill else None, state.stroke if stroke else None)
+            self._add(scope, state, kind, *paint, bounds=bounds, single=single)
+        elif operator == b"n":
+            scope.path.close(known=state.known)
+        else:
+            return False
+        self._apply_clip(scope, state)
+        return True
+
+    @staticmethod
+    def _apply_clip(scope: _Scope, state: _State) -> None:
+        state.clipped = state.clipped or scope.pending_clip
+        scope.pending_clip = False
+
+    def _mark(  # noqa: PLR0913 - one visible mark and its geometry
+        self,
+        scope: _Scope,
+        state: _State,
+        paint: int | None,
+        kind: str,
+        bounds: tuple[float, float, float, float] | None,
+        *,
+        single: bool = False,
+        opaque: bool = False,
+        pattern: bool = False,
+    ) -> None:
+        if self._annotations:
+            return
+        self.marks.marks.append(Mark(paint, kind, bounds, opaque, scope.glyph))
+        if self.marks.first is not None:
+            return
+        fill = paint is not None and kind == "path_fill" and not scope.glyph and not pattern
+        self.marks.first = FirstMark(
+            paint=paint if fill else None,
+            fill=fill,
+            known=state.known and not scope.glyph,
+            single_rect=fill and single,
+            ctm=state.ctm,
+            rect=scope.path.rect,
+            clips=state.clips,
+            clipped=state.clipped,
+            transparent=state.fill_alpha < 1 or state.soft_mask,
+            optional=scope.optional(state),
+            grouped=state.grouped,
+        )
+
+    def _add(  # noqa: PLR0913 - a paint, its colors, and its geometry
+        self,
+        scope: _Scope,
+        state: _State,
+        kind: str,
+        fill: PaintColor | None,
+        stroke: PaintColor | None,
+        *,
+        bounds: tuple[float, float, float, float] | None = None,
+        single: bool = False,
+    ) -> None:
+        """Record a paint, then run the tiling patterns its colors use."""
+        self._record(scope, state, kind, (fill, stroke), bounds=bounds, single=single)
+        for color in (fill, stroke):
+            if color is not None and color.family == "Pattern":
+                self._pattern(scope, state, color, kind)
+
+    def _pattern(self, scope: _Scope, state: _State, color: PaintColor, kind: str) -> None:
+        """Run a pattern cell once per invocation, like the native interpreter."""
+        if color.pattern is None:
+            raise fail("a paint uses no pattern")
+        if scope.glyph:
+            raise fail("pattern inside a Type 3 glyph")
+        reader = self._decoder.reader
+        reference = IndirectObject(color.pattern.number, color.pattern.generation, reader)
+        cell = _dictionary(reference) or DictionaryObject()
+        if resolved_get(cell, "/PatternType") == _SHADING_PATTERN:
+            shading_ref = cell.raw_get("/Shading")
+            # A direct shading is identified, and revised, through its pattern.
+            identity = color.pattern
+            if isinstance(shading_ref, IndirectObject):
+                identity = _ref(shading_ref)
+            elif not isinstance(shading_ref, DictionaryObject) or isinstance(
+                shading_ref, StreamObject
+            ):
+                raise fail("pattern shading is not indirect")
+            shading = _dictionary(shading_ref)
+            if shading is None:
+                raise fail("pattern shading is invalid")
+            self.shadings.append(_Shading(identity, kind, shading, scope.protected))
+            self.shading_patterns.add(color.pattern)
+            return
+        key = (color.pattern, scope.invocation)
+        if key in self._patterns or color.pattern in self._active:
+            return
+        self._patterns.add(key)
+        colored = color.space == PatternSpace()
+        cell_scope = _Scope(
+            _own_resources(cell, scope.resources), protected=scope.protected or not colored
+        )
+        initial = _State(self._black, self._black, known=False, optional=scope.optional(state))
+        self._enter(color.pattern, cell_scope, initial)
+
+    def _record(  # noqa: PLR0913 - a paint, its colors, and its geometry
+        self,
+        scope: _Scope,
+        state: _State,
+        kind: str,
+        colors: tuple[PaintColor | None, PaintColor | None],
+        *,
+        bounds: tuple[float, float, float, float] | None,
+        single: bool,
+    ) -> None:
+        """Record a paint; a glyph's channels that use the text colors belong to the text."""
+        fill, stroke = colors
+        if fill == _INHERITED:
+            scope.uses.fill = True
+            fill = None
+        if stroke == _INHERITED:
+            scope.uses.stroke = True
+            stroke = None
+        if scope.protected or (fill is None and stroke is None):
+            return
+        self.paints.append(_Paint("text" if scope.glyph else kind, fill, stroke))
+        # A pattern fill covers like a fill but is never a provable solid background.
+        pattern = fill is not None and fill.family == "Pattern"
+        self._mark(scope, state, len(self.paints) - 1, kind, bounds, single=single, pattern=pattern)
+
+    def _graphics_state(self, scope: _Scope, state: _State, name: PdfObject) -> None:
+        graphics = _dictionary(_resource(scope.resources, "/ExtGState", name))
+        if graphics is None:
+            raise fail("missing graphics state")
+        self._blend_state(scope, graphics, name)
+        if "/ca" in graphics:
+            alpha = graphics["/ca"]
+            # An unreadable alpha counts as transparent.
+            state.fill_alpha = (
+                float(alpha) if isinstance(alpha, (NumberObject, FloatObject)) else 0.0
+            )
+        if "/SMask" in graphics:
+            mask_name = graphics["/SMask"]
+            state.soft_mask = not (isinstance(mask_name, NameObject) and mask_name == "/None")
+        font = resolved_get(graphics, "/Font")
+        if isinstance(font, ArrayObject) and font:
+            state.font = _type3_font(font[0])
+        mask = _dictionary(resolved_get(graphics, "/SMask"))
+        if mask is None:
+            return
+        if scope.glyph:
+            raise fail("soft mask inside a Type 3 glyph")
+        entry = _indirect_entry(mask, "/G")
+        ref = _ref(entry)
+        key = (ref, scope.invocation)
+        if key in self._masks or ref in self._active:
+            return
+        self._masks.add(key)
+        group = _dictionary(entry) or DictionaryObject()
+        resources = _own_resources(group, scope.resources)
+        self._enter(ref, _Scope(resources, protected=True), _State())
+
+    def _blend_state(self, scope: _Scope, graphics: DictionaryObject, name: PdfObject) -> None:
+        if "/BM" not in graphics:
+            return
+        states = _dictionary(resolved_get(scope.resources, "/ExtGState"))
+        entry = states.raw_get(name) if states is not None and name in states else None
+        if isinstance(entry, IndirectObject):
+            roles = self.protected_blend_states if scope.protected else self.blend_states
+            roles.add(_ref(entry))
+
+    def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
+        if len(operands) != 1 or not isinstance(operands[0], NameObject):
+            raise fail("XObject operand is invalid")
+        entry = _indirect_entry(_dictionary(resolved_get(scope.resources, "/XObject")), operands[0])
+        xobject = entry.get_object()
+        if not isinstance(xobject, StreamObject):
+            raise fail("XObject is not a stream")
+        if resolved_get(xobject, "/Subtype") == "/Image":
+            (self.protected_images if scope.protected else self.images).add(_ref(entry))
+            square = unit_square(state.ctm) if state.known else None
+            if stencil_mask(xobject):
+                self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
+            elif scope.uncolored:
+                raise fail("image in an uncolored glyph")
+            elif not scope.protected:
+                opaque = _opaque_image(xobject, state)
+                self._mark(scope, state, None, "image", square, opaque=opaque)
+            return
+        if resolved_get(xobject, "/Subtype") != "/Form" or scope.glyph:
+            raise fail("unsupported XObject invocation")
+        resources = _own_resources(xobject, scope.resources)
+        form_scope = _Scope(resources, protected=scope.protected)
+        self._enter(_ref(entry), form_scope, _form_state(xobject, scope, state))
+
+    def _show(
+        self, scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+    ) -> None:
+        if scope.glyph:
+            raise fail("text inside a Type 3 glyph")
+        if state.render_mode >= _CLIPPING_TEXT_MODE:
+            scope.text_clip = True
+        if state.font is None:
+            mode = state.render_mode
+            fill = state.fill if mode in _FILL_MODES else None
+            stroke = state.stroke if mode in _STROKE_MODES else None
+            self._add(scope, state, "text", fill, stroke)
+            return
+        if state.render_mode != 0:
+            raise fail("Type 3 text uses an unqualified rendering mode")
+        uses = _GlyphUse()
+        for code in dict.fromkeys(_shown_codes(operands, operator)):
+            glyph = self._glyph(scope, state.font, code)
+            uses.fill = uses.fill or glyph.fill
+            uses.stroke = uses.stroke or glyph.stroke
+        self._add(
+            scope,
+            state,
+            "text",
+            state.fill if uses.fill else None,
+            state.stroke if uses.stroke else None,
+        )
+
+    def _glyph(self, scope: _Scope, font: DictionaryObject, code: int) -> _GlyphUse:
+        name = _difference_names(font).get(code)
+        if name is None:
+            raise fail("Type 3 code has no glyph name")
+        entry = _indirect_entry(_dictionary(resolved_get(font, "/CharProcs")), name)
+        key = (_ref(entry), scope.invocation, self._font_identity(font), scope.protected)
+        if key not in self._glyphs:
+            resources = _own_resources(font, scope.resources)
+            glyph = _Scope(resources, glyph=True, protected=scope.protected)
+            # The text matrix is not modeled, so glyph geometry is unknown.
+            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED, known=False))
+            self._glyphs[key] = glyph.uses
+        return self._glyphs[key]
+
+
+def _same_color(actual: PaintColor | None, expected: PaintColor | None, tolerance: float) -> bool:
+    if actual is None or expected is None:
+        return actual is expected
+    same_space = (_space_key(actual.space), actual.pattern) == (
+        _space_key(expected.space),
+        expected.pattern,
+    )
+    return (
+        actual.family == expected.family
+        and same_space
+        and all(
+            abs(float(a) - float(b)) <= tolerance
+            for a, b in zip(actual.components, expected.components, strict=True)
+        )
+    )
+
+
+def _space_key(space: Space | SpaceError | None) -> object:
+    """Return a key under which equal spaces of the original and candidate compare equal."""
+    if isinstance(space, SpaceError):
+        return ("error", str(space))
+    if space is None or isinstance(space, (DeviceSpace, CieSpace, PatternSpace)):
+        return space
+    if isinstance(space, IndexedSpace):
+        return ("Indexed", space.base, space.hival, space.lookup)
+    # Resource objects are byte-verified, so the tint transform needs no comparison here.
+    return (space.family, space.channels, space.alternate, space.function is None)
+
+
+def _converted(color: PaintColor | None) -> bool:
+    return (
+        color is not None
+        and color.space is not None
+        and not isinstance(color.space, SpaceError)
+        and bool(cie_specs(color.space))
+    )
+
+
+class _Screens:
+    """Map colors of the original and candidate to equivalent screen colors."""
+
+    def __init__(self, tables: tuple[ScreenTable, ScreenTable]) -> None:
+        self._tables = tables
+
+    @classmethod
+    def load(
+        cls,
+        spaces: tuple[SpaceBuilder, SpaceBuilder],
+        models: tuple[list[_PageModel], list[_PageModel]],
+        policy: InspectionPolicy,
+        canvases: Sequence[tuple[DeviceSpace, tuple[Decimal, ...]]] = (),
+    ) -> _Screens:
+        """Convert paint colors of each side, and candidate canvas colors, in its own data."""
+        tables = []
+        for side_index, (builder, side) in enumerate(zip(spaces, models, strict=True)):
+            colors: list[tuple[Space, tuple[Decimal, ...]]] = [*(canvases if side_index else ())]
+            colors += [
+                (color.space, color.components)
+                for model in side
+                for paint in model.paints
+                for color in (paint.fill, paint.stroke)
+                if color is not None
+                and color.space is not None
+                and not isinstance(color.space, SpaceError)
+            ]
+            table = ScreenTable(policy)
+            load_colors(table, builder, colors)
+            tables.append(table)
+        return cls((tables[0], tables[1]))
+
+    def screen(self, color: PaintColor, side: int) -> PaintColor:
+        """Return the equivalent screen color of a resolved color."""
+        if color.space is None or isinstance(color.space, SpaceError):
+            raise fail("a selected color has no resolved color space")
+        try:
+            value = screen_color(self._tables[side], color.space, color.components)
+        except SpaceError as error:
+            raise fail(str(error)) from error
+        if value is None:
+            raise fail("a selected color has no screen color")
+        return PaintColor(value.family, value.components)
+
+
+def _matrix(values: tuple[float, ...]) -> Matrix:
+    return (values[0], values[1], values[2], values[3], values[4], values[5])
+
+
+def _page_operations(
+    reader: PdfReader, decoder: IndependentContentDecoder, page_index: int, *, skip_first: bool
+) -> tuple[list[_Operation], bytes]:
+    content = ContentStream(None, reader)
+    streams = decoder.decode_page(page_index)
+    decoded = b"\n".join(streams[1:] if skip_first else streams)
+    content.set_data(decoded)
+    return content.operations, decoded
+
+
+def _raw_color_ops(decoded: bytes) -> list[_RawColorOp]:
+    """Read exact numeric operands while pypdf independently parses the instructions."""
+    stream = BytesIO(decoded)
+    operands: list[Decimal | None] = []
+    colors: list[_RawColorOp] = []
+    while token := stream.read(1):
+        if token[0] in WHITESPACE:
+            continue
+        if token == b"%":
+            skip_comment(stream)
+            continue
+        if token.isalpha() or token in (b"'", b'"'):
+            start = stream.tell() - 1
+            operator = read_word(stream, token)
+            if operator == b"BI":
+                try:
+                    read_inline_image(stream, start, max_lzw_clear_codes=INLINE_MAX_CLEAR_CODES)
+                except ValueError as error:
+                    raise fail(str(error)) from error
+                operands.clear()
+                continue
+            if operator in _COLOR_OPERATORS:
+                colors.append((operator, tuple(operands)))
+            operands.clear()
+            continue
+        stream.seek(-1, 1)
+        operands.append(_exact_number(stream))
+    return colors
+
+
+def _exact_number(stream: BytesIO) -> Decimal | None:
+    """Read one operand and return its exact value when it is a number."""
+    start = stream.tell()
+    try:
+        read_operand(stream)
+    except ValueError as error:
+        raise fail(str(error)) from error
+    raw = stream.getvalue()[start : stream.tell()]
+    return Decimal(raw.decode("ascii")) if _NUMBER.fullmatch(raw) else None
+
+
+def _check_structure(original: _PageModel, candidate: _PageModel) -> None:
+    """Require equal non-color instructions and no new unresolvable color space names."""
+    if candidate.instructions != original.instructions:
+        raise fail("non-color instructions differ")
+    if candidate.unresolved_spaces > original.unresolved_spaces:
+        raise fail("an edited color space name does not resolve")
+
+
+def _compare_page(
+    models: tuple[_PageModel, _PageModel],
+    plan: TransformPlan,
+    background: int | None,
+    screens: _Screens,
+    *,
+    selected: bool = True,
+) -> None:
+    """Compare paints; the background operation changes only the proven background paint."""
+    original, candidate = models
+    _check_structure(original, candidate)
+    operation = plan.operation
+    # Equal non-color instructions over unchanged resources yield the same paint uses.
+    for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):
+        # Unselected paints keep their exact color, so they need no screen conversion.
+        kept = (
+            not selected or index != background
+            if isinstance(operation, Background)
+            else not selected or not plan.selector.selects(before.kind)
+        )
+        for raw_source, raw_actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
+            if raw_source is not None and raw_source.pattern in original.shading_patterns:
+                if raw_source != raw_actual:
+                    raise fail("shading pattern selection changed")
+                continue
+            # A Separation or DeviceN color that names only None paints nothing to change.
+            nothing = (
+                raw_source is not None
+                and raw_source.space is not None
+                and not isinstance(raw_source.space, SpaceError)
+                and has_no_own_color(raw_source.space)
+            )
+            if raw_source is None or kept or nothing:
+                expected, actual, tolerance = raw_source, raw_actual, _TOLERANCE
+            else:
+                source = screens.screen(raw_source, 0)
+                expected = (
+                    target_color(source, operation.color)
+                    if isinstance(operation, Background)
+                    else expected_color(source, operation)
+                )
+                actual = screens.screen(raw_actual, 1) if raw_actual is not None else None
+                converted = _converted(raw_source) or _converted(raw_actual)
+                tolerance = float(SCREEN_TOLERANCE) if converted else _TOLERANCE
+            if not _same_color(actual, expected, tolerance):
+                raise fail("paint color differs from the requested operation")
+
+
+def _shading_refs(shading: _Shading) -> set[ObjectRef]:
+    """Collect the shading and indirect functions whose revisions affect this use."""
+    refs = {shading.ref}
+    pending = [shading.value.raw_get("/Function") if "/Function" in shading.value else None]
+    seen: set[ObjectRef] = set()
+    while pending:
+        value = pending.pop()
+        if isinstance(value, IndirectObject):
+            ref = _ref(value)
+            if ref in seen:
+                continue
+            seen.add(ref)
+            refs.add(ref)
+            value = value.get_object()
+        if isinstance(value, ArrayObject):
+            pending.extend(value)
+        elif (
+            isinstance(value, DictionaryObject)
+            and resolved_get(value, "/FunctionType") == _STITCHING_FUNCTION
+        ):
+            pending.append(resolved_get(value, "/Functions"))
+    return refs
+
+
+def _function_values(
+    shading: _Shading, decoder: IndependentContentDecoder, inputs: tuple[float, ...]
+) -> tuple[float, ...]:
+    """Evaluate a shading's functions with this reader's decoded stream bytes."""
+    entry = resolved_get(shading.value, "/Function")
+    if not isinstance(entry, PdfObject):
+        raise fail("shading has no function")
+
+    def read(stream: StreamObject) -> bytes:
+        ref = stream.indirect_reference
+        if ref is None:
+            raise fail("function stream is not indirect")
+        return decoder.decode_stream(ObjectRef(ref.idnum, ref.generation))
+
+    try:
+        functions = entry if isinstance(entry, ArrayObject) else [entry]
+        return tuple(value for item in functions for value in parse_function(item, read)(inputs))
+    except FunctionError as error:
+        raise fail(str(error)) from error
+
+
+def _check_shading_background(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    original = resolved_get(first, "/Background")
+    if original is None:
+        return
+    updated = resolved_get(second, "/Background")
+    if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
+        raise fail("shading background differs")
+    for index, (old, new) in enumerate(zip(original, updated, strict=True)):
+        expected = 1 - float(old) if target is None else float(target[index])
+        if abs(float(new) - expected) > _TOLERANCE:
+            raise fail("shading background differs")
+
+
+def _check_mesh_decode(
+    before: _Shading,
+    after: _Shading,
+    target: tuple[Decimal, ...] | None,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    if decoders[0].decode_stream(before.ref) != decoders[1].decode_stream(after.ref):
+        raise fail("mesh packed data changed")
+    original = resolved_get(before.value, "/Decode")
+    updated = resolved_get(after.value, "/Decode")
+    if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
+        raise fail("mesh Decode differs")
+    for index, (old, new) in enumerate(zip(original, updated, strict=True)):
+        expected = float(old)
+        if resolved_get(before.value, "/Function") is None and index >= _MESH_COORDINATE_VALUES:
+            channel = (index - _MESH_COORDINATE_VALUES) // 2
+            expected = 1 - expected if target is None else float(target[channel])
+        if abs(float(new) - expected) > _TOLERANCE:
+            raise fail("mesh color Decode differs")
+
+
+def _check_shading_function(
+    before: _Shading,
+    after: _Shading,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    original = resolved_get(before.value, "/Function")
+    if not isinstance(original, PdfObject):
+        return
+    function = original[0] if isinstance(original, ArrayObject) else original
+
+    def read(stream: StreamObject) -> bytes:
+        ref = stream.indirect_reference
+        if ref is None:
+            raise fail("function stream is not indirect")
+        return decoders[0].decode_stream(ObjectRef(ref.idnum, ref.generation))
+
+    parsed = parse_function(function, read)
+    values = [(low, (low + high) / 2, high) for low, high in parsed.domain]
+    for inputs in itertools.product(*values):
+        old = _function_values(before, decoders[0], inputs)
+        new = _function_values(after, decoders[1], inputs)
+        if len(old) != channels or len(new) != channels:
+            raise fail("shading function output count differs")
+        for index, (source, actual) in enumerate(zip(old, new, strict=True)):
+            expected = 1 - min(max(source, 0), 1) if target is None else float(target[index])
+            if abs(actual - expected) > _TOLERANCE:
+                raise fail("shading function color differs")
+
+
+def _same_raw_entry(first: PdfObject, second: PdfObject) -> bool:
+    if isinstance(first, IndirectObject) or isinstance(second, IndirectObject):
+        return (
+            isinstance(first, IndirectObject)
+            and isinstance(second, IndirectObject)
+            and (first.idnum, first.generation) == (second.idnum, second.generation)
+        )
+    if isinstance(first, ArrayObject) or isinstance(second, ArrayObject):
+        return (
+            isinstance(first, ArrayObject)
+            and isinstance(second, ArrayObject)
+            and len(first) == len(second)
+            and all(_same_raw_entry(old, new) for old, new in zip(first, second, strict=True))
+        )
+    if isinstance(first, DictionaryObject) or isinstance(second, DictionaryObject):
+        return (
+            isinstance(first, DictionaryObject)
+            and isinstance(second, DictionaryObject)
+            and set(first) == set(second)
+            and all(_same_raw_entry(first.raw_get(key), second.raw_get(key)) for key in first)
+        )
+    return first == second
+
+
+def _function_array(value: object, count: int) -> tuple[float, ...]:
+    if not isinstance(value, ArrayObject) or len(value) != count:
+        raise fail("shading function numeric array differs")
+    try:
+        return tuple(float(item) for item in value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise fail("shading function numeric array is invalid") from error
+
+
+def _check_mapped_values(
+    old: tuple[float, ...],
+    new: tuple[float, ...],
+    target: tuple[Decimal, ...] | None,
+    *,
+    pairs: bool = False,
+    range_values: bool = False,
+) -> None:
+    for index, (source, actual) in enumerate(zip(old, new, strict=True)):
+        if target is not None:
+            channel = index // 2 if pairs or range_values else index
+            expected = float(target[channel])
+        elif range_values:
+            other = index + 1 if index % 2 == 0 else index - 1
+            expected = 1 - old[other]
+        else:
+            expected = 1 - source
+        if abs(actual - expected) > _TOLERANCE:
+            raise fail("shading function entries are not an affine rewrite")
+
+
+def _check_function_range(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    original = resolved_get(first, "/Range")
+    if original is None:
+        if resolved_get(second, "/Range") is not None:
+            raise fail("shading function gained a range")
+        return
+    old = _function_array(original, 2 * channels)
+    new = _function_array(resolved_get(second, "/Range"), 2 * channels)
+    _check_mapped_values(old, new, target, range_values=True)
+
+
+def _check_function_shape(first: DictionaryObject, second: DictionaryObject, kind: int) -> None:
+    allowed = {
+        0: {"/Decode", "/Range"},
+        _EXPONENTIAL_FUNCTION: {"/C0", "/C1", "/Range"},
+        # Stitching children are compared one by one; direct ones may be written inline.
+        _STITCHING_FUNCTION: {"/Range", "/Functions"},
+        _CALCULATOR_FUNCTION: {"/Range"},
+    }.get(kind)
+    if allowed is None:
+        raise fail("unsupported shading function type")
+    if isinstance(first, StreamObject):
+        allowed.update({"/Length", "/Filter", "/DecodeParms"})
+    if set(first) - allowed != set(second) - allowed or any(
+        not _same_raw_entry(first.raw_get(key), second.raw_get(key))
+        for key in first
+        if key not in allowed
+    ):
+        raise fail("shading function structure differs")
+
+
+def _check_sampled_function(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    original_decode = resolved_get(first, "/Decode", resolved_get(first, "/Range"))
+    old = _function_array(original_decode, 2 * channels)
+    new = _function_array(resolved_get(second, "/Decode"), 2 * channels)
+    _check_mapped_values(old, new, target, pairs=True)
+
+
+def _check_exponential_function(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+) -> None:
+    for name, default in (("/C0", 0), ("/C1", 1)):
+        original = first.get(name, ArrayObject([default] * channels))
+        old = _function_array(original, channels)
+        new = _function_array(second.get(name), channels)
+        _check_mapped_values(old, new, target)
+
+
+def _check_stitching_children(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+    depth: int,
+) -> None:
+    children = resolved_get(first, "/Functions")
+    updated = resolved_get(second, "/Functions")
+    children = children.get_object() if isinstance(children, IndirectObject) else children
+    updated = updated.get_object() if isinstance(updated, IndirectObject) else updated
+    if (
+        not isinstance(children, ArrayObject)
+        or not isinstance(updated, ArrayObject)
+        or len(children) != len(updated)
+    ):
+        raise fail("stitching function children differ")
+    for old, new in zip(children, updated, strict=True):
+        _check_function_structure(old, new, channels, target, depth + 1)
+
+
+def _function_pair(
+    first: PdfObject, second: PdfObject
+) -> tuple[DictionaryObject, DictionaryObject, int]:
+    if (
+        isinstance(first, IndirectObject) or isinstance(second, IndirectObject)
+    ) and not _same_raw_entry(first, second):
+        raise fail("shading function reference differs")
+    original = first.get_object()
+    updated = second.get_object()
+    if not isinstance(original, DictionaryObject) or not isinstance(updated, DictionaryObject):
+        raise fail("shading function dictionary differs")
+    kind = resolved_get(original, "/FunctionType")
+    if not isinstance(kind, int) or kind != resolved_get(updated, "/FunctionType"):
+        raise fail("shading function type differs")
+    return original, updated, kind
+
+
+def _check_function_array(
+    first: ArrayObject,
+    second: PdfObject,
+    target: tuple[Decimal, ...] | None,
+    depth: int,
+) -> None:
+    if not isinstance(second, ArrayObject) or len(first) != len(second):
+        raise fail("shading function array differs")
+    for index, (old, new) in enumerate(zip(first, second, strict=True)):
+        child_target = None if target is None else (target[index],)
+        _check_function_structure(old, new, 1, child_target, depth + 1)
+
+
+def _check_function_structure(
+    first: PdfObject,
+    second: PdfObject,
+    channels: int,
+    target: tuple[Decimal, ...] | None,
+    depth: int = 0,
+) -> None:
+    if depth > _MAX_FUNCTION_DEPTH:
+        raise fail("shading function nesting is too deep")
+    if isinstance(first, ArrayObject):
+        _check_function_array(first, second, target, depth)
+        return
+    original, updated, kind = _function_pair(first, second)
+    _check_function_shape(original, updated, kind)
+    _check_function_range(original, updated, channels, target)
+    if kind == 0:
+        _check_sampled_function(original, updated, channels, target)
+    elif kind == _EXPONENTIAL_FUNCTION:
+        _check_exponential_function(original, updated, channels, target)
+    elif kind == _STITCHING_FUNCTION:
+        _check_stitching_children(original, updated, channels, target, depth)
+
+
+def _compare_shading(
+    before: _Shading,
+    after: _Shading,
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    """Check unchanged geometry and the requested affine color map independently."""
+    if before.ref != after.ref or before.kind != after.kind or before.protected != after.protected:
+        raise fail("shading resource selection changed")
+    first, second = before.value, after.value
+    allowed = {"/Function", "/Decode", "/Background"}
+    if isinstance(first, StreamObject):
+        allowed.update({"/Length", "/Filter", "/DecodeParms"})
+    if set(first) - allowed != set(second) - allowed or any(
+        not _same_raw_entry(first.raw_get(key), second.raw_get(key))
+        for key in first
+        if key not in allowed
+    ):
+        raise fail("shading geometry or color space changed")
+    if before.protected or not plan.selector.shadings or not plan.selector.selects(before.kind):
+        return
+    if isinstance(plan.operation, Background):
+        return
+    channels = 1 if resolved_get(first, "/ColorSpace") == "/DeviceGray" else 3
+    target = (
+        ColorValue.from_rgb8(
+            plan.operation.target, "DeviceGray" if channels == 1 else "DeviceRGB"
+        ).components
+        if isinstance(plan.operation, SetColor)
+        else None
+    )
+    _check_shading_background(first, second, target)
+    if resolved_get(first, "/ShadingType") in _MESH_TYPES:
+        _check_mesh_decode(before, after, target, decoders)
+    if "/Function" in first:
+        _check_function_structure(
+            first.raw_get("/Function"), second.raw_get("/Function"), channels, target
+        )
+    _check_shading_function(before, after, channels, target, decoders)
+
+
+def _canvas_color(plan: TransformPlan, kind: Classification) -> tuple[int, int, int] | None:
+    """Return the canvas color the operation requires on a page of this classification."""
+    operation = plan.operation
+    if isinstance(operation, Background):
+        if kind == "ambiguous":
+            raise fail("an accepted background plan has an ambiguous page")
+        return operation.color if kind == "implicit" else None
+    if isinstance(operation, Invert) and operation.canvas == "invert" and kind != "explicit":
+        return (0, 0, 0)
+    return None
+
+
+def _check_canvas(
+    decoder: IndependentContentDecoder,
+    canvas: PageCanvas,
+    geometry: PageGeometry | None,
+    color: tuple[int, int, int],
+    *,
+    tagged: bool,
+) -> None:
+    if geometry is None:
+        raise fail("a page without valid boxes has a canvas")
+    content = ContentStream(None, decoder.reader)
+    content.set_data(decoder.decode_stream(canvas.stream))
+    check_canvas_program(content, geometry, color, tagged=tagged)
+
+
+def _page_canvas(  # noqa: PLR0913 - one page's canvas and its expectations
+    candidate: tuple[IndependentContentDecoder, SpaceBuilder],
+    page_index: int,
+    canvas: PageCanvas | None,
+    geometry: PageGeometry | None,
+    color: tuple[int, int, int] | None,
+    *,
+    tagged: bool,
+) -> list[tuple[DeviceSpace, tuple[int, int, int]]]:
+    """Check a page's canvas and return its color when a DefaultRGB space remaps it."""
+    if (canvas is None) != (color is None):
+        raise fail("canvas pages differ from the background classification")
+    if canvas is None or color is None:
+        return []
+    decoder, builder = candidate
+    _check_canvas(decoder, canvas, geometry, color, tagged=tagged)
+    device = _canvas_space(decoder, builder, page_index)
+    return [] if device.default is None else [(device, color)]
+
+
+def _canvas_space(
+    decoder: IndependentContentDecoder, builder: SpaceBuilder, page_index: int
+) -> DeviceSpace:
+    """Return DeviceRGB with the DefaultRGB space of a candidate page, if any."""
+    resources = _dictionary(resolved_get(decoder.reader.pages[page_index], "/Resources"))
+    try:
+        return builder.device(resources, "DeviceRGB")
+    except SpaceError as error:
+        raise fail(str(error)) from error
+
+
+def _canvas_components(color: tuple[int, int, int]) -> tuple[Decimal, ...]:
+    return ColorValue.from_rgb8(color, "DeviceRGB").components
+
+
+def _compare_protected(
+    original: _PageModel,
+    candidate: _PageModel,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    if (
+        original.images != candidate.images
+        or original.protected_images != candidate.protected_images
+    ):
+        raise fail("image uses or protected roles changed")
+    if original.protected != candidate.protected:
+        raise fail("soft-mask content references differ")
+    for ref in sorted(original.protected, key=lambda item: (item.number, item.generation)):
+        if decoders[0].decode_stream(ref) != decoders[1].decode_stream(ref):
+            raise fail("soft-mask content changed")
+
+
+def _check_page_shadings(
+    models: tuple[_PageModel, _PageModel],
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    refs: tuple[set[ObjectRef], set[ObjectRef]],
+    *,
+    selected_page: bool = True,
+) -> bool:
+    original, updated = models
+    selected_refs, changed_refs = refs
+    if len(original.shadings) != len(updated.shadings):
+        raise fail("shading uses differ")
+    for before, after in zip(original.shadings, updated.shadings, strict=True):
+        if selected_page:
+            _compare_shading(before, after, plan, decoders)
+        elif changed_refs & _shading_refs(before):
+            raise fail("unselected page shading was revised")
+        selected = (
+            selected_page
+            and not before.protected
+            and not isinstance(plan.operation, Background)
+            and plan.selector.shadings
+            and plan.selector.selects(before.kind)
+        )
+        if selected:
+            selected_refs.update(_shading_refs(before))
+        elif changed_refs & _shading_refs(before):
+            raise fail("unselected shading was revised")
+    return any(changed_refs & _shading_refs(shading) for shading in original.shadings)
+
+
+def _calculator_suffixes(operation: ColorOperation, outputs: int) -> set[bytes]:
+    if isinstance(operation, Invert):
+        return {(b" 1 exch sub " + str(outputs).encode() + b" -1 roll") * outputs}
+    if not isinstance(operation, SetColor):
+        raise fail("calculator rewrite has no affine operation")
+    rgb = ColorValue.from_rgb8(operation.target, "DeviceRGB").components
+    gray = ColorValue.from_rgb8(operation.target, "DeviceGray").components
+    targets = (rgb, gray) if outputs == 1 else (rgb,)
+    suffixes = {
+        b" pop" * outputs + b" " + b" ".join(format_number(item) for item in target)
+        for target in targets
+        if len(target) == outputs
+    }
+    if outputs == 1:
+        suffixes.update(b" pop " + format_number(item) for item in rgb)
+    return suffixes
+
+
+def _check_calculator_revisions(
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
+    """Require calculator rewrites to append only the affine output transform."""
+
+    def read(stream: StreamObject) -> bytes:
+        indirect = stream.indirect_reference
+        if indirect is None:
+            raise fail("calculator function is not indirect")
+        return decoders[0].decode_stream(ObjectRef(indirect.idnum, indirect.generation))
+
+    for revision in plan.object_revisions:
+        ref = revision.ref
+        value = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+        if (
+            not isinstance(value, StreamObject)
+            or resolved_get(value, "/FunctionType") != _CALCULATOR_FUNCTION
+        ):
+            continue
+        function = parse_function(value, read)
+        original = decoders[0].decode_stream(ref).rstrip()
+        updated = decoders[1].decode_stream(ref)
+        if not original.endswith(b"}"):
+            raise fail("calculator program has no closing brace")
+        suffixes = _calculator_suffixes(plan.operation, function.outputs)
+        if updated not in {original[:-1] + suffix + b" }" for suffix in suffixes}:
+            raise fail("calculator program differs from affine rewrite")
+
+
+def _blend_names(value: object) -> tuple[str, ...]:
+    if isinstance(value, NameObject):
+        return (str(value),)
+    if isinstance(value, ArrayObject) and all(isinstance(item, NameObject) for item in value):
+        return tuple(str(item) for item in value)
+    raise fail("blend mode is not a name or name array")
+
+
+def _check_blend_revisions(
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    originals: list[_PageModel],
+) -> set[ObjectRef]:
+    """Check that inverted content blends with the dual modes and other uses keep theirs."""
+    states = set().union(*(originals[index].blend_states for index in plan.selected_pages))
+    protected = set().union(*(model.protected_blend_states for model in originals))
+    operation = plan.operation
+    swaps = (
+        isinstance(operation, Invert)
+        and operation.canvas == "invert"
+        and plan.selector == PaintSelector()
+    )
+    revised = {revision.ref for revision in plan.object_revisions} & (states | protected)
+    for ref in sorted(states | protected, key=lambda item: (item.number, item.generation)):
+        before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
+        after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
+        if before is None or after is None:
+            raise fail("blend graphics state is not a dictionary")
+        if set(before) != set(after) or any(
+            not _same_raw_entry(before.raw_get(key), after.raw_get(key))
+            for key in before
+            if key != "/BM"
+        ):
+            raise fail("blend graphics state changed outside its blend mode")
+        modes = _blend_names(resolved_get(before, "/BM"))
+        expected = (
+            tuple(INVERSION_DUALS.get(mode, "") for mode in modes)
+            if swaps and ref in states and ref not in protected
+            else modes
+        )
+        if _blend_names(resolved_get(after, "/BM")) != expected:
+            raise fail("blend mode differs from the operation contract")
+    return revised
+
+
+def _check_state_blends(before: PdfObject, after: PdfObject, *, swaps: bool) -> None:
+    """Check one ExtGState entry: the same reference, or a dictionary with the dual modes."""
+    if isinstance(before, IndirectObject) or isinstance(after, IndirectObject):
+        if not _same_raw_entry(before, after):
+            raise fail("blend resources changed outside their blend modes")
+        return
+    if not isinstance(before, DictionaryObject) or not isinstance(after, DictionaryObject):
+        raise fail("blend resources changed outside their blend modes")
+    if set(before) != set(after) or any(
+        not _same_raw_entry(before.raw_get(key), after.raw_get(key))
+        for key in before
+        if key != "/BM"
+    ):
+        raise fail("blend graphics state changed outside its blend mode")
+    if "/BM" not in before:
+        return
+    modes = _blend_names(resolved_get(before, "/BM"))
+    expected = tuple(INVERSION_DUALS.get(mode, "") for mode in modes) if swaps else modes
+    if _blend_names(resolved_get(after, "/BM")) != expected:
+        raise fail("blend mode differs from the operation contract")
+
+
+def _check_resource_blends(
+    before: DictionaryObject, after: DictionaryObject, *, swaps: bool
+) -> None:
+    """Check that revised resources differ only in the blend modes of direct ExtGStates."""
+    if set(before) != set(after) or any(
+        not _same_raw_entry(before.raw_get(key), after.raw_get(key))
+        for key in before
+        if key != "/ExtGState"
+    ):
+        raise fail("blend resources changed outside their blend modes")
+    states, updated = before.raw_get("/ExtGState"), after.raw_get("/ExtGState")
+    if (
+        not isinstance(states, DictionaryObject)
+        or not isinstance(updated, DictionaryObject)
+        or set(states) != set(updated)
+    ):
+        raise fail("blend resources changed outside their blend modes")
+    for key in states:
+        _check_state_blends(states.raw_get(key), updated.raw_get(key), swaps=swaps)
+
+
+def _check_stream_blend_revisions(
+    plan: TransformPlan,
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    originals: list[_PageModel],
+) -> set[ObjectRef]:
+    """Check Form and appearance resource revisions that swap direct ExtGState blend modes."""
+    streams = set().union(*(originals[index].streams for index in plan.selected_pages))
+    protected = set().union(*(model.protected for model in originals))
+    operation = plan.operation
+    swaps = (
+        isinstance(operation, Invert)
+        and operation.canvas == "invert"
+        and plan.selector == PaintSelector()
+    )
+    revised: set[ObjectRef] = set()
+    for revision in plan.object_revisions:
+        if {name for name, _ in revision.entries} != {"/Resources"}:
+            continue
+        ref = revision.ref
+        if not swaps or ref not in streams or ref in protected:
+            raise fail("resource revision is outside inverted content")
+        before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
+        after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
+        first = _dictionary(resolved_get(before, "/Resources")) if before is not None else None
+        second = _dictionary(resolved_get(after, "/Resources")) if after is not None else None
+        if first is None or second is None:
+            raise fail("revised resources are not dictionaries")
+        _check_resource_blends(first, second, swaps=swaps)
+        revised.add(ref)
+    return revised
+
+
+def _check_contract(
+    source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
+) -> None:
+    inventories = (inspect_bytes(source, policy), inspect_bytes(candidate, policy))
+    decoders = (
+        IndependentContentDecoder(source, inventories[0], policy=policy),
+        IndependentContentDecoder(candidate, inventories[1], policy=policy),
+    )
+    builders = (
+        SpaceBuilder(decoders[0], plan.cmyk_profile, plan.cmyk_conversion),
+        SpaceBuilder(decoders[1], plan.cmyk_profile, plan.cmyk_conversion),
+    )
+    changed = {revision.stream for revision in plan.revisions}
+    changed_objects = {revision.ref for revision in plan.object_revisions}
+    image_revisions = {
+        revision.ref
+        for revision in plan.object_revisions
+        if is_image_revision(decoders[0], revision.ref)
+    }
+    annotation_revisions, annotation_pages = check_annotation_revisions(
+        decoders, inventories[0], plan
+    )
+    rebound = {update.page for update in plan.isolation.updates}
+    canvases = {canvas.page: canvas for canvas in plan.canvases}
+    tagged = inventories[0].catalog_features.structure_tree
+    affected = []
+    selected_shading_refs: set[ObjectRef] = set()
+    originals: list[_PageModel] = []
+    updates: list[_PageModel] = []
+    backgrounds: list[int | None] = []
+    # Canvas colors that a DefaultRGB space of the page remaps.
+    remapped: list[tuple[DeviceSpace, tuple[int, int, int]]] = []
+    for page_index in range(inventories[0].page_count):
+        page = inventories[0].page_refs[page_index]
+        geometry = inventories[0].page_geometry[page_index]
+        canvas = canvases.get(page)
+        original = _PageModel(decoders[0], builders[0], exact=True)
+        original.run_page(inventories[0], page_index)
+        kind, background = classify(original.marks, geometry)
+        remapped.extend(
+            _page_canvas(
+                (decoders[1], builders[1]),
+                page_index,
+                canvas,
+                geometry,
+                _canvas_color(plan, kind) if page_index in plan.selected_pages else None,
+                tagged=tagged,
+            )
+        )
+        updated = _PageModel(decoders[1], builders[1], exact=False)
+        updated.run_page(inventories[1], page_index, skip_canvas=canvas is not None)
+        _compare_protected(original, updated, decoders)
+        originals.append(original)
+        updates.append(updated)
+        backgrounds.append(background)
+        streams = original.streams | original.protected
+        shading_changed = _check_page_shadings(
+            (original, updated),
+            plan,
+            decoders,
+            (selected_shading_refs, changed_objects),
+            selected_page=page_index in plan.selected_pages,
+        )
+        if (
+            page in rebound
+            or canvas is not None
+            or changed & streams
+            or changed_objects & streams
+            or shading_changed
+            or image_revisions & original.images
+            or page_index in annotation_pages
+        ):
+            affected.append(page_index)
+    screens = _Screens.load(
+        builders,
+        (originals, updates),
+        policy,
+        [(device, _canvas_components(color)) for device, color in remapped],
+    )
+    for device, color in remapped:
+        shown = screens.screen(PaintColor("DeviceRGB", _canvas_components(color), device), 1)
+        if not _same_color(
+            shown, PaintColor("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
+        ):
+            raise fail("a default color space remaps the canvas color")
+    for page_index, (original, updated, background) in enumerate(
+        zip(originals, updates, backgrounds, strict=True)
+    ):
+        _compare_page(
+            (original, updated),
+            plan,
+            background,
+            screens,
+            selected=page_index in plan.selected_pages,
+        )
+    check_inline_images(
+        decoders,
+        inventories[0],
+        plan,
+        set().union(*(originals[index].streams for index in plan.selected_pages)),
+        inline_clear_codes(policy.max_lzw_clear_codes),
+    )
+    check_image_revisions(
+        decoders,
+        inventories[0],
+        plan,
+        image_revisions,
+        (
+            set().union(*(originals[index].images for index in plan.selected_pages)),
+            set().union(*(model.protected_images for model in originals)),
+        ),
+    )
+    blend_revisions = _check_blend_revisions(plan, decoders, originals)
+    blend_revisions |= _check_stream_blend_revisions(plan, decoders, originals)
+    if not changed_objects <= (
+        selected_shading_refs | image_revisions | annotation_revisions | blend_revisions
+    ):
+        raise fail("object revision is outside selected color surfaces")
+    _check_calculator_revisions(plan, decoders)
+    if plan.affected_pages != tuple(affected):
+        raise fail("affected page metadata differs from revised streams")
+
+
+def verify_transform(
+    source: bytes,
+    candidate: bytes,
+    plan: TransformPlan,
+    *,
+    policy: InspectionPolicy | None = None,
+) -> VerificationReport:
+    """Check a candidate against the plan's byte edits and the operation's color contract."""
+    policy = policy or InspectionPolicy()
+    if plan.rejected:
+        raise VerificationError("a rejected plan cannot be verified", check="plan")
+    digest = hashlib.sha256(source).hexdigest()
+    if plan.input_sha256 != digest:
+        raise VerificationError("plan input hash differs from source", check="plan")
+    if (
+        tuple(sorted((*plan.selected_pages, *plan.skipped_pages))) != plan.requested_pages
+        or (plan.skipped_pages and not plan.allow_partial)
+        or {item.page_index for item in plan.skipped_blockers} != set(plan.skipped_pages)
+    ):
+        raise VerificationError("plan page selection metadata is inconsistent", check="plan")
+    if plan.unchanged:
+        if candidate != source:
+            raise VerificationError("an unchanged plan requires identical bytes", check="plan")
+        report = VerificationReport(digest, digest, (), original_prefix=True)
+    else:
+        report = verify_content_batch_candidate(
+            source,
+            candidate,
+            plan.revisions,
+            policy=policy,
+            isolation=plan.isolation,
+            canvases=plan.canvases,
+            object_revisions=plan.object_revisions,
+        )
+    try:
+        with parser_errors_as(fail):
+            _check_contract(source, candidate, plan, policy)
+    except InspectionError as error:
+        raise VerificationError(str(error), check="paint_contract", code=error.code) from error
+    return report

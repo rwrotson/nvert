@@ -11,8 +11,8 @@ from pathlib import Path
 
 import pikepdf
 
-from nvert.services.pdf_v2.errors import InspectionError, PdfV2Error
-from nvert.services.pdf_v2.inspect import inspect_bytes, inspect_document
+from nvert.services.pdf.errors import InspectionError, PdfError
+from nvert.services.pdf.inspect import inspect_bytes, inspect_document
 from nvert_qa.classify import classify_page
 from nvert_qa.corpus.inspect import inspect_candidate
 from nvert_qa.corpus.run import TransformRejectedError, canvas_pages, publish_check
@@ -201,7 +201,7 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
                 output = publish_check(
                     source, hashlib.sha256(data).hexdigest(), inventory, check, folder
                 ).read_bytes()
-            except PdfV2Error, ValueError, TransformRejectedError:
+            except PdfError, ValueError, TransformRejectedError:
                 return False
             return _tier(tier, data, output, dpi, engines)
 
@@ -209,7 +209,7 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
 
 
 def feature_inventory(data: bytes) -> dict[str, object]:
-    """Describe a minimized page with corpus features and the V2 inventory."""
+    """Describe a minimized page with corpus features and the engine inventory."""
     inventory: dict[str, object] = {}
     with tempfile.TemporaryDirectory(prefix="nvert-qa-features-") as directory:
         path = Path(directory) / "page.pdf"
@@ -222,9 +222,9 @@ def feature_inventory(data: bytes) -> dict[str, object]:
     try:
         document = inspect_bytes(data)
     except InspectionError as error:
-        inventory["v2_inventory_error"] = error.code
+        inventory["engine_inventory_error"] = error.code
         return inventory
-    inventory["v2_inventory"] = {
+    inventory["engine_inventory"] = {
         "effective_version": document.effective_version,
         "resource_categories": sorted(
             {category for item in document.page_resources for category in item.categories}

@@ -3,12 +3,12 @@ from typing import Annotated
 from typer import Context, Option, Typer
 
 from nvert.cli.callbacks import meta as meta_callbacks
-from nvert.cli.commands import v2
+from nvert.cli.commands import pdf
 from nvert.cli.context import init_app_context
-from nvert.cli.errors import PdfV2ErrorGroup
+from nvert.cli.errors import PdfErrorGroup
 from nvert.utils.output import OutputFormat
 
-app = Typer(cls=PdfV2ErrorGroup, no_args_is_help=True)
+app = Typer(cls=PdfErrorGroup, no_args_is_help=True)
 
 
 @app.callback()
@@ -28,12 +28,12 @@ def global_options(
         Option("--authors", "-A", callback=meta_callbacks.authors_cb, is_eager=True),
     ] = False,
 ) -> None:
-    """Work with PDF colors through the V2 engine."""
+    """Inspect and edit PDF colors without rasterizing content."""
     init_app_context(ctx, output_format, verbose=verbose)
 
 
-app.command("inspect")(v2.inspect)
-app.command("background")(v2.background)
-app.command("invert")(v2.invert)
-app.command("replace")(v2.replace)
-app.command("set")(v2.set_color)
+app.command("inspect")(pdf.inspect)
+app.command("background")(pdf.background)
+app.command("invert")(pdf.invert)
+app.command("replace")(pdf.replace)
+app.command("set")(pdf.set_color)

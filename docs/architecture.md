@@ -4,7 +4,7 @@ The command is a thin adapter: it reads arguments, calls a use case, and renders
 
 | Layer | Location | Responsibility | May import |
 | --- | --- | --- | --- |
-| Services | `nvert/services/` | Use cases, document processors, result types, and `ServiceError` subclasses | Services, pikepdf, and the standard library |
+| Services | `nvert/services/` | Use cases, result types, and `PdfError` subclasses with stable rejection codes | Services, pikepdf, and the standard library |
 | CLI | `nvert/cli/` | Typer app, options, `AppContext`, error reporting, output | All layers except pikepdf |
 | Configuration | `nvert/config/` | `Settings` with defaults in code, loaded from `NVERT_*` and `.env` | Pydantic and the standard library |
 | Utilities | `nvert/utils/` | Console, logging, output, stdin, metadata helpers | Configuration and third-party libraries |
@@ -16,7 +16,7 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 
 1. `main()` loads `Settings`. Invalid configuration is printed to stderr and exits with code 2. It then configures logging from `settings.log`.
 2. The root Typer callback stores an `AppContext` (settings, console, output format) in `ctx.obj` and applies `--verbose`.
-3. An explicit command calls the V2 inspector, planner, and publisher. V1 services remain available to direct callers but are not a CLI fallback.
+3. An explicit command calls the inspector, planner, and publisher.
    `cli/credentials.py` reads an optional password file or terminal prompt and passes the value
    only through `InspectionPolicy`.
 4. The planner returns an edit plan or blockers. The publisher checks the output independently before atomic publication.
@@ -28,7 +28,7 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 
 ## Errors and exit codes
 
-`PdfV2ErrorGroup` (`cli/errors.py`) catches V2 errors and writes a stable diagnostic to stderr. With `--output-format json`, stdout stays empty on error:
+`PdfErrorGroup` (`cli/errors.py`) catches `PdfError` and writes a stable diagnostic to stderr. With `--output-format json`, stdout stays empty on error:
 
 ```json
 {"error": {"code": "MALFORMED_INPUT", "message": "..."}}
@@ -44,10 +44,10 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 
 Unexpected exceptions are not caught and keep their traceback.
 
-## V2 color transformation
+## Color transformation
 
-The V2 engine in `services/pdf_v2/` makes verifiable incremental edits. The explicit CLI commands
-use this engine. The retained V1 processor is not used by the CLI.
+The engine in `services/pdf/` makes verifiable incremental edits. The CLI commands use this
+engine.
 
 1. `inspect_bytes` builds an inventory with independent readers (pyHanko and pypdf) and rejects
    malformed or oversized input. It records embedded signatures, which a published revision no
@@ -111,7 +111,3 @@ use this engine. The retained V1 processor is not used by the CLI.
    planner blockers carry invocation frames from validated native page records. A failed planned
    publication writes a redacted rejection report only when it cannot replace a previous report;
    a report-write failure keeps the original transform error and rolls back published files.
-
-## Adding a document format
-
-Implement the `DocumentProcessor` protocol (`services/base.py`) in a new package under `services/`, register it there with `register("ext", MyProcessor)`, and import the package in `services/invert.py` next to `nvert.services.pdf`. Raise `DocumentError` for unreadable documents.

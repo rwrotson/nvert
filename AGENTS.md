@@ -8,7 +8,7 @@ A CLI that inverts PDF color schemes without rasterizing content, built on [pike
 
 Distribution name: `nvert` | Python package: `nvert` | Entry point: `nvert`
 
-`nvert [GLOBAL OPTIONS] {inspect|background|invert|replace|set} INPUT [-o OUTPUT]` inspects a PDF or publishes a verified incremental revision through the V2 engine (default output `<stem>_<command-suffix><suffix>`, for example `<stem>_inverted.pdf`).
+`nvert [GLOBAL OPTIONS] {inspect|background|invert|replace|set} INPUT [-o OUTPUT]` inspects a PDF or publishes a verified incremental revision through the engine (default output `<stem>_<command-suffix><suffix>`, for example `<stem>_inverted.pdf`).
 
 ## Commands
 
@@ -158,18 +158,18 @@ from nvert.utils.console import get_console
 ### CLI Structure
 
 ```
-src/nvert/cli/app.py              — Root Typer group; global options callback and the five V2 commands
+src/nvert/cli/app.py              — Root Typer group; global options callback and the five commands
 src/nvert/cli/context.py          — AppContext (settings, console, output format) and init_app_context()
-src/nvert/cli/errors.py           — PdfV2ErrorGroup: maps PdfV2Error codes to stderr diagnostics and exit codes
+src/nvert/cli/errors.py           — PdfErrorGroup: maps PdfError codes to stderr diagnostics and exit codes
 src/nvert/cli/credentials.py      — Bounded password-file and interactive-prompt PDF password sources
 src/nvert/cli/callbacks/          — Eager option callbacks that print metadata and exit
-src/nvert/cli/commands/v2.py      — `inspect`, `background`, `invert`, `replace`, and `set` commands and options
-src/nvert/services/               — Use cases, document processors, and ServiceError subclasses
+src/nvert/cli/commands/pdf.py     — `inspect`, `background`, `invert`, `replace`, and `set` commands and options
+src/nvert/services/pdf/           — PDF inspection, planning, verification, and publication
 ```
 
-The app is a group whose callback owns the global options (`--verbose`, `--output-format`, `--version`, `--authors`) and stores an `AppContext` in `ctx.obj` with `init_app_context()`. Commands call the V2 service API (`plan_transform`, `apply_transform`, inventory and reports). `PdfV2ErrorGroup` reports `PdfV2Error` in the selected output format and exits with the stable codes documented in the README: 2 for invalid invocations or destinations, 3 for unsupported or malformed input, 4 for verified page-atomic partial output, 5 for verification failures, and 6 for I/O and worker failures. `ServiceErrorCommand` is the generic `ServiceError` reporter; the V2 commands do not use it.
+The app is a group whose callback owns the global options (`--verbose`, `--output-format`, `--version`, `--authors`) and stores an `AppContext` in `ctx.obj` with `init_app_context()`. Commands call the service API (`plan_transform`, `apply_transform`, inventory and reports). `PdfErrorGroup` reports `PdfError` in the selected output format and exits with the stable codes documented in the README: 2 for invalid invocations or destinations, 3 for unsupported or malformed input, 4 for verified page-atomic partial output, 5 for verification failures, and 6 for I/O and worker failures.
 
-Follow the layers in `docs/architecture.md`: commands call use cases in `nvert.services`; services never import Typer, Rich, structlog, settings, `nvert.cli`, or `nvert.utils`, and only services import pikepdf. Services log with stdlib `logging`. Expected failures raise a `ServiceError` subclass with an `exit_code` instead of `typer.Exit`. import-linter contracts in `pyproject.toml` enforce the boundaries (`uv run poe lint-imports`).
+Follow the layers in `docs/architecture.md`: commands call use cases in `nvert.services`; services never import Typer, Rich, structlog, settings, `nvert.cli`, or `nvert.utils`, and only services import pikepdf. Services log with stdlib `logging`. Expected failures raise a `PdfError` subclass with a stable `RejectionCode` instead of `typer.Exit`. import-linter contracts in `pyproject.toml` enforce the boundaries (`uv run poe lint-imports`).
 
 ### Native engine
 
@@ -193,11 +193,11 @@ comment that explains why.
 
 ### PDF Inversion
 
-All edits happen at the PDF object and operator level; nothing is rasterized. `PdfProcessor` (`services/pdf/processor.py`) walks pages and XObjects, `pdf/content.py` inverts content stream color operators while tracking the `cs`/`CS` color space, `pdf/images.py` inverts image XObjects by `ImageMode`, and `services/color.py` holds the math (CMYK through an RGB round trip). Shared XObjects are deduplicated by `objgen`. A new format implements `DocumentProcessor` (`services/base.py`) and calls `register("ext", Processor)`; see `docs/architecture.md`.
+All edits happen at the PDF object and operator level; nothing is rasterized.
 
-The V2 engine (`services/pdf_v2/`, specified in `docs/pdf-v2-plan.md`) is what every CLI command uses; V1 (`services/pdf/`) is library code only and is never a CLI fallback: `plan_transform` interprets pages through `pdf_v2/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf_v2/spaces.py`, `pdf_v2/resolve.py`, `pdf_v2/functions.py`) and converts CIE-based colors through `pdf_v2/profiles.py`, and plans byte patches; with `images="recolor"` it also recolors qualified image and inline image samples (`pdf_v2/images.py`, `pdf_v2/inline_images.py`), and it recolors annotation appearance streams through the same page planner (the native interpreter runs them as `appearance` invocations) and typed annotation colors (`pdf_v2/annotations.py`). `apply_transform` appends, verifies (`verify_transform` with `verify_images`, `verify_inline`, and `verify_annotations`), and publishes one incremental revision. The verifier must not import the planner's image and annotation modules (an import-linter contract); shared syntax lives in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`. Never route V2 failures through V1.
+The engine (`services/pdf/`, specified in `docs/pdf-v2-plan.md`) is what every CLI command uses: `plan_transform` interprets pages through `pdf/native.py` (the only importer of `nvert_native`), resolves every color space independently (`pdf/spaces.py`, `pdf/resolve.py`, `pdf/functions.py`) and converts CIE-based colors through `pdf/profiles.py`, and plans byte patches; with `images="recolor"` it also recolors qualified image and inline image samples (`pdf/images.py`, `pdf/inline_images.py`), and it recolors annotation appearance streams through the same page planner (the native interpreter runs them as `appearance` invocations) and typed annotation colors (`pdf/annotations.py`). `apply_transform` appends, verifies (`verify_transform` with `verify_images`, `verify_inline`, and `verify_annotations`), and publishes one incremental revision. The verifier must not import the planner's image and annotation modules (an import-linter contract); shared syntax lives in `inline_syntax.py`, `appearance_syntax.py`, and `pixels.py`.
 
-pypdf's `DictionaryObject.get` is `dict.get` and returns indirect references unresolved. In `pdf_v2`, read pypdf dictionaries with `resolved_get` or, when the reference itself matters, `unresolved_get` from `pdf_v2/entries.py`; `tests/services/pdf_v2/test_entries.py` rejects `.get("/...")`. Inline image key, color space, filter, and depth names come from one native table (`kInlineKeys` and siblings in `scan.h`, exposed as `_core.inline_header_names` and read by `inline_syntax.py` through `native.inline_header_names`); `test_inline_agreement.py` checks that both parsers accept the same headers.
+pypdf's `DictionaryObject.get` is `dict.get` and returns indirect references unresolved. In `services/pdf`, read pypdf dictionaries with `resolved_get` or, when the reference itself matters, `unresolved_get` from `pdf/entries.py`; `tests/services/pdf/test_entries.py` rejects `.get("/...")`. Inline image key, color space, filter, and depth names come from one native table (`kInlineKeys` and siblings in `scan.h`, exposed as `_core.inline_header_names` and read by `inline_syntax.py` through `native.inline_header_names`); `test_inline_agreement.py` checks that both parsers accept the same headers.
 
 ### Configuration via Environment Variables
 

@@ -9,7 +9,7 @@ import pikepdf
 import pytest
 from PIL import Image
 
-from nvert.services.pdf_v2 import (
+from nvert.services.pdf import (
     Background,
     ColorOperation,
     Invert,
@@ -18,7 +18,7 @@ from nvert.services.pdf_v2 import (
     apply_transform,
     plan_transform,
 )
-from nvert.services.pdf_v2.lzw import INLINE_MAX_CLEAR_CODES, encode_lzw
+from nvert.services.pdf.lzw import INLINE_MAX_CLEAR_CODES, encode_lzw
 from nvert_qa.corpus.run import canvas_pages
 from nvert_qa.engines import RenderedPage
 from nvert_qa.oracle import color_tier, drift_tier, geometry_tier, identity_tier
@@ -779,7 +779,7 @@ def test_calgray_renderer_mismatch_is_visible_to_the_oracle(
     original = _page(b"/Cg cs 0.1 sc 72 72 200 100 re f", resources=resources)
     inverted = _planned_inversion(original, tmp_path)
 
-    # Both local renderers use raw components, while V2 follows the declared profile.
+    # Both local renderers use raw components, while nvert follows the declared profile.
     for engine in ENGINES:
         result = color_tier(_render(original, engine, dpi), _render(inverted, engine, dpi))
         assert result.status == "FAIL", engine

@@ -1,1 +1,1 @@
-"""CLI commands backed by the V2 PDF service."""
+"""CLI commands backed by the PDF service."""

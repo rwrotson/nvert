@@ -1,6 +1,100 @@
-from nvert.services.pdf.processor import PdfProcessor
-from nvert.services.registry import register
+from nvert.services.pdf.background import PageBackground
+from nvert.services.pdf.colors import ColorValue
+from nvert.services.pdf.decode import IndependentContentDecoder
+from nvert.services.pdf.errors import PdfError, RejectionCode
+from nvert.services.pdf.inspect import inspect_bytes, inspect_document
+from nvert.services.pdf.lexical import validate_decoded_page_spans, validate_page_spans
+from nvert.services.pdf.operations import (
+    Background,
+    CanvasPolicy,
+    CmykConversion,
+    ColorOperation,
+    ImagePolicy,
+    Invert,
+    PaintSelector,
+    Replace,
+    SetColor,
+    TransformPolicy,
+)
+from nvert.services.pdf.planner import (
+    PlanBlocker,
+    PlanCounts,
+    TransformPlan,
+    plan_bytes,
+    plan_transform,
+)
+from nvert.services.pdf.publish import (
+    PublicationOptions,
+    PublicationResult,
+    TransformResult,
+    apply_transform,
+)
+from nvert.services.pdf.types import (
+    AnnotationInventory,
+    AppearanceUse,
+    CatalogFeatures,
+    DocumentInventory,
+    InspectionPolicy,
+    ObjectRef,
+    PageAnnotations,
+    PageCanvas,
+    PageContents,
+    PageGeometry,
+    PageGroup,
+    PageResources,
+    ResourceBinding,
+    ResourceCopy,
+    ResourceIsolation,
+    ResourceUpdate,
+    StreamClone,
+)
+from nvert.services.pdf.verify_transform import verify_transform
 
-register("pdf", PdfProcessor)
-
-__all__ = ["PdfProcessor"]
+__all__ = [
+    "AnnotationInventory",
+    "AppearanceUse",
+    "Background",
+    "CanvasPolicy",
+    "CatalogFeatures",
+    "CmykConversion",
+    "ColorOperation",
+    "ColorValue",
+    "DocumentInventory",
+    "ImagePolicy",
+    "IndependentContentDecoder",
+    "InspectionPolicy",
+    "Invert",
+    "ObjectRef",
+    "PageAnnotations",
+    "PageBackground",
+    "PageCanvas",
+    "PageContents",
+    "PageGeometry",
+    "PageGroup",
+    "PageResources",
+    "PaintSelector",
+    "PdfError",
+    "PlanBlocker",
+    "PlanCounts",
+    "PublicationOptions",
+    "PublicationResult",
+    "RejectionCode",
+    "Replace",
+    "ResourceBinding",
+    "ResourceCopy",
+    "ResourceIsolation",
+    "ResourceUpdate",
+    "SetColor",
+    "StreamClone",
+    "TransformPlan",
+    "TransformPolicy",
+    "TransformResult",
+    "apply_transform",
+    "inspect_bytes",
+    "inspect_document",
+    "plan_bytes",
+    "plan_transform",
+    "validate_decoded_page_spans",
+    "validate_page_spans",
+    "verify_transform",
+]

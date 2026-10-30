@@ -19,7 +19,7 @@ On macOS, install the native build dependencies with
 uv tool install .
 ```
 
-The command runs the V2 CLI. Release qualification is still in progress.
+Release qualification is still in progress.
 
 ## Usage
 
@@ -59,10 +59,6 @@ nvert invert input.pdf --allow-partial --report partial.json
 | `--version` | `-v` | — | Print version and dependency list, then exit |
 | `--authors` | `-A` | — | Print author contacts, then exit |
 
-The old `nvert INPUT` form and `--images decode|pixels` belong to V1. The new `recolor` policy
-checks image transformations and rejects unsupported cases; it is not equivalent to either V1
-mode. There is no V1 fallback.
-
 DeviceCMYK colors need a source profile: the page's `DefaultCMYK`, the document's CMYK output
 intent, or `--cmyk-profile`. Without one, the request is rejected with `MISSING_SOURCE_PROFILE`.
 `--cmyk-conversion formula` instead converts such colors with the ISO 32000 DeviceCMYK to DeviceRGB
@@ -93,7 +89,7 @@ error payloads. A writer or verifier failure after planning writes a redacted re
 when the report path was unused; an existing report is retained on failed `--overwrite` requests.
 
 The password options are mutually exclusive and never take a password value on the command line.
-The file may end with one newline. V2 can inspect qualified encrypted PDFs with credentials;
+The file may end with one newline. nvert can inspect qualified encrypted PDFs with credentials;
 transforming a PDF that requires a nonempty password currently returns
 `UNSUPPORTED_ENCRYPTION` without an output file. Files encrypted with RC4 (40- or 128-bit),
 AESV2, or AESV3 that open with an empty user password are transformed, and the appended revision
@@ -108,7 +104,7 @@ changed.
 
 Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or destination,
 `3` unsupported or malformed input, `4` verified partial output published with a report,
-`5` verification failure, and `6` I/O or worker failure. With `-f json`, V2 errors carry a stable
+`5` verification failure, and `6` I/O or worker failure. With `-f json`, errors carry a stable
 `code` and `message` on stderr.
 
 Native PDF work runs in bounded child processes with a hard 512 MiB allocation budget. On macOS an
@@ -122,7 +118,7 @@ Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 
 ## How It Works
 
-V2 plans byte-level PDF changes, verifies preservation independently, and appends one incremental
+nvert plans byte-level PDF changes, verifies preservation independently, and appends one incremental
 revision. Unsupported requested edits are rejected. See `docs/architecture.md` for details and
 `docs/qualification.md` for feature and viewer coverage.
 
@@ -183,17 +179,13 @@ src/
     ├── cli/
     │   ├── app.py           # root Typer group and global options
     │   ├── context.py       # AppContext stored in ctx.obj
-    │   ├── errors.py        # V2 diagnostics → stderr message and exit code
+    │   ├── errors.py        # PdfError diagnostics → stderr message and exit code
     │   ├── callbacks/       # eager option callbacks (--version, --authors)
     │   └── commands/
-    │       └── v2.py        # inspect and color commands
+    │       └── pdf.py       # inspect and color commands
     ├── config/              # Settings with console and log sections
     ├── services/            # use cases; no Typer, Rich, or settings
-    │   ├── pdf_v2/          # V2 planner, writer, and verifier
-    │   ├── invert.py        # retained V1 service, not used by the CLI
-    │   ├── registry.py      # extension → DocumentProcessor
-    │   ├── color.py         # inversion math, CMYK↔RGB
-    │   └── pdf/             # PdfProcessor, content stream and image patching
+    │   └── pdf/             # planner, writer, and verifier
     └── utils/               # console, logging, output, metadata helpers
 ```
 

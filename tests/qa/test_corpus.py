@@ -141,7 +141,7 @@ def test_candidate_features_cover_document_resources_and_structure(tmp_path: Pat
     } <= set(features)
 
 
-def test_candidate_features_include_v2_structure(tmp_path: Path) -> None:
+def test_candidate_features_include_engine_structure(tmp_path: Path) -> None:
     path = tmp_path / "simple.pdf"
     with pikepdf.new() as pdf:
         pdf.add_blank_page()

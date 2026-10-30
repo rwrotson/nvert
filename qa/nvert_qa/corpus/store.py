@@ -6,7 +6,7 @@ import secrets
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from nvert.services.pdf_v2 import InspectionPolicy
+from nvert.services.pdf import InspectionPolicy
 
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 # The corpus admits exactly the inputs the product's inspection policy admits.

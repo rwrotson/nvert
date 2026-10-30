@@ -43,14 +43,8 @@ JSON output goes to stdout; diagnostics go to stderr. In text mode, `render_outp
 
 ## Command Group
 
-`cli/app.py` registers the explicit V2 commands. Its root callback handles shared options such as
-`--version` and `--output-format`; `PdfV2ErrorGroup` reports stable service diagnostics.
-
-## pikepdf Content Streams
-
-The retained V1 processor uses `pikepdf.parse_content_stream()` and
-`pikepdf.unparse_content_stream()`. The V2 CLI instead applies verified byte patches and does not
-invoke this processor.
+`cli/app.py` registers the explicit commands. Its root callback handles shared options such as
+`--version` and `--output-format`; `PdfErrorGroup` reports stable service diagnostics.
 
 ## Documentation Toolchain
 

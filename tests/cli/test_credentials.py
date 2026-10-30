@@ -1,8 +1,11 @@
+import getpass
 import json
+import sys
 from pathlib import Path
 
 import pikepdf
 import pytest
+from typer import BadParameter
 from typer.testing import CliRunner
 
 from nvert.cli import credentials
@@ -133,3 +136,24 @@ def test_prompt_requires_terminal(encrypted_pdf: Path) -> None:
     result = runner.invoke(app, ["inspect", str(encrypted_pdf), "--password-prompt"])
     assert result.exit_code == 2
     assert "interactive terminal" in result.output
+
+
+class _Terminal:
+    def isatty(self) -> bool:
+        return True
+
+
+def test_prompt_reads_password_from_interactive_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+    monkeypatch.setattr(getpass, "getpass", lambda _prompt: _PASSWORD)
+    assert credentials.load_pdf_password(None, prompt=True) == _PASSWORD
+
+
+def test_prompt_reports_unreadable_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(_prompt: str) -> str:
+        raise EOFError
+
+    monkeypatch.setattr(sys, "stdin", _Terminal())
+    monkeypatch.setattr(getpass, "getpass", fail)
+    with pytest.raises(BadParameter, match="cannot read password from terminal"):
+        credentials.load_pdf_password(None, prompt=True)
