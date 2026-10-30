@@ -175,7 +175,7 @@ def test_isolated_interpretation_continues_after_inline_image(tmp_path: Path) ->
     assert page.spans[page.paints[0].operator_span].raw == b"f"
 
 
-def test_isolated_interpretation_records_direct_and_pattern_shadings(tmp_path: Path) -> None:
+def _shading_pdf(path: Path) -> Path:
     pdf = pikepdf.new()
     page = pdf.add_blank_page(page_size=(20, 20))
     shading = pdf.make_indirect(
@@ -193,20 +193,27 @@ def test_isolated_interpretation_records_direct_and_pattern_shadings(tmp_path: P
         Shading=pikepdf.Dictionary(S0=shading),
         Pattern=pikepdf.Dictionary(P0=pattern),
     )
-    page.obj.Contents = pdf.make_stream(b"/S0 sh /Pattern cs /P0 scn 0 0 20 20 re f")
-    path = tmp_path / "shadings.pdf"
+    page.obj.Contents = pdf.make_stream(
+        b"q 2 2 6 6 re W n /S0 sh Q /S0 sh /Pattern cs /P0 scn 0 0 20 20 re f"
+    )
     pdf.save(path)
+    return path
+
+
+def test_isolated_interpretation_records_direct_and_pattern_shadings(tmp_path: Path) -> None:
+    path = _shading_pdf(tmp_path / "shadings.pdf")
 
     (result,) = _interpret_isolated(path.read_bytes(), [0])
 
     assert result.blocker_count == 0
-    assert [(item.kind, item.resource) for item in result.shadings] == [
-        ("direct", b"/S0"),
-        ("pattern", b"/P0"),
+    assert [(item.kind, item.resource, item.bbox) for item in result.shadings] == [
+        ("direct", b"/S0", (2.0, 2.0, 8.0, 8.0)),
+        ("direct", b"/S0", None),
+        ("pattern", b"/P0", None),
     ]
-    assert result.shadings[0].shading == result.shadings[1].shading
+    assert result.shadings[0].shading == result.shadings[2].shading
     assert result.shadings[0].pattern is None
-    assert result.shadings[1].pattern is not None
+    assert result.shadings[2].pattern is not None
 
 
 def test_isolated_interpretation_normalizes_native_errors(tmp_path: Path) -> None:
@@ -744,6 +751,38 @@ def test_protocol_rejects_invalid_blend_records(
     tmp_path: Path, blend_response: dict[str, object], mutate: Mutation
 ) -> None:
     response = copy.deepcopy(blend_response)
+    mutate(response)
+
+    with pytest.raises(NativeWorkerError) as error:
+        _read(tmp_path, response)
+
+    assert error.value.code == "WORKER_PROTOCOL"
+
+
+@pytest.fixture(scope="module")
+def shading_response(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    path = _shading_pdf(tmp_path_factory.mktemp("shading") / "input.pdf")
+    (interpreted,) = interpret_document_pages(str(path), [0])
+    return {
+        "status": "interpreted",
+        "input_sha256": "0" * 64,
+        "pages": [_interpret_worker._page_record(interpreted)],
+    }
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        _set("shadings", "has_bbox", value=True, index=2),
+        _set("shadings", "bbox", [1.0, 1.0, 2.0, 2.0], index=1),
+        _set("shadings", "bbox", [8.0, 8.0, 2.0, 2.0]),
+        _drop("shadings", "has_bbox"),
+    ],
+)
+def test_protocol_rejects_invalid_shading_bounds(
+    tmp_path: Path, shading_response: dict[str, object], mutate: Mutation
+) -> None:
+    response = copy.deepcopy(shading_response)
     mutate(response)
 
     with pytest.raises(NativeWorkerError) as error:

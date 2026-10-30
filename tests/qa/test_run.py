@@ -264,6 +264,7 @@ def test_drift_is_skipped_without_both_engines(
         source=source,
         outputs={"comment": source},
         classes={0: None},
+        canvases={"comment": frozenset()},
         pages=[0],
     )
     statuses = {(item["check"], item["tier"], item["engine"]): item["status"] for item in records}
@@ -300,6 +301,7 @@ def test_corpus_render_chunk_compares_all_four_engines(
         source=source,
         outputs={"comment": source},
         classes={0: None},
+        canvases={"comment": frozenset()},
         pages=[0],
     )
 
@@ -396,6 +398,7 @@ def test_corpus_render_chunk_compares_pdfkit_with_every_engine(
         source=source,
         outputs={"comment": source},
         classes={0: None},
+        canvases={"comment": frozenset()},
         pages=[0],
     )
 
@@ -417,6 +420,7 @@ def test_chunks_cover_every_page_once(
         source: Path,
         outputs: dict[str, Path],
         classes: dict[int, object],
+        canvases: dict[str, frozenset[int]],
         pages: range,
     ) -> list[dict[str, object]]:
         seen.append([(page, dpi) for page in pages for dpi in options_arg.dpis])

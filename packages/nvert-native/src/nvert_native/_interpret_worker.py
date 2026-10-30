@@ -110,6 +110,8 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "overprint": use.overprint,
                 "transparent": use.transparent,
                 "protected_role": use.protected_role,
+                "has_bbox": use.has_bbox,
+                "bbox": list(use.bbox),
             }
             for use in page.shadings
         ],

@@ -385,6 +385,8 @@ class IsolatedShading:
     overprint: bool
     transparent: bool
     protected_role: bool
+    # Default user space bounds of the clip that a direct shading fills.
+    bbox: Box | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -991,6 +993,9 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
     protected_role = _boolean(record, "protected_role")
     if protected_role != owner.protected:
         raise _protocol("worker shading protection differs from invocation")
+    bbox = _optional_box(record)
+    if bbox is not None and kind != "direct":
+        raise _protocol("worker shading pattern has clip bounds")
     return IsolatedShading(
         instruction=_integer(record, "instruction", 0, len(page.spans)),
         kind=kind,
@@ -1003,6 +1008,7 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
         overprint=_boolean(record, "overprint"),
         transparent=_boolean(record, "transparent"),
         protected_role=protected_role,
+        bbox=bbox,
     )
 
 

@@ -97,7 +97,7 @@ def _proof_failure(page: NativePage, box: _FloatBox) -> str | None:
     checks = (
         (candidate.geometry_known and candidate.single_rect, "the fill is not one rectangle"),
         (not candidate.clipped, "the fill is clipped"),
-        (not candidate.transparent, "the fill is transparent"),
+        (not candidate.transparent, "the fill is transparent or blended"),
         (not candidate.optional, "the fill is optional content"),
         (not candidate.grouped, "the fill is inside a transparency group"),
         (covers(candidate.ctm, _rect(*candidate.rect), box), "the fill does not cover the page"),
@@ -109,28 +109,39 @@ def _proof_failure(page: NativePage, box: _FloatBox) -> str | None:
     return next((reason for passed, reason in checks if not passed), None)
 
 
-def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> list[tuple[int, str]]:
-    """Return the spans of fills and opaque images that may cover the page."""
-    marks = []
-    for index, paint in enumerate(page.paints):
-        # Glyph geometry is unknown, but glyphs are small; they never hide a background.
-        invocation = page.invocations[paint.invocation]
-        glyph = invocation.kind == "type3_glyph"
-        # Annotations draw above the page and are recolored with it; they never hide it.
-        if index == proven or paint.kind not in _FILL_KINDS or glyph or invocation.annotation:
-            continue
-        if paint.bbox is None or _bounds_cover(paint.bbox, box):
-            marks.append((paint.operator_span, "a fill may cover the page"))
+def _hides_page(page: NativePage, invocation: int, bbox: _FloatBox | None, box: _FloatBox) -> bool:
+    """Report whether a mark outside glyphs and annotations may cover the visible box."""
+    owner = page.invocations[invocation]
     # Glyph geometry is unknown, but glyphs are small; they never hide a background.
+    # Annotations draw above the page and are recolored with it; they never hide it.
+    if owner.kind == "type3_glyph" or owner.annotation:
+        return False
+    return bbox is None or _bounds_cover(bbox, box)
+
+
+def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> list[tuple[int, str]]:
+    """Return the spans of fills, shadings, and opaque images that may cover the page."""
+    marks = [
+        (paint.operator_span, "a fill may cover the page")
+        for index, paint in enumerate(page.paints)
+        if index != proven
+        and paint.kind in _FILL_KINDS
+        and _hides_page(page, paint.invocation, paint.bbox, box)
+    ]
+    # A shading fills its whole clip; soft-mask content only defines coverage.
+    marks.extend(
+        (shading.operator_span, "a shading may cover the page")
+        for shading in page.shadings
+        if shading.kind == "direct"
+        and not shading.protected_role
+        and _hides_page(page, shading.invocation, shading.bbox, box)
+    )
     marks.extend(
         (image.operator_span, "an opaque image may cover the page")
         for image in page.images
-        if image.opaque
-        and page.invocations[image.invocation].kind != "type3_glyph"
-        and not page.invocations[image.invocation].annotation
-        and (image.bbox is None or _bounds_cover(image.bbox, box))
+        if image.opaque and _hides_page(page, image.invocation, image.bbox, box)
     )
-    return marks
+    return sorted(marks)
 
 
 def classify(page: NativePage, geometry: PageGeometry | None) -> PageBackground:
@@ -140,9 +151,8 @@ def classify(page: NativePage, geometry: PageGeometry | None) -> PageBackground:
     box = _float_box(geometry.crop_box)
     opaque_image = any(
         image.opaque
-        and not page.invocations[image.invocation].annotation
         and image.bbox is not None
-        and _bounds_cover(image.bbox, box)
+        and _hides_page(page, image.invocation, image.bbox, box)
         for image in page.images
     )
     failure = _proof_failure(page, box)

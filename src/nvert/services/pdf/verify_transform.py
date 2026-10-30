@@ -86,10 +86,13 @@ from nvert.services.pdf.verify_background import (
     Marks,
     Matrix,
     PathShape,
+    box_bounds,
+    check_canvas_group,
     check_canvas_program,
     classify,
     compose,
     finite,
+    narrow_clip,
     numbers,
     unit_square,
 )
@@ -135,6 +138,7 @@ _FILL_MODES = frozenset({0, 2, 4, 6})
 _STROKE_MODES = frozenset({1, 2, 5, 6})
 # Nested Form, soft-mask, and glyph executions; deeper content is not verified.
 _MAX_DEPTH = 12
+_NORMAL_BLENDS = frozenset({"/Normal", "/Compatible"})
 _MAX_CODE = 255
 
 type _Operation = tuple[list[PdfObject], bytes]
@@ -173,8 +177,12 @@ class _State:
     known: bool = True
     clips: tuple[tuple[Matrix, tuple[float, float, float, float]], ...] = ()
     clipped: bool = False
+    # Default user space bounds of the clip, when known.
+    clip_bounds: tuple[float, float, float, float] | None = None
     fill_alpha: float = 1.0
     soft_mask: bool = False
+    # A non-normal blend mode is selected.
+    blended: bool = False
     optional: bool = False
     grouped: bool = False
 
@@ -398,6 +406,7 @@ def _form_state(xobject: StreamObject, scope: _Scope, state: _State) -> _State:
     if state.known and ctm is not None and box is not None and finite(ctm):
         bbox = (min(box[0], box[2]), min(box[1], box[3]), max(box[0], box[2]), max(box[1], box[3]))
         result.ctm, result.clips = ctm, (*state.clips, (ctm, bbox))
+        result.clip_bounds = narrow_clip(state.clip_bounds, box_bounds(ctm, bbox))
     else:
         result.known = False
     result.optional = scope.optional(state) or _present(xobject, "/OC")
@@ -706,7 +715,10 @@ class _PageModel:
         if shading is None:
             raise fail("shading resource is invalid")
         self.shadings.append(_Shading(_ref(entry), "shading", shading, scope.protected))
-        self._mark(scope, state, None, "shading", None)
+        # Soft-mask shadings only define coverage: they end the first-mark search like the
+        # native candidate but never hide the page.
+        kind = "mask_shading" if scope.protected else "shading"
+        self._mark(scope, state, None, kind, state.clip_bounds)
 
     def _paint(self, scope: _Scope, state: _State, operator: bytes) -> bool:
         """End a path with a painting or no-op operator; return False for other operators."""
@@ -716,15 +728,19 @@ class _PageModel:
             paint = (state.fill if fill else None, state.stroke if stroke else None)
             self._add(scope, state, kind, *paint, bounds=bounds, single=single)
         elif operator == b"n":
-            scope.path.close(known=state.known)
+            bounds, _ = scope.path.close(known=state.known)
         else:
             return False
-        self._apply_clip(scope, state)
+        self._apply_clip(scope, state, bounds)
         return True
 
     @staticmethod
-    def _apply_clip(scope: _Scope, state: _State) -> None:
-        state.clipped = state.clipped or scope.pending_clip
+    def _apply_clip(
+        scope: _Scope, state: _State, bounds: tuple[float, float, float, float] | None
+    ) -> None:
+        if scope.pending_clip:
+            state.clipped = True
+            state.clip_bounds = narrow_clip(state.clip_bounds, bounds)
         scope.pending_clip = False
 
     def _mark(  # noqa: PLR0913 - one visible mark and its geometry
@@ -754,7 +770,8 @@ class _PageModel:
             rect=scope.path.rect,
             clips=state.clips,
             clipped=state.clipped,
-            transparent=state.fill_alpha < 1 or state.soft_mask,
+            # A blended fill composites with the viewer canvas, so it cannot replace it.
+            transparent=state.fill_alpha < 1 or state.soft_mask or state.blended,
             optional=scope.optional(state),
             grouped=state.grouped,
         )
@@ -842,15 +859,7 @@ class _PageModel:
         if graphics is None:
             raise fail("missing graphics state")
         self._blend_state(scope, graphics, name)
-        if "/ca" in graphics:
-            alpha = graphics["/ca"]
-            # An unreadable alpha counts as transparent.
-            state.fill_alpha = (
-                float(alpha) if isinstance(alpha, (NumberObject, FloatObject)) else 0.0
-            )
-        if "/SMask" in graphics:
-            mask_name = graphics["/SMask"]
-            state.soft_mask = not (isinstance(mask_name, NameObject) and mask_name == "/None")
+        _apply_transparency(state, graphics)
         font = resolved_get(graphics, "/Font")
         if isinstance(font, ArrayObject) and font:
             state.font = _type3_font(font[0])
@@ -1511,24 +1520,7 @@ def _check_canvas(
 ) -> None:
     if geometry is None:
         raise fail("a page without valid boxes has a canvas")
-    group = geometry.group
-    if group is not None:
-        space = group.space if group.space_present else "/DeviceRGB"
-        if group.knockout:
-            raise fail("a knockout page group cannot contain a canvas")
-        if space == "/ICCBased":
-            supported = group.components in (1, 3, 4)
-        else:
-            supported = space in {"/DeviceRGB", "/DeviceGray", "/DeviceCMYK", "/CalRGB", "/CalGray"}
-        if not supported:
-            raise fail("the page group cannot show the canvas color")
-        if space not in {"/DeviceRGB", "/DeviceGray"} and color not in {(0, 0, 0), (255, 255, 255)}:
-            raise fail("the page group cannot show the canvas color exactly")
-        gray = space in {"/DeviceGray", "/CalGray"} or (
-            space == "/ICCBased" and group.components == 1
-        )
-        if gray and len(set(color)) != 1:
-            raise fail("the gray page group cannot show a colored canvas")
+    check_canvas_group(geometry, color)
     content = ContentStream(None, decoder.reader)
     content.set_data(decoder.decode_stream(canvas.stream))
     check_canvas_program(content, geometry, color, tagged=tagged)
@@ -1687,6 +1679,27 @@ def _check_calculator_revisions(
         suffixes = _calculator_suffixes(plan.operation, function.outputs)
         if updated not in {original[:-1] + suffix + b" }" for suffix in suffixes}:
             raise fail("calculator program differs from affine rewrite")
+
+
+def _apply_transparency(state: _State, graphics: DictionaryObject) -> None:
+    """Track blend mode, constant fill alpha, and the soft mask that a fill composites with."""
+    if "/BM" in graphics:
+        state.blended = _blends(resolved_get(graphics, "/BM"))
+    if "/ca" in graphics:
+        alpha = graphics["/ca"]
+        # An unreadable alpha counts as transparent.
+        state.fill_alpha = float(alpha) if isinstance(alpha, (NumberObject, FloatObject)) else 0.0
+    if "/SMask" in graphics:
+        mask_name = graphics["/SMask"]
+        state.soft_mask = not (isinstance(mask_name, NameObject) and mask_name == "/None")
+
+
+def _blends(value: object) -> bool:
+    """Report whether a /BM value may select a non-normal blend mode."""
+    names = value if isinstance(value, ArrayObject) else [value]
+    return not names or not all(
+        isinstance(name, NameObject) and name in _NORMAL_BLENDS for name in names
+    )
 
 
 def _blend_names(value: object) -> tuple[str, ...]:

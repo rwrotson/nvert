@@ -59,6 +59,8 @@ class ShadingUse:
     overprint: bool
     transparent: bool
     protected_role: bool
+    has_bbox: bool
+    bbox: list[float]
 
 class BlendUse:
     instruction: int

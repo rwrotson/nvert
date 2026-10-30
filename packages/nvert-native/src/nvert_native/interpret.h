@@ -170,6 +170,10 @@ struct ShadingUse {
   bool overprint;
   bool transparent;
   bool protected_role;
+  // Default user space bounds of the clip that a direct shading fills, valid
+  // when has_bbox is set; an unbounded clip leaves the page fully covered.
+  bool has_bbox;
+  Box bbox;
 };
 
 // One ExtGState use that selects a non-normal blend mode with an inversion

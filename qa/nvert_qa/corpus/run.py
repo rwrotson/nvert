@@ -9,7 +9,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
@@ -409,6 +409,7 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
     source: Path,
     outputs: dict[str, Path],
     classes: dict[int, PageClass | None],
+    canvases: Mapping[str, frozenset[int]],
     pages: Sequence[int],
 ) -> list[dict[str, object]]:
     requests = [(page, dpi) for page in pages for dpi in options.dpis]
@@ -417,10 +418,6 @@ def _render_chunk(  # noqa: PLR0913 - one chunk of one file's render qualificati
     repeats = _render_all(source, requests, options.engines)
     rendered_outputs = {
         check: _render_all(path, requests, options.engines) for check, path in outputs.items()
-    }
-    original_bytes = source.read_bytes()
-    canvases = {
-        check: canvas_pages(original_bytes, path.read_bytes()) for check, path in outputs.items()
     }
     records: list[dict[str, object]] = []
     for index, (page, dpi) in enumerate(requests):
@@ -457,14 +454,23 @@ def _render_pages(
     pages = range(min(page_count, options.max_pages_per_file or page_count))
     if not pages:
         return []
-    classes = _classes(source.read_bytes(), pages)
+    original = source.read_bytes()
+    classes = _classes(original, pages)
+    # Parsed once per file: every chunk reads the same outputs.
+    canvases = {check: canvas_pages(original, path.read_bytes()) for check, path in outputs.items()}
     size = RenderPolicy().batch_pages
     records: list[dict[str, object]] = []
     for start in range(0, len(pages), size):
         chunk = pages[start : start + size]
         records.extend(
             _render_chunk(
-                candidate, options, source=source, outputs=outputs, classes=classes, pages=chunk
+                candidate,
+                options,
+                source=source,
+                outputs=outputs,
+                classes=classes,
+                canvases=canvases,
+                pages=chunk,
             )
         )
     return records

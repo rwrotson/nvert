@@ -205,6 +205,13 @@ TEST(GeometryTest, GraphicsStatesSetTransparency) {
   EXPECT_FALSE(candidate("<< /SMask /None >>").transparent);
   EXPECT_TRUE(candidate("<< /SMask << /S /Luminosity >> >>").transparent);
   EXPECT_FALSE(candidate("<< /LW 2 >>").transparent);
+  EXPECT_TRUE(candidate("<< /BM /Multiply >>").transparent);
+  EXPECT_TRUE(candidate("<< /BM [/Normal /Screen] >>").transparent);
+  EXPECT_FALSE(candidate("<< /BM [/Normal /Compatible] >>").transparent);
+  EXPECT_FALSE(Interpret("/M gs /N gs 0 0 9 9 re f",
+                         "<< /ExtGState << /M << /BM /Multiply >> "
+                         "/N << /BM /Normal >> >> >>")
+                   .background.transparent);
   EXPECT_FALSE(Interpret("q /S gs Q 0 0 9 9 re f",
                          "<< /ExtGState << /S << /ca 0 >> >> >>")
                    .background.transparent);
@@ -335,6 +342,56 @@ TEST(GeometryTest, GlyphMarksHaveUnknownGeometry) {
   EXPECT_EQ(page.background.kind, "other");
   EXPECT_FALSE(page.background.geometry_known);
   EXPECT_FALSE(page.paints.at(0).has_bbox);
+}
+
+// A page with one indirect shading /S and, optionally, a Form /X that uses it.
+PageInterpretation InterpretShading(const std::string& content,
+                                    const std::string& form = "",
+                                    const std::string& dictionary = "") {
+  TestPdf pdf;
+  const QPDFObjectHandle shading = pdf.Pdf().makeIndirectObject(
+      pdf.Parse("<< /ShadingType 2 /ColorSpace /DeviceRGB "
+                "/Coords [0 0 10 10] >>"));
+  QPDFObjectHandle resources = pdf.Parse("<< /Shading << >> >>");
+  resources.getKey("/Shading").replaceKey("/S", shading);
+  if (!form.empty()) {
+    QPDFObjectHandle names = QPDFObjectHandle::newDictionary();
+    names.replaceKey(
+        "/X", pdf.Stream(form, "<< /Subtype /Form " + dictionary + " >>"));
+    resources.replaceKey("/XObject", names);
+  }
+  pdf.AddPage({content}, resources);
+  return pdf.Interpret();
+}
+
+TEST(GeometryTest, DirectShadingsRecordTheirClipBounds) {
+  const auto bounds = [](const PageInterpretation& page) {
+    const ShadingUse& use = page.shadings.at(0);
+    return use.has_bbox ? use.bbox : Box{-1, -1, -1, -1};
+  };
+  const Box none{-1, -1, -1, -1};
+  EXPECT_EQ(bounds(InterpretShading("/S sh")), none);
+  EXPECT_EQ(bounds(InterpretShading("2 2 6 6 re W n /S sh")),
+            (Box{2, 2, 8, 8}));
+  EXPECT_EQ(bounds(InterpretShading("0 0 5 5 re W n 3 3 9 9 re W* f /S sh")),
+            (Box{3, 3, 5, 5}));
+  EXPECT_EQ(bounds(InterpretShading("0 0 1 1 re W n 5 5 1 1 re W n /S sh")),
+            (Box{5, 5, 5, 5}));
+  // A clipping path without bounds keeps the earlier, larger clip.
+  EXPECT_EQ(bounds(InterpretShading("2 2 6 6 re W n 0 0 m 1 /A l W n /S sh")),
+            (Box{2, 2, 8, 8}));
+  EXPECT_EQ(bounds(InterpretShading(Huge() + " 0 0 1 0 0 cm 0 0 " + Huge() +
+                                    " 1 re W n /S sh")),
+            none);
+  EXPECT_EQ(bounds(InterpretShading("q 2 2 6 6 re W n Q /S sh")), none);
+  EXPECT_EQ(bounds(InterpretShading("/X Do", "/S sh",
+                                    "/Matrix [2 0 0 2 1 1] /BBox [0 0 3 3]")),
+            (Box{1, 1, 7, 7}));
+  EXPECT_EQ(
+      bounds(InterpretShading(
+          "/X Do", "/S sh",
+          "/Matrix [" + Huge() + " 0 0 1 0 0] /BBox [0 0 " + Huge() + " 1]")),
+      none);
 }
 
 }  // namespace

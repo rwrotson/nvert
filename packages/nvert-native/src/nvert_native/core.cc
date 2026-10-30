@@ -243,7 +243,9 @@ NB_MODULE(_core, module) {
       .def_ro("intent", &ShadingUse::intent)
       .def_ro("overprint", &ShadingUse::overprint)
       .def_ro("transparent", &ShadingUse::transparent)
-      .def_ro("protected_role", &ShadingUse::protected_role);
+      .def_ro("protected_role", &ShadingUse::protected_role)
+      .def_ro("has_bbox", &ShadingUse::has_bbox)
+      .def_ro("bbox", &ShadingUse::bbox);
   nb::class_<BlendUse>(module, "BlendUse")
       .def_ro("instruction", &BlendUse::instruction)
       .def_prop_ro("resource",

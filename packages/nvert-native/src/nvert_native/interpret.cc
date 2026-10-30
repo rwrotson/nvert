@@ -67,8 +67,14 @@ struct GraphicsState {
   bool geometry_known = true;
   std::vector<ClipBox> clips;
   bool clipped = false;
+  // Default user space bounds of the clip, when one is known. A clip only
+  // shrinks, so an unbounded clipping path keeps the previous bounds.
+  bool clip_known = false;
+  Box clip_box{};
   double fill_alpha = 1.0;
   bool soft_mask = false;
+  // A non-normal blend mode is selected.
+  bool blended = false;
   std::string intent = "RelativeColorimetric";
   bool fill_overprint = false;
   bool stroke_overprint = false;
@@ -959,7 +965,10 @@ class ContentInterpreter {
         fill && path_valid_ && path_rects_ == 1 && path_other_ops_ == 0;
     candidate.rect = candidate.single_rect ? path_rect_ : Box{};
     candidate.clipped = current_.clipped;
-    candidate.transparent = current_.fill_alpha < 1.0 || current_.soft_mask;
+    // A blended fill composites with the viewer canvas, so it cannot replace
+    // it.
+    candidate.transparent =
+        current_.fill_alpha < 1.0 || current_.soft_mask || current_.blended;
     candidate.optional = Optional();
     candidate.grouped = current_.grouped;
     // Matrices, boxes, and rect operands are finite once read.
@@ -1133,7 +1142,7 @@ class ContentInterpreter {
     if (!in_path_) ResetPath();
     in_path_ = false;
     if (op == "n") {
-      ApplyPendingClip();
+      ApplyPendingClip(has_bbox);
       return;
     }
     const bool fill = op != "S" && op != "s";
@@ -1145,11 +1154,30 @@ class ContentInterpreter {
       kind = "path_stroke";
     }
     AddPaint(kind, fill, stroke, start, operator_span, has_bbox, path_box_);
-    ApplyPendingClip();
+    ApplyPendingClip(has_bbox);
   }
 
-  void ApplyPendingClip() {
-    if (pending_clip_) current_.clipped = true;
+  // Intersects the clip bounds with a box; an empty result stays degenerate.
+  static void NarrowClip(GraphicsState* state, const Box& box) {
+    Box& clip = state->clip_box;
+    if (!state->clip_known) {
+      clip = box;
+      state->clip_known = true;
+      return;
+    }
+    clip[0] = std::max(clip[0], box[0]);
+    clip[1] = std::max(clip[1], box[1]);
+    clip[2] = std::max(clip[0], std::min(clip[2], box[2]));
+    clip[3] = std::max(clip[1], std::min(clip[3], box[3]));
+  }
+
+  void ApplyPendingClip(bool path_bounded) {
+    if (pending_clip_) {
+      current_.clipped = true;
+      if (path_bounded && AllFinite(path_box_)) {
+        NarrowClip(&current_, path_box_);
+      }
+    }
     pending_clip_ = false;
   }
 
@@ -1657,6 +1685,14 @@ class ContentInterpreter {
                            AllFinite(state.ctm);
     if (state.geometry_known) {
       state.clips.push_back({.matrix = state.ctm, .box = bbox});
+      bool has_box = false;
+      Box bounds{};
+      for (const auto& [x, y] :
+           {std::pair{bbox[0], bbox[1]}, std::pair{bbox[2], bbox[1]},
+            std::pair{bbox[0], bbox[3]}, std::pair{bbox[2], bbox[3]}}) {
+        Extend(state.ctm, x, y, &has_box, &bounds);
+      }
+      if (AllFinite(bounds)) NarrowClip(&state, bounds);
     } else {
       state.ctm = current_.ctm;
     }
@@ -1792,6 +1828,7 @@ class ContentInterpreter {
     } else {
       names.push_back(mode);
     }
+    current_.blended = !std::ranges::all_of(names, IsNormalBlendName);
     if (names.empty() || !std::ranges::all_of(names, HasInversionDual)) {
       Block("UNSUPPORTED_BLEND_MODE", operator_span,
             "blend mode has no inversion dual");
@@ -1824,6 +1861,7 @@ class ContentInterpreter {
     // An indirect shading pattern may hold its shading as a direct
     // dictionary; a revision of the pattern then replaces it.
     const bool nested = kind == "pattern" && shading.isDictionary();
+    const bool direct = kind == "direct";
     if ((!shading.isDictionary() && !shading.isStream()) ||
         (shading.getObjGen().getObj() == 0 && !nested) ||
         (kind == "pattern" && pattern.getObjGen().getObj() == 0)) {
@@ -1840,21 +1878,23 @@ class ContentInterpreter {
     }
     const QPDFObjGen shading_id = shading.getObjGen();
     const QPDFObjGen pattern_id = pattern.getObjGen();
-    result_->shadings.push_back({.instruction = instruction_,
-                                 .kind = kind,
-                                 .resource = resource,
-                                 .shading_object = shading_id.getObj(),
-                                 .shading_generation = shading_id.getGen(),
-                                 .pattern_object = pattern_id.getObj(),
-                                 .pattern_generation = pattern_id.getGen(),
-                                 .operator_span = operator_span,
-                                 .invocation = invocation_,
-                                 .intent = current_.intent,
-                                 .overprint = current_.fill_overprint,
-                                 .transparent = current_.fill_alpha < 1.0 ||
-                                                current_.soft_mask ||
-                                                current_.grouped,
-                                 .protected_role = protected_});
+    result_->shadings.push_back(
+        {.instruction = instruction_,
+         .kind = kind,
+         .resource = resource,
+         .shading_object = shading_id.getObj(),
+         .shading_generation = shading_id.getGen(),
+         .pattern_object = pattern_id.getObj(),
+         .pattern_generation = pattern_id.getGen(),
+         .operator_span = operator_span,
+         .invocation = invocation_,
+         .intent = current_.intent,
+         .overprint = current_.fill_overprint,
+         .transparent = current_.fill_alpha < 1.0 || current_.soft_mask ||
+                        current_.grouped,
+         .protected_role = protected_,
+         .has_bbox = direct && current_.clip_known,
+         .bbox = direct && current_.clip_known ? current_.clip_box : Box{}});
     RecordCandidate(false, -1);
   }
 

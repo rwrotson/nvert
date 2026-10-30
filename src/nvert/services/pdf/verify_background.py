@@ -20,7 +20,15 @@ IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 _GAP = 1e-3
 # Canvas operands are written exactly; pypdf parses them as floats.
 _OPERAND_TOLERANCE = 1e-6
-_COVERING_KINDS = frozenset({"path_fill", "path_fill_stroke", "stencil_mask"})
+_COVERING_KINDS = frozenset({"path_fill", "path_fill_stroke", "stencil_mask", "shading"})
+# Page group spaces that show any canvas color exactly, that convert only black and white
+# exactly, and that show only gray.
+_EXACT_GROUP_SPACES = frozenset({"/DeviceRGB", "/DeviceGray"})
+_CONVERTING_GROUP_SPACES = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
+_GRAY_GROUP_SPACES = frozenset({"/DeviceGray", "/CalGray"})
+_ICC_GROUP_COMPONENTS = frozenset({1, 3, 4})
+_EXTREME_COLORS = frozenset({(0, 0, 0), (255, 255, 255)})
+_GRAY_ICC_COMPONENTS = 1
 
 
 def _fail(message: str) -> VerificationError:
@@ -66,6 +74,27 @@ def unit_square(matrix: Matrix) -> FloatBox | None:
     xs, ys = [p[0] for p in points], [p[1] for p in points]
     box = (min(xs), min(ys), max(xs), max(ys))
     return box if finite(box) else None
+
+
+def box_bounds(matrix: Matrix, box: FloatBox) -> FloatBox | None:
+    """Return the bounds of a box under a matrix, if finite."""
+    points = [
+        transform(matrix, x, y)
+        for x, y in ((box[0], box[1]), (box[2], box[1]), (box[0], box[3]), (box[2], box[3]))
+    ]
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    bounds = (min(xs), min(ys), max(xs), max(ys))
+    return bounds if finite(bounds) else None
+
+
+def narrow_clip(clip: FloatBox | None, box: FloatBox | None) -> FloatBox | None:
+    """Intersect clip bounds with a box; an unbounded box keeps the clip, which only shrinks."""
+    if box is None:
+        return clip
+    if clip is None:
+        return box
+    x0, y0 = max(clip[0], box[0]), max(clip[1], box[1])
+    return (x0, y0, max(x0, min(clip[2], box[2])), max(y0, min(clip[3], box[3])))
 
 
 @dataclass(slots=True)
@@ -233,13 +262,37 @@ def classify(marks: Marks, geometry: PageGeometry | None) -> tuple[Classificatio
     for mark in marks.marks:
         if mark.glyph or mark.paint == proven:
             continue
-        if mark.paint is None and not mark.opaque:
+        # A shading fills its whole clip; images hide the page only when opaque.
+        if mark.paint is None and mark.kind != "shading" and not mark.opaque:
             continue
         if mark.paint is not None and mark.kind not in _COVERING_KINDS:
             continue
         if mark.bounds is None or _bounds_contain(mark.bounds, visible):
             return "ambiguous", None
     return ("explicit", proven) if proven is not None else ("implicit", None)
+
+
+def check_canvas_group(geometry: PageGeometry, color: tuple[int, int, int]) -> None:
+    """Require the page group to composite a canvas of this color unchanged."""
+    group = geometry.group
+    if group is None:
+        return
+    space = group.space if group.space_present else "/DeviceRGB"
+    if group.knockout:
+        raise _fail("a knockout page group cannot contain a canvas")
+    if space == "/ICCBased":
+        supported = group.components in _ICC_GROUP_COMPONENTS
+    else:
+        supported = space in _EXACT_GROUP_SPACES or space in _CONVERTING_GROUP_SPACES
+    if not supported:
+        raise _fail("the page group cannot show the canvas color")
+    if space not in _EXACT_GROUP_SPACES and color not in _EXTREME_COLORS:
+        raise _fail("the page group cannot show the canvas color exactly")
+    gray = space in _GRAY_GROUP_SPACES or (
+        space == "/ICCBased" and group.components == _GRAY_ICC_COMPONENTS
+    )
+    if gray and len(set(color)) != 1:
+        raise _fail("the gray page group cannot show a colored canvas")
 
 
 def _close(actual: PdfObject, expected: Decimal) -> bool:

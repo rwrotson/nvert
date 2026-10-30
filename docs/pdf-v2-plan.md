@@ -495,7 +495,8 @@ image that looks like a background, and ordinary white foreground objects.
 
 An automatic explicit-background candidate must be provably an opaque solid fill covering the
 page's relevant box under the actual CTM and clipping, behind existing content, with compatible
-compositing. Bounding-box coincidence alone is insufficient. Start with a conservative provable
+compositing. A non-normal blend mode is not compatible compositing: the fill blends with the
+viewer canvas, so an inverted dual mode needs the inverted canvas beneath it. Bounding-box coincidence alone is insufficient. Start with a conservative provable
 subset. Report ambiguity and do not recolor arbitrary large white objects.
 
 When no explicit background exists, add a dedicated first content stream containing a scoped
@@ -2592,6 +2593,19 @@ in its page tree, one has a page group in an unsupported color space (`AMBIGUOUS
 for both), and one has trailing LZW data in a stream that the canvas revision now has to rewrite
 (`MALFORMED_INPUT`). Seven files fail only because MuPDF cannot render their originals
 (`RENDER_UNAVAILABLE`), which Stage 3 made a file failure.
+
+Stage 4 review (2026-10-30): both background models had two gaps. A first fill under a non-normal
+blend mode was proven explicit, so inversion swapped Multiply for Screen over the viewer's white
+canvas and the page stayed white; the native candidate and the verifier's model now count a
+selected non-normal `/BM` (any array entry) as transparent, which leaves such a page ambiguous
+with a black canvas under inversion. A direct `sh` fills its whole clip, but neither model counted
+it as a covering mark, so `Background` could recolor a fill or add a canvas that a full-page
+shading hides. The native interpreter now tracks clip bounds in default user space (path clips
+with known bounds and Form `/BBox` clips, intersected; an unbounded clipping path keeps the earlier
+bounds) and reports them on each direct `ShadingUse`; the worker protocol rejects bounds on
+pattern shadings. A direct shading outside soft masks, glyphs, and annotations whose bounds are
+unknown or cover the visible box makes the page ambiguous in both models. The corpus runner reads
+canvas pages once per file instead of once per render chunk.
 
 ### Stage 5: complex colors and exact gradients
 

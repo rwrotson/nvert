@@ -83,6 +83,15 @@ def _state(**entries: object) -> Builder:
     return build
 
 
+def _blend(mode: object) -> Builder:
+    def build(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        # Inversion swaps blend modes only through indirect ExtGState dictionaries.
+        state = pdf.make_indirect(pikepdf.Dictionary(BM=mode))
+        return pikepdf.Dictionary(ExtGState=pikepdf.Dictionary(S=state))
+
+    return build
+
+
 def _image(**entries: object) -> Builder:
     def build(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         image = pdf.make_stream(
@@ -107,6 +116,7 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
         plan.revisions,
         isolation=plan.isolation,
         canvases=plan.canvases,
+        object_revisions=plan.object_revisions,
     )
 
 
@@ -595,6 +605,105 @@ def test_background_rejects_a_scan() -> None:
 
     assert _codes(plan) == [RejectionCode.AMBIGUOUS_BACKGROUND]
     assert "image" in plan.blockers[0].message
+
+
+def _shading(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    shading = pdf.make_indirect(
+        pikepdf.Dictionary(
+            ShadingType=2,
+            ColorSpace=pikepdf.Name.DeviceRGB,
+            Coords=pikepdf.Array([0, 0, 100, 100]),
+            Function=pikepdf.Dictionary(
+                FunctionType=2,
+                Domain=pikepdf.Array([0, 1]),
+                C0=pikepdf.Array([0, 0, 0]),
+                C1=pikepdf.Array([1, 1, 1]),
+                N=1,
+            ),
+        )
+    )
+    return pikepdf.Dictionary(Shading=pikepdf.Dictionary(Sh=shading))
+
+
+@pytest.mark.parametrize(
+    ("content", "kind"),
+    [
+        (b"1 g 0 0 100 100 re f /Sh sh", "ambiguous"),
+        (b"/Sh sh", "ambiguous"),
+        (b"1 g 0 0 100 100 re f 0 0 100 100 re W n /Sh sh", "ambiguous"),
+        (b"1 g 0 0 100 100 re f q 10 10 20 20 re W n /Sh sh Q", "explicit"),
+        (b"q 10 10 20 20 re W n /Sh sh Q", "implicit"),
+        (b"q 0 0 50 100 re W n 50 0 50 100 re W n /Sh sh Q", "implicit"),
+        (b"q 10 10 20 20 re W n 0 0 m 1 /A l W n /Sh sh Q", "implicit"),
+    ],
+    ids=[
+        "hides-fill",
+        "unclipped",
+        "page-clip",
+        "small-over-fill",
+        "small",
+        "disjoint-clips",
+        "unbounded-clip",
+    ],
+)
+def test_shadings_fill_their_clip_and_may_hide_the_page(content: bytes, kind: str) -> None:
+    source = _pdf(content, resources=_shading)
+
+    assert _kind(source) == kind
+    plan = plan_bytes(source, Background(_GRAY))
+    if kind == "ambiguous":
+        assert _codes(plan) == [RejectionCode.AMBIGUOUS_BACKGROUND]
+        assert "shading" in plan.blockers[0].message or "hide" in plan.blockers[0].message
+    else:
+        _verified(source, plan)
+
+
+def test_contract_layer_rejects_a_background_hidden_by_a_shading() -> None:
+    source = _pdf(b"1 g 0 0 100 100 re f /Sh sh", resources=_shading)
+    plan = plan_bytes(source, _PRESERVE)
+    forged = replace(
+        plan,
+        operation=Background(_GRAY),
+        revisions=(),
+        object_revisions=(),
+        affected_pages=(),
+    )
+
+    assert "ambiguous" in _contract_failure(source, forged, source)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [pikepdf.Name.Multiply, pikepdf.Array([pikepdf.Name.Normal, pikepdf.Name.Screen])],
+    ids=["multiply", "array"],
+)
+def test_blended_backgrounds_are_ambiguous_and_inverted_over_a_canvas(mode: object) -> None:
+    source = _pdf(b"/S gs 1 g 0 0 100 100 re f", resources=_blend(mode))
+
+    assert _kind(source) == "ambiguous"
+    plan = plan_bytes(source, Invert())
+    # The dual blend mode is correct only over the inverted, black canvas.
+    assert plan.counts.canvases == 1
+    _verified(source, plan)
+    assert _codes(plan_bytes(source, Background(_GRAY))) == [RejectionCode.AMBIGUOUS_BACKGROUND]
+
+
+def test_normal_blend_modes_keep_a_background_provable() -> None:
+    source = _pdf(
+        b"/S gs 1 g 0 0 100 100 re f",
+        resources=_blend(pikepdf.Array([pikepdf.Name.Normal, pikepdf.Name.Compatible])),
+    )
+
+    assert _kind(source) == "explicit"
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def test_contract_layer_rejects_a_missing_canvas_under_a_blended_background() -> None:
+    source = _pdf(b"/S gs 1 g 0 0 100 100 re f", resources=_blend(pikepdf.Name.Multiply))
+    plan = plan_bytes(source, Invert())
+    forged = replace(plan, canvases=())
+
+    assert "canvas pages differ" in _contract_failure(source, forged)
 
 
 def test_background_leaves_a_matching_background_unchanged() -> None:
