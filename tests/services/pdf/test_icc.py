@@ -325,7 +325,8 @@ def test_verifier_rejects_selected_paints_in_rejected_profiles() -> None:
     builder = SpaceBuilder(decoder)
     model = _PageModel(decoder, builder, exact=True)
     model.run_page(inventory, 0)
-    screens = _Screens.load((builder, builder), ([model], [model]), InspectionPolicy())
+    screens = _Screens.create(InspectionPolicy())
+    screens.load_page((builder, builder), (model, model))
     color = model.paints[0].fill
     assert color is not None
 

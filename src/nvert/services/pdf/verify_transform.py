@@ -936,30 +936,29 @@ class _Screens:
         self._tables = tables
 
     @classmethod
-    def load(
-        cls,
+    def create(cls, policy: InspectionPolicy) -> _Screens:
+        """Create color conversion tables for both sides of a document."""
+        return cls((ScreenTable(policy), ScreenTable(policy)))
+
+    def load_page(
+        self,
         spaces: tuple[SpaceBuilder, SpaceBuilder],
-        models: tuple[list[_PageModel], list[_PageModel]],
-        policy: InspectionPolicy,
-        canvases: Sequence[tuple[DeviceSpace, tuple[Decimal, ...]]] = (),
-    ) -> _Screens:
-        """Convert paint colors of each side, and candidate canvas colors, in its own data."""
-        tables = []
-        for side_index, (builder, side) in enumerate(zip(spaces, models, strict=True)):
-            colors: list[tuple[Space, tuple[Decimal, ...]]] = [*(canvases if side_index else ())]
-            colors += [
+        models: tuple[_PageModel, _PageModel],
+        canvas: tuple[DeviceSpace, tuple[Decimal, ...]] | None = None,
+    ) -> None:
+        """Load the colors used by one page before comparing its paints."""
+        for side_index, (builder, model) in enumerate(zip(spaces, models, strict=True)):
+            colors = (
                 (color.space, color.components)
-                for model in side
                 for paint in model.paints
                 for color in (paint.fill, paint.stroke)
                 if color is not None
                 and color.space is not None
                 and not isinstance(color.space, SpaceError)
-            ]
-            table = ScreenTable(policy)
-            load_colors(table, builder, colors)
-            tables.append(table)
-        return cls((tables[0], tables[1]))
+            )
+            load_colors(self._tables[side_index], builder, colors)
+        if canvas is not None:
+            load_colors(self._tables[1], spaces[1], (canvas,))
 
     def screen(self, color: PaintColor, side: int) -> PaintColor:
         """Return the equivalent screen color of a resolved color."""
@@ -1508,6 +1507,30 @@ def _compare_protected(
             raise fail("soft-mask content changed")
 
 
+@dataclass(frozen=True, slots=True)
+class _PageUses:
+    """Keep only references needed after a page's paints have been checked."""
+
+    streams: set[ObjectRef]
+    images: set[ObjectRef]
+    protected_images: set[ObjectRef]
+    protected: set[ObjectRef]
+    blend_states: set[ObjectRef]
+    protected_blend_states: set[ObjectRef]
+
+    @classmethod
+    def from_model(cls, model: _PageModel) -> _PageUses:
+        """Capture one page's resource uses without retaining its paint operations."""
+        return cls(
+            model.streams,
+            model.images,
+            model.protected_images,
+            model.protected,
+            model.blend_states,
+            model.protected_blend_states,
+        )
+
+
 def _check_page_shadings(
     models: tuple[_PageModel, _PageModel],
     plan: TransformPlan,
@@ -1598,7 +1621,7 @@ def _blend_names(value: object) -> tuple[str, ...]:
 def _check_blend_revisions(
     plan: TransformPlan,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    originals: list[_PageModel],
+    originals: list[_PageUses],
 ) -> set[ObjectRef]:
     """Check that inverted content blends with the dual modes and other uses keep theirs."""
     states = set().union(*(originals[index].blend_states for index in plan.selected_pages))
@@ -1678,7 +1701,7 @@ def _check_resource_blends(
 def _check_stream_blend_revisions(
     plan: TransformPlan,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    originals: list[_PageModel],
+    originals: list[_PageUses],
 ) -> set[ObjectRef]:
     """Check Form and appearance resource revisions that swap direct ExtGState blend modes."""
     streams = set().union(*(originals[index].streams for index in plan.selected_pages))
@@ -1739,11 +1762,8 @@ def _check_contract(
     tagged = inventories[0].catalog_features.structure_tree
     affected = []
     selected_shading_refs: set[ObjectRef] = set()
-    originals: list[_PageModel] = []
-    updates: list[_PageModel] = []
-    backgrounds: list[int | None] = []
-    # Canvas colors that a DefaultRGB space of the page remaps.
-    remapped: list[tuple[DeviceSpace, tuple[int, int, int]]] = []
+    originals: list[_PageUses] = []
+    screens = _Screens.create(policy)
     for page_index in range(inventories[0].page_count):
         page = inventories[0].page_refs[page_index]
         geometry = inventories[0].page_geometry[page_index]
@@ -1751,22 +1771,36 @@ def _check_contract(
         original = _PageModel(decoders[0], builders[0], exact=True)
         original.run_page(inventories[0], page_index)
         kind, background = classify(original.marks, geometry)
-        remapped.extend(
-            _page_canvas(
-                (decoders[1], builders[1]),
-                page_index,
-                canvas,
-                geometry,
-                _canvas_color(plan, kind) if page_index in plan.selected_pages else None,
-                tagged=tagged,
-            )
+        remapped = _page_canvas(
+            (decoders[1], builders[1]),
+            page_index,
+            canvas,
+            geometry,
+            _canvas_color(plan, kind) if page_index in plan.selected_pages else None,
+            tagged=tagged,
         )
         updated = _PageModel(decoders[1], builders[1], exact=False)
         updated.run_page(inventories[1], page_index, skip_canvas=canvas is not None)
         _compare_protected(original, updated, decoders)
-        originals.append(original)
-        updates.append(updated)
-        backgrounds.append(background)
+        screens.load_page(
+            builders,
+            (original, updated),
+            (remapped[0][0], _canvas_components(remapped[0][1])) if remapped else None,
+        )
+        for device, color in remapped:
+            shown = screens.screen(PaintColor("DeviceRGB", _canvas_components(color), device), 1)
+            if not _same_color(
+                shown, PaintColor("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
+            ):
+                raise fail("a default color space remaps the canvas color")
+        _compare_page(
+            (original, updated),
+            plan,
+            background,
+            screens,
+            selected=page_index in plan.selected_pages,
+        )
+        originals.append(_PageUses.from_model(original))
         streams = original.streams | original.protected
         shading_changed = _check_page_shadings(
             (original, updated),
@@ -1785,28 +1819,6 @@ def _check_contract(
             or page_index in annotation_pages
         ):
             affected.append(page_index)
-    screens = _Screens.load(
-        builders,
-        (originals, updates),
-        policy,
-        [(device, _canvas_components(color)) for device, color in remapped],
-    )
-    for device, color in remapped:
-        shown = screens.screen(PaintColor("DeviceRGB", _canvas_components(color), device), 1)
-        if not _same_color(
-            shown, PaintColor("DeviceRGB", _canvas_components(color)), float(SCREEN_TOLERANCE)
-        ):
-            raise fail("a default color space remaps the canvas color")
-    for page_index, (original, updated, background) in enumerate(
-        zip(originals, updates, backgrounds, strict=True)
-    ):
-        _compare_page(
-            (original, updated),
-            plan,
-            background,
-            screens,
-            selected=page_index in plan.selected_pages,
-        )
     check_inline_images(
         decoders,
         inventories[0],

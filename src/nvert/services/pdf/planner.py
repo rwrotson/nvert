@@ -746,13 +746,13 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
 def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> list[PlanBlocker]:
     blockers = []
     seen: set[ObjectRef] = set()
-    for page_index, page in enumerate(inventory.page_refs):
+    for page in inventory.page_refs:
         if page in seen:
             # A page tree node has one /Parent; a repeated page cannot be edited per page.
             blockers.append(
                 PlanBlocker(
                     RejectionCode.MALFORMED_INPUT,
-                    page_index,
+                    None,
                     page,
                     None,
                     "page object repeats in the page tree",
@@ -1333,9 +1333,18 @@ def plan_bytes(
                 skipped_blockers=tuple(diagnostics),
             )
         diagnostics.extend(plan.blockers)
+        previous = len(skipped)
         skipped.update(
             blocker.page_index for blocker in plan.blockers if blocker.page_index is not None
         )
+        if len(skipped) == previous:
+            return replace(
+                plan,
+                allow_partial=True,
+                requested_pages=requested,
+                skipped_pages=tuple(sorted(skipped)),
+                skipped_blockers=tuple(diagnostics),
+            )
         remaining = tuple(page for page in requested if page not in skipped)
         if not remaining:
             return replace(

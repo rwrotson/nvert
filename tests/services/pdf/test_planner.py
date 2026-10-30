@@ -166,6 +166,28 @@ def test_partial_mode_can_publish_identity_when_every_page_is_skipped(
     assert output_path.read_bytes() == source
 
 
+def test_partial_mode_stops_when_a_blocker_persists(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = content_pdf(pages=((b"0.2 g 0 0 1 1 re f",), (b"0 0 0 1 k 0 0 1 1 re f",)))
+    rejected = plan_bytes(source, Invert())
+    calls = 0
+
+    def repeated(*args: object, **kwargs: object) -> TransformPlan:
+        nonlocal calls
+        calls += 1
+        if calls > 2:
+            raise AssertionError("partial planning did not converge")
+        return rejected
+
+    monkeypatch.setattr(planner, "_plan_strict_bytes", repeated)
+    plan = plan_bytes(source, Invert(), TransformPolicy(allow_partial=True))
+
+    assert calls == 2
+    assert plan.rejected
+    assert plan.skipped_pages == (1,)
+
+
 def test_one_setter_controlling_text_and_paths_is_edited_once(content_pdf: Build) -> None:
     source = content_pdf(b"0.25 g BT /F1 12 Tf (x) Tj ET 0 0 10 10 re f")
 
@@ -386,9 +408,16 @@ def test_repeated_page_objects_are_rejected_but_inspectable(content_pdf: Build) 
     assert inspect_bytes(source).page_count == 2
     assert _codes(plan) == [RejectionCode.MALFORMED_INPUT]
     (blocker,) = plan.blockers
-    assert blocker.page_index == 1
+    assert blocker.page_index is None
+    assert blocker.stream == inspect_bytes(source).page_refs[1]
     assert blocker.message == "page object repeats in the page tree"
     assert plan.revisions == ()
+
+    partial = plan_bytes(source, Invert(), TransformPolicy(allow_partial=True))
+    assert partial.rejected
+    assert partial.blockers[0].code == RejectionCode.MALFORMED_INPUT
+    assert partial.selected_pages == (0, 1)
+    assert partial.skipped_pages == ()
 
 
 def test_blockers_report_stream_locations(content_pdf: Build) -> None:

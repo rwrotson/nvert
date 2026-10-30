@@ -91,6 +91,18 @@ def test_valid_inversion_passes_both_verification_layers(content_pdf: Build) -> 
     assert report.changed_objects == (canvas.page, plan.revisions[0].stream, canvas.stream)
 
 
+def test_multipage_contract_checks_unchanged_page(content_pdf: Build) -> None:
+    source = content_pdf(pages=((b"0.2 g 0 0 1 1 re f",), (b"0.4 g 0 0 1 1 re f",)))
+    plan = plan_bytes(source, _INVERT, TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+    faulty = replace(plan, selected_pages=(0, 1), requested_pages=(0, 1))
+    with pytest.raises(VerificationError, match="paint color"):
+        verify_transform(source, _candidate(source, faulty), faulty)
+
+
 def test_exact_match_at_a_long_fraction_boundary_verifies(content_pdf: Build) -> None:
     source = content_pdf(
         b"BT /F1 9 Tf (0.1 g) Tj ET % 0.2 g\n0.0019607843137254901960784313725 g 0 0 1 1 re f"
