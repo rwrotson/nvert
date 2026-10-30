@@ -236,9 +236,11 @@ def _own_resources(owner: DictionaryObject, inherited: DictionaryObject) -> Dict
 
 
 def _resource(resources: DictionaryObject, category: str, name: PdfObject) -> PdfObject | None:
-    entries = _dictionary(resources.get(category))
-    value = entries.get(name) if entries is not None else None
-    return value.get_object() if isinstance(value, PdfObject) else None
+    entries = _dictionary(resolved_get(resources, category))
+    if entries is None or not isinstance(name, NameObject):
+        return None
+    value = resolved_get(entries, name)
+    return value if isinstance(value, PdfObject) else None
 
 
 def _resolved(resolve: Callable[[], Space]) -> Space | SpaceError:
@@ -1053,7 +1055,9 @@ def _compare_page(
     original, candidate = models
     _check_structure(original, candidate)
     operation = plan.operation
-    # Equal non-color instructions over unchanged resources yield the same paint uses.
+    # Revised resources, such as clones or glyph descriptions, can still change the paint uses.
+    if len(original.paints) != len(candidate.paints):
+        raise fail("paint uses differ")
     for index, (before, after) in enumerate(zip(original.paints, candidate.paints, strict=True)):
         # Unselected paints keep their exact color, so they need no screen conversion.
         kept = (

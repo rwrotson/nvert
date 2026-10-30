@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Protocol
 
 from nvert.services.pdf.errors import InspectionError, RejectionCode
@@ -110,3 +110,16 @@ def validate_decoded_page_spans(
             position += 1
     if position != len(spans):
         raise InspectionError(RejectionCode.PARSER_DISAGREEMENT, "native content has extra spans")
+
+
+def validate_span_bytes(spans: Sequence[LexicalSpan], decoded: Mapping[ObjectRef, bytes]) -> None:
+    """Require native span bytes to match independently decoded stream bytes.
+
+    A scan that stops early, at an unsupported inline image, covers only a prefix of its stream.
+    """
+    for span in spans:
+        data = decoded.get(ObjectRef(span.object_number, span.generation))
+        if data is None or data[span.offset : span.offset + span.length] != span.raw:
+            raise InspectionError(
+                RejectionCode.PARSER_DISAGREEMENT, "native span bytes differ from decoding"
+            )

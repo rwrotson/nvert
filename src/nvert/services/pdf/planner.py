@@ -24,6 +24,7 @@ from nvert.services.pdf.inline_images import (
     plan_inline_images,
 )
 from nvert.services.pdf.inspect import inspect_bytes
+from nvert.services.pdf.lexical import validate_span_bytes
 from nvert.services.pdf.native import (
     NativeColorOp,
     NativeInterpretation,
@@ -33,6 +34,7 @@ from nvert.services.pdf.native import (
     interpret_document,
 )
 from nvert.services.pdf.operations import (
+    TEXT_KINDS,
     Background,
     CmykConversion,
     ColorOperation,
@@ -322,6 +324,10 @@ class _PagePlanner:
         self.blockers: list[PlanBlocker] = []
         self._rejected_sources: set[int] = set()
         self._overprinted_sources: set[_UseKey] = set()
+        # Channels and color spaces that later component operators reuse.
+        self._dependents = frozenset(
+            (op.target, op.space_source) for op in page.color_ops if op.op in _COMPONENT_OPERATORS
+        )
         self._values = [self._value(number, op) for number, op in enumerate(page.color_ops)]
 
     def _block(self, code: RejectionCode, span: int | None, message: str) -> None:
@@ -406,10 +412,7 @@ class _PagePlanner:
         self._add(span, after=after, length=0, replacement=_wrap(instruction))
 
     def _space_dependents(self, channel: Channel, source: int) -> bool:
-        return any(
-            op.target == channel and op.space_source == source and op.op in _COMPONENT_OPERATORS
-            for op in self._page.color_ops
-        )
+        return (channel, source) in self._dependents
 
     def _same_stream(self, first: int, last: int) -> bool:
         return len({self._occurrence[i] for i in range(first, last + 1)}) == 1
@@ -717,12 +720,9 @@ class _PagePlanner:
         return self._colors.same_device_scope(page, op.invocation, invocation)
 
 
-_TEXT_KINDS = frozenset({"text", "type3_text"})
-
-
 def _text_paints_in_forms(page: NativePage) -> int:
     return sum(
-        paint.kind in _TEXT_KINDS and page.invocations[paint.invocation].kind == "form"
+        paint.kind in TEXT_KINDS and page.invocations[paint.invocation].kind == "form"
         for paint in page.paints
     )
 
@@ -1121,15 +1121,20 @@ def _independent_decoder(
     """Open the strict decoder and reject streams that only libqpdf's recovery can read."""
     decoder = IndependentContentDecoder(source, inventory, policy=policy.inspection)
     # The verifier models every page, so an unselected page cannot be skipped here.
-    invoked: dict[ObjectRef, None] = {}
+    # Native spans must also carry the bytes the writer and verifier decode independently.
+    invoked: dict[ObjectRef, list[tuple[NativePage, int]]] = defaultdict(list)
     for page in pages:
-        decoder.decode_page(page.page_index)
-        invoked.update(
-            (ObjectRef(invocation.object_number, invocation.generation), None)
-            for invocation in page.invocations[1:]
-        )
-    for ref in invoked:
-        decoder.decode_stream(ref)
+        streams = inventory.page_contents[page.page_index].streams
+        decoded = dict(zip(streams, decoder.decode_page(page.page_index), strict=True))
+        validate_span_bytes(page.spans[: page.invocations[0].span_count], decoded)
+        for index, invocation in enumerate(page.invocations[1:], start=1):
+            ref = ObjectRef(invocation.object_number, invocation.generation)
+            invoked[ref].append((page, index))
+    for ref, uses in invoked.items():
+        stream = {ref: decoder.decode_stream(ref)}
+        for page, index in uses:
+            invocation = page.invocations[index]
+            validate_span_bytes(page.spans[invocation.first_span : invocation.end_span], stream)
     return decoder
 
 

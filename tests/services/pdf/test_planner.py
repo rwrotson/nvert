@@ -30,6 +30,7 @@ from nvert.services.pdf import (
     plan_transform,
     planner,
 )
+from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import InspectionError, VerificationError
 from nvert.services.pdf.patches import apply_content_patches
 from nvert.services.pdf.resolve import ColorResolver, _OpColor
@@ -741,3 +742,53 @@ def test_planner_rejects_overlapping_replacements() -> None:
         planner._merge(edits)
 
     assert error.value.code == RejectionCode.INVALID_PLAN
+
+
+def _form_pdf(content_pdf: Build) -> bytes:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"/X0 Do")))
+    form = pdf.make_stream(b"0.2 g 0 0 1 1 re f", Type=pikepdf.Name.XObject)
+    form.Subtype = pikepdf.Name.Form
+    form.BBox = pikepdf.Array([0, 0, 1, 1])
+    pdf.pages[0].obj.Resources.XObject = pikepdf.Dictionary(X0=form)
+    output = BytesIO()
+    pdf.save(output)
+    return output.getvalue()
+
+
+def test_page_bytes_that_differ_from_independent_decoding_are_rejected(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = IndependentContentDecoder.decode_page
+
+    def flipped(self: IndependentContentDecoder, page_index: int) -> tuple[bytes, ...]:
+        return tuple(item.replace(b"0.2", b"0.3") for item in original(self, page_index))
+
+    monkeypatch.setattr(IndependentContentDecoder, "decode_page", flipped)
+
+    with pytest.raises(InspectionError) as error:
+        plan_bytes(content_pdf(b"0.2 g 0 0 1 1 re f"), Invert())
+
+    assert error.value.code == RejectionCode.PARSER_DISAGREEMENT
+
+
+def test_form_bytes_that_differ_from_independent_decoding_are_rejected(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    original = IndependentContentDecoder.decode_stream
+
+    def flipped(self: IndependentContentDecoder, ref: ObjectRef) -> bytes:
+        return original(self, ref).replace(b"0.2", b"0.3")
+
+    monkeypatch.setattr(IndependentContentDecoder, "decode_stream", flipped)
+
+    with pytest.raises(InspectionError) as error:
+        plan_bytes(_form_pdf(content_pdf), Invert())
+
+    assert error.value.code == RejectionCode.PARSER_DISAGREEMENT
+
+
+def test_form_bytes_that_match_independent_decoding_plan(content_pdf: Build) -> None:
+    plan = plan_bytes(_form_pdf(content_pdf), Invert(canvas="preserve"))
+
+    assert not plan.blockers
+    assert plan.counts.paints_changed == 1

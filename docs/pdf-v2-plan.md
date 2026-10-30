@@ -2301,6 +2301,15 @@ boundaries in both planning and independent verification; inversion retains the 
 precision of source operands. Regression tests cover omitted edits, forged affected-page metadata,
 graphics-state font restoration, and long decimal operands.
 
+Review (2026-10-30): planning now compares the bytes of every native span, in page `Contents` and
+in invoked streams, with the independent decoder. Before this, a disagreement surfaced only at write
+time, as `SOURCE_CHANGED`; it is now rejected during planning as `PARSER_DISAGREEMENT`. Only a prefix
+has to match, because the scanner stops at an unsupported inline image. The page planner looks up
+color-space dependents in a precomputed set, so the lookup is no longer a scan of every color op on
+each changed source. The contract verifier reports a changed number of paint uses directly, instead
+of as a parse failure. The native interpreter no longer contains the unreachable DeviceCMYK profile
+blocker.
+
 Suggested handoff: `feat(pdf): transform solid paint colors with preserved content spans`.
 
 ### Stage 3: text and resource contexts

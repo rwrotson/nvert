@@ -21,7 +21,8 @@ from nvert.services.pdf import (
     verify_transform,
 )
 from nvert.services.pdf.errors import InspectionError, PublicationError, VerificationError
-from nvert.services.pdf.types import ContentPatch, SourceSpan
+from nvert.services.pdf.types import ContentPatch, DocumentInventory, SourceSpan
+from nvert.services.pdf.verify_transform import _PageModel
 from nvert.services.pdf.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -437,3 +438,29 @@ def test_contract_layer_reports_decoding_rejections(
 
     assert error.value.check == "paint_contract"
     assert error.value.code == RejectionCode.RESOURCE_LIMIT
+
+
+def test_contract_layer_reports_a_different_paint_count(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = content_pdf(_CONTENT)
+    plan = plan_bytes(source, _INVERT)
+    run_page = _PageModel.run_page
+
+    def extra_paint(
+        model: _PageModel,
+        inventory: DocumentInventory,
+        page_index: int,
+        *,
+        skip_canvas: bool = False,
+    ) -> None:
+        run_page(model, inventory, page_index, skip_canvas=skip_canvas)
+        if not model._exact:
+            model.paints.append(model.paints[0])
+
+    monkeypatch.setattr(_PageModel, "run_page", extra_paint)
+
+    error = _rejects(source, plan)
+
+    assert error.check == "paint_contract"
+    assert str(error) == "paint uses differ"

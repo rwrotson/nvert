@@ -1167,14 +1167,12 @@ class ContentInterpreter {
       Block("INVALID_CONTENT", operator_span, "invalid color operands");
       return;
     }
-    if (!space.code.empty()) {
-      Block(space.code, operator_span, "DeviceCMYK requires a source profile");
-    }
+    // Device spaces always resolve; the services layer finds CMYK profiles.
     const std::int64_t index = NextColorOpIndex();
     ColorState& state = TargetState(op);
     state = {.family = space.family,
              .components = space.components,
-             .supported = space.code.empty(),
+             .supported = true,
              .space_source = index,
              .color_source = index};
     AddColorOp(TargetName(op), op, state, "", operator_span);
