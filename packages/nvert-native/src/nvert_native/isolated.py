@@ -1453,6 +1453,10 @@ def _run_worker(command: list[str], policy: WorkerPolicy) -> None:
         raise NativeWorkerError(_exit_status(code), "native worker exited without a result")
 
 
+# Limits that grow with the number of pages in one worker, so a smaller chunk can pass them.
+_SPLITTABLE_CODES = frozenset({"WORKER_RSS_LIMIT", "WORKER_MEMORY_LIMIT", "RESULT_LIMIT"})
+
+
 @dataclass(frozen=True, slots=True)
 class IsolatedDocument:
     """Inspect and scan one private PDF snapshot in separate workers."""
@@ -1477,29 +1481,44 @@ class IsolatedDocument:
         return _read_summary(self.result, self.policy, self.input_sha256)
 
     def interpret_pages(self, page_indexes: Sequence[int]) -> tuple[IsolatedPage, ...]:
-        """Interpret pages in bounded workers of at most max_pages_per_worker pages each."""
+        """Interpret pages in bounded workers of at most max_pages_per_worker pages each.
+
+        A chunk that exceeds a memory or result limit is split and retried; a single page that
+        exceeds one is rejected.
+        """
         if any(type(page) is not int or page < 0 for page in page_indexes):
             raise ValueError("page indexes must be nonnegative integers")
         chunk = self.policy.max_pages_per_worker
         pages: list[IsolatedPage] = []
         for start in range(0, len(page_indexes), chunk):
-            requested = tuple(page_indexes[start : start + chunk])
-            try:
-                self.result.unlink(missing_ok=True)
-            except OSError as error:
-                raise NativeWorkerError(
-                    "WORKER_PROTOCOL", "cannot clear prior worker result"
-                ) from error
+            pages.extend(self._interpret_chunk(tuple(page_indexes[start : start + chunk])))
+        return tuple(pages)
+
+    def _interpret_chunk(self, requested: tuple[int, ...]) -> list[IsolatedPage]:
+        try:
+            self.result.unlink(missing_ok=True)
+        except OSError as error:
+            raise NativeWorkerError(
+                "WORKER_PROTOCOL", "cannot clear prior worker result"
+            ) from error
+        try:
             _run_worker(
                 _interpret_command(
                     self.snapshot, requested, self.policy, self.result, self.input_sha256
                 ),
                 self.policy,
             )
-            pages.extend(
+            return list(
                 _read_interpretation(self.result, self.policy, self.input_sha256, requested)
             )
-        return tuple(pages)
+        except NativeWorkerError as error:
+            if len(requested) == 1 or error.code not in _SPLITTABLE_CODES:
+                raise
+        middle = len(requested) // 2
+        return [
+            *self._interpret_chunk(requested[:middle]),
+            *self._interpret_chunk(requested[middle:]),
+        ]
 
     def scan_page(self, page_index: int) -> tuple[IsolatedSpan, ...]:
         """Run one page scan without re-copying the PDF snapshot."""

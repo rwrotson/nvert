@@ -1,6 +1,7 @@
 import hashlib
 import itertools
 import re
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
@@ -461,13 +462,56 @@ def _sequence(scope: _Scope, state: _State, operands: list[PdfObject], operator:
     return True
 
 
+# Recently invoked streams kept parsed; shared Forms usually repeat on consecutive pages.
+_PARSED_STREAMS = 64
+
+
+class _ParsedStreams:
+    """Decode and parse each invoked stream once per verification, keeping recent ones."""
+
+    def __init__(self, decoder: IndependentContentDecoder) -> None:
+        self._decoder = decoder
+        self._streams: OrderedDict[ObjectRef, tuple[list[_Operation], bytes]] = OrderedDict()
+        self._raw: OrderedDict[ObjectRef, list[_RawColorOp]] = OrderedDict()
+
+    @staticmethod
+    def _remember[T](cache: OrderedDict[ObjectRef, T], ref: ObjectRef, value: T) -> T:
+        cache[ref] = value
+        if len(cache) > _PARSED_STREAMS:
+            cache.popitem(last=False)
+        return value
+
+    def operations(self, ref: ObjectRef) -> tuple[list[_Operation], bytes]:
+        """Return a stream's parsed operations and decoded bytes."""
+        if ref in self._streams:
+            self._streams.move_to_end(ref)
+            return self._streams[ref]
+        decoded = self._decoder.decode_stream(ref)
+        content = ContentStream(None, self._decoder.reader)
+        content.set_data(decoded)
+        return self._remember(self._streams, ref, (content.operations, decoded))
+
+    def raw_colors(self, ref: ObjectRef) -> list[_RawColorOp]:
+        """Return a stream's color operators with their exact operands."""
+        if ref in self._raw:
+            self._raw.move_to_end(ref)
+            return self._raw[ref]
+        return self._remember(self._raw, ref, _raw_color_ops(self.operations(ref)[1]))
+
+
 class _PageModel:
     """Model one page and every Form, soft mask, and glyph it executes, without native records."""
 
     def __init__(
-        self, decoder: IndependentContentDecoder, spaces: SpaceBuilder, *, exact: bool
+        self,
+        decoder: IndependentContentDecoder,
+        spaces: SpaceBuilder,
+        streams: _ParsedStreams | None = None,
+        *,
+        exact: bool,
     ) -> None:
         self._decoder = decoder
+        self._parsed = streams or _ParsedStreams(decoder)
         self._spaces = spaces
         self._exact = exact
         self.instructions: list[_Operation] = []
@@ -515,7 +559,8 @@ class _PageModel:
         )
         black = self._initial_black(resources)
         self._black = black
-        self._run(operations, decoded, _Scope(resources), _State(black, black))
+        raw_colors = _raw_color_ops(decoded) if self._exact else None
+        self._run(operations, raw_colors, _Scope(resources), _State(black, black))
         self._run_annotations(inventory, page_index)
 
     def _initial_black(self, resources: DictionaryObject) -> PaintColor:
@@ -547,19 +592,21 @@ class _PageModel:
         if ref in self._active or len(self._active) >= _MAX_DEPTH:
             raise fail("content invocation is recursive or too deep")
         (self.protected if scope.protected else self.streams).add(ref)
-        decoded = self._decoder.decode_stream(ref)
-        content = ContentStream(None, self._decoder.reader)
-        content.set_data(decoded)
+        operations, _ = self._parsed.operations(ref)
+        raw_colors = self._parsed.raw_colors(ref) if self._exact and not scope.protected else None
         self._next_invocation += 1
         scope.invocation = self._next_invocation
         self._active.append(ref)
-        self._run(content.operations, decoded, scope, state)
+        self._run(operations, raw_colors, scope, state)
         self._active.pop()
 
     def _run(
-        self, operations: list[_Operation], decoded: bytes, scope: _Scope, state: _State
+        self,
+        operations: list[_Operation],
+        raw_colors: list[_RawColorOp] | None,
+        scope: _Scope,
+        state: _State,
     ) -> None:
-        raw_colors = _raw_color_ops(decoded) if self._exact and not scope.protected else None
         stack: list[_State] = []
         color_index = 0
         for operands, operator in operations:
@@ -1762,6 +1809,7 @@ def _check_contract(
         SpaceBuilder(decoders[0], plan.cmyk_profile, plan.cmyk_conversion),
         SpaceBuilder(decoders[1], plan.cmyk_profile, plan.cmyk_conversion),
     )
+    parsed = (_ParsedStreams(decoders[0]), _ParsedStreams(decoders[1]))
     changed = {revision.stream for revision in plan.revisions}
     changed_objects = {revision.ref for revision in plan.object_revisions}
     image_revisions = {
@@ -1783,7 +1831,7 @@ def _check_contract(
         page = inventories[0].page_refs[page_index]
         geometry = inventories[0].page_geometry[page_index]
         canvas = canvases.get(page)
-        original = _PageModel(decoders[0], builders[0], exact=True)
+        original = _PageModel(decoders[0], builders[0], parsed[0], exact=True)
         original.run_page(inventories[0], page_index)
         kind, background = classify(original.marks, geometry)
         remapped = _page_canvas(
@@ -1794,7 +1842,7 @@ def _check_contract(
             _canvas_color(plan, kind) if page_index in plan.selected_pages else None,
             tagged=tagged,
         )
-        updated = _PageModel(decoders[1], builders[1], exact=False)
+        updated = _PageModel(decoders[1], builders[1], parsed[1], exact=False)
         updated.run_page(inventories[1], page_index, skip_canvas=canvas is not None)
         _compare_protected(original, updated, decoders)
         screens.load_page(

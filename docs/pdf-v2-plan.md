@@ -2474,6 +2474,15 @@ than `/OC`, because such a list can hold an `/MCID`. The byte-level verifier now
 rule independently with qpdf's parser, so a clone with `/StructParent(s)` or a marked-content ID
 fails verification even if planning allowed it.
 
+Shared-Form scaling review: a 40-page document whose pages all invoke one 115 KB Form was rejected
+as `RESOURCE_LIMIT` because its 32-page interpretation chunk exceeded the 512 MiB worker RSS limit,
+although each page fits. `interpret_pages` now splits a chunk that exceeds the RSS, memory, or
+result limit and retries the halves; a single page that exceeds one is still rejected, and
+timeouts are not retried. Routing keeps span ranges instead of a decoded copy of every invoked
+stream per page and hashes only streams it revises or clones. The contract verifier parses each
+invoked stream once per document (a cache of the 64 most recent streams) instead of once per
+invocation; verification of that document fell from 39 s to 14 s.
+
 Post-review reliability work (2026-10-17): corpus run identity now includes the native extension,
 native sources, renderer code, and oracle tolerances. A SQLite resume index avoids rereading a
 large JSONL run, and report generation streams its records. `UNSTABLE`, `RENDER_UNAVAILABLE`, and

@@ -277,13 +277,18 @@ def _occurrences(page: NativePage) -> list[int]:
     result = []
     occurrence = -1
     for invocation in page.invocations:
-        previous: tuple[ObjectRef, int] | None = None
+        previous: tuple[int, int, int] | None = None
         for span in page.spans[invocation.first_span : invocation.end_span]:
-            ref = _ref(span)
-            if previous is None or ref != previous[0] or (span.offset == 0 and previous[1] != 0):
+            # A repeated stream starts again at offset 0 right after its own last span.
+            if (
+                previous is None
+                or span.object_number != previous[0]
+                or span.generation != previous[1]
+                or (span.offset == 0 and previous[2] != 0)
+            ):
                 occurrence += 1
             result.append(occurrence)
-            previous = (ref, span.offset + span.length)
+            previous = (span.object_number, span.generation, span.offset + span.length)
     return result
 
 
@@ -860,16 +865,20 @@ def _merge(edits: list[_Edit]) -> tuple[PatchKey, ...]:
 
 
 def _routed_page(page: NativePage, edits: list[_Edit], occurrences: list[int]) -> RoutedPage:
-    decoded: dict[int, tuple[ObjectRef, bytearray]] = {}
-    for span, occurrence in zip(page.spans, occurrences, strict=True):
-        decoded.setdefault(occurrence, (_ref(span), bytearray()))[1].extend(span.raw)
+    # Occurrences are numbered in span order, so each one is a contiguous span range.
+    streams: dict[int, tuple[ObjectRef, int, int]] = {}
+    first = 0
+    for index in range(1, len(occurrences) + 1):
+        if index == len(occurrences) or occurrences[index] != occurrences[first]:
+            streams[occurrences[first]] = (_ref(page.spans[first]), first, index)
+            first = index
     by_occurrence: dict[int, list[_Edit]] = defaultdict(list)
     for edit in edits:
         by_occurrence[edit.occurrence].append(edit)
     return RoutedPage(
         page,
         tuple(occurrences),
-        {occurrence: (ref, bytes(data)) for occurrence, (ref, data) in decoded.items()},
+        streams,
         {occurrence: frozenset(_merge(items)) for occurrence, items in by_occurrence.items()},
     )
 

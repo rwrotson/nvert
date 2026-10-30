@@ -1,4 +1,5 @@
 import hashlib
+import importlib
 from collections.abc import Callable, Sequence
 from dataclasses import replace
 from io import BytesIO
@@ -27,6 +28,7 @@ from nvert.services.pdf import (
 )
 from nvert.services.pdf import routing as routing_module
 from nvert.services.pdf import writer as writer_module
+from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import VerificationError, WriterError
 from nvert.services.pdf.report import transform_report
 from nvert.services.pdf.types import InspectionPolicy, ObjectRef, PageCanvas
@@ -156,6 +158,38 @@ def test_shared_form_is_cloned_for_one_page_and_left_unchanged_for_another(
         assert pdf.get_object(clone.new.number, 0).read_bytes() == (
             b"BT /F1 1 Tf \n0 0 1 rg\n(a) Tj\n1 0 0 rg\n ET"
         )
+
+
+@pytest.mark.parametrize("cached", [64, 1])
+def test_contract_verifier_parses_a_shared_form_once_per_document(
+    monkeypatch: pytest.MonkeyPatch, cached: int
+) -> None:
+    book = _Book()
+    form = book.form(_TEXT)
+    other = book.form(_TEXT)
+    for _ in range(3):
+        book.page(b"1 0 0 rg /Fm Do /Fo Do", book.resources(Fm=form, Fo=other))
+    source = book.save()
+    plan = plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY)
+    decoded: list[ObjectRef] = []
+    original = IndependentContentDecoder.decode_stream
+
+    def counting(self: IndependentContentDecoder, ref: ObjectRef) -> bytes:
+        decoded.append(ref)
+        return original(self, ref)
+
+    # The package re-exports the verify_transform function under the module name.
+    module = importlib.import_module("nvert.services.pdf.verify_transform")
+    monkeypatch.setattr(module, "_PARSED_STREAMS", cached)
+    monkeypatch.setattr(IndependentContentDecoder, "decode_stream", counting)
+
+    _check_contract(source, _candidate(source, plan), plan, InspectionPolicy())
+
+    with pikepdf.open(BytesIO(source)) as pdf:
+        form_ref = ObjectRef(*_xobject(pdf, 0, "/Fm"))
+    # The inline-image check reads the Form once per document; the page model reads it once per
+    # document, or on each of the three pages when the cache evicts it between uses.
+    assert decoded.count(form_ref) == 2 + (2 if cached > 1 else 6)
 
 
 def test_page_selection_isolates_shared_form_from_unselected_page() -> None:

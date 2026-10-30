@@ -103,6 +103,51 @@ def test_isolated_interpretation_splits_pages_into_worker_chunks(
     assert _interpret_isolated(source, []) == ()
 
 
+@pytest.mark.parametrize("code", ["WORKER_RSS_LIMIT", "WORKER_MEMORY_LIMIT", "RESULT_LIMIT"])
+def test_isolated_interpretation_splits_chunks_that_exceed_a_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    source = _make_pdf(tmp_path / "input.pdf", pages=3)
+    commands: list[str] = []
+    original = isolated._run_worker
+
+    def limited(command: list[str], policy: WorkerPolicy) -> None:
+        commands.append(command[4])
+        if "," in command[4]:
+            raise NativeWorkerError(code, "chunk is too large")
+        original(command, policy)
+
+    monkeypatch.setattr(isolated, "_run_worker", limited)
+
+    pages = _interpret_isolated(source, [2, 0, 1])
+
+    assert [page.page_index for page in pages] == [2, 0, 1]
+    assert commands == ["2,0,1", "2", "0,1", "0", "1"]
+
+
+@pytest.mark.parametrize(
+    ("code", "commands"),
+    [("WORKER_RSS_LIMIT", ["0,1", "0"]), ("WORKER_TIMEOUT", ["0,1"])],
+)
+def test_isolated_interpretation_rejects_a_page_that_exceeds_a_limit_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: str, commands: list[str]
+) -> None:
+    source = _make_pdf(tmp_path / "input.pdf", pages=2)
+    seen: list[str] = []
+
+    def failing(command: list[str], _policy: WorkerPolicy) -> None:
+        seen.append(command[4])
+        raise NativeWorkerError(code, "limit")
+
+    monkeypatch.setattr(isolated, "_run_worker", failing)
+
+    with pytest.raises(NativeWorkerError) as error:
+        _interpret_isolated(source, [0, 1])
+
+    assert error.value.code == code
+    assert seen == commands
+
+
 def test_isolated_interpretation_reports_blockers(tmp_path: Path) -> None:
     source = _make_pdf(tmp_path / "input.pdf", contents=(b"0 0 0 1 k /Sh sh foo",))
 

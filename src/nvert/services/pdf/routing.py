@@ -60,7 +60,8 @@ class RoutedPage:
     page: NativePage
     # The occurrence of each span, as numbered by the planner.
     occurrences: tuple[int, ...]
-    decoded: dict[int, tuple[ObjectRef, bytes]]
+    # The stream of each occurrence and the span range that holds its decoded bytes.
+    streams: dict[int, tuple[ObjectRef, int, int]]
     patches: dict[int, frozenset[PatchKey]]
 
 
@@ -119,7 +120,9 @@ class _Router:
         self._keys: list[_Key] = []
         self._ids: dict[_Key, int] = {}
         self._uses: dict[ObjectRef, list[_Use]] = defaultdict(list)
-        self._decoded: dict[ObjectRef, bytes] = {}
+        # The first page and span range of each stream; its digest is computed only when needed.
+        self._sources: dict[ObjectRef, tuple[NativePage, int, int]] = {}
+        self._digests: dict[ObjectRef, str] = {}
         # Page Contents and glyph descriptions cannot be rebound, so they are never cloned.
         self._fixed: dict[ObjectRef, str] = {}
         self._pages: list[_Page] = []
@@ -132,6 +135,15 @@ class _Router:
             self._ids[key] = len(self._keys)
             self._keys.append(key)
         return self._ids[key]
+
+    def _digest(self, ref: ObjectRef) -> str:
+        if ref not in self._digests:
+            page, first, end = self._sources[ref]
+            digest = hashlib.sha256()
+            for span in page.spans[first:end]:
+                digest.update(span.raw)
+            self._digests[ref] = digest.hexdigest()
+        return self._digests[ref]
 
     def _owns_scope(self, invocation: NativeInvocation) -> bool:
         # Only appearances, Forms, soft-mask groups, and pattern cells invoke content, so every
@@ -156,9 +168,9 @@ class _Router:
         root = invocations[0]
         root_occurrences = {routed.occurrences[i] for i in range(root.first_span, root.end_span)}
         for occurrence in sorted(root_occurrences):
-            ref, decoded = routed.decoded[occurrence]
+            ref, first, end = routed.streams[occurrence]
             self._fixed[ref] = "page content stream"
-            self._decoded.setdefault(ref, decoded)
+            self._sources.setdefault(ref, (page, first, end))
             key = _Key(ref, routed.patches.get(occurrence, _EMPTY), (), pinned=False)
             self._uses[ref].append(_Use(page.page_index, 0, self._intern(key)))
         bound: dict[int, list[tuple[str, int]]] = defaultdict(list)
@@ -176,7 +188,8 @@ class _Router:
             if invocation.span_count:
                 occurrence = routed.occurrences[invocation.first_span]
                 patches = routed.patches.get(occurrence, _EMPTY)
-                self._decoded.setdefault(ref, routed.decoded[occurrence][1])
+                _, first, end = routed.streams[occurrence]
+                self._sources.setdefault(ref, (page, first, end))
             if invocation.kind in _FIXED_KINDS:
                 self._fixed[ref] = _FIXED_KINDS[invocation.kind]
             children = tuple(sorted((name, keys[child]) for name, child in bound[index]))
@@ -293,7 +306,7 @@ class _Router:
             choice = self._choice(ref)
             if choice is None or not self._keys[choice].patches:
                 continue
-            digest = hashlib.sha256(self._decoded[ref]).hexdigest()
+            digest = self._digest(ref)
             patches = _patches(ref, self._keys[choice].patches)
             revisions.append(ContentRevision(ref, digest, patches))
             revised.add(ref)
@@ -313,7 +326,7 @@ class _Router:
         for key, new in allocator.clones.items():
             item = self._keys[key]
             resources = allocator.copy(item.ref, item.ref, item.children)
-            digest = hashlib.sha256(self._decoded[item.ref]).hexdigest()
+            digest = self._digest(item.ref)
             patches = _patches(item.ref, item.patches)
             clones.append(StreamClone(item.ref, new, digest, patches, resources))
         updates = []
