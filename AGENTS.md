@@ -26,7 +26,7 @@ uv sync --all-groups --no-group qa --locked
 uv run nvert input.pdf
 
 # Tasks via poethepoet (uv run poe <name>)
-uv run poe check        # fmt-check, lint, lint-imports, typecheck, test, cpp-check
+uv run poe check        # fmt-check, lint, lint-imports, typecheck, test, native-test, cpp-check
 uv run poe fmt          # ruff format .
 uv run poe fmt-check    # ruff format --check .
 uv run poe lint         # ruff check .
@@ -40,6 +40,7 @@ uv run poe cpp-coverage # source-based coverage: lines 98%, branches 95%, functi
 uv run poe cpp-sanitize # GoogleTest suite and a short scanner fuzz run under ASan and UBSan
 uv run poe cpp-fuzz     # local scanner fuzzing; libFuzzer if available (--seconds, --iterations, --seed)
 uv run poe test         # pytest (parallel, 95% branch coverage enforced)
+uv run poe native-test  # rebuild nvert-native and run its binding and worker tests
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies
@@ -105,13 +106,18 @@ uv run --locked --package nvert-native python packages/nvert-native/tools/qualif
 `workflow_call`. Workflow permissions are `contents: read`; actions are pinned to commit SHAs.
 Parallel jobs:
 
-Jobs that build `nvert-native` run on `macos-15` and install its system libraries with Homebrew.
+Jobs that build `nvert-native` run on `macos-15` and install its system libraries with Homebrew,
+except the Linux and Windows native jobs, which build the pinned libraries with
+`packages/nvert-native/tools/install_linux_deps.sh` and `install_windows_deps.ps1`.
 
 - **`quality`** — `poe fmt-check`, `poe lint`, `poe lint-imports`, `poe typecheck`,
   `poe cpp-fmt-check`, `poe cpp-lint`.
 - **`test`** — `poe test` (95% branch coverage).
 - **`native`** — native sdist/wheel build, standalone `nvert-native` tests, `poe cpp-coverage`,
   `poe cpp-sanitize`, and a library-hash qualification artifact.
+- **`native-linux`** (`ubuntu-24.04`) and **`native-windows`** (`windows-2022`) — the native
+  sdist/wheel build, archive and application qualification, standalone `nvert-native` tests, and
+  the qualification artifact on each platform.
 - **`lowest`** — installs the lowest allowed direct dependencies (`--resolution lowest-direct`)
   and runs pytest; it checks the declared lower bounds, which the lock does not.
 - **`build`** — Ubuntu, without installing `nvert-native`: `uv build`, `properdocs build --strict`,

@@ -694,6 +694,59 @@ def test_output_created_during_verification_is_not_overwritten(
     assert destination.read_bytes() == b"other writer"
 
 
+def test_dangling_symlink_output_is_reported_as_existing(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    destination.symlink_to(tmp_path / "missing.pdf")
+
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == "OUTPUT_EXISTS"
+    assert destination.is_symlink()
+    assert not (tmp_path / "missing.pdf").exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+def test_overwrite_replaces_dangling_symlink_output(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    destination.symlink_to(tmp_path / "missing.pdf")
+
+    publish_comment_probe(
+        source, destination, _hash(source), None, options=PublicationOptions(overwrite=True)
+    )
+
+    assert not destination.is_symlink()
+    assert destination.read_bytes() == source.read_bytes()
+
+
+def test_output_created_before_link_is_reported_as_existing(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    link = os.link
+
+    def racing_link(
+        source_path: str, destination_path: str, *, src_dir_fd: int, dst_dir_fd: int
+    ) -> None:
+        destination.write_bytes(b"other writer")
+        link(source_path, destination_path, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "link", racing_link)
+    with pytest.raises(PublicationError) as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == "OUTPUT_EXISTS"
+    assert destination.read_bytes() == b"other writer"
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
 def test_write_failure_cleans_temporary_output(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

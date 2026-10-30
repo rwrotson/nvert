@@ -32,7 +32,7 @@ from nvert.services.pdf.publish import (
 )
 from nvert.services.pdf.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 8
+REPORT_SCHEMA_VERSION = 9
 _DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
@@ -42,6 +42,12 @@ class ReportPublicationError(PublicationError):
 
 def _reference(ref: ObjectRef | None) -> dict[str, int] | None:
     return None if ref is None else {"number": ref.number, "generation": ref.generation}
+
+
+def _document_id(inventory: DocumentInventory | None) -> list[str] | None:
+    if inventory is None or inventory.document_id is None:
+        return None
+    return list(inventory.document_id)
 
 
 def _hex(color: tuple[int, int, int]) -> str:
@@ -133,6 +139,16 @@ def transform_report(
         "effective_versions": {
             "input": inventory.effective_version,
             "output": output_inventory.effective_version if output_inventory is not None else None,
+        },
+        # An appended revision keeps /ID[0] and may write a new /ID[1].
+        "document_id": {
+            "input": _document_id(inventory),
+            "output": _document_id(output_inventory),
+        },
+        # An incremental update leaves a linearized input nonoptimized; it is never relinearized.
+        "linearization": {
+            "input": inventory.linearized,
+            "output": output_inventory.linearized if output_inventory is not None else None,
         },
         "dependencies": {
             **{name: version(name) for name in _DEPENDENCIES},

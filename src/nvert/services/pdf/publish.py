@@ -45,7 +45,8 @@ def _check_destination(source: Path, destination: Path, overwrite: bool) -> None
         raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output resolves to input")
     if destination.exists() and os.path.samefile(source, destination):
         raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output is a hardlink to input")
-    if destination.exists() and not overwrite:
+    # lexists also reports a dangling symlink, which os.link would refuse to replace.
+    if os.path.lexists(destination) and not overwrite:
         raise PublicationError(RejectionCode.OUTPUT_EXISTS, "output already exists")
 
 
@@ -109,12 +110,18 @@ def _publish_bytes(
                 dst_dir_fd=directory_fd,
             )
         else:
-            os.link(
-                temporary,
-                destination.name,
-                src_dir_fd=directory_fd,
-                dst_dir_fd=directory_fd,
-            )
+            try:
+                os.link(
+                    temporary,
+                    destination.name,
+                    src_dir_fd=directory_fd,
+                    dst_dir_fd=directory_fd,
+                )
+            except FileExistsError as error:
+                # Another process created the destination after the final check.
+                raise PublicationError(
+                    RejectionCode.OUTPUT_EXISTS, "output already exists"
+                ) from error
             os.unlink(temporary, dir_fd=directory_fd)
         temporary = None
         _sync_directory(directory_fd, destination)

@@ -517,13 +517,18 @@ def decode_with_reader(reader: PdfReader, ref: ObjectRef, policy: InspectionPoli
     return _decode_ref(reader, ref, _page_budget(policy, policy.max_page_content_bytes))
 
 
+def open_decoding_reader(source: bytes, policy: InspectionPolicy) -> PdfReader:
+    """Open one independent reader for decoding several streams of a bounded snapshot."""
+    _check_source_size(source, policy)
+    return _open_reader(source, policy.password)
+
+
 def decode_stream_bytes(
     source: bytes, ref: ObjectRef, *, policy: InspectionPolicy | None = None
 ) -> bytes:
     """Decode one indirect stream within the policy's input and page-content limits."""
     policy = policy or InspectionPolicy()
-    _check_source_size(source, policy)
-    return decode_with_reader(_open_reader(source, policy.password), ref, policy)
+    return decode_with_reader(open_decoding_reader(source, policy), ref, policy)
 
 
 class IndependentContentDecoder:

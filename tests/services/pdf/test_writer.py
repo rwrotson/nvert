@@ -31,6 +31,7 @@ from nvert.services.pdf.types import (
     ContentRevision,
     InspectionPolicy,
     ObjectRef,
+    ObjectRevision,
     SourceSpan,
 )
 from nvert.services.pdf.verify import (
@@ -1781,3 +1782,23 @@ def test_writer_rejects_dictionaries_that_parsers_read_differently(
         append_comment_revision(duplicated, ref, hashlib.sha256(duplicated).hexdigest())
 
     assert error.value.code in {RejectionCode.PARSER_DISAGREEMENT, RejectionCode.MALFORMED_INPUT}
+
+
+def test_object_revision_writes_a_planned_empty_payload(
+    make_pdf: Callable[..., Path],
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        lookup = pdf.make_stream(b"\x00\xff")
+        return pikepdf.Dictionary(Probe=pikepdf.Array([lookup]))
+
+    source = make_pdf(b"0 0 10 10 re f\n", resources=resources).read_bytes()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.Probe[0].objgen)
+    revision = ObjectRevision(ref, (), hashlib.sha256(b"\x00\xff").hexdigest(), b"")
+
+    candidate = append_content_batch_revision(
+        source, hashlib.sha256(source).hexdigest(), (), object_revisions=(revision,)
+    )
+
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.get_object((ref.number, ref.generation)).read_bytes() == b""

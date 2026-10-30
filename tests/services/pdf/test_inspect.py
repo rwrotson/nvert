@@ -1,6 +1,7 @@
 import hashlib
 import os
 from collections.abc import Callable
+from io import BytesIO
 from pathlib import Path
 from typing import cast
 from unittest.mock import Mock, patch
@@ -23,6 +24,7 @@ from nvert.services.pdf.inspect import (
     _appearance_uses,
     _catalog_features,
     _effective_page_resources,
+    _linearized,
     _page_node,
     _page_refs,
     _resolve_allocated,
@@ -39,6 +41,7 @@ from nvert.services.pdf.types import (
     ResourceBinding,
     ResourceStream,
 )
+from nvert.services.pdf.writer import append_comment_revision
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:
@@ -75,7 +78,7 @@ def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> N
         acroform=False,
         metadata=False,
     )
-    assert result.schema_version == 13
+    assert result.schema_version == 14
     assert result.revision_count == 1
     assert not result.encrypted
     assert not result.signed
@@ -1048,3 +1051,79 @@ def test_inspection_rejects_nonregular_input_before_open(tmp_path: Path, kind: s
         inspect_document(source)
 
     assert error.value.code == "INPUT_IO"
+
+
+def test_inventory_records_linearization_and_document_id(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    plain = make_pdf(b"0 0 10 10 re f\n")
+    linearized = tmp_path / "linearized.pdf"
+    with pikepdf.open(plain) as pdf:
+        pdf.save(linearized, linearize=True)
+
+    before = inspect_document(linearized)
+    candidate = append_comment_revision(
+        linearized.read_bytes(), before.page_contents[0].streams[0], before.input_sha256
+    )
+    after = inspect_bytes(candidate)
+
+    assert before.linearized
+    assert not inspect_document(plain).linearized
+    # An appended revision no longer matches the linearization dictionary's file length.
+    assert not after.linearized
+    assert before.document_id is not None
+    assert after.document_id is not None
+    assert after.document_id[0] == before.document_id[0]
+
+
+def test_inventory_without_document_id(tmp_path: Path) -> None:
+    path = tmp_path / "no-id.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.save(path, static_id=True)
+    source = path.read_bytes()
+    # pikepdf always writes an /ID; blank it out at the same length.
+    start = source.rindex(b"/ID")
+    end = source.index(b"]", start) + 1
+    source = source[:start] + b" " * (end - start) + source[end:]
+
+    assert inspect_bytes(source).document_id is None
+
+
+def test_inventory_rejects_malformed_document_id(tmp_path: Path) -> None:
+    path = tmp_path / "bad-id.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.save(path, static_id=True)
+    source = path.read_bytes()
+    start = source.rindex(b"/ID")
+    end = source.index(b"]", start) + 1
+    replacement = b"/ID [1 2]"
+    source = source[:start] + replacement.ljust(end - start) + source[end:]
+
+    with pytest.raises(InspectionError, match="document ID entry is not a string"):
+        inspect_bytes(source)
+
+
+def test_inventory_rejects_document_id_that_is_not_a_pair(tmp_path: Path) -> None:
+    path = tmp_path / "single-id.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.save(path, static_id=True)
+    source = path.read_bytes()
+    start = source.rindex(b"/ID")
+    end = source.index(b"]", start) + 1
+    source = source[:start] + b"/ID [<00>]".ljust(end - start) + source[end:]
+
+    with pytest.raises(InspectionError, match="document ID is not a pair"):
+        inspect_bytes(source)
+
+
+def test_linearization_requires_an_allocated_first_object(make_pdf: Callable[..., Path]) -> None:
+    source = make_pdf(b"0 0 10 10 re f\n").read_bytes()
+    reader = PdfReader(BytesIO(source))
+
+    # No object header within the first kilobyte.
+    assert not _linearized(reader, b"%PDF-1.7\n" + b" " * 2048)
+    # A header naming an object absent from the xref.
+    assert not _linearized(reader, b"%PDF-1.7\n999 0 obj\n<< /Linearized 1 >>\nendobj\n")

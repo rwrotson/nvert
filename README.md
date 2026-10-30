@@ -80,7 +80,9 @@ pages and diagnostic codes. If every requested page is skipped, the published PD
 to the input.
 
 Reports include hashes, operation and color policy, profile hashes, changed object references,
-verification status, and diagnostic codes. Span-local diagnostics include nested invocation paths
+verification status, and diagnostic codes. They also record the input and output trailer `/ID`
+pairs (the first entry is preserved) and whether each file is effectively linearized; an
+incremental update leaves a linearized input nonoptimized and never relinearizes it. Span-local diagnostics include nested invocation paths
 with object references and caller offsets. `--report` refuses an existing file unless
 `--overwrite` is set. If inspection fails before a plan exists, the rejection report contains a
 stable diagnostic code and leaves unverified hashes and page counts as `null`. Report files
@@ -144,7 +146,8 @@ See `.env.example` and the generated configuration page in the documentation.
 uv sync --all-groups --no-group qa --locked
 uv run pre-commit install
 
-uv run poe check       # Python and C++ quality gates, tests, coverage, sanitizers
+uv run poe check       # Python and C++ quality gates, root and native tests, coverage, sanitizers
+uv run poe native-test # rebuild nvert-native and run its binding and worker tests
 uv run poe fmt
 uv run poe test-fast
 uv run poe docs

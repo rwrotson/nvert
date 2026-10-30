@@ -67,7 +67,7 @@ transformed, and their signatures no longer cover the output.
 Tasks are available via [poethepoet](https://poethepoet.natn.io/) — run with `uv run poe <name>`:
 
 ```bash
-uv run poe check        # Python and C++ checks, tests, coverage, sanitizers
+uv run poe check        # Python and C++ checks, root and native tests, coverage, sanitizers
 uv run poe fmt          # ruff format .
 uv run poe fmt-check    # ruff format --check .
 uv run poe lint         # ruff check .
@@ -75,6 +75,7 @@ uv run poe lint-imports # import-linter layer contracts
 uv run poe typecheck    # mypy (strict: src, tests, docs, native package)
 uv run poe cpp-check    # native format, lint, coverage, sanitizer checks
 uv run poe test         # pytest (parallel, 95% branch coverage enforced)
+uv run poe native-test  # rebuild nvert-native and run its binding and worker tests
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
 uv run poe audit        # pip-audit over locked dependencies

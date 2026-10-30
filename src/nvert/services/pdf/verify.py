@@ -8,13 +8,21 @@ import pikepdf
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
 from pypdf import PdfReader
 from pypdf.errors import PdfReadError as PyPdfReadError
-from pypdf.generic import DictionaryObject, IndirectObject, PdfObject, StreamObject, read_object
+from pypdf.generic import (
+    ArrayObject,
+    DictionaryObject,
+    IndirectObject,
+    PdfObject,
+    StreamObject,
+    read_object,
+)
 
 from nvert.services.pdf.decode import (
     check_page_content_output,
-    decode_stream_bytes,
     decode_with_reader,
+    open_decoding_reader,
 )
+from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import (
     InspectionError,
     RejectionCode,
@@ -788,11 +796,12 @@ def _check_revision_link(
     source: _RevisionLayout, candidate: _RevisionLayout, reader: PdfReader, updated: pikepdf.Pdf
 ) -> None:
     latest = candidate.xref_stream
+    previous: object
     if latest is None:
-        previous = reader.trailer.get("/Prev")
+        previous = resolved_get(reader.trailer, "/Prev")
     else:
         previous = updated.get_object((latest.number, latest.generation)).get("/Prev")
-    if previous is None or int(previous) != source.startxref:
+    if not isinstance(previous, int) or int(previous) != source.startxref:
         raise VerificationError(
             "revision chain does not point to the source", check="revision_bookkeeping"
         )
@@ -880,7 +889,7 @@ def _check_xref_objects(
         )
     for ref in added - new_refs:
         item = candidate.get_object(IndirectObject(ref.number, ref.generation, candidate))
-        if not isinstance(item, StreamObject) or item.get("/Type") != "/XRef":
+        if not isinstance(item, StreamObject) or resolved_get(item, "/Type") != "/XRef":
             raise VerificationError(f"unexpected new object: {ref}", check="xref_objects")
     revised = {
         ObjectRef(number, generation)
@@ -921,11 +930,11 @@ def _check_object_zero_xref(candidate: bytes, layout: _RevisionLayout, reader: P
     stream = reader.get_object(IndirectObject(latest.number, latest.generation, reader))
     if not isinstance(stream, StreamObject):
         raise VerificationError("object-zero xref entry changed", check="revision_bookkeeping")
-    widths = stream.get("/W")
-    index = stream.get("/Index")
+    widths = resolved_get(stream, "/W")
+    index = resolved_get(stream, "/Index")
     if (
-        widths is None
-        or index is None
+        not isinstance(widths, ArrayObject)
+        or not isinstance(index, ArrayObject)
         or [int(value) for value in widths] != [1, 8, 2]
         or [int(value) for value in index[:2]] != [0, 1]
         or stream.get_data()[:11] != b"\x00" * 9 + b"\xff\xff"
@@ -1084,9 +1093,17 @@ def _verify_candidate(
     )
 
 
-def _original_content(source: bytes, edited: ObjectRef, policy: InspectionPolicy) -> bytes:
+def _source_reader(source: bytes, policy: InspectionPolicy) -> _DecoderSnapshot:
+    """Open the source once for every planned stream, so cost does not grow with the plan."""
     try:
-        return decode_stream_bytes(source, edited, policy=policy)
+        return _DecoderSnapshot(open_decoding_reader(source, policy), policy)
+    except InspectionError as error:
+        raise VerificationError(str(error), check="plan", code=error.code) from error
+
+
+def _original_content(snapshot: _DecoderSnapshot, edited: ObjectRef) -> bytes:
+    try:
+        return decode_with_reader(snapshot.reader, edited, snapshot.policy)
     except InspectionError as error:
         raise VerificationError(str(error), check="plan", code=error.code) from error
 
@@ -1154,7 +1171,7 @@ def verify_content_patch_candidate(
 
 
 def _expected_revisions(
-    source: bytes, revisions: Sequence[ContentRevision], policy: InspectionPolicy
+    source: _DecoderSnapshot, revisions: Sequence[ContentRevision]
 ) -> dict[ObjectRef, bytes]:
     expected: dict[ObjectRef, bytes] = {}
     seen: set[ObjectRef] = set()
@@ -1165,9 +1182,13 @@ def _expected_revisions(
         seen.add(ref)
         if not revision.patches:
             raise VerificationError("content revision requires at least one patch", check="plan")
-        original = _original_content(source, ref, policy)
+        original = _original_content(source, ref)
         patched = _expected_patched_content(
-            original, ref, revision.decoded_sha256, revision.patches, policy.max_page_content_bytes
+            original,
+            ref,
+            revision.decoded_sha256,
+            revision.patches,
+            source.policy.max_page_content_bytes,
         )
         if patched != original:
             expected[ref] = patched
@@ -1189,10 +1210,11 @@ def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-on
     isolation = isolation or ResourceIsolation()
     if not revisions and isolation.empty and not canvases and not object_revisions:
         raise VerificationError("content revision requires at least one stream", check="plan")
-    expected = _expected_revisions(source, revisions, policy)
+    source_snapshot = _source_reader(source, policy)
+    expected = _expected_revisions(source_snapshot, revisions)
     clone_content = {
         clone.new: _expected_patched_content(
-            _original_content(source, clone.source, policy),
+            _original_content(source_snapshot, clone.source),
             clone.source,
             clone.decoded_sha256,
             clone.patches,
@@ -1224,7 +1246,7 @@ def verify_comment_candidate(
 ) -> VerificationReport:
     """Check that a candidate only adds a comment and revision bookkeeping."""
     policy = policy or InspectionPolicy()
-    expected = _original_content(source, edited, policy) + DIAGNOSTIC_COMMENT
+    expected = _original_content(_source_reader(source, policy), edited) + DIAGNOSTIC_COMMENT
     with parser_errors_as(_unreadable_candidate, _QPDF_ERRORS):
         report = _verify_candidate(source, candidate, _Expected({edited: expected}), policy)
     try:

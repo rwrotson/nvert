@@ -961,7 +961,7 @@ limit); SHA-256 verified after download and on every use; zip members are read i
 bound of their declared size, never extracted to archive paths, and must start with `%PDF-`; each
 range request carries the archive ETag (`If-Match`), so a changed archive stops the read; nothing
 downloaded is executed; files are parsed only through the isolated worker (`nvert_native.isolated`,
-`WorkerPolicy`). Files above the 128 MiB input limit go into a small `expected-reject` bucket.
+`WorkerPolicy`). Files above the 256 MiB `InspectionPolicy` input limit go into a small `expected-reject` bucket.
 
 **Feature-based selection.** `corpus/select.py` builds a feature vector per candidate from the V2
 inspection and native scan plus a light pikepdf extractor:
@@ -1809,6 +1809,23 @@ these issues.
 `nvert.services.pdf_v2`. `uv run --group qa poe qa-check` passes with 51 tests. The two
 uncovered lines guard against parser disagreement. The preservation contract and Stage 1
 acceptance results are unchanged.
+
+Stage 1 review follow-up (2026-10-30): A second review of the preservation services found and
+fixed these issues.
+
+- The writer replaced a planned empty stream payload (`ObjectRevision.decoded == b""`) with the
+  original bytes because it tested the payload for truth instead of `None`.
+- The verifier opened a new strict pypdf reader of the source for every edited stream and clone;
+  it now opens one per verification through `decode.open_decoding_reader`. An unchanged transform
+  plan no longer inspects identical source and candidate bytes twice.
+- A dangling symlink at the destination, or a destination created after the final check, was
+  reported as `OUTPUT_IO`; both now report `OUTPUT_EXISTS`.
+- pypdf dictionary reads in the writer and verifier now use `resolved_get`, so an indirect object
+  stream `/First` is no longer rejected as malformed.
+- Rules 4 and 8 of Section 7.1 are now reported: the inventory (schema 14) records the final
+  trailer `/ID` pair and effective linearization, and the transform report (schema 9) lists both
+  for input and output.
+- `poe check` now runs the standalone `nvert-native` tests through `poe native-test`, as CI does.
 
 Build the native package skeleton and service types, input inventory, lexical span model, independent
 object comparison, and pinned incremental writer adapter. Convert Section 4 experiments into

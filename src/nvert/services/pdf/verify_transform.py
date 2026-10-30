@@ -1710,7 +1710,12 @@ def _check_stream_blend_revisions(
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
 ) -> None:
-    inventories = (inspect_bytes(source, policy), inspect_bytes(candidate, policy))
+    source_inventory = inspect_bytes(source, policy)
+    # An unchanged plan verifies the source against itself; its frozen inventory is reused.
+    inventories = (
+        source_inventory,
+        source_inventory if candidate == source else inspect_bytes(candidate, policy),
+    )
     decoders = (
         IndependentContentDecoder(source, inventories[0], policy=policy),
         IndependentContentDecoder(candidate, inventories[1], policy=policy),

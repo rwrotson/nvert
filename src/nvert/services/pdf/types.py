@@ -2,7 +2,7 @@ from dataclasses import dataclass, field, fields
 from decimal import Decimal
 from typing import Literal
 
-INVENTORY_SCHEMA_VERSION = 13
+INVENTORY_SCHEMA_VERSION = 14
 # Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
 _DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
@@ -310,6 +310,11 @@ class DocumentInventory:
     signatures: SignatureInventory | None
     # The first object number a new revision may allocate.
     next_object_number: int
+    # Hex of the final trailer's /ID pair; an incremental revision keeps the first entry.
+    document_id: tuple[str, str] | None
+    # Whether a linearization dictionary still describes the whole file; an appended revision
+    # makes a linearized input nonoptimized.
+    linearized: bool
 
     @property
     def encrypted(self) -> bool:

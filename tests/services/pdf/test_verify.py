@@ -10,10 +10,18 @@ import pikepdf
 import pytest
 from pypdf import PdfReader
 
+from nvert.services.pdf import decode
 from nvert.services.pdf.errors import RejectionCode, VerificationError
 from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.readers import strict_pypdf_reader
-from nvert.services.pdf.types import DIAGNOSTIC_COMMENT, InspectionPolicy, ObjectRef
+from nvert.services.pdf.types import (
+    DIAGNOSTIC_COMMENT,
+    ContentPatch,
+    ContentRevision,
+    InspectionPolicy,
+    ObjectRef,
+    SourceSpan,
+)
 from nvert.services.pdf.verify import (
     _appended_object_end,
     _check_appended_object_layout,
@@ -33,7 +41,7 @@ from nvert.services.pdf.verify import (
     verify_comment_candidate,
     verify_content_batch_candidate,
 )
-from nvert.services.pdf.writer import append_comment_revision
+from nvert.services.pdf.writer import append_comment_revision, append_content_batch_revision
 
 _OBJECTS = {
     1: b"<< /Type /Catalog /Pages 2 0 R /Lang (en) /Extra 4 0 R /Real 5 0 R /Flag 6 0 R "
@@ -508,3 +516,66 @@ def test_verifier_rejects_source_with_unsafe_trailing_bytes(make_pdf: Callable[.
             source, candidate, ref, policy=InspectionPolicy(max_trailing_bytes=4)
         )
     assert _rejected_check(caught) == "revision_layout"
+
+
+def _multi_stream_source(
+    make_pdf: Callable[..., Path], count: int
+) -> tuple[bytes, list[ObjectRef]]:
+    path = make_pdf(b"1 0 0 rg\n")
+    with pikepdf.open(path) as pdf:
+        streams = [pdf.pages[0].Contents]
+        streams += [pikepdf.Stream(pdf, b"1 0 0 rg\n") for _ in range(count - 1)]
+        pdf.pages[0].Contents = pikepdf.Array(streams)
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    with pikepdf.open(BytesIO(source)) as pdf:
+        refs = [ObjectRef(*item.objgen) for item in pdf.pages[0].Contents]
+    return source, refs
+
+
+@pytest.mark.parametrize("count", [1, 6])
+def test_batch_verifier_opens_the_source_once_for_all_streams(
+    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    source, refs = _multi_stream_source(make_pdf, count)
+    content = b"1 0 0 rg\n"
+    revisions = tuple(
+        ContentRevision(
+            ref,
+            hashlib.sha256(content).hexdigest(),
+            (
+                ContentPatch(
+                    SourceSpan(ref, 0, 1, "test_operand", hashlib.sha256(b"1").hexdigest()), b"0"
+                ),
+            ),
+        )
+        for ref in refs
+    )
+    candidate = append_content_batch_revision(source, hashlib.sha256(source).hexdigest(), revisions)
+    opened: list[int] = []
+
+    def counting_open(data: bytes, password: str = "") -> PdfReader:
+        opened.append(len(data))
+        return strict_pypdf_reader(data, password)
+
+    monkeypatch.setattr(decode, "strict_pypdf_reader", counting_open)
+    report = verify_content_batch_candidate(source, candidate, revisions)
+
+    assert report.changed_objects == tuple(sorted(refs, key=lambda ref: ref.number))
+    # One reader decodes every planned source stream; one bounds the candidate's page output.
+    assert opened == [len(source), len(candidate)]
+
+
+def test_batch_verifier_rejects_an_oversized_source_as_a_plan_failure(
+    make_pdf: Callable[..., Path],
+) -> None:
+    source, refs = _multi_stream_source(make_pdf, 1)
+    revision = ContentRevision(refs[0], "0" * 64, ())
+    policy = InspectionPolicy(max_input_bytes=len(source) - 1)
+
+    with pytest.raises(VerificationError) as caught:
+        verify_content_batch_candidate(source, source, (revision,), policy=policy)
+
+    assert caught.value.check == "plan"
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT

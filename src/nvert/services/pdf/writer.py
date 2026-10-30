@@ -14,6 +14,7 @@ from pypdf.generic import IndirectObject, NumberObject, StreamObject
 
 from nvert.services.pdf.crypt import authenticate
 from nvert.services.pdf.decode import IndependentContentDecoder, check_decoded_page_output
+from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import (
     InspectionError,
     RejectionCode,
@@ -462,7 +463,7 @@ def _object_stream_offset(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[by
     stream = snapshot.decoder.reader.get_object(container)
     if not isinstance(stream, StreamObject):
         raise _malformed("object stream is not a stream")
-    first_value = stream.get("/First")
+    first_value = resolved_get(stream, "/First")
     if not isinstance(first_value, NumberObject):
         raise _malformed("object stream has no /First")
     data = stream.get_data()
@@ -642,7 +643,7 @@ def _revised_stream(
     replacement: Mapping[str, generic.PdfObject],
 ) -> generic.StreamObject:
     if revision.decoded is None and revision.decoded_sha256 is None:
-        if original.get("/Subtype") != "/Image" or set(replacement) != {"/Decode"}:
+        if resolved_get(original, "/Subtype") != "/Image" or set(replacement) != {"/Decode"}:
             raise WriterError(RejectionCode.INVALID_PLAN, "unsupported stream dictionary revision")
         return generic.StreamObject(
             dict_data=_raw_dictionary(entries, replacement, preserve_encoding=True),
@@ -654,7 +655,8 @@ def _revised_stream(
         raise WriterError(error.code, str(error)) from error
     if revision.decoded_sha256 != hashlib.sha256(decoded).hexdigest():
         raise WriterError(RejectionCode.SOURCE_CHANGED, "object stream hash differs")
-    return _replacement_stream(entries, revision.decoded or decoded, replacement)
+    planned = revision.decoded if revision.decoded is not None else decoded
+    return _replacement_stream(entries, planned, replacement)
 
 
 def _content_edits(

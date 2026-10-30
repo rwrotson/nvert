@@ -13,12 +13,14 @@ from pypdf import PdfReader
 from pypdf.errors import LimitReachedError
 from pypdf.generic import (
     ArrayObject,
+    ByteStringObject,
     DictionaryObject,
     IndirectObject,
     NameObject,
     NullObject,
     PdfObject,
     StreamObject,
+    TextStringObject,
 )
 
 from nvert.services.pdf.crypt import authenticate
@@ -30,7 +32,7 @@ from nvert.services.pdf.errors import (
     require_parser_failure,
 )
 from nvert.services.pdf.geometry import page_geometry
-from nvert.services.pdf.layout import body_end, first_free_object_number
+from nvert.services.pdf.layout import OBJECT_HEADER, body_end, first_free_object_number
 from nvert.services.pdf.readers import (
     latest_trailer,
     strict_pyhanko_reader,
@@ -532,6 +534,44 @@ def _page_annotations(
     return tuple(result)
 
 
+_DOCUMENT_ID_PARTS = 2
+# ISO 32000-2, Annex F: the linearization dictionary is the first object, in the first 1024 bytes.
+_LINEARIZATION_WINDOW = 1024
+
+
+def _id_part(value: PdfObject) -> str:
+    if isinstance(value, TextStringObject):
+        return value.original_bytes.hex()
+    if isinstance(value, ByteStringObject):
+        return bytes(value).hex()
+    raise InspectionError(RejectionCode.MALFORMED_INPUT, "document ID entry is not a string")
+
+
+def _document_id(reader: PdfReader) -> tuple[str, str] | None:
+    """Return the hex /ID pair of the final trailer, which carries no encrypted strings."""
+    value = resolved_get(reader.trailer, "/ID")
+    if value is None:
+        return None
+    if not isinstance(value, ArrayObject) or len(value) != _DOCUMENT_ID_PARTS:
+        raise InspectionError(RejectionCode.MALFORMED_INPUT, "document ID is not a pair")
+    return _id_part(value[0].get_object()), _id_part(value[1].get_object())
+
+
+def _linearized(reader: PdfReader, data: bytes) -> bool:
+    """Report whether the first object is a linearization dictionary for the whole file."""
+    header = OBJECT_HEADER.search(data, 0, _LINEARIZATION_WINDOW)
+    if header is None:
+        return False
+    ref = ObjectRef(int(header.group(1)), int(header.group(2)))
+    if not _is_allocated(reader, ref):
+        return False
+    first = reader.get_object(IndirectObject(ref.number, ref.generation, reader))
+    if not isinstance(first, DictionaryObject) or "/Linearized" not in first:
+        return False
+    length = resolved_get(first, "/L")
+    return isinstance(length, int) and int(length) == len(data)
+
+
 def _check_size(size: int, policy: InspectionPolicy) -> None:
     if size > policy.max_input_bytes:
         raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
@@ -690,6 +730,8 @@ def _inspect_stream(stream: BytesIO, size: int, policy: InspectionPolicy) -> Doc
             signed=signatures is not None,
             signatures=signatures,
             next_object_number=next_number,
+            document_id=_document_id(independent),
+            linearized=_linearized(independent, stream.getvalue()),
         )
     except InspectionError:
         raise
