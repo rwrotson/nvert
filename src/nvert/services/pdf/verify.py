@@ -1,5 +1,6 @@
 import hashlib
 import re
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO
@@ -653,12 +654,49 @@ def _check_copy(
     _check_copy_names(source.get("/XObject"), created.get("/XObject"), copy, known)
 
 
-def _check_clone(
+_STRUCTURE_PARENT_KEYS = ("/StructParent", "/StructParents")
+_PROPERTY_OPERATORS = frozenset({"BDC", "DP"})
+
+
+def _marks_structure(stream: pikepdf.Stream) -> bool:
+    """Report whether a stream may carry a marked-content ID, inline or through /Properties."""
+    # pikepdf reports malformed tokens as warnings or ValueError; the check fails closed.
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            instructions = pikepdf.parse_content_stream(stream)
+    except (pikepdf.PdfError, UserWarning, ValueError) as error:
+        raise VerificationError("cannot parse clone content", check="isolation") from error
+    for instruction in instructions:
+        if str(instruction.operator) not in _PROPERTY_OPERATORS:
+            continue
+        match list(instruction.operands):
+            case [_, pikepdf.Dictionary() as properties] if "/MCID" in properties:
+                return True
+            # Optional-content property lists are OCG or OCMD dictionaries, never an /MCID.
+            case [tag, pikepdf.Name()] if tag != pikepdf.Name.OC:
+                return True
+    return False
+
+
+def _check_tagged_clone(source: pikepdf.Stream, created: pikepdf.Stream) -> None:
+    """Reject a clone that would duplicate references of the structure tree."""
+    if any(key in source.stream_dict for key in _STRUCTURE_PARENT_KEYS) or _marks_structure(
+        created
+    ):
+        raise VerificationError(
+            "clone duplicates structure references in a tagged document", check="isolation"
+        )
+
+
+def _check_clone(  # noqa: PLR0913 - one clone, both documents, and its expectations
     original: pikepdf.Pdf,
     candidate: pikepdf.Pdf,
     clone: StreamClone,
     expected: bytes,
     snapshot: _DecoderSnapshot,
+    *,
+    tagged: bool,
 ) -> None:
     source = original.get_object((clone.source.number, clone.source.generation))
     created = candidate.get_object((clone.new.number, clone.new.generation))
@@ -682,6 +720,8 @@ def _check_clone(
         raise VerificationError("cannot decode clone with qpdf", check="isolation") from error
     if decoded != expected or qpdf_decoded != expected:
         raise VerificationError("clone has unexpected content", check="isolation")
+    if tagged:
+        _check_tagged_clone(source, created)
 
 
 def _check_canvas(candidate: pikepdf.Pdf, canvas: PageCanvas, snapshot: _DecoderSnapshot) -> None:
@@ -723,8 +763,9 @@ def _check_isolation(
     known = _KnownObjects(
         frozenset(original.get_xref_table()), frozenset(candidate.get_xref_table())
     )
+    tagged = "/StructTreeRoot" in original.Root
     for clone in isolation.clones:
-        _check_clone(original, candidate, clone, clone_content[clone.new], snapshot)
+        _check_clone(original, candidate, clone, clone_content[clone.new], snapshot, tagged=tagged)
     copies = {copy.new: copy for copy in isolation.copies}
     for copy in isolation.copies:
         _check_copy(original, candidate, copy, known)

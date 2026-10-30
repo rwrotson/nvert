@@ -25,11 +25,16 @@ from nvert.services.pdf import (
     plan_bytes,
     verify_transform,
 )
+from nvert.services.pdf import routing as routing_module
 from nvert.services.pdf import writer as writer_module
 from nvert.services.pdf.errors import VerificationError, WriterError
 from nvert.services.pdf.report import transform_report
 from nvert.services.pdf.types import InspectionPolicy, ObjectRef, PageCanvas
-from nvert.services.pdf.verify import _effective_resources, verify_content_batch_candidate
+from nvert.services.pdf.verify import (
+    _effective_resources,
+    _marks_structure,
+    verify_content_batch_candidate,
+)
 from nvert.services.pdf.verify_transform import _check_contract
 from nvert.services.pdf.writer import append_content_batch_revision
 
@@ -421,25 +426,69 @@ def test_untouched_cmyk_soft_mask_can_be_verified() -> None:
     _verified(source, plan_bytes(source, Invert()))
 
 
-@pytest.mark.parametrize(
-    ("content", "entries"),
-    [
-        (b"/P <</MCID 0>> BDC " + _TEXT + b" EMC", {}),
-        (_TEXT, {"StructParents": 0}),
-    ],
-)
-def test_tagged_form_clones_are_rejected(content: bytes, entries: dict[str, object]) -> None:
+def _tagged_shared_form(content: bytes, **entries: object) -> bytes:
+    """Two pages of a tagged document whose shared Form needs a different edit on each page."""
     book = _Book()
     form = book.form(content, **entries)
+    properties = pikepdf.Dictionary(
+        P0=pikepdf.Dictionary(MCID=0),
+        oc1=book.pdf.make_indirect(
+            pikepdf.Dictionary(Type=pikepdf.Name.OCG, Name=pikepdf.String("Layer"))
+        ),
+    )
+    form.Resources = pikepdf.Dictionary(
+        Font=pikepdf.Dictionary(F1=book.font), Properties=properties
+    )
     book.pdf.Root.StructTreeRoot = book.pdf.make_indirect(
         pikepdf.Dictionary(Type=pikepdf.Name.StructTreeRoot)
     )
     book.page(b"1 0 0 rg 0 0 1 1 re f /Fm Do", book.resources(Fm=form))
     book.page(b"0 1 0 rg 0 0 1 1 re f /Fm Do", book.resources(Fm=form))
+    return book.save()
 
-    plan = plan_bytes(book.save(), _RED_TO_BLUE, _TEXT_ONLY)
+
+@pytest.mark.parametrize(
+    ("content", "entries"),
+    [
+        (b"/P <</MCID 0>> BDC " + _TEXT + b" EMC", {}),
+        (b"/Span /P0 BDC " + _TEXT + b" EMC", {}),
+        (b"/Span % a comment\n/P0 DP " + _TEXT, {}),
+        (_TEXT, {"StructParents": 0}),
+    ],
+)
+def test_tagged_form_clones_are_rejected(content: bytes, entries: dict[str, object]) -> None:
+    plan = plan_bytes(_tagged_shared_form(content, **entries), _RED_TO_BLUE, _TEXT_ONLY)
 
     assert _codes(plan) == [RejectionCode.UNSAFE_TAGGED_CLONE]
+
+
+def test_tagged_documents_clone_optional_content_forms() -> None:
+    source = _tagged_shared_form(b"/OC /oc1 BDC " + _TEXT + b" EMC")
+
+    plan = plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY)
+
+    assert plan.counts.clones == 1
+    _verified(source, plan)
+
+
+@pytest.mark.parametrize(
+    ("content", "entries"),
+    [
+        (b"/Span /P0 BDC " + _TEXT + b" EMC", {}),
+        (b"/P <</MCID 0>> BDC " + _TEXT + b" EMC", {}),
+        (_TEXT, {"StructParents": 0}),
+    ],
+)
+def test_verifier_rejects_tagged_clones_independently(
+    monkeypatch: pytest.MonkeyPatch, content: bytes, entries: dict[str, object]
+) -> None:
+    source = _tagged_shared_form(content, **entries)
+    monkeypatch.setattr(routing_module._Router, "_check_clone", lambda _self, _key: None)
+    plan = plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY)
+    assert plan.counts.clones == 1
+
+    with pytest.raises(VerificationError, match="duplicates structure references"):
+        verify_transform(source, _candidate(source, plan), plan)
 
 
 def test_untagged_documents_clone_marked_content_forms() -> None:
@@ -450,6 +499,13 @@ def test_untagged_documents_clone_marked_content_forms() -> None:
     source = book.save()
 
     _verified(source, plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY))
+
+
+def test_tagged_clone_check_fails_closed_on_malformed_content() -> None:
+    stream = pikepdf.new().make_stream(b"/Span /P0 BDC (unterminated")
+
+    with pytest.raises(VerificationError, match="cannot parse clone content"):
+        _marks_structure(stream)
 
 
 def test_page_content_streams_needing_different_edits_are_rejected() -> None:

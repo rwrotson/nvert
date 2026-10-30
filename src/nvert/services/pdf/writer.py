@@ -330,6 +330,8 @@ class _SourceSnapshot:
     policy: InspectionPolicy
     reachable: frozenset[ObjectRef]
     pages: frozenset[ObjectRef]
+    # Form XObjects: the only streams a clone may copy or a resource copy may belong to.
+    forms: frozenset[ObjectRef]
 
 
 def _require_qpdf_source(source: bytes, password: str) -> None:
@@ -381,6 +383,7 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
         policy=policy,
         reachable=frozenset(inventory.reachable_refs),
         pages=frozenset(inventory.page_refs),
+        forms=frozenset(item.stream for item in inventory.resource_streams if item.kind == "form"),
     )
 
 
@@ -528,8 +531,7 @@ def _inherited_resources(snapshot: _SourceSnapshot, page: ObjectRef) -> bytes | 
 
 def _owner_resources(snapshot: _SourceSnapshot, owner: ObjectRef) -> _RawEntries:
     """Return the raw entries of a page's effective or a Form's own resource dictionary."""
-    forms = {item.stream for item in snapshot.inventory.resource_streams if item.kind == "form"}
-    if owner in forms:
+    if owner in snapshot.forms:
         resources = _entry(_object_entries(snapshot, owner), "/Resources")
     elif owner in snapshot.pages:
         resources = _inherited_resources(snapshot, owner)
@@ -559,8 +561,7 @@ type _Objects = list[tuple[ObjectRef, generic.PdfObject]]
 
 
 def _clone_stream(snapshot: _SourceSnapshot, clone: StreamClone) -> generic.StreamObject:
-    forms = {item.stream for item in snapshot.inventory.resource_streams if item.kind == "form"}
-    if clone.source not in forms:
+    if clone.source not in snapshot.forms:
         raise WriterError(RejectionCode.INVALID_PLAN, "clone source is not a Form")
     entries, decoded = _read_content(snapshot, clone.source)
     updated = apply_content_patches(

@@ -2442,7 +2442,8 @@ excludes deviations up to 4 levels within 2 pixels of edges that appear only in 
 (`t2_output_edge_channel`); a wrong color that creates its own edge still fails. With that rule all
 13 pages of the file pass in both engines. The `type3` classifier reason stays a T2 observe reason:
 the one Type 3 file with observed deviations draws RGB images inside colored glyphs, which nvert
-preserves by policy, and the classifier does not yet look for images in Type 3 font resources.
+preserves by policy. The classifier now also walks Type 3 font resources and glyph descriptions,
+so such images make a page `image_observe`.
 Render self-tests now include an inherited Form color and a colored glyph off by 3 levels, both of
 which fail T2 in both engines, and the planned inversion of each passes T0 to T3.
 `uv run --group qa poe qa-check` (81 tests) passes.
@@ -2466,6 +2467,12 @@ omitting its protected content.
 Follow-up: structural recursion inside protected soft-mask content also produces `INVALID_CONTENT`
 at planning time. Ordinary paint blockers in masks remain suppressed; direct and nested mask cycles
 and recursive Form calls in masks have regression fixtures.
+
+Tagged-clone review correction: a clone in a tagged document is also `UNSAFE_TAGGED_CLONE` when
+its content names a property list through `/Properties` (`/Span /P0 BDC` or `DP`) with a tag other
+than `/OC`, because such a list can hold an `/MCID`. The byte-level verifier now applies the same
+rule independently with qpdf's parser, so a clone with `/StructParent(s)` or a marked-content ID
+fails verification even if planning allowed it.
 
 Post-review reliability work (2026-10-17): corpus run identity now includes the native extension,
 native sources, renderer code, and oracle tolerances. A SQLite resume index avoids rereading a

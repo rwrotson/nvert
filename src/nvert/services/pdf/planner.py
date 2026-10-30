@@ -319,7 +319,7 @@ class _PagePlanner:
         self._selector = selector
         self._only = only
         self._tally = shared.tally
-        self._occurrence = _occurrences(page)
+        self.occurrences = _occurrences(page)
         self.edits: list[_Edit] = []
         self.blockers: list[PlanBlocker] = []
         self._rejected_sources: set[int] = set()
@@ -390,7 +390,7 @@ class _PagePlanner:
         raw = b"" if length == 0 else self._raw_range(span, length)
         self.edits.append(
             _Edit(
-                self._occurrence[span],
+                self.occurrences[span],
                 _ref(target),
                 offset,
                 len(raw),
@@ -415,7 +415,7 @@ class _PagePlanner:
         return (channel, source) in self._dependents
 
     def _same_stream(self, first: int, last: int) -> bool:
-        return len({self._occurrence[i] for i in range(first, last + 1)}) == 1
+        return len({self.occurrences[i] for i in range(first, last + 1)}) == 1
 
     def _edit_initial(self, channel: Channel, target: ColorValue) -> bool:
         """Set the target before the page content in place of the initial black.
@@ -859,8 +859,7 @@ def _merge(edits: list[_Edit]) -> tuple[PatchKey, ...]:
     return tuple(patches)
 
 
-def _routed_page(page: NativePage, edits: list[_Edit]) -> RoutedPage:
-    occurrences = _occurrences(page)
+def _routed_page(page: NativePage, edits: list[_Edit], occurrences: list[int]) -> RoutedPage:
     decoded: dict[int, tuple[ObjectRef, bytearray]] = {}
     for span, occurrence in zip(page.spans, occurrences, strict=True):
         decoded.setdefault(occurrence, (_ref(span), bytearray()))[1].extend(span.raw)
@@ -938,7 +937,7 @@ class _Pages:
             self.blockers.append(_background_blocker(page, background, background.reason))
         elif canvas is not None:
             self._add_canvas(page, background, geometry, canvas)
-        self.routed.append(_routed_page(page, planner.edits))
+        self.routed.append(_routed_page(page, planner.edits, planner.occurrences))
 
     def _add_canvas(
         self,
@@ -1151,7 +1150,7 @@ def _plan_selected_pages(
         if page.page_index in selected:
             pages.add(page)
         else:
-            pages.routed.append(_routed_page(page, []))
+            pages.routed.append(_routed_page(page, [], _occurrences(page)))
 
 
 @dataclass(slots=True)

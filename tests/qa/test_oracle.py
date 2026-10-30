@@ -282,6 +282,37 @@ def test_classifier_walks_forms_deeper_than_the_recursion_limit() -> None:
     assert classify_page(stream.getvalue(), 0).reasons == ("type3",)
 
 
+@pytest.mark.parametrize("inline", [False, True])
+def test_classifier_observes_images_inside_type3_glyphs(inline: bool) -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(50, 50))
+    image = pdf.make_stream(
+        b"\x00\x00\x00",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Image,
+        Width=1,
+        Height=1,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+        BitsPerComponent=8,
+    )
+    drawing = b"BI /W 1 /H 1 /CS /RGB /BPC 8 ID \x00\x00\x00 EI" if inline else b"/Im0 Do"
+    # Only the drawn image may make the page an observed one.
+    xobjects = pikepdf.Dictionary() if inline else pikepdf.Dictionary(Im0=image)
+    font = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type3,
+            CharProcs=pikepdf.Dictionary(a=pdf.make_stream(b"1 0 d0 " + drawing)),
+            Resources=pikepdf.Dictionary(XObject=xobjects),
+        )
+    )
+    page.obj.Resources = pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font, F2=font))
+    stream = BytesIO()
+    pdf.save(stream)
+
+    assert classify_page(stream.getvalue(), 0).reasons == ("image_observe", "type3")
+
+
 def test_batch_renders_pages_and_dpis_in_one_worker(
     tmp_path: Path, make_pdf: Callable[..., Path]
 ) -> None:

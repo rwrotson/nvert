@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from nvert.services.pdf.errors import RejectionCode
-from nvert.services.pdf.native import NativeInvocation, NativePage
+from nvert.services.pdf.native import NativeInvocation, NativePage, NativeSpan
 from nvert.services.pdf.types import (
     ContentPatch,
     ContentRevision,
@@ -31,6 +31,26 @@ _FIXED_KINDS = {
     # An annotation's /AP entry, not a resource dictionary, names its appearance.
     "appearance": "annotation appearance",
 }
+# Marked-content operators whose property list can hold an /MCID.
+_PROPERTY_OPERATORS = frozenset({b"BDC", b"DP"})
+_TOKEN_SEPARATORS = frozenset({"space", "comment"})
+
+
+def _marks_structure(spans: Sequence[NativeSpan]) -> bool:
+    """Report whether content may carry a marked-content ID, inline or through /Properties."""
+    tokens = [span for span in spans if span.kind not in _TOKEN_SEPARATORS]
+    if any(token.raw == b"/MCID" for token in tokens):
+        return True
+    for tag, properties, operator in zip(tokens, tokens[1:], tokens[2:], strict=False):
+        # Optional-content property lists are OCG or OCMD dictionaries, never an /MCID.
+        if (
+            operator.kind == "word"
+            and operator.raw in _PROPERTY_OPERATORS
+            and properties.kind == "name"
+            and tag.raw != b"/OC"
+        ):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,7 +252,7 @@ class _Router:
             return
         page, invocation = self._spans[ref]
         spans = page.spans[invocation.first_span : invocation.end_span]
-        if self._resources[ref].struct_parent or any(span.raw == b"/MCID" for span in spans):
+        if self._resources[ref].struct_parent or _marks_structure(spans):
             self.blockers.append(
                 (
                     RejectionCode.UNSAFE_TAGGED_CLONE,

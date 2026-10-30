@@ -41,11 +41,29 @@ def _graphics_states(resources: pikepdf.Dictionary, reasons: set[str]) -> None:
             reasons.add("transparency")
 
 
-def _fonts(resources: pikepdf.Dictionary, reasons: set[str]) -> bool:
+def _type3_font(font: pikepdf.Object, reasons: set[str]) -> list[pikepdf.Object]:
+    """Classify a Type 3 font's glyph descriptions and return its resources to walk."""
+    reasons.add("type3")
+    # Colored glyphs can draw images, which the inversion oracle only observes.
+    for proc in font.get("/CharProcs", {}).values():
+        _inline_images(proc, reasons)
+    return [font["/Resources"]] if "/Resources" in font else []
+
+
+def _fonts(
+    resources: pikepdf.Dictionary, reasons: set[str], seen: set[tuple[int, int]]
+) -> tuple[bool, list[pikepdf.Object]]:
+    """Return whether a font needs substitution and the resources of Type 3 fonts."""
     font_substitution = False
+    glyph_resources: list[pikepdf.Object] = []
     for font in resources.get("/Font", {}).values():
+        if font.is_indirect:
+            # A font shared by several resource dictionaries is classified once.
+            if font.objgen in seen:
+                continue
+            seen.add(font.objgen)
         if _name(font.get("/Subtype", "")) == "/Type3":
-            reasons.add("type3")
+            glyph_resources.extend(_type3_font(font, reasons))
         descriptor = font.get("/FontDescriptor")
         if descriptor is None and "/DescendantFonts" in font:
             descendants = font["/DescendantFonts"]
@@ -55,7 +73,7 @@ def _fonts(resources: pikepdf.Dictionary, reasons: set[str]) -> bool:
             key in descriptor for key in ("/FontFile", "/FontFile2", "/FontFile3")
         ):
             font_substitution = True
-    return font_substitution
+    return font_substitution, glyph_resources
 
 
 def _images(resources: pikepdf.Dictionary, reasons: set[str]) -> None:
@@ -96,7 +114,9 @@ def _resources(resources: pikepdf.Object, reasons: set[str]) -> bool:
             seen.add(current.objgen)
         _colors(current, reasons)
         _graphics_states(current, reasons)
-        font_substitution |= _fonts(current, reasons)
+        substituted, glyph_resources = _fonts(current, reasons, seen)
+        font_substitution |= substituted
+        pending.extend(glyph_resources)
         _images(current, reasons)
         for xobject in current.get("/XObject", {}).values():
             if _name(xobject.get("/Subtype", "")) != "/Form" or xobject.objgen in seen:
