@@ -4,8 +4,9 @@ from dataclasses import replace
 import pikepdf
 import pytest
 
-from nvert.services.pdf import Invert, TransformPlan, plan_bytes, verify_transform
-from nvert.services.pdf.errors import VerificationError
+from nvert.services.pdf import Invert, SetColor, TransformPlan, plan_bytes, verify_transform
+from nvert.services.pdf.errors import RejectionCode, VerificationError
+from nvert.services.pdf.shadings import _number_array
 from nvert.services.pdf.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -102,3 +103,28 @@ def test_stitching_child_between_samples_requires_correct_transform(content_pdf:
 
     with pytest.raises(VerificationError):
         verify_transform(source, _candidate(source, forged), forged)
+
+
+def test_numeric_array_accepts_pdf_comments_and_null_whitespace() -> None:
+    assert _number_array(b"[0 % first\r\n\x001]", 2) == [0, 1]
+
+
+def test_shared_calculator_rejects_conflicting_channel_targets(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        function = pdf.make_stream(b"{ dup }")
+        function.FunctionType = 4
+        function.Domain = pikepdf.Array([0, 1])
+        function.Range = pikepdf.Array([0, 1])
+        shading = pdf.make_indirect(
+            pikepdf.Dictionary(
+                ShadingType=2,
+                ColorSpace=pikepdf.Name.DeviceRGB,
+                Coords=[0, 0, 100, 100],
+                Function=pikepdf.Array([function, function, function]),
+            )
+        )
+        return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+
+    source = content_pdf(b"/S0 sh", resources=resources)
+    plan = plan_bytes(source, SetColor((255, 0, 0)))
+    assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in {item.code for item in plan.blockers}

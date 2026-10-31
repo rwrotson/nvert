@@ -44,7 +44,6 @@ from nvert.services.pdf.writer import (
 _MESH_TYPES = frozenset({4, 5, 6, 7})
 _BITS_COMPONENT = frozenset({1, 2, 4, 8, 12, 16})
 _BITS_COORDINATE = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
-_NUMBER_ARRAY = re.compile(rb"\[\s*([+\-0-9.\s]*)\s*\]\Z")
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
 _MAX_FUNCTION_DEPTH = 8
 _SAMPLED = 0
@@ -118,10 +117,11 @@ def _resolved_entry(dictionary: DictionaryObject, key: str) -> PdfObject | None:
 
 
 def _number_array(raw: bytes, count: int) -> list[Decimal]:
-    match = _NUMBER_ARRAY.fullmatch(raw)
-    if match is None:
+    if not raw.startswith(b"[") or not raw.endswith(b"]"):
         raise _unsupported("shading numeric array is not direct")
-    tokens = match.group(1).split()
+    body = re.sub(rb"%[^\r\n]*", b"", raw[1:-1])
+    whitespace = b"\x00\x09\x0a\x0c\x0d\x20"
+    tokens = re.split(rb"[\x00\x09\x0a\x0c\x0d\x20]+", body.strip(whitespace))
     if len(tokens) != count or any(_NUMBER.fullmatch(token) is None for token in tokens):
         raise _unsupported("shading numeric array is invalid")
     return [Decimal(token.decode("ascii")) for token in tokens]
@@ -229,11 +229,13 @@ class ShadingPlanner:
         kind = resolved_get(function, "/FunctionType")
         if not isinstance(kind, int):
             raise _unsupported("function type is invalid")
-        changes = self._function_changes(_FunctionData(kind, function, entries, request, ref))
+        changes, decoded = self._function_changes(
+            _FunctionData(kind, function, entries, request, ref)
+        )
         if ref is None:
             return _raw_dict(entries, changes)
         self._function_refs.add(ref)
-        self._merge(ref, changes, self._decoded.get(ref))
+        self._merge(ref, changes, decoded)
         return None
 
     @staticmethod
@@ -247,8 +249,9 @@ class ShadingPlanner:
             return ObjectRef(reference.idnum, reference.generation)
         return None
 
-    def _function_changes(self, data: _FunctionData) -> dict[str, bytes]:
+    def _function_changes(self, data: _FunctionData) -> tuple[dict[str, bytes], bytes | None]:
         changes = self._range_change(data.entries, data.request)
+        decoded = None
         if data.kind == _SAMPLED:
             changes.update(self._sampled_change(data.entries, data.request))
         elif data.kind == _EXPONENTIAL:
@@ -256,10 +259,10 @@ class ShadingPlanner:
         elif data.kind == _STITCHING:
             changes.update(self._stitching_children(data, data.request))
         elif data.kind == _CALCULATOR:
-            self._calculator_data(data.value, data.ref, data.request)
+            decoded = self._calculator_data(data.value, data.ref, data.request)
         else:
             raise _unsupported("function type is unsupported")
-        return changes
+        return changes, decoded
 
     @staticmethod
     def _range_change(
@@ -323,7 +326,7 @@ class ShadingPlanner:
 
     def _calculator_data(
         self, function: DictionaryObject, ref: ObjectRef | None, request: _FunctionRequest
-    ) -> None:
+    ) -> bytes:
         if ref is None or not isinstance(function, StreamObject):
             raise _unsupported("calculator function is not an indirect stream")
         program = self._read(function)
@@ -344,7 +347,7 @@ class ShadingPlanner:
                 + b" "
                 + b" ".join(format_number(item) for item in request.target)
             )
-        self._decoded[ref] = body[:-1] + suffix + b" }"
+        return body[:-1] + suffix + b" }"
 
     def _resource_scope(
         self, page: NativePage, use: NativeShading
