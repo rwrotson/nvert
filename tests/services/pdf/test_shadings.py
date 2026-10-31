@@ -20,6 +20,7 @@ from nvert.services.pdf import (
     verify_transform,
 )
 from nvert.services.pdf.errors import VerificationError
+from nvert.services.pdf.shadings import ShadingPlanner
 from nvert.services.pdf.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -119,6 +120,19 @@ def test_direct_shading_on_page_publishes_and_verifies(content_pdf: Build) -> No
     assert not plan.rejected, plan.blockers
     assert plan.isolation.copies
     verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_direct_shading_skips_indirect_ownership_scan(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_scan(_self: ShadingPlanner) -> set[object]:
+        raise AssertionError("direct shading has no indirect ownership to scan")
+
+    monkeypatch.setattr(ShadingPlanner, "_binding_containers", unexpected_scan)
+    plan = plan_bytes(
+        content_pdf(b"/S0 sh", resources=_direct_resources), Invert(canvas="preserve")
+    )
+    assert not plan.rejected, plan.blockers
 
 
 def test_direct_shading_keeps_unselected_page(content_pdf: Build) -> None:

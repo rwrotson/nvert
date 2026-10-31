@@ -21,6 +21,10 @@ This table describes the qualified subset; it does not promise that every docume
 feature can be changed. The planner checks the actual object graph and reports a stable blocker
 when it cannot prove the requested edit safe.
 
+Shading verification independently checks object structure and the requested affine rewrite.
+The planner and verifier share the PDF function evaluator; separate expected-value and raw-object
+tests cover that common dependency.
+
 ## Automated viewer matrix
 
 The local `release-matrix` task invokes the installed CLI on fourteen synthetic PDFs and compares each

@@ -5,7 +5,7 @@ from io import BytesIO
 import pikepdf
 import pytest
 from pypdf import PdfReader
-from pypdf.generic import DictionaryObject, PdfObject
+from pypdf.generic import ArrayObject, DictionaryObject, PdfObject, StreamObject
 
 from nvert.services.pdf import Invert, SetColor, TransformPlan, plan_bytes, verify_transform
 from nvert.services.pdf.entries import resolved_get
@@ -127,6 +127,54 @@ def test_shading_function_has_independent_expected_color(
     assert isinstance(function, PdfObject)
     actual = parse_function(function, lambda stream: stream.get_data())((position,))
     assert actual == pytest.approx(expected, abs=1e-6)
+
+
+@pytest.mark.parametrize("function_type", [0, 2, 3, 4])
+def test_affine_rewrite_has_independent_object_oracle(
+    content_pdf: Build, function_type: int
+) -> None:
+    source = _source(content_pdf, function_type)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    reader = PdfReader(BytesIO(_candidate(source, plan)))
+    resources = resolved_get(reader.pages[0], "/Resources")
+    assert isinstance(resources, DictionaryObject)
+    shadings = resolved_get(resources, "/Shading")
+    assert isinstance(shadings, DictionaryObject)
+    shading = resolved_get(shadings, "/S0")
+    assert isinstance(shading, DictionaryObject)
+    function = resolved_get(shading, "/Function")
+    assert isinstance(function, DictionaryObject)
+    if function_type == 0:
+        assert isinstance(function, StreamObject)
+        decode = function["/Decode"]
+        assert isinstance(decode, ArrayObject)
+        assert list(decode) == [1, 0, 1, 0, 1, 0]
+        assert function.get_data() == bytes([51, 102, 153, 204, 153, 102])
+    elif function_type == 2:
+        first = function["/C0"]
+        last = function["/C1"]
+        assert isinstance(first, ArrayObject)
+        assert isinstance(last, ArrayObject)
+        assert list(first) == pytest.approx([0.8, 0.6, 0.4])
+        assert list(last) == pytest.approx([0.2, 0.4, 0.6])
+    elif function_type == 3:
+        children = function["/Functions"]
+        assert isinstance(children, ArrayObject)
+        levels = []
+        for child in children:
+            value = child.get_object()
+            assert isinstance(value, DictionaryObject)
+            first = value["/C0"]
+            assert isinstance(first, ArrayObject)
+            levels.append(float(first[0]))
+        assert levels == pytest.approx([0.8, 0.5, 0.2])
+    else:
+        assert isinstance(function, StreamObject)
+        assert (
+            function.get_data()
+            == b"{ dup dup  1 exch sub 3 -1 roll 1 exch sub 3 -1 roll 1 exch sub 3 -1 roll }"
+        )
 
 
 def test_stitching_child_between_samples_requires_correct_transform(content_pdf: Build) -> None:

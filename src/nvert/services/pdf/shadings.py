@@ -701,7 +701,7 @@ class ShadingPlanner:
         values = _number_array(raw, data.channels)
         return {"/Background": _array(_map_values(values, data.target))}
 
-    def _selected(self, page: NativePage, use: NativeShading) -> bool:
+    def _selected(self, use: NativeShading, paints: dict[tuple[int, int], str]) -> bool:
         if (
             use.protected_role
             or isinstance(self._operation, Background)
@@ -710,10 +710,8 @@ class ShadingPlanner:
             return False
         if use.kind == "direct":
             return True
-        paint = next(
-            (paint for paint in page.paints if paint.operator_span == use.operator_span), None
-        )
-        return paint is not None and self._selector.selects(paint.kind)
+        kind = paints.get((use.invocation, use.operator_span))
+        return kind is not None and self._selector.selects(kind)
 
     @staticmethod
     def _references(value: PdfObject) -> set[ObjectRef]:
@@ -765,6 +763,8 @@ class ShadingPlanner:
 
     def _check_function_ownership(self) -> None:
         """Reject a rewritten function that another PDF feature also references."""
+        if not self._function_refs and not self._shading_refs:
+            return
         allowed = self._function_refs | self._shading_refs | self._nested_patterns
         bindings = self._binding_containers()
         for parent in self._inventory.reachable_refs:
@@ -792,9 +792,10 @@ class ShadingPlanner:
         self,
         page: NativePage,
         use: NativeShading,
+        paints: dict[tuple[int, int], str],
         collected: _UseCollection,
     ) -> None:
-        chosen = self._selected(page, use)
+        chosen = self._selected(use, paints)
         try:
             ref, _ = self._resolve(page, use)
             if ref.number != 0:
@@ -831,8 +832,9 @@ class ShadingPlanner:
         """Transform selected uses and reject conflicting uses of one shared resource."""
         collected = _UseCollection()
         for page in pages:
+            paints = {(paint.invocation, paint.operator_span): paint.kind for paint in page.paints}
             for use in page.shadings:
-                self._add_use(page, use, collected)
+                self._add_use(page, use, paints, collected)
         for ref, choices in collected.flags.items():
             if len(choices) > 1:
                 collected.failures.append(
