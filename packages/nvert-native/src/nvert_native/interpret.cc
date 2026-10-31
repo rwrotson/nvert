@@ -95,6 +95,9 @@ struct GraphicsState {
 struct GlyphUse {
   bool inherits_fill = false;
   bool inherits_stroke = false;
+  bool bounds_known = true;
+  bool has_bounds = false;
+  Box bounds{};
 };
 
 enum class ContentKind : std::uint8_t { kPage, kForm, kGlyph };
@@ -424,11 +427,10 @@ bool ReadBox(const QPDFObjectHandle& value, Box* box) {
   return true;
 }
 
-// The initial state of a glyph description: the showing text's colors. The
-// text matrix is not modeled, so glyph geometry is unknown.
+// Glyph content uses local glyph coordinates; the showing text transform is
+// applied only after its marks have been checked against the font box.
 GraphicsState GlyphState() {
   GraphicsState state;
-  state.geometry_known = false;
   for (ColorState* color : {&state.fill, &state.stroke}) {
     *color = {.family = "Inherited",
               .components = 0,
@@ -898,6 +900,7 @@ class ContentInterpreter {
   void RecordPaint(const std::string& kind, bool uses_fill, bool uses_stroke,
                    std::size_t start_span, std::size_t operator_span,
                    bool has_bbox, const Box& bbox) {
+    TrackGlyphBounds(has_bbox, bbox);
     const bool inherited_fill =
         uses_fill && current_.fill.color_source == kInheritedColor;
     const bool inherited_stroke =
@@ -935,6 +938,22 @@ class ContentInterpreter {
     // A pattern fill is never a provable solid background.
     RecordCandidate(kind == "path_fill" && current_.fill.family != "Pattern",
                     static_cast<std::int64_t>(result_->paints.size() - 1));
+  }
+
+  void TrackGlyphBounds(bool has_bbox, const Box& bbox) {
+    if (kind_ != ContentKind::kGlyph || protected_) return;
+    if (!has_bbox || !AllFinite(bbox)) {
+      glyph_use_.bounds_known = false;
+      return;
+    }
+    if (!glyph_use_.has_bounds) {
+      glyph_use_.bounds = bbox;
+      glyph_use_.has_bounds = true;
+      return;
+    }
+    Box& bounds = glyph_use_.bounds;
+    bounds = {std::min(bounds[0], bbox[0]), std::min(bounds[1], bbox[1]),
+              std::max(bounds[2], bbox[2]), std::max(bounds[3], bbox[3])};
   }
 
   // Records a paint, then runs the patterns its channels use.
@@ -1465,12 +1484,12 @@ class ContentInterpreter {
       Block("INVALID_CONTENT", operator_span, "text shown outside BT/ET");
     }
     if (current_.render_mode >= 4) text_clip_ = true;
-    if (current_.render_mode != 3 && current_.render_mode != 7 && !protected_) {
-      RecordTextCoverage(operator_span);
-    }
     if (current_.type3_font) {
       ShowType3(op, operator_span);
       return;
+    }
+    if (current_.render_mode != 3 && current_.render_mode != 7 && !protected_) {
+      RecordTextCoverage(operator_span);
     }
     const int mode = current_.render_mode;
     const bool fill = mode == 0 || mode == 2 || mode == 4 || mode == 6;
@@ -1534,7 +1553,8 @@ class ContentInterpreter {
     return known;
   }
 
-  void RecordTextCoverage(std::size_t operator_span) {
+  void RecordTextCoverage(std::size_t operator_span,
+                          bool glyph_bounds_known = true) {
     std::string axis = "unknown";
     double extent = 0.0;
     Box font_box{};
@@ -1543,7 +1563,7 @@ class ContentInterpreter {
     const bool stroked_text =
         current_.render_mode == 1 || current_.render_mode == 2 ||
         current_.render_mode == 5 || current_.render_mode == 6;
-    if (known && !stroked_text && text_geometry_known_ &&
+    if (known && glyph_bounds_known && !stroked_text && text_geometry_known_ &&
         current_.geometry_known && std::isfinite(current_.font_size) &&
         std::isfinite(current_.horizontal_scale)) {
       const Matrix scale = {current_.font_size * current_.horizontal_scale,
@@ -1611,6 +1631,9 @@ class ContentInterpreter {
     const std::map<int, std::string> names = DifferenceNames(font);
     const QPDFObjectHandle procs = font.getKeyIfDict("/CharProcs");
     GlyphUse use;
+    Box font_box{};
+    const bool font_box_known = ReadBox(font.getKey("/FontBBox"), &font_box);
+    bool glyph_bounds_known = font_box_known;
     std::set<unsigned char> seen;
     for (const char character : codes) {
       const auto code = static_cast<unsigned char>(character);
@@ -1629,7 +1652,13 @@ class ContentInterpreter {
       const GlyphUse glyph = RunGlyph(proc, name->second, font, operator_span);
       use.inherits_fill = use.inherits_fill || glyph.inherits_fill;
       use.inherits_stroke = use.inherits_stroke || glyph.inherits_stroke;
+      glyph_bounds_known =
+          glyph_bounds_known && glyph.bounds_known &&
+          (!glyph.has_bounds ||
+           (glyph.bounds[0] >= font_box[0] && glyph.bounds[1] >= font_box[1] &&
+            glyph.bounds[2] <= font_box[2] && glyph.bounds[3] <= font_box[3]));
     }
+    if (!protected_) RecordTextCoverage(operator_span, glyph_bounds_known);
     if (use.inherits_fill || use.inherits_stroke) {
       AddPaint("type3_text", use.inherits_fill, use.inherits_stroke,
                FirstSpan(operator_span), operator_span);
@@ -1749,6 +1778,7 @@ class ContentInterpreter {
         current_.fill_alpha >= 1.0 && !current_.soft_mask;
     const Box bbox = UnitSquare(current_.ctm);
     const bool has_bbox = current_.geometry_known && AllFinite(bbox);
+    TrackGlyphBounds(has_bbox, bbox);
     result_->images.push_back({.instruction = instruction_,
                                .operator_span = operator_span,
                                .invocation = invocation_,
@@ -1776,6 +1806,7 @@ class ContentInterpreter {
     ++result_->images_skipped;
     const Box bbox = UnitSquare(current_.ctm);
     const bool has_bbox = current_.geometry_known && AllFinite(bbox);
+    if (!stencil) TrackGlyphBounds(has_bbox, bbox);
     if (stencil) {
       if (current_.fill.family == "Pattern") {
         Block("UNSUPPORTED_PATTERN", operator_span, "pattern inline stencil");
@@ -2059,6 +2090,7 @@ class ContentInterpreter {
          .protected_role = protected_,
          .has_bbox = direct && current_.clip_known,
          .bbox = direct && current_.clip_known ? current_.clip_box : Box{}});
+    if (direct) TrackGlyphBounds(current_.clip_known, current_.clip_box);
     RecordCandidate(false, -1);
   }
 

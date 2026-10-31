@@ -203,6 +203,35 @@ class _GlyphUse:
 
     fill: bool = False
     stroke: bool = False
+    bounds_known: bool = True
+    bounds: tuple[float, float, float, float] | None = None
+
+    def include(self, bounds: tuple[float, float, float, float] | None) -> None:
+        """Add a glyph-local paint bound or mark the bound unprovable."""
+        if bounds is None or not finite(bounds):
+            self.bounds_known = False
+        elif self.bounds is None:
+            self.bounds = bounds
+        else:
+            prior = self.bounds
+            self.bounds = (
+                min(prior[0], bounds[0]),
+                min(prior[1], bounds[1]),
+                max(prior[2], bounds[2]),
+                max(prior[3], bounds[3]),
+            )
+
+    def contained_in(self, box: tuple[float, float, float, float] | None) -> bool:
+        """Report whether every glyph-local paint lies inside the declared font box."""
+        if box is None or not self.bounds_known:
+            return False
+        bounds = self.bounds
+        return bounds is None or (
+            box[0] <= bounds[0]
+            and box[1] <= bounds[1]
+            and bounds[2] <= box[2]
+            and bounds[3] <= box[3]
+        )
 
 
 @dataclass(slots=True)
@@ -507,10 +536,13 @@ def _font_geometry(
     return box, font_matrix
 
 
-def _text_coverage(scope: _Scope, state: _State) -> tuple[str, float]:
+def _text_coverage(
+    scope: _Scope, state: _State, *, glyph_bounds_known: bool = True
+) -> tuple[str, float]:
     """Bound a horizontal text run across an axis perpendicular to its advance."""
     if (
         state.font_object is None
+        or not glyph_bounds_known
         or state.render_mode in _STROKE_MODES
         or not scope.text_geometry_known
         or not state.known
@@ -923,6 +955,8 @@ class _PageModel:
     ) -> None:
         if self._annotations:
             return
+        if scope.glyph and not scope.protected:
+            scope.uses.include(bounds)
         self.marks.marks.append(Mark(paint, kind, bounds, opaque, scope.glyph))
         if self.marks.first is not None:
             return
@@ -1007,6 +1041,8 @@ class _PageModel:
     ) -> None:
         """Record a paint; a glyph's channels that use the text colors belong to the text."""
         fill, stroke = colors
+        if scope.glyph and not scope.protected:
+            scope.uses.include(bounds)
         if fill == _INHERITED:
             scope.uses.fill = True
             fill = None
@@ -1093,9 +1129,9 @@ class _PageModel:
             raise fail("text inside a Type 3 glyph")
         if state.render_mode >= _CLIPPING_TEXT_MODE:
             scope.text_clip = True
-        if state.render_mode not in {3, 7} and not scope.protected and not self._annotations:
-            self.marks.text_coverage.append(_text_coverage(scope, state))
         if state.font is None:
+            if state.render_mode not in {3, 7} and not scope.protected and not self._annotations:
+                self.marks.text_coverage.append(_text_coverage(scope, state))
             mode = state.render_mode
             fill = state.fill if mode in _FILL_MODES else None
             stroke = state.stroke if mode in _STROKE_MODES else None
@@ -1104,10 +1140,17 @@ class _PageModel:
         if state.render_mode != 0:
             raise fail("Type 3 text uses an unqualified rendering mode")
         uses = _GlyphUse()
+        box = _four(resolved_get(state.font, "/FontBBox"))
+        glyph_bounds_known = box is not None
         for code in dict.fromkeys(_shown_codes(operands, operator)):
             glyph = self._glyph(scope, state.font, code)
             uses.fill = uses.fill or glyph.fill
             uses.stroke = uses.stroke or glyph.stroke
+            glyph_bounds_known = glyph_bounds_known and glyph.contained_in(box)
+        if not scope.protected and not self._annotations:
+            self.marks.text_coverage.append(
+                _text_coverage(scope, state, glyph_bounds_known=glyph_bounds_known)
+            )
         self._add(
             scope,
             state,
@@ -1125,8 +1168,7 @@ class _PageModel:
         if key not in self._glyphs:
             resources = _own_resources(font, scope.resources)
             glyph = _Scope(resources, glyph=True, protected=scope.protected)
-            # The text matrix is not modeled, so glyph geometry is unknown.
-            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED, known=False))
+            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED))
             self._glyphs[key] = glyph.uses
         return self._glyphs[key]
 

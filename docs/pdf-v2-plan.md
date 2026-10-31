@@ -2501,6 +2501,8 @@ Follow-up: text shows are now bounded across an axis perpendicular to their adva
 font box and text transform are known. An unknown or page-sized extent blocks `background`;
 stroked text remains unproven. Path strokes use bounds expanded by their width and miter limit,
 including values from ExtGState. The contract verifier calculates these facts independently.
+For Type 3 text, both interpreters also require every executed glyph paint to fit its declared
+`FontBBox`; out-of-box or unbounded glyph painting leaves background coverage unknown.
 
 Implement conservative explicit-background proof, canvas prelude generation, inversion canvas
 defaults, and `--canvas preserve` at the service-policy level.

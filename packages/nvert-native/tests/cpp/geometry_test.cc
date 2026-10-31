@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <numbers>
 #include <string>
+#include <utility>
 
 #include <gtest/gtest.h>
 #include <qpdf/QPDFObjectHandle.hh>
@@ -154,6 +155,55 @@ TEST(GeometryTest, InvalidCidAndType3MetricsHaveUnknownCoverage) {
   resources.getKey("/Font").replaceKey("/F1", font);
   pdf.AddPage({"BT /F1 12 Tf (A) Tj ET"}, resources);
   const PageInterpretation page = pdf.Interpret();
+  ASSERT_EQ(page.text_coverage.size(), 1);
+  EXPECT_EQ(page.text_coverage[0].axis, "unknown");
+}
+
+TEST(GeometryTest, Type3PaintMustFitDeclaredFontBox) {
+  for (const auto& [glyph_content, expected_axis] :
+       {std::pair{"1 0 d0 0 g 0 0 1 1 re f", "y"},
+        std::pair{"1 0 d0 0 g 0 0 100 100 re f", "unknown"},
+        std::pair{"1 0 d0 0 g 0 -1 1 1 re f", "unknown"},
+        std::pair{"1 0 d0 0 g 0 0 1 100 re f", "unknown"},
+        std::pair{"1 0 d0 100 w 0 0 m 1 1 l S", "unknown"},
+        std::pair{"1 0 d0 f", "unknown"},
+        std::pair{"1 0 d0 0 0 1 1 re f 0 0 1 1 re f", "y"},
+        std::pair{"1 0 d0 0 0 1 1 re f 0 0 100 100 re f", "unknown"},
+        std::pair{"1 0 d0", "y"}}) {
+    TestPdf pdf;
+    const QPDFObjectHandle font = pdf.Parse(
+        "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] "
+        "/FontMatrix [1 0 0 1 0 0] /CharProcs << >> "
+        "/Encoding << /Differences [65 /A] >> >>");
+    font.getKey("/CharProcs").replaceKey("/A", pdf.Stream(glyph_content));
+    const QPDFObjectHandle resources = pdf.Parse("<< /Font << >> >>");
+    resources.getKey("/Font").replaceKey("/F1", font);
+    pdf.AddPage({"BT /F1 1 Tf (A) Tj ET"}, resources);
+    const PageInterpretation page = pdf.Interpret();
+    ASSERT_EQ(page.text_coverage.size(), 1);
+    EXPECT_EQ(page.text_coverage[0].axis, expected_axis);
+  }
+}
+
+TEST(GeometryTest, Type3ImageMustFitDeclaredFontBox) {
+  TestPdf pdf;
+  const QPDFObjectHandle font = pdf.Parse(
+      "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] "
+      "/FontMatrix [1 0 0 1 0 0] /CharProcs << >> "
+      "/Encoding << /Differences [65 /A] >> /Resources << /XObject << >> >> "
+      ">>");
+  const QPDFObjectHandle image =
+      pdf.Stream("\xff",
+                 "<< /Subtype /Image /Width 1 /Height 1 "
+                 "/BitsPerComponent 8 /ColorSpace /DeviceGray >>");
+  font.getKey("/Resources").getKey("/XObject").replaceKey("/Im", image);
+  font.getKey("/CharProcs")
+      .replaceKey("/A", pdf.Stream("1 0 d0 100 0 0 100 0 0 cm /Im Do"));
+  const QPDFObjectHandle resources = pdf.Parse("<< /Font << >> >>");
+  resources.getKey("/Font").replaceKey("/F1", font);
+  pdf.AddPage({"BT /F1 1 Tf (A) Tj ET"}, resources);
+  const PageInterpretation page = pdf.Interpret();
+
   ASSERT_EQ(page.text_coverage.size(), 1);
   EXPECT_EQ(page.text_coverage[0].axis, "unknown");
 }
@@ -451,7 +501,7 @@ TEST(GeometryTest, StencilMasksAreBoundedPaints) {
   EXPECT_TRUE(page.images.empty());
 }
 
-TEST(GeometryTest, GlyphMarksHaveUnknownGeometry) {
+TEST(GeometryTest, GlyphMarksHaveLocalGeometry) {
   TestPdf pdf;
   const QPDFObjectHandle font = pdf.Parse(
       "<< /Type /Font /Subtype /Type3 /CharProcs << >> "
@@ -466,7 +516,8 @@ TEST(GeometryTest, GlyphMarksHaveUnknownGeometry) {
 
   EXPECT_EQ(page.background.kind, "other");
   EXPECT_FALSE(page.background.geometry_known);
-  EXPECT_FALSE(page.paints.at(0).has_bbox);
+  EXPECT_TRUE(page.paints.at(0).has_bbox);
+  EXPECT_EQ(page.paints.at(0).bbox, (Box{0, 0, 1, 1}));
   ASSERT_EQ(page.text_coverage.size(), 1);
   EXPECT_EQ(page.text_coverage[0].axis, "y");
 }

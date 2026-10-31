@@ -336,19 +336,27 @@ def test_stroked_text_has_unproven_coverage() -> None:
     _verified(source, plan_bytes(source, Invert()))
 
 
-def _type3_resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
-    font = pikepdf.Dictionary(
-        Type=pikepdf.Name.Font,
-        Subtype=pikepdf.Name.Type3,
-        FontBBox=pikepdf.Array([0, 0, 1, 1]),
-        FontMatrix=pikepdf.Array([1, 0, 0, 1, 0, 0]),
-        CharProcs=pikepdf.Dictionary(A=pdf.make_stream(b"1 0 d0 0 g 0 0 1 1 re f")),
-        Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([65, pikepdf.Name.A])),
-        FirstChar=65,
-        LastChar=65,
-        Widths=pikepdf.Array([1]),
-    )
-    return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+def _type3_with_glyph(content: bytes, *, image: bool = False) -> Builder:
+    def build(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type3,
+            FontBBox=pikepdf.Array([0, 0, 1, 1]),
+            FontMatrix=pikepdf.Array([1, 0, 0, 1, 0, 0]),
+            CharProcs=pikepdf.Dictionary(A=pdf.make_stream(content)),
+            Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([65, pikepdf.Name.A])),
+            FirstChar=65,
+            LastChar=65,
+            Widths=pikepdf.Array([1]),
+        )
+        if image:
+            font.Resources = _image()(pdf)
+        return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+    return build
+
+
+_type3_resources = _type3_with_glyph(b"1 0 d0 0 g 0 0 1 1 re f")
 
 
 @pytest.mark.parametrize(("size", "kind"), [(12, "implicit"), (100, "ambiguous")])
@@ -357,6 +365,45 @@ def test_type3_text_coverage_uses_each_show(size: int, kind: str) -> None:
         b"BT /F1 " + str(size).encode() + b" Tf 1 0 0 1 0 0 Tm (A) Tj 0 -20 Td (A) Tj ET",
         resources=_type3_resources,
     )
+
+    assert _kind(source) == kind
+    _verified(source, plan_bytes(source, Invert()))
+
+
+@pytest.mark.parametrize(
+    ("glyph", "image"),
+    [
+        (b"1 0 d0 0 g 0 0 100 100 re f", False),
+        (b"1 0 d0 100 w 0 0 m 1 1 l S", False),
+        (b"1 0 d0 100 0 0 100 0 0 cm /Im Do", True),
+    ],
+    ids=["fill", "stroke", "image"],
+)
+def test_type3_paint_outside_font_box_blocks_background(glyph: bytes, image: bool) -> None:
+    source = _pdf(
+        b"BT /F1 1 Tf (A) Tj ET",
+        resources=_type3_with_glyph(glyph, image=image),
+    )
+
+    assert _kind(source) == "ambiguous"
+    assert _codes(plan_bytes(source, Background(_GRAY))) == [RejectionCode.AMBIGUOUS_BACKGROUND]
+    _verified(source, plan_bytes(source, Invert()))
+
+
+@pytest.mark.parametrize(
+    ("glyph", "kind"),
+    [
+        (b"1 0 d0", "implicit"),
+        (b"1 0 d0 0 g 0 0 1 1 re f 0 0 1 1 re f", "implicit"),
+        (b"1 0 d0 f", "ambiguous"),
+        (b"1 0 d0 0 g -1 0 1 1 re f", "ambiguous"),
+        (b"1 0 d0 0 g 0 -1 1 1 re f", "ambiguous"),
+        (b"1 0 d0 0 g 0 0 1 100 re f", "ambiguous"),
+    ],
+    ids=["empty", "multiple-inside", "unbounded", "left", "below", "above"],
+)
+def test_type3_glyph_local_bounds_determine_background(glyph: bytes, kind: str) -> None:
+    source = _pdf(b"BT /F1 1 Tf (A) Tj ET", resources=_type3_with_glyph(glyph))
 
     assert _kind(source) == kind
     _verified(source, plan_bytes(source, Invert()))
