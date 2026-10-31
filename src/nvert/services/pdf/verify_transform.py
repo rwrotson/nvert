@@ -2142,6 +2142,25 @@ def _check_revised_stream_resource_values(
     )
 
 
+def _check_unrevised_direct_blends(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    direct_blends: set[tuple[ObjectRef, str]],
+    revised: set[ObjectRef],
+    *,
+    swaps: bool,
+) -> None:
+    """Require selected direct blend modes to satisfy the contract without a resource revision."""
+    for ref in {owner for owner, _ in direct_blends} - revised:
+        before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
+        after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
+        first = _dictionary(resolved_get(before, "/Resources")) if before is not None else None
+        second = _dictionary(resolved_get(after, "/Resources")) if after is not None else None
+        if first is None or second is None:
+            raise fail("direct blend resources are not dictionaries")
+        names = {name for owner, name in direct_blends if owner == ref}
+        _check_resource_blends(first, second, swaps=swaps, selected_names=names)
+
+
 def _check_stream_blend_revisions(
     plan: TransformPlan,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
@@ -2175,6 +2194,7 @@ def _check_stream_blend_revisions(
             first, second, ref, (selected_direct, direct_blends), swaps=swaps
         )
         revised.add(ref)
+    _check_unrevised_direct_blends(decoders, direct_blends, revised, swaps=swaps)
     return revised
 
 

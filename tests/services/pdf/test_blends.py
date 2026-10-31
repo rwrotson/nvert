@@ -242,6 +242,30 @@ def test_verifier_requires_the_dual_blend_mode() -> None:
         verify_transform(source, _candidate(source, missing), missing)
 
 
+def test_verifier_requires_a_direct_form_blend_revision() -> None:
+    source = _form_with_direct_state(paint=b"1 1 0 rg 0 0 10 10 re f")
+    plan = plan_bytes(source, Invert())
+    assert not plan.rejected, plan.blockers
+    missing = replace(
+        plan,
+        object_revisions=tuple(
+            item for item in plan.object_revisions if item.entries[0][0] != "/Resources"
+        ),
+    )
+    with pytest.raises(VerificationError, match="blend mode differs"):
+        verify_transform(source, _candidate(source, missing), missing)
+
+
+def test_direct_self_dual_blend_needs_no_resource_revision() -> None:
+    with pikepdf.open(BytesIO(_form_with_direct_state(paint=b"1 1 0 rg 0 0 10 10 re f"))) as pdf:
+        pdf.pages[0].Resources.XObject.F0.Resources.ExtGState.G0.BM = pikepdf.Name.Overlay
+        source = _saved(pdf)
+    plan = plan_bytes(source, Invert())
+    assert not plan.rejected, plan.blockers
+    assert not any(item.entries[0][0] == "/Resources" for item in plan.object_revisions)
+    verify_transform(source, _candidate(source, plan), plan)
+
+
 def test_verifier_rejects_resource_revisions_outside_blend_modes() -> None:
     source = _form_with_direct_state(paint=b"0 0 10 10 re n")
     plan = plan_bytes(source, Invert())
