@@ -1,11 +1,16 @@
 from collections.abc import Callable
 from dataclasses import replace
+from io import BytesIO
 
 import pikepdf
 import pytest
+from pypdf import PdfReader
+from pypdf.generic import DictionaryObject, PdfObject
 
 from nvert.services.pdf import Invert, SetColor, TransformPlan, plan_bytes, verify_transform
+from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import RejectionCode, VerificationError
+from nvert.services.pdf.functions import parse_function
 from nvert.services.pdf.shadings import _number_array
 from nvert.services.pdf.writer import append_content_batch_revision
 
@@ -22,6 +27,16 @@ def _source(content_pdf: Build, function_type: int) -> bytes:
             function.Range = pikepdf.Array([0, 1, 0, 1, 0, 1])
             function.Size = pikepdf.Array([2])
             function.BitsPerSample = 8
+        elif function_type == 2:
+            function = pdf.make_indirect(
+                pikepdf.Dictionary(
+                    FunctionType=2,
+                    Domain=[0, 1],
+                    C0=[0.2, 0.4, 0.6],
+                    C1=[0.8, 0.6, 0.4],
+                    N=1,
+                )
+            )
         elif function_type == 3:
             children = []
             for level in (0.2, 0.5, 0.8):
@@ -76,13 +91,41 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
     )
 
 
-@pytest.mark.parametrize("function_type", [0, 3, 4])
+@pytest.mark.parametrize("function_type", [0, 2, 3, 4])
 def test_affine_function_rewrites_verify(content_pdf: Build, function_type: int) -> None:
     source = _source(content_pdf, function_type)
     plan = plan_bytes(source, Invert(canvas="preserve"))
 
     assert not plan.rejected, plan.blockers
     verify_transform(source, _candidate(source, plan), plan)
+
+
+@pytest.mark.parametrize(
+    ("function_type", "position", "expected"),
+    [
+        (0, 0.25, (0.65, 0.55, 0.45)),
+        (2, 0.25, (0.65, 0.55, 0.45)),
+        (3, 0.05, (0.8, 0.8, 0.8)),
+        (4, 0.25, (0.75, 0.75, 0.75)),
+    ],
+)
+def test_shading_function_has_independent_expected_color(
+    content_pdf: Build, function_type: int, position: float, expected: tuple[float, float, float]
+) -> None:
+    source = _source(content_pdf, function_type)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    reader = PdfReader(BytesIO(_candidate(source, plan)))
+    resources = resolved_get(reader.pages[0], "/Resources")
+    assert isinstance(resources, DictionaryObject)
+    shadings = resolved_get(resources, "/Shading")
+    assert isinstance(shadings, DictionaryObject)
+    shading = resolved_get(shadings, "/S0")
+    assert isinstance(shading, DictionaryObject)
+    function = resolved_get(shading, "/Function")
+    assert isinstance(function, PdfObject)
+    actual = parse_function(function, lambda stream: stream.get_data())((position,))
+    assert actual == pytest.approx(expected, abs=1e-6)
 
 
 def test_stitching_child_between_samples_requires_correct_transform(content_pdf: Build) -> None:

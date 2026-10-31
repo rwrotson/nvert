@@ -544,17 +544,23 @@ def _owner_resources(snapshot: _SourceSnapshot, owner: ObjectRef) -> _RawEntries
 
 def _resource_copy(snapshot: _SourceSnapshot, copy: ResourceCopy) -> generic.DictionaryObject:
     entries = _owner_resources(snapshot, copy.owner)
-    xobjects = _entry(entries, "/XObject")
-    if xobjects is None:
-        raise WriterError(RejectionCode.INVALID_PLAN, "resource copy has no XObject names")
-    names = _dictionary_entries(snapshot, xobjects, 0)
-    rebound = dict(copy.bindings)
-    if len(rebound) != len(copy.bindings) or not rebound.keys() <= {
-        _name_text(key) for key, _ in names
-    }:
-        raise WriterError(RejectionCode.INVALID_PLAN, "resource copy rebinds an unknown name")
-    category = _raw_dictionary(names, {name: _reference(ref) for name, ref in rebound.items()})
-    return _raw_dictionary(entries, {"/XObject": category})
+    replaced: dict[str, generic.PdfObject] = {}
+    for category_name, bindings in (
+        ("/XObject", {name: _reference(ref) for name, ref in copy.bindings}),
+        ("/Shading", {name: _RawValue(value) for name, value in copy.shadings}),
+    ):
+        if not bindings:
+            continue
+        raw = _entry(entries, category_name)
+        if raw is None:
+            raise WriterError(RejectionCode.INVALID_PLAN, "resource copy has no category")
+        names = _dictionary_entries(snapshot, raw, 0)
+        if len(bindings) != len(
+            copy.bindings if category_name == "/XObject" else copy.shadings
+        ) or not bindings.keys() <= {_name_text(key) for key, _ in names}:
+            raise WriterError(RejectionCode.INVALID_PLAN, "resource copy rebinds an unknown name")
+        replaced[category_name] = _raw_dictionary(names, bindings)
+    return _raw_dictionary(entries, replaced)
 
 
 type _Objects = list[tuple[ObjectRef, generic.PdfObject]]

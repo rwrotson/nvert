@@ -2071,7 +2071,7 @@ class ContentInterpreter {
     const bool nested = kind == "pattern" && shading.isDictionary();
     const bool direct = kind == "direct";
     if ((!shading.isDictionary() && !shading.isStream()) ||
-        (shading.getObjGen().getObj() == 0 && !nested) ||
+        (shading.getObjGen().getObj() == 0 && !nested && !direct) ||
         (kind == "pattern" && pattern.getObjGen().getObj() == 0)) {
       Block("UNSUPPORTED_SHADING", operator_span,
             "shading needs indirect resources");

@@ -594,9 +594,11 @@ TEST(InterpretTest, RecordsDirectShadingsOfIndirectPatterns) {
 TEST(InterpretTest, RejectsInvalidShadingOperandsAndResources) {
   EXPECT_EQ(BlockerCodes(InterpretContent("sh")), Codes({"INVALID_CONTENT"}));
   EXPECT_EQ(BlockerCodes(InterpretContent("1 sh")), Codes({"INVALID_CONTENT"}));
-  EXPECT_EQ(BlockerCodes(InterpretWithResources(
-                "/S0 sh", "<< /Shading << /S0 << /ShadingType 2 >> >> >>")),
-            Codes({"UNSUPPORTED_SHADING"}));
+  const PageInterpretation direct = InterpretWithResources(
+      "/S0 sh", "<< /Shading << /S0 << /ShadingType 2 >> >> >>");
+  EXPECT_EQ(direct.blocker_count, 0);
+  ASSERT_EQ(direct.shadings.size(), 1);
+  EXPECT_EQ(direct.shadings[0].shading_object, 0);
   TestPdf pdf;
   const QPDFObjectHandle bad =
       pdf.Pdf().makeIndirectObject(pdf.Parse("<< /ShadingType 8 >>"));

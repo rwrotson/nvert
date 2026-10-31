@@ -73,7 +73,8 @@ engine.
    viewer canvas, and a covering mark that cannot be proven is ambiguous. `Invert` adds a black
    canvas stream before the page contents unless `canvas="preserve"`; `Background` recolors a
    proven background or adds a canvas of its color, and rejects an ambiguous page.
-   Shading and function edits are planned as object revisions, and shading patterns follow the
+   Indirect shading and function edits are planned as object revisions; direct shadings are
+   rewritten in isolated page or Form resource copies. Shading patterns follow the
    path or text selection of the paint that uses them; a direct shading inside a shading pattern
    is revised through its pattern. `blends.py` swaps each non-normal blend mode of inverted
    content for its inversion dual (Multiply and Screen, Darken and Lighten, ColorDodge and

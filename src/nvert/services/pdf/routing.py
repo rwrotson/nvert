@@ -63,6 +63,7 @@ class RoutedPage:
     # The stream of each occurrence and the span range that holds its decoded bytes.
     streams: dict[int, tuple[ObjectRef, int, int]]
     patches: dict[int, frozenset[PatchKey]]
+    shadings: dict[int, tuple[tuple[str, bytes], ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +83,7 @@ class _Key:
     ref: ObjectRef
     patches: frozenset[PatchKey]
     children: tuple[tuple[str, int], ...]
+    shadings: tuple[tuple[str, bytes], ...]
     # Soft-mask content and streams that other uses reference must keep the original object.
     pinned: bool
 
@@ -98,6 +100,7 @@ class _Page:
     index: int
     ref: ObjectRef
     bindings: list[tuple[str, int]] = field(default_factory=list)
+    shadings: tuple[tuple[str, bytes], ...] = ()
 
 
 def _patches(ref: ObjectRef, patch_set: frozenset[PatchKey]) -> tuple[ContentPatch, ...]:
@@ -171,7 +174,7 @@ class _Router:
             ref, first, end = routed.streams[occurrence]
             self._fixed[ref] = "page content stream"
             self._sources.setdefault(ref, (page, first, end))
-            key = _Key(ref, routed.patches.get(occurrence, _EMPTY), (), pinned=False)
+            key = _Key(ref, routed.patches.get(occurrence, _EMPTY), (), (), pinned=False)
             self._uses[ref].append(_Use(page.page_index, 0, self._intern(key)))
         bound: dict[int, list[tuple[str, int]]] = defaultdict(list)
         for index, invocation in enumerate(invocations[1:], 1):
@@ -193,7 +196,15 @@ class _Router:
             if invocation.kind in _FIXED_KINDS:
                 self._fixed[ref] = _FIXED_KINDS[invocation.kind]
             children = tuple(sorted((name, keys[child]) for name, child in bound[index]))
-            keys[index] = self._intern(_Key(ref, patches, children, pinned=invocation.protected))
+            keys[index] = self._intern(
+                _Key(
+                    ref,
+                    patches,
+                    children,
+                    routed.shadings.get(index, ()),
+                    pinned=invocation.protected,
+                )
+            )
             self._spans.setdefault(ref, (page, invocation))
         for index, invocation in enumerate(invocations[1:], 1):
             ref = ObjectRef(invocation.object_number, invocation.generation)
@@ -203,6 +214,7 @@ class _Router:
                 page.page_index,
                 self._inventory.page_refs[page.page_index],
                 [(name, keys[child]) for name, child in bound[0]],
+                routed.shadings.get(0, ()),
             )
         )
 
@@ -222,7 +234,9 @@ class _Router:
 
     def _fits(self, key: int) -> bool:
         """Report whether a key can use the original object without rebinding its children."""
-        return all(not self.cloned(child) for _, child in self._keys[key].children)
+        return not self._keys[key].shadings and all(
+            not self.cloned(child) for _, child in self._keys[key].children
+        )
 
     def cloned(self, key: int) -> bool:
         """Report whether an occurrence key needs a clone of its stream."""
@@ -325,7 +339,7 @@ class _Router:
         clones = []
         for key, new in allocator.clones.items():
             item = self._keys[key]
-            resources = allocator.copy(item.ref, item.ref, item.children)
+            resources = allocator.copy(item.ref, item.ref, item.children, item.shadings)
             digest = self._digest(item.ref)
             patches = _patches(item.ref, item.patches)
             clones.append(StreamClone(item.ref, new, digest, patches, resources))
@@ -333,7 +347,7 @@ class _Router:
         for page in self._pages:
             effective = self._inventory.page_resources[page.index]
             identity = effective.dictionary or effective.owner or page.ref
-            page_copy = allocator.copy(page.ref, identity, page.bindings)
+            page_copy = allocator.copy(page.ref, identity, page.bindings, page.shadings)
             if page_copy is not None:
                 updates.append(ResourceUpdate(page.ref, page_copy))
         isolation = ResourceIsolation(
@@ -349,7 +363,10 @@ class _Allocator:
     def __init__(self, first: int) -> None:
         self._next = first
         self.clones: dict[int, ObjectRef] = {}
-        self.copies: dict[tuple[ObjectRef, tuple[tuple[str, ObjectRef], ...]], ResourceCopy] = {}
+        self.copies: dict[
+            tuple[ObjectRef, tuple[tuple[str, ObjectRef], ...], tuple[tuple[str, bytes], ...]],
+            ResourceCopy,
+        ] = {}
 
     def _allocate(self) -> ObjectRef:
         ref = ObjectRef(self._next, 0)
@@ -366,16 +383,18 @@ class _Allocator:
         owner: ObjectRef,
         identity: ObjectRef,
         children: Sequence[tuple[str, int]],
+        shadings: tuple[tuple[str, bytes], ...],
     ) -> ObjectRef | None:
         """Return the resource copy that rebinds cloned children, or None when none is."""
         bindings = tuple(
             sorted({(name, self.clones[key]) for name, key in children if key in self.clones})
         )
-        if not bindings:
+        if not bindings and not shadings:
             return None
-        if (identity, bindings) not in self.copies:
-            self.copies[(identity, bindings)] = ResourceCopy(self._allocate(), owner, bindings)
-        return self.copies[(identity, bindings)].new
+        key = (identity, bindings, shadings)
+        if key not in self.copies:
+            self.copies[key] = ResourceCopy(self._allocate(), owner, bindings, shadings)
+        return self.copies[key].new
 
 
 def route_streams(pages: list[RoutedPage], inventory: DocumentInventory) -> Routing:

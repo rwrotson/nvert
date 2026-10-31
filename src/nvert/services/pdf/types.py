@@ -75,6 +75,7 @@ class ResourceCopy:
     # A page, whose resources may be inherited, or a Form stream with its own resources.
     owner: ObjectRef
     bindings: tuple[tuple[str, ObjectRef], ...]
+    shadings: tuple[tuple[str, bytes], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

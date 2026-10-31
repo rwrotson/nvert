@@ -32,9 +32,11 @@ from nvert.services.pdf.types import (
     ObjectRevision,
 )
 from nvert.services.pdf.writer import (
+    _dictionary_entries,
     _entry,
     _object_entries,
     _open_source,
+    _owner_resources,
     _raw_array_items,
     _raw_dict,
     _raw_entries_at,
@@ -69,6 +71,17 @@ class ShadingResult:
 
     revisions: tuple[ObjectRevision, ...]
     affected_pages: tuple[int, ...]
+    direct: tuple[DirectShadingEdit, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class DirectShadingEdit:
+    """Replace a direct shading in one selected resource scope."""
+
+    page_index: int
+    invocation: int
+    name: str
+    value: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +187,7 @@ class ShadingPlanner:
         self._function_refs: set[ObjectRef] = set()
         # Shading patterns whose direct shading may own the functions it references.
         self._nested_patterns: set[ObjectRef] = set()
+        self._direct_edits: dict[tuple[int, int, str], bytes] = {}
 
     def _read(self, stream: StreamObject) -> bytes:
         ref = stream.indirect_reference
@@ -212,6 +226,8 @@ class ShadingPlanner:
         value: PdfObject,
         raw: bytes,
         request: _FunctionRequest,
+        *,
+        inline_exponential: bool = False,
     ) -> bytes | None:
         if request.depth > _MAX_FUNCTION_DEPTH:
             raise _unsupported("function nesting is too deep")
@@ -232,6 +248,8 @@ class ShadingPlanner:
         changes, decoded = self._function_changes(
             _FunctionData(kind, function, entries, request, ref)
         )
+        if inline_exponential and ref is not None and kind == _EXPONENTIAL:
+            return _raw_dict(entries, changes)
         if ref is None:
             return _raw_dict(entries, changes)
         self._function_refs.add(ref)
@@ -402,6 +420,13 @@ class ShadingPlanner:
             entries if isinstance(entries, DictionaryObject) else None, use.resource
         )
         if not isinstance(entry, IndirectObject):
+            if (
+                use.kind == "direct"
+                and isinstance(entry, DictionaryObject)
+                and not isinstance(entry, StreamObject)
+                and use.shading == (0, 0)
+            ):
+                return ObjectRef(0, 0), entry
             raise _unsupported("shading resource is not indirect")
         if use.kind == "pattern":
             pattern_ref, nested = self._pattern_shading(use, entry)
@@ -479,13 +504,52 @@ class ShadingPlanner:
             raise _unsupported("pattern shading is not a direct dictionary")
         return _raw_entries_at(raw, 0)
 
+    def _direct_entries(
+        self, page: NativePage, use: NativeShading
+    ) -> tuple[tuple[bytes, bytes], ...]:
+        owner = self._resource_scope(page, use)[1]
+        page_ref = self._inventory.page_refs[page.page_index]
+        forms = {item.stream for item in self._inventory.resource_streams if item.kind == "form"}
+        if (
+            owner != page_ref
+            and owner not in forms
+            and owner in {item.stream for item in self._inventory.resource_streams}
+        ):
+            raise _unsupported("direct shading in this resource scope cannot be isolated")
+        owner = owner if owner in forms else page_ref
+        resources = _owner_resources(self._snapshot, owner)
+        raw_category = _entry(resources, "/Shading")
+        if raw_category is None:
+            raise _unsupported("shading resource category is missing")
+        category = _dictionary_entries(self._snapshot, raw_category, 0)
+        raw = _entry(category, use.resource.decode("latin-1"))
+        if raw is None or not raw.startswith(b"<<"):
+            raise _unsupported("direct shading dictionary is not direct")
+        return _raw_entries_at(raw, 0)
+
+    def _direct_scope_index(self, page: NativePage, use: NativeShading) -> int:
+        owner = self._resource_scope(page, use)[1]
+        index = use.invocation
+        while index > 0:
+            invocation = page.invocations[index]
+            if (invocation.object_number, invocation.generation) == (
+                owner.number,
+                owner.generation,
+            ):
+                return index
+            index = invocation.parent
+        return 0
+
     def _transform(self, page: NativePage, use: NativeShading) -> ObjectRef:
         # Constant alpha, soft masks, and groups composite affinely, overprint has no effect
         # in Gray and RGB, and Device spaces ignore the rendering intent.
         resources = self._resources(page, use)
         ref, shading = self._resolve(page, use)
-        nested = use.shading == (0, 0)
-        if nested:
+        direct = ref.number == 0
+        nested = use.shading == (0, 0) and not direct
+        if direct:
+            pass
+        elif nested:
             self._nested_patterns.add(ref)
         else:
             self._shading_refs.add(ref)
@@ -497,7 +561,7 @@ class ShadingPlanner:
         data = _ShadingData(
             ref,
             shading,
-            self._shading_entries(ref, nested),
+            self._direct_entries(page, use) if direct else self._shading_entries(ref, nested),
             kind,
             channels,
             target,
@@ -510,7 +574,21 @@ class ShadingPlanner:
         changes.update(self._background_change(data))
         if nested and changes:
             changes = {"/Shading": _raw_dict(data.entries, changes)}
-        self._merge(ref, changes)
+        if direct:
+            key = (
+                page.page_index,
+                self._direct_scope_index(page, use),
+                use.resource.decode("latin-1"),
+            )
+            value = _raw_dict(data.entries, changes)
+            previous = self._direct_edits.setdefault(key, value)
+            if previous != value:
+                raise ShadingError(
+                    RejectionCode.UNSAFE_RESOURCE_ISOLATION,
+                    "one scope needs different direct shading colors",
+                )
+        else:
+            self._merge(ref, changes)
         return ref
 
     def _shading_parent(
@@ -566,7 +644,12 @@ class ShadingPlanner:
             self._function_array(function, inputs, data.channels, data.target)
             return {}
         request = _FunctionRequest(inputs, data.channels, data.target)
-        inline = self._function(function, raw_function, request)
+        inline = self._function(
+            function,
+            raw_function,
+            request,
+            inline_exponential=data.ref.number == 0,
+        )
         return {} if inline is None else {"/Function": inline}
 
     def _function_array(
@@ -688,7 +771,8 @@ class ShadingPlanner:
         chosen = self._selected(page, use)
         try:
             ref, _ = self._resolve(page, use)
-            collected.flags[ref].add(chosen)
+            if ref.number != 0:
+                collected.flags[ref].add(chosen)
             if chosen:
                 self._transform(page, use)
                 collected.affected.add(page.page_index)
@@ -742,7 +826,16 @@ class ShadingPlanner:
                 collected.failures.append((0, 0, error))
         revisions = self._revisions() if not collected.failures else ()
         return (
-            ShadingResult(revisions, tuple(sorted(collected.affected))),
+            ShadingResult(
+                revisions,
+                tuple(sorted(collected.affected)),
+                tuple(
+                    DirectShadingEdit(*key, value)
+                    for key, value in sorted(self._direct_edits.items())
+                )
+                if not collected.failures
+                else (),
+            ),
             tuple(collected.failures),
         )
 

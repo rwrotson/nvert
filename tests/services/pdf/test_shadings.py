@@ -99,6 +99,114 @@ def test_shading_types_plan_and_verify(content_pdf: Build, kind: int) -> None:
     verify_transform(source, _candidate(source, plan), plan)
 
 
+def _direct_resources(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    function = pikepdf.Dictionary(
+        FunctionType=2, Domain=[0, 1], C0=[0.2, 0.4, 0.6], C1=[0.8, 0.6, 0.4], N=1
+    )
+    shading = pikepdf.Dictionary(
+        ShadingType=2,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+        Coords=[0, 0, 100, 100],
+        Function=function,
+    )
+    return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+
+
+def test_direct_shading_on_page_publishes_and_verifies(content_pdf: Build) -> None:
+    source = content_pdf(b"/S0 sh", resources=_direct_resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.isolation.copies
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_direct_shading_keeps_unselected_page(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"/S0 sh", resources=_direct_resources)))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    second.obj.Resources = pdf.pages[0].obj.Resources
+    second.obj.Contents = pdf.make_stream(b"/S0 sh")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_direct_shading_in_form_publishes_and_verifies(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(b"/S0 sh", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+        form.BBox = pikepdf.Array([0, 0, 100, 100])
+        form.Resources = _direct_resources(pdf)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(F0=form))
+
+    source = content_pdf(b"/F0 Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_shared_form_direct_shading_keeps_unselected_page(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(b"/S0 sh", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)
+        form.BBox = pikepdf.Array([0, 0, 100, 100])
+        form.Resources = _direct_resources(pdf)
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(F0=form))
+
+    pdf = pikepdf.open(BytesIO(content_pdf(b"/F0 Do", resources=resources)))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    second.obj.Resources = pdf.pages[0].obj.Resources
+    second.obj.Contents = pdf.make_stream(b"/F0 Do")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_direct_shading_with_indirect_function_keeps_unselected_page(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        result = _direct_resources(pdf)
+        result.Shading.S0.Function = pdf.make_indirect(result.Shading.S0.Function)
+        return result
+
+    pdf = pikepdf.open(BytesIO(content_pdf(b"/S0 sh", resources=resources)))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    second.obj.Resources = pdf.pages[0].obj.Resources
+    second.obj.Contents = pdf.make_stream(b"/S0 sh")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_direct_shading_verifier_rejects_wrong_resource_copy(content_pdf: Build) -> None:
+    source = content_pdf(b"/S0 sh", resources=_direct_resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    copy = plan.isolation.copies[0]
+    name, value = copy.shadings[0]
+    wrong = value.replace(b"/C0 [0.8 0.6 0.4]", b"/C0 [0.2 0.4 0.6]")
+    assert wrong != value
+    forged = replace(
+        plan,
+        isolation=replace(
+            plan.isolation,
+            copies=(replace(copy, shadings=((name, wrong),)),),
+        ),
+    )
+    with pytest.raises(VerificationError):
+        verify_transform(source, _candidate(source, forged), forged)
+
+
 def test_page_selection_rejects_direct_shading_object_changes(content_pdf: Build) -> None:
     pdf = pikepdf.open(BytesIO(_source(content_pdf, 2)))
     pdf.add_blank_page(page_size=(100, 100))
@@ -133,7 +241,21 @@ def test_mesh_decode_without_function_is_rewritten(content_pdf: Build, kind: int
     assert any(
         name == "/Decode" for revision in plan.object_revisions for name, _ in revision.entries
     )
-    verify_transform(source, _candidate(source, plan), plan)
+    candidate = _candidate(source, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert list(pdf.pages[0].obj.Resources.Shading.S0.Decode) == [
+            0,
+            100,
+            0,
+            100,
+            1,
+            0,
+            1,
+            0,
+            1,
+            0,
+        ]
+    verify_transform(source, candidate, plan)
 
 
 def test_compressed_mesh_preserves_decoded_data(content_pdf: Build) -> None:

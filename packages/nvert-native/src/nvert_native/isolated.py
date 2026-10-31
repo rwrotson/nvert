@@ -1020,8 +1020,7 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
         pattern_number == 0 and pattern_generation != 0
     ):
         raise _protocol("invalid worker shading pattern reference")
-    # Only a shading pattern may hold its shading as a direct dictionary.
-    if shading_number == 0 and (kind != "pattern" or shading_generation != 0):
+    if shading_number == 0 and shading_generation != 0:
         raise _protocol("invalid worker shading reference")
     protected_role = _boolean(record, "protected_role")
     if protected_role != owner.protected:

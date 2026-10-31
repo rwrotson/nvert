@@ -639,6 +639,37 @@ def _check_copy_names(
         raise VerificationError("resource copy rebinds an unknown name", check="isolation")
 
 
+def _check_direct_shading_binding(original: object, updated: object) -> None:
+    """Require both sides of a rebound shading to remain direct dictionaries."""
+    if not isinstance(original, pikepdf.Dictionary) or original.is_indirect:
+        raise VerificationError("resource copy shading is not direct", check="isolation")
+    if not isinstance(updated, pikepdf.Dictionary) or updated.is_indirect:
+        raise VerificationError("resource copy shading became indirect", check="isolation")
+
+
+def _check_copy_shadings(
+    originals: object, updated: object, copy: ResourceCopy, known: _KnownObjects
+) -> None:
+    """Check changed direct shading names and preserve every other binding."""
+    if copy.shadings:
+        if (
+            not isinstance(originals, pikepdf.Dictionary)
+            or not isinstance(updated, pikepdf.Dictionary)
+            or set(originals.keys()) != set(updated.keys())
+            or len(dict(copy.shadings)) != len(copy.shadings)
+        ):
+            raise VerificationError("resource copy shading names differ", check="isolation")
+        changed = dict(copy.shadings)
+        names: set[str] = set(originals.keys())
+        for name in names:
+            if _key_text(name) in changed:
+                _check_direct_shading_binding(originals[name], updated[name])
+            elif not _same_value(originals[name], updated[name], known):
+                raise VerificationError("resource copy changed another shading", check="isolation")
+    elif originals is not None and not _same_value(originals, updated, known):
+        raise VerificationError("resource copy changed shading names", check="isolation")
+
+
 def _check_copy(
     original: pikepdf.Pdf, candidate: pikepdf.Pdf, copy: ResourceCopy, known: _KnownObjects
 ) -> None:
@@ -649,9 +680,15 @@ def _check_copy(
     if set(source.keys()) != set(created.keys()):
         raise VerificationError("resource copy categories differ", check="isolation")
     for key in sorted(source.keys()):
-        if key != "/XObject" and not _same_value(source[key], created[key], known):
+        if key not in ("/XObject", "/Shading") and not _same_value(
+            source[key], created[key], known
+        ):
             raise VerificationError(f"resource copy changed {key}", check="isolation")
-    _check_copy_names(source.get("/XObject"), created.get("/XObject"), copy, known)
+    if copy.bindings:
+        _check_copy_names(source.get("/XObject"), created.get("/XObject"), copy, known)
+    elif "/XObject" in source and not _same_value(source["/XObject"], created["/XObject"], known):
+        raise VerificationError("resource copy changed XObject names", check="isolation")
+    _check_copy_shadings(source.get("/Shading"), created.get("/Shading"), copy, known)
 
 
 _STRUCTURE_PARENT_KEYS = ("/StructParent", "/StructParents")

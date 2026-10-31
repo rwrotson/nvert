@@ -48,7 +48,7 @@ from nvert.services.pdf.operations import (
 from nvert.services.pdf.profiles import ColorProfile, profile_of
 from nvert.services.pdf.resolve import ColorResolver, numeric_spans, paint_target
 from nvert.services.pdf.routing import PatchKey, RoutedPage, route_streams
-from nvert.services.pdf.shadings import plan_shadings
+from nvert.services.pdf.shadings import DirectShadingEdit, plan_shadings
 from nvert.services.pdf.spaces import CMYK_FORMULA, CieSpec, Components, SpaceError
 from nvert.services.pdf.types import (
     ContentRevision,
@@ -64,7 +64,7 @@ logger = logging.getLogger(__name__)
 
 _CMYK_CHANNELS = 4
 
-PLAN_SCHEMA_VERSION = 9
+PLAN_SCHEMA_VERSION = 10
 _INITIAL = -1
 _EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 _INHERITED = -2
@@ -1160,13 +1160,17 @@ def _selected_native_pages(
 
 
 def _plan_selected_pages(
-    pages: _Pages, native_pages: tuple[NativePage, ...], selected: frozenset[int]
+    pages: _Pages,
+    native_pages: tuple[NativePage, ...],
+    selected: frozenset[int],
+    direct: tuple[DirectShadingEdit, ...],
 ) -> None:
     for page in native_pages:
         if page.page_index in selected:
             pages.add(page)
         else:
             pages.routed.append(_routed_page(page, [], _occurrences(page)))
+    _attach_direct_shadings(pages, direct)
 
 
 @dataclass(slots=True)
@@ -1187,6 +1191,23 @@ class _PreparedSource:
             native = self.interpretation(source, policy)
             self.decoder = _independent_decoder(source, self.inventory, policy, native.pages)
         return self.decoder
+
+
+def _attach_direct_shadings(pages: _Pages, edits: tuple[DirectShadingEdit, ...]) -> None:
+    """Attach direct shading copies to their resource scopes before routing."""
+    by_page: dict[int, dict[int, list[tuple[str, bytes]]]] = defaultdict(lambda: defaultdict(list))
+    for edit in edits:
+        by_page[edit.page_index][edit.invocation].append((edit.name, edit.value))
+    pages.routed = [
+        replace(
+            routed,
+            shadings={
+                index: tuple(sorted(bindings))
+                for index, bindings in by_page[routed.page.page_index].items()
+            },
+        )
+        for routed in pages.routed
+    ]
 
 
 def _plan_strict_bytes(
@@ -1249,7 +1270,7 @@ def _plan_strict_bytes(
         images_recolored = image_result.recolored
         inline_recolored = len(inline_result.edits)
         blockers.extend(_object_blockers(image_result, inline_result, annotation_result))
-        _plan_selected_pages(pages, native.pages, selected)
+        _plan_selected_pages(pages, native.pages, selected, shading_result.direct)
         blockers.extend(
             _selection_blockers(
                 inventory,

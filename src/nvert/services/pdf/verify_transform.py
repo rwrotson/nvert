@@ -890,11 +890,15 @@ class _PageModel:
             self._show(scope, state, operands, operator)
 
     def _shade(self, scope: _Scope, state: _State, name: NameObject) -> None:
-        entry = _indirect_entry(_dictionary(resolved_get(scope.resources, "/Shading")), name)
+        resources = _dictionary(resolved_get(scope.resources, "/Shading"))
+        entry = resources.raw_get(name) if resources is not None and name in resources else None
         shading = _dictionary(entry)
         if shading is None:
             raise fail("shading resource is invalid")
-        self.shadings.append(_Shading(_ref(entry), "shading", shading, scope.protected))
+        if not isinstance(entry, (IndirectObject, DictionaryObject)):
+            raise fail("shading resource is invalid")
+        identity = _ref(entry) if isinstance(entry, IndirectObject) else ObjectRef(0, 0)
+        self.shadings.append(_Shading(identity, "shading", shading, scope.protected))
         # Soft-mask shadings only define coverage: they end the first-mark search like the
         # native candidate but never hide the page.
         kind = "mask_shading" if scope.protected else "shading"
@@ -1633,8 +1637,10 @@ def _function_pair(
     first: PdfObject, second: PdfObject
 ) -> tuple[DictionaryObject, DictionaryObject, int]:
     if (
-        isinstance(first, IndirectObject) or isinstance(second, IndirectObject)
-    ) and not _same_raw_entry(first, second):
+        (isinstance(first, IndirectObject) or isinstance(second, IndirectObject))
+        and not _same_raw_entry(first, second)
+        and not (isinstance(first, IndirectObject) and isinstance(second, DictionaryObject))
+    ):
         raise fail("shading function reference differs")
     original = first.get_object()
     updated = second.get_object()
@@ -1672,6 +1678,12 @@ def _check_function_structure(
         _check_function_array(first, second, target, depth)
         return
     original, updated, kind = _function_pair(first, second)
+    if (
+        isinstance(first, IndirectObject)
+        and isinstance(second, DictionaryObject)
+        and kind != _EXPONENTIAL_FUNCTION
+    ):
+        raise fail("only exponential functions may be copied into direct shadings")
     _check_function_shape(original, updated, kind)
     _check_function_range(original, updated, channels, target)
     if kind == 0:
@@ -1718,7 +1730,10 @@ def _compare_shading(
         _check_mesh_decode(before, after, target, decoders)
     if "/Function" in first:
         _check_function_structure(
-            first.raw_get("/Function"), second.raw_get("/Function"), channels, target
+            first.raw_get("/Function"),
+            second.raw_get("/Function"),
+            channels,
+            target,
         )
     _check_shading_function(before, after, channels, target, decoders)
 
@@ -1851,6 +1866,12 @@ def _check_page_shadings(
             and plan.selector.shadings
             and plan.selector.selects(before.kind)
         )
+        if (
+            not selected
+            and before.ref.number == 0
+            and not _same_raw_entry(before.value, after.value)
+        ):
+            raise fail("unselected direct shading changed")
         if selected:
             selected_refs.update(_shading_refs(before))
         elif changed_refs & _shading_refs(before):
