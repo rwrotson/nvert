@@ -1,3 +1,4 @@
+import math
 import re
 from collections.abc import Callable
 from decimal import Decimal
@@ -366,6 +367,29 @@ def test_cie_colors_are_rewritten_in_their_space(space: Builder, content: bytes)
     assert edited.endswith(b" sc 0 0 10 10 re f")
     assert edited != content + b" 0 0 10 10 re f"
     assert any("CalGray, CalRGB, and Lab" in item for item in plan.assumptions)
+
+
+@pytest.mark.parametrize("gamma", [1.0, 2.2])
+def test_calgray_inversion_follows_declared_gamma(gamma: float) -> None:
+    source_component = 0.1
+
+    def space(_pdf: pikepdf.Pdf) -> object:
+        return pikepdf.Array(
+            [pikepdf.Name.CalGray, pikepdf.Dictionary(WhitePoint=_D65, Gamma=gamma)]
+        )
+
+    source = _pdf(b"/S cs 0.1 sc 0 0 10 10 re f", {"/S": space})
+    edited = _verified(source, plan_bytes(source, _INVERT))
+    match = re.match(rb"/S cs ([0-9.]+) sc", edited)
+    assert match is not None
+    actual = float(match.group(1))
+
+    linear = source_component**gamma
+    shown = 12.92 * linear if linear <= 0.0031308 else 1.055 * linear ** (1 / 2.4) - 0.055
+    target = 1 - shown
+    target_linear = target / 12.92 if target <= 0.04045 else ((target + 0.055) / 1.055) ** 2.4
+    expected = target_linear ** (1 / gamma)
+    assert math.isclose(actual, expected, abs_tol=0.01)
 
 
 def test_default_rgb_remaps_device_colors(icc_profile: Profile) -> None:
