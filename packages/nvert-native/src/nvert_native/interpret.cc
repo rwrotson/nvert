@@ -978,6 +978,11 @@ class ContentInterpreter {
            std::ranges::any_of(marked_optional_, [](bool v) { return v; });
   }
 
+  [[nodiscard]] bool CanvasCoverEligible() const {
+    return !current_.clipped && current_.clips.empty() && !Optional() &&
+           !current_.grouped && !current_.blended;
+  }
+
   // Records the first visible mark of the page as its background candidate.
   void RecordCandidate(bool path_fill, std::int64_t paint) {
     BackgroundCandidate& candidate = result_->background;
@@ -1483,9 +1488,11 @@ class ContentInterpreter {
     if (!in_text_) {
       Block("INVALID_CONTENT", operator_span, "text shown outside BT/ET");
     }
+    std::string codes;
+    if (!ShownCodes(op, operator_span, &codes) || codes.empty()) return;
     if (current_.render_mode >= 4) text_clip_ = true;
     if (current_.type3_font) {
-      ShowType3(op, operator_span);
+      ShowType3(codes, operator_span);
       return;
     }
     if (current_.render_mode != 3 && current_.render_mode != 7 && !protected_) {
@@ -1619,14 +1626,12 @@ class ContentInterpreter {
 
   // Runs the glyph descriptions a Type 3 text-show uses, then records the
   // text paint for the glyph paints that use the text's colors.
-  void ShowType3(const std::string& op, std::size_t operator_span) {
+  void ShowType3(const std::string& codes, std::size_t operator_span) {
     if (current_.render_mode != 0) {
       Block("UNSUPPORTED_TYPE3_FONT", operator_span,
             "Type 3 text rendering mode is not qualified");
       return;
     }
-    std::string codes;
-    if (!ShownCodes(op, operator_span, &codes)) return;
     const QPDFObjectHandle font = current_.font;
     const std::map<int, std::string> names = DifferenceNames(font);
     const QPDFObjectHandle procs = font.getKeyIfDict("/CharProcs");
@@ -1634,6 +1639,7 @@ class ContentInterpreter {
     Box font_box{};
     const bool font_box_known = ReadBox(font.getKey("/FontBBox"), &font_box);
     bool glyph_bounds_known = font_box_known;
+    bool glyph_paints = false;
     std::set<unsigned char> seen;
     for (const char character : codes) {
       const auto code = static_cast<unsigned char>(character);
@@ -1650,6 +1656,7 @@ class ContentInterpreter {
         return;
       }
       const GlyphUse glyph = RunGlyph(proc, name->second, font, operator_span);
+      glyph_paints = glyph_paints || glyph.has_bounds || !glyph.bounds_known;
       use.inherits_fill = use.inherits_fill || glyph.inherits_fill;
       use.inherits_stroke = use.inherits_stroke || glyph.inherits_stroke;
       glyph_bounds_known =
@@ -1658,7 +1665,9 @@ class ContentInterpreter {
            (glyph.bounds[0] >= font_box[0] && glyph.bounds[1] >= font_box[1] &&
             glyph.bounds[2] <= font_box[2] && glyph.bounds[3] <= font_box[3]));
     }
-    if (!protected_) RecordTextCoverage(operator_span, glyph_bounds_known);
+    if (!protected_ && glyph_paints) {
+      RecordTextCoverage(operator_span, glyph_bounds_known);
+    }
     if (use.inherits_fill || use.inherits_stroke) {
       AddPaint("type3_text", use.inherits_fill, use.inherits_stroke,
                FirstSpan(operator_span), operator_span);
@@ -1787,7 +1796,9 @@ class ContentInterpreter {
                                .resource = name,
                                .has_bbox = has_bbox,
                                .bbox = has_bbox ? bbox : Box{},
-                               .opaque = opaque});
+                               .ctm = has_bbox ? current_.ctm : kIdentity,
+                               .opaque = opaque,
+                               .canvas_cover_eligible = CanvasCoverEligible()});
     RecordCandidate(false, -1);
   }
 
@@ -1823,9 +1834,11 @@ class ContentInterpreter {
                                .resource = "",
                                .has_bbox = has_bbox,
                                .bbox = has_bbox ? bbox : Box{},
+                               .ctm = has_bbox ? current_.ctm : kIdentity,
                                .opaque = !stencil &&
                                          current_.fill_alpha >= 1.0 &&
-                                         !current_.soft_mask});
+                                         !current_.soft_mask,
+                               .canvas_cover_eligible = CanvasCoverEligible()});
     RecordCandidate(false, -1);
   }
 

@@ -236,6 +236,64 @@ def _bounds_contain(bounds: FloatBox, box: FloatBox) -> bool:
     )
 
 
+def _cover_events(
+    bounds: list[FloatBox], page: FloatBox
+) -> tuple[list[tuple[float, float, float, int]], list[float]]:
+    """Return clipped box edges for an independent coverage sweep."""
+    events: list[tuple[float, float, float, int]] = []
+    y_edges = {page[1], page[3]}
+    for x0, y0, x1, y1 in bounds:
+        left, bottom = max(x0 - _GAP, page[0]), max(y0 - _GAP, page[1])
+        right, top = min(x1 + _GAP, page[2]), min(y1 + _GAP, page[3])
+        if left >= right or bottom >= top:
+            continue
+        events.extend(((left, bottom, top, 1), (right, bottom, top, -1)))
+        y_edges.update((bottom, top))
+    return sorted(events), sorted(y_edges)
+
+
+class _SweepCoverage:
+    def __init__(self, ys: list[float]) -> None:
+        self.ys = ys
+        self.positions = {coordinate: index for index, coordinate in enumerate(ys)}
+        self.cover_count = [0] * (4 * len(ys))
+        self.covered = [False] * (4 * len(ys))
+
+    def add(self, bottom: float, top: float, value: int) -> None:
+        self._add(1, (0, len(self.ys) - 1), (self.positions[bottom], self.positions[top]), value)
+
+    def _add(self, node: int, span: tuple[int, int], target: tuple[int, int], value: int) -> None:
+        first, last = span
+        low, high = target
+        if low <= first and last <= high:
+            self.cover_count[node] += value
+        else:
+            middle = (first + last) // 2
+            if low < middle:
+                self._add(node * 2, (first, middle), target, value)
+            if high > middle:
+                self._add(node * 2 + 1, (middle, last), target, value)
+        self.covered[node] = self.cover_count[node] > 0 or (
+            first + 1 < last and self.covered[node * 2] and self.covered[node * 2 + 1]
+        )
+
+
+def _combined_bounds_cover(bounds: list[FloatBox], page: FloatBox) -> bool:
+    """Find full-page coverage by the union of clipped mark bounds."""
+    events, ys = _cover_events(bounds, page)
+    if not events:
+        return False
+    sweep = _SweepCoverage(ys)
+
+    prior_x = page[0]
+    for x, bottom, top, delta in events:
+        if x > prior_x and not sweep.covered[1]:
+            return False
+        sweep.add(bottom, top, delta)
+        prior_x = x
+    return prior_x >= page[2]
+
+
 def _proven(first: FirstMark | None, box: FloatBox) -> int | None:
     if first is None or first.paint is None or not first.fill:
         return None
@@ -255,6 +313,15 @@ def _proven(first: FirstMark | None, box: FloatBox) -> int | None:
     return first.paint
 
 
+def _may_hide(mark: Mark, proven: int | None) -> bool:
+    """Select visible marks whose coverage can obscure a page background."""
+    if mark.glyph or mark.paint == proven:
+        return False
+    if mark.paint is None:
+        return mark.kind == "shading" or mark.opaque
+    return mark.kind in _COVERING_KINDS
+
+
 def classify(marks: Marks, geometry: PageGeometry | None) -> tuple[Classification, int | None]:
     """Classify a page background and return the proven background paint, if any."""
     if geometry is None:
@@ -264,17 +331,15 @@ def classify(marks: Marks, geometry: PageGeometry | None) -> tuple[Classificatio
     proven = _proven(marks.first, visible)
     if _text_may_cover(marks.text_coverage, visible):
         return "ambiguous", None
+    bounded: list[FloatBox] = []
     for mark in marks.marks:
-        # Type 3 glyphs are accounted for by their enclosing text show.
-        if mark.glyph or mark.paint == proven:
-            continue
-        # A shading fills its whole clip; images hide the page only when opaque.
-        if mark.paint is None and mark.kind != "shading" and not mark.opaque:
-            continue
-        if mark.paint is not None and mark.kind not in _COVERING_KINDS:
+        if not _may_hide(mark, proven):
             continue
         if mark.bounds is None or _bounds_contain(mark.bounds, visible):
             return "ambiguous", None
+        bounded.append(mark.bounds)
+    if bounded and _combined_bounds_cover(bounded, visible):
+        return "ambiguous", None
     return ("explicit", proven) if proven is not None else ("implicit", None)
 
 

@@ -82,8 +82,11 @@ struct ImagePlacement {
   // The unit square under the CTM, valid when has_bbox is set.
   bool has_bbox;
   Box bbox;
+  Matrix ctm;
   // No mask, soft mask, alpha, or graphics-state transparency applies.
   bool opaque;
+  // The image has no clip, optional content, group, or non-normal blend.
+  bool canvas_cover_eligible;
 };
 
 // One executed content stream: the page Contents (invocation 0), a Form

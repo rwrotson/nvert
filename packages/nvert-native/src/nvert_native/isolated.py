@@ -451,7 +451,9 @@ class IsolatedImage:
     generation: int
     resource: bytes
     bbox: Box | None
+    ctm: Matrix
     opaque: bool
+    canvas_cover_eligible: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -952,8 +954,27 @@ def _parse_image(record: dict[str, object], page: _PageRecords) -> IsolatedImage
         generation=_integer(record, "generation", 0, _MAX_GENERATION),
         resource=_resource(record, "resource"),
         bbox=_optional_box(record),
+        ctm=_matrix(record, "ctm"),
         opaque=_boolean(record, "opaque"),
+        canvas_cover_eligible=_boolean(record, "canvas_cover_eligible"),
     )
+    if image.bbox is None:
+        if image.ctm != _IDENTITY:
+            raise _protocol("worker image transform lacks bounds")
+    else:
+        a, b, c, d, e, f = image.ctm
+        points = ((e, f), (a + e, b + f), (c + e, d + f), (a + c + e, b + d + f))
+        expected = (
+            min(point[0] for point in points),
+            min(point[1] for point in points),
+            max(point[0] for point in points),
+            max(point[1] for point in points),
+        )
+        if not all(
+            math.isclose(actual, expected_value, rel_tol=1e-12, abs_tol=1e-12)
+            for actual, expected_value in zip(image.bbox, expected, strict=True)
+        ):
+            raise _protocol("worker image bounds differ from transform")
     invocation = page.invocations[image.invocation]
     inline = image.object_number == 0
     if invocation.protected or not invocation.owns(image.operator_span):

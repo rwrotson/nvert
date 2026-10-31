@@ -111,7 +111,9 @@ def test_isolated_interpretation_reports_background_facts(tmp_path: Path) -> Non
         generation=image_generation,
         resource=b"/Im",
         bbox=(0.0, 0.0, 10.0, 10.0),
+        ctm=(10.0, 0.0, 0.0, 10.0, 0.0, 0.0),
         opaque=True,
+        canvas_cover_eligible=True,
     )
     assert page.spans[image.operator_span].raw == b"Do"
     assert image.instruction > page.paints[0].instruction
@@ -224,6 +226,9 @@ def _drop_background_field(response: dict[str, object]) -> None:
         _record("images", "invocation", 1),
         _record("images", "instruction", -1),
         _record("images", "opaque", 1),
+        _record("images", "canvas_cover_eligible", 1),
+        _record("images", "ctm", [1, 0, 0, 1, 0, 0]),
+        _record("images", "ctm", [1, 0, 0, 1, 0]),
         _record("images", "bbox", [0, 0, 1]),
         _page_field("images", []),
         _page_field("images", "x"),

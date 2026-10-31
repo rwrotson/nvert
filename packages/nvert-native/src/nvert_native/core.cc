@@ -292,7 +292,9 @@ NB_MODULE(_core, module) {
                    })
       .def_ro("has_bbox", &ImagePlacement::has_bbox)
       .def_ro("bbox", &ImagePlacement::bbox)
-      .def_ro("opaque", &ImagePlacement::opaque);
+      .def_ro("ctm", &ImagePlacement::ctm)
+      .def_ro("opaque", &ImagePlacement::opaque)
+      .def_ro("canvas_cover_eligible", &ImagePlacement::canvas_cover_eligible);
   nb::class_<Invocation>(module, "Invocation")
       .def_ro("kind", &Invocation::kind)
       .def_ro("parent", &Invocation::parent)

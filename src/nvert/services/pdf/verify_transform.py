@@ -1127,6 +1127,9 @@ class _PageModel:
     ) -> None:
         if scope.glyph:
             raise fail("text inside a Type 3 glyph")
+        codes = _shown_codes(operands, operator)
+        if not codes:
+            return
         if state.render_mode >= _CLIPPING_TEXT_MODE:
             scope.text_clip = True
         if state.font is None:
@@ -1137,17 +1140,25 @@ class _PageModel:
             stroke = state.stroke if mode in _STROKE_MODES else None
             self._add(scope, state, "text", fill, stroke)
             return
+        self._show_type3(scope, state, state.font, codes)
+
+    def _show_type3(
+        self, scope: _Scope, state: _State, font: DictionaryObject, codes: bytes
+    ) -> None:
+        """Record Type 3 text after checking each glyph's local paint bounds."""
         if state.render_mode != 0:
             raise fail("Type 3 text uses an unqualified rendering mode")
         uses = _GlyphUse()
-        box = _four(resolved_get(state.font, "/FontBBox"))
+        box = _four(resolved_get(font, "/FontBBox"))
         glyph_bounds_known = box is not None
-        for code in dict.fromkeys(_shown_codes(operands, operator)):
-            glyph = self._glyph(scope, state.font, code)
+        glyph_paints = False
+        for code in dict.fromkeys(codes):
+            glyph = self._glyph(scope, font, code)
+            glyph_paints = glyph_paints or glyph.bounds is not None or not glyph.bounds_known
             uses.fill = uses.fill or glyph.fill
             uses.stroke = uses.stroke or glyph.stroke
             glyph_bounds_known = glyph_bounds_known and glyph.contained_in(box)
-        if not scope.protected and not self._annotations:
+        if glyph_paints and not scope.protected and not self._annotations:
             self.marks.text_coverage.append(
                 _text_coverage(scope, state, glyph_bounds_known=glyph_bounds_known)
             )

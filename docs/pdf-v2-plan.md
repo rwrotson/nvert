@@ -2503,6 +2503,11 @@ stroked text remains unproven. Path strokes use bounds expanded by their width a
 including values from ExtGState. The contract verifier calculates these facts independently.
 For Type 3 text, both interpreters also require every executed glyph paint to fit its declared
 `FontBBox`; out-of-box or unbounded glyph painting leaves background coverage unknown.
+Empty text shows and glyphs with no paint do not affect background classification. The two
+classifiers also detect when the union of bounded fills, shadings, and opaque images may cover
+the page, including tiled scans.
+Opaque-image reporting requires the actual image quadrilateral to cover the page, or a union of
+axis-aligned image tiles, with no clip, optional content, transparency group, or non-normal blend.
 
 Implement conservative explicit-background proof, canvas prelude generation, inversion canvas
 defaults, and `--canvas preserve` at the service-policy level.

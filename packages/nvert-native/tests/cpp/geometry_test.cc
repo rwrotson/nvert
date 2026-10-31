@@ -168,8 +168,7 @@ TEST(GeometryTest, Type3PaintMustFitDeclaredFontBox) {
         std::pair{"1 0 d0 100 w 0 0 m 1 1 l S", "unknown"},
         std::pair{"1 0 d0 f", "unknown"},
         std::pair{"1 0 d0 0 0 1 1 re f 0 0 1 1 re f", "y"},
-        std::pair{"1 0 d0 0 0 1 1 re f 0 0 100 100 re f", "unknown"},
-        std::pair{"1 0 d0", "y"}}) {
+        std::pair{"1 0 d0 0 0 1 1 re f 0 0 100 100 re f", "unknown"}}) {
     TestPdf pdf;
     const QPDFObjectHandle font = pdf.Parse(
         "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] "
@@ -183,6 +182,20 @@ TEST(GeometryTest, Type3PaintMustFitDeclaredFontBox) {
     ASSERT_EQ(page.text_coverage.size(), 1);
     EXPECT_EQ(page.text_coverage[0].axis, expected_axis);
   }
+}
+
+TEST(GeometryTest, EmptyType3GlyphHasNoCoverage) {
+  TestPdf pdf;
+  const QPDFObjectHandle font = pdf.Parse(
+      "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] "
+      "/FontMatrix [1 0 0 1 0 0] /CharProcs << >> "
+      "/Encoding << /Differences [65 /A] >> >>");
+  font.getKey("/CharProcs").replaceKey("/A", pdf.Stream("1 0 d0"));
+  const QPDFObjectHandle resources = pdf.Parse("<< /Font << >> >>");
+  resources.getKey("/Font").replaceKey("/F1", font);
+  pdf.AddPage({"BT /F1 100 Tf (A) Tj ET"}, resources);
+
+  EXPECT_TRUE(pdf.Interpret().text_coverage.empty());
 }
 
 TEST(GeometryTest, Type3ImageMustFitDeclaredFontBox) {
@@ -263,6 +276,18 @@ TEST(GeometryTest, StrokedTextHasUnknownCoverage) {
   ASSERT_EQ(page.text_coverage.size(), 2);
   EXPECT_EQ(page.text_coverage[0].axis, "unknown");
   EXPECT_EQ(page.text_coverage[1].axis, "y");
+}
+
+TEST(GeometryTest, EmptyTextShowsDoNotPaintOrClip) {
+  const PageInterpretation page = Interpret(
+      "BT /F1 100 Tf 4 Tr () Tj [] TJ [() 100 ()] TJ ET "
+      "1 g 0 0 100 100 re f",
+      "<< /Font << /F1 << /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+
+  EXPECT_TRUE(page.text_coverage.empty());
+  ASSERT_EQ(page.paints.size(), 1);
+  EXPECT_EQ(page.background.kind, "path_fill");
+  EXPECT_FALSE(page.background.clipped);
 }
 
 TEST(GeometryTest, TransformsComposeAndRestore) {
@@ -449,7 +474,9 @@ TEST(GeometryTest, ImagesRecordPlacementAndOpacity) {
   const ImagePlacement& image = page.images[0];
   EXPECT_TRUE(image.has_bbox);
   EXPECT_EQ(image.bbox, (Box{5, 6, 105, 56}));
+  EXPECT_EQ(image.ctm, (Matrix{100, 0, 0, 50, 5, 6}));
   EXPECT_TRUE(image.opaque);
+  EXPECT_TRUE(image.canvas_cover_eligible);
   EXPECT_GT(image.object_number, 0);
   EXPECT_EQ(image.generation, 0);
   EXPECT_EQ(image.resource, "/X");
@@ -459,6 +486,32 @@ TEST(GeometryTest, ImagesRecordPlacementAndOpacity) {
   EXPECT_EQ(page.background.kind, "other");
   EXPECT_EQ(page.background.paint, -1);
   EXPECT_FALSE(page.background.single_rect);
+}
+
+TEST(GeometryTest, ClippedAndOptionalImagesCannotProveHiddenCanvas) {
+  EXPECT_FALSE(InterpretImage("0 0 1 1 re W n /X Do", "")
+                   .images.at(0)
+                   .canvas_cover_eligible);
+  EXPECT_FALSE(InterpretImage("/OC /L BDC /X Do EMC", "")
+                   .images.at(0)
+                   .canvas_cover_eligible);
+  EXPECT_FALSE(InterpretImage("/S gs /X Do", "",
+                              "/ExtGState << /S << /BM /Multiply >> >>")
+                   .images.at(0)
+                   .canvas_cover_eligible);
+}
+
+TEST(GeometryTest, InlineImagesUseCanvasCoverageEligibility) {
+  const std::string image = "BI /W 1 /H 1 /CS /G /BPC 8 ID x EI";
+  EXPECT_TRUE(Interpret(image).images.at(0).canvas_cover_eligible);
+  EXPECT_FALSE(
+      Interpret("0 0 1 1 re W n " + image).images.at(0).canvas_cover_eligible);
+  EXPECT_FALSE(InterpretForm("/X Do", image, "/BBox [0 0 1 1]")
+                   .images.at(0)
+                   .canvas_cover_eligible);
+  EXPECT_FALSE(InterpretForm("/X Do", image, "/Group << /S /Transparency >>")
+                   .images.at(0)
+                   .canvas_cover_eligible);
 }
 
 TEST(GeometryTest, MasksAndAlphaMakeImagesTranslucent) {

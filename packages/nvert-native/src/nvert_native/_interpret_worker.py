@@ -155,7 +155,9 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "resource": base64.b64encode(image.resource).decode("ascii"),
                 "has_bbox": image.has_bbox,
                 "bbox": list(image.bbox),
+                "ctm": list(image.ctm),
                 "opaque": image.opaque,
+                "canvas_cover_eligible": image.canvas_cover_eligible,
             }
             for image in page.images
         ],

@@ -81,6 +81,66 @@ def _bounds_cover(bounds: _FloatBox, box: _FloatBox) -> bool:
     )
 
 
+def _box_events(
+    boxes: list[_FloatBox], page: _FloatBox
+) -> tuple[list[tuple[float, float, float, int]], list[float]]:
+    """Clip boxes to a page and return their horizontal sweep events."""
+    events: list[tuple[float, float, float, int]] = []
+    ys = {page[1], page[3]}
+    for box in boxes:
+        x0, y0 = max(box[0] - COVER_TOLERANCE, page[0]), max(box[1] - COVER_TOLERANCE, page[1])
+        x1, y1 = min(box[2] + COVER_TOLERANCE, page[2]), min(box[3] + COVER_TOLERANCE, page[3])
+        if x0 >= x1 or y0 >= y1:
+            continue
+        events.extend(((x0, y0, y1, 1), (x1, y0, y1, -1)))
+        ys.update((y0, y1))
+    return sorted(events), sorted(ys)
+
+
+class _IntervalCover:
+    def __init__(self, edges: list[float]) -> None:
+        self.edges = edges
+        self.indexes = {value: index for index, value in enumerate(edges)}
+        self.counts = [0] * (4 * len(edges))
+        self.full = [False] * (4 * len(edges))
+
+    def update(self, bottom: float, top: float, delta: int) -> None:
+        self._update(1, (0, len(self.edges) - 1), (self.indexes[bottom], self.indexes[top]), delta)
+
+    def _update(
+        self, node: int, span: tuple[int, int], target: tuple[int, int], delta: int
+    ) -> None:
+        start, end = span
+        low, high = target
+        if low <= start and end <= high:
+            self.counts[node] += delta
+        else:
+            middle = (start + end) // 2
+            if low < middle:
+                self._update(node * 2, (start, middle), target, delta)
+            if high > middle:
+                self._update(node * 2 + 1, (middle, end), target, delta)
+        self.full[node] = self.counts[node] > 0 or (
+            start + 1 < end and self.full[node * 2] and self.full[node * 2 + 1]
+        )
+
+
+def _boxes_cover(boxes: list[_FloatBox], page: _FloatBox) -> bool:
+    """Check whether the union of clipped axis-aligned bounds covers a page."""
+    events, edges = _box_events(boxes, page)
+    if not events:
+        return False
+    cover = _IntervalCover(edges)
+
+    previous = page[0]
+    for x, y0, y1, delta in events:
+        if x > previous and not cover.full[1]:
+            return False
+        cover.update(y0, y1, delta)
+        previous = x
+    return previous >= page[2]
+
+
 def _float_box(box: tuple[Decimal, Decimal, Decimal, Decimal]) -> _FloatBox:
     return (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
 
@@ -109,48 +169,64 @@ def _proof_failure(page: NativePage, box: _FloatBox) -> str | None:
     return next((reason for passed, reason in checks if not passed), None)
 
 
-def _hides_page(page: NativePage, invocation: int, bbox: _FloatBox | None, box: _FloatBox) -> bool:
-    """Report whether a mark outside glyphs and annotations may cover the visible box."""
+def _page_mark(page: NativePage, invocation: int) -> bool:
+    """Report whether an invocation can hide page content below it."""
     owner = page.invocations[invocation]
     # Text shows have separate cross-axis coverage records, including Type 3 glyphs.
     # Annotations draw above the page and are recolored with it; they never hide it.
-    if owner.kind == "type3_glyph" or owner.annotation:
-        return False
-    return bbox is None or _bounds_cover(bbox, box)
+    return owner.kind != "type3_glyph" and not owner.annotation
 
 
-def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> list[tuple[int, str]]:
-    """Return the spans of fills, shadings, and opaque images that may cover the page."""
-    marks = [
-        (paint.operator_span, "a fill may cover the page")
-        for index, paint in enumerate(page.paints)
-        if index != proven
-        and paint.kind in _FILL_KINDS
-        and _hides_page(page, paint.invocation, paint.bbox, box)
-    ]
-    # A shading fills its whole clip; soft-mask content only defines coverage.
-    marks.extend(
-        (shading.operator_span, "a shading may cover the page")
-        for shading in page.shadings
-        if shading.kind == "direct"
-        and not shading.protected_role
-        and _hides_page(page, shading.invocation, shading.bbox, box)
-    )
-    marks.extend(
-        (image.operator_span, "an opaque image may cover the page")
-        for image in page.images
-        if image.opaque and _hides_page(page, image.invocation, image.bbox, box)
-    )
-    marks.extend(
+def _axis_aligned_image(matrix: _Matrix) -> bool:
+    """Report whether a unit-square image occupies its axis-aligned bounds."""
+    a, b, c, d, _, _ = matrix
+    return (b == 0 and c == 0) or (a == 0 and d == 0)
+
+
+def _text_covering_marks(page: NativePage, box: _FloatBox) -> list[tuple[int, str]]:
+    """Return text shows that lack a proof of a visible page strip."""
+    return [
         (use.operator_span, "text may cover the page")
         for use in page.text_coverage
-        if not page.invocations[use.invocation].annotation
+        if _page_mark(page, use.invocation)
         and (
             use.axis == "unknown"
             or use.extent
             >= (box[2] - box[0] if use.axis == "x" else box[3] - box[1]) - COVER_TOLERANCE
         )
+    ]
+
+
+def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> list[tuple[int, str]]:
+    """Return the spans of fills, shadings, and opaque images that may cover the page."""
+    marks: list[tuple[int, str]] = []
+    bounded: list[tuple[int, _FloatBox]] = []
+    candidates = [
+        (paint.operator_span, paint.invocation, paint.bbox, "a fill may cover the page")
+        for index, paint in enumerate(page.paints)
+        if index != proven and paint.kind in _FILL_KINDS
+    ]
+    # A shading fills its whole clip; soft-mask content only defines coverage.
+    candidates.extend(
+        (shading.operator_span, shading.invocation, shading.bbox, "a shading may cover the page")
+        for shading in page.shadings
+        if shading.kind == "direct" and not shading.protected_role
     )
+    candidates.extend(
+        (image.operator_span, image.invocation, image.bbox, "an opaque image may cover the page")
+        for image in page.images
+        if image.opaque
+    )
+    for span, invocation, bounds, reason in candidates:
+        if not _page_mark(page, invocation):
+            continue
+        if bounds is None or _bounds_cover(bounds, box):
+            marks.append((span, reason))
+        else:
+            bounded.append((span, bounds))
+    marks.extend(_text_covering_marks(page, box))
+    if not marks and bounded and _boxes_cover([bounds for _, bounds in bounded], box):
+        marks.append((min(span for span, _ in bounded), "combined marks may cover the page"))
     return sorted(marks)
 
 
@@ -159,12 +235,24 @@ def classify(page: NativePage, geometry: PageGeometry | None) -> PageBackground:
     if geometry is None:
         return PageBackground(page.page_index, "ambiguous", reason="the page has no valid boxes")
     box = _float_box(geometry.crop_box)
-    opaque_image = any(
-        image.opaque
-        and image.bbox is not None
-        and _hides_page(page, image.invocation, image.bbox, box)
+    eligible_images = [
+        image
         for image in page.images
-    )
+        if image.opaque
+        and image.canvas_cover_eligible
+        and image.bbox is not None
+        and _page_mark(page, image.invocation)
+    ]
+    opaque_image = any(covers(image.ctm, (0.0, 0.0, 1.0, 1.0), box) for image in eligible_images)
+    if not opaque_image:
+        opaque_image = _boxes_cover(
+            [
+                image.bbox
+                for image in eligible_images
+                if image.bbox is not None and _axis_aligned_image(image.ctm)
+            ],
+            box,
+        )
     failure = _proof_failure(page, box)
     proven = page.background.paint if failure is None else None
     marks = _covering_marks(page, box, proven)

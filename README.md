@@ -67,7 +67,8 @@ marked approximate: `"approximate": true` in JSON output and `approximate_colors
 It cannot be combined with `--cmyk-profile`, and a document profile still takes precedence.
 
 With `--images skip`, an opaque image that covers a page keeps its colors, and a black canvas
-beneath it stays hidden. Such pages are listed in `opaque_image_pages` in JSON output and in the
+beneath it stays hidden. The report includes only coverage proven from an unclipped image or
+axis-aligned image tiles. Such pages are listed in `opaque_image_pages` in JSON output and in the
 report's `background` section, together with the added canvases and recolored backgrounds.
 
 `--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner

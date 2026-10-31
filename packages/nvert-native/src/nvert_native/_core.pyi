@@ -104,7 +104,9 @@ class ImagePlacement:
     resource: bytes
     has_bbox: bool
     bbox: list[float]
+    ctm: list[float]
     opaque: bool
+    canvas_cover_eligible: bool
 
 class Invocation:
     kind: str

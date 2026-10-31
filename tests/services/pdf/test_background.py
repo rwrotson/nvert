@@ -229,6 +229,58 @@ def test_pages_without_a_covering_fill_show_the_canvas(source: bytes) -> None:
     _verified(source, plan_bytes(source, Background(_GRAY)))
 
 
+@pytest.mark.parametrize(
+    ("content", "kind"),
+    [
+        (b"1 g 0 0 50 100 re f 1 g 50 0 50 100 re f", "ambiguous"),
+        (b"1 g 0 0 49 100 re f 1 g 50 0 50 100 re f", "implicit"),
+        (b"1 g 0 0 50 50 re f 1 g 50 50 50 50 re f", "implicit"),
+    ],
+    ids=["tiled", "gap", "opposite-corners"],
+)
+def test_combined_fill_bounds_classify_background(content: bytes, kind: str) -> None:
+    source = _pdf(content)
+
+    assert _kind(source) == kind
+    plan = plan_bytes(source, Background(_GRAY))
+    if kind == "ambiguous":
+        assert _codes(plan) == [RejectionCode.AMBIGUOUS_BACKGROUND]
+        _verified(source, plan_bytes(source, Invert()))
+    else:
+        _verified(source, plan)
+
+
+def test_tiled_opaque_images_hide_the_canvas() -> None:
+    source = _pdf(
+        b"q 50 0 0 100 0 0 cm /Im Do Q q 50 0 0 100 50 0 cm /Im Do Q",
+        resources=_image(),
+    )
+
+    plan = plan_bytes(source, Invert())
+    assert plan.backgrounds[0].kind == "ambiguous"
+    assert plan.backgrounds[0].opaque_image
+    assert _codes(plan_bytes(source, Background(_GRAY))) == [RejectionCode.AMBIGUOUS_BACKGROUND]
+    _verified(source, plan)
+
+
+@pytest.mark.parametrize(
+    ("content", "hidden"),
+    [
+        (b"q 60 60 -60 60 50 -10 cm /Im Do Q", False),
+        (b"0 0 50 100 re W n q 100 0 0 100 0 0 cm /Im Do Q", False),
+        (b"q 120 120 -120 120 50 -70 cm /Im Do Q", True),
+    ],
+    ids=["rotated-bounds-only", "clipped", "rotated-covering"],
+)
+def test_only_proven_opaque_images_report_hidden_canvas(content: bytes, hidden: bool) -> None:
+    source = _pdf(content, resources=_image())
+
+    plan = plan_bytes(source, Invert())
+    assert plan.backgrounds[0].kind == "ambiguous"
+    assert plan.backgrounds[0].opaque_image is hidden
+    _verified(source, plan)
+
+
 def _font_resources(_: pikepdf.Pdf) -> pikepdf.Dictionary:
     font = pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1)
     font.BaseFont = pikepdf.Name.Helvetica
@@ -256,6 +308,28 @@ def test_text_without_proven_font_bounds_is_ambiguous() -> None:
 
     assert _kind(source) == "ambiguous"
     _verified(source, plan_bytes(source, Invert()))
+
+
+@pytest.mark.parametrize(
+    "show",
+    [b"() Tj", b"[] TJ", b"[() 100 ()] TJ", b"() '", b'1 2 () "'],
+    ids=["literal", "array", "spaced-array", "next-line", "word-spacing"],
+)
+def test_empty_text_shows_do_not_hide_a_background(show: bytes) -> None:
+    source = _pdf(b"BT /F1 100 Tf " + show + b" ET", resources=_font_resources)
+
+    assert _kind(source) == "implicit"
+    _verified(source, plan_bytes(source, Background(_GRAY)))
+
+
+def test_empty_clipping_text_does_not_hide_the_next_fill() -> None:
+    source = _pdf(
+        b"BT /F1 100 Tf 4 Tr () Tj ET 1 g 0 0 100 100 re f",
+        resources=_font_resources,
+    )
+
+    assert _kind(source) == "explicit"
+    _verified(source, plan_bytes(source, Background(_GRAY)))
 
 
 @pytest.mark.parametrize(
@@ -407,6 +481,16 @@ def test_type3_glyph_local_bounds_determine_background(glyph: bytes, kind: str) 
 
     assert _kind(source) == kind
     _verified(source, plan_bytes(source, Invert()))
+
+
+def test_empty_type3_glyph_does_not_hide_a_background() -> None:
+    source = _pdf(
+        b"BT /F1 100 Tf (A) Tj ET",
+        resources=_type3_with_glyph(b"1 0 d0"),
+    )
+
+    assert _kind(source) == "implicit"
+    _verified(source, plan_bytes(source, Background(_GRAY)))
 
 
 @pytest.mark.parametrize(
