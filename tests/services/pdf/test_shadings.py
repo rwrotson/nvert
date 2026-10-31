@@ -149,14 +149,20 @@ def test_direct_shading_in_form_publishes_and_verifies(content_pdf: Build) -> No
     verify_transform(source, _candidate(source, plan), plan)
 
 
-def test_direct_shading_in_appearance_publishes_and_verifies(content_pdf: Build) -> None:
+@pytest.mark.parametrize("blend", [False, True])
+def test_direct_shading_in_appearance_publishes_and_verifies(
+    content_pdf: Build, *, blend: bool
+) -> None:
     pdf = pikepdf.open(BytesIO(content_pdf(b"0 0 100 100 re n")))
+    resources = _direct_resources(pdf)
+    if blend:
+        resources.ExtGState = pikepdf.Dictionary(G0=pikepdf.Dictionary(BM=pikepdf.Name.Multiply))
     appearance = pdf.make_stream(
-        b"/S0 sh",
+        b"/G0 gs /S0 sh" if blend else b"/S0 sh",
         Type=pikepdf.Name.XObject,
         Subtype=pikepdf.Name.Form,
         BBox=[0, 0, 100, 100],
-        Resources=_direct_resources(pdf),
+        Resources=resources,
     )
     annotation = pdf.make_indirect(
         pikepdf.Dictionary(
@@ -170,13 +176,33 @@ def test_direct_shading_in_appearance_publishes_and_verifies(content_pdf: Build)
     output = BytesIO()
     pdf.save(output)
     source = output.getvalue()
-    plan = plan_bytes(source, Invert(canvas="preserve"))
+    plan = plan_bytes(source, Invert() if blend else Invert(canvas="preserve"))
     assert not plan.rejected, plan.blockers
+    resource_revisions = [
+        revision for revision in plan.object_revisions if revision.entries[0][0] == "/Resources"
+    ]
+    assert len(resource_revisions) == 1
     candidate = _candidate(source, plan)
     verify_transform(source, candidate, plan)
     with pikepdf.open(BytesIO(candidate)) as result:
         shading = result.pages[0].obj.Annots[0].AP.N.Resources.Shading.S0
         assert [float(value) for value in shading.Function.C0] == pytest.approx([0.8, 0.6, 0.4])
+        if blend:
+            assert str(result.pages[0].obj.Annots[0].AP.N.Resources.ExtGState.G0.BM) == "/Screen"
+    if blend:
+        revision = resource_revisions[0]
+        wrong = replace(
+            revision,
+            entries=(("/Resources", revision.entries[0][1].replace(b"/Screen", b"/Multiply")),),
+        )
+        forged = replace(
+            plan,
+            object_revisions=tuple(
+                wrong if item is revision else item for item in plan.object_revisions
+            ),
+        )
+        with pytest.raises(VerificationError, match="blend mode differs"):
+            verify_transform(source, _candidate(source, forged), forged)
 
 
 def test_shared_form_direct_shading_keeps_unselected_page(content_pdf: Build) -> None:

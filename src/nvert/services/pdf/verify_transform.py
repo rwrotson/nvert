@@ -714,6 +714,7 @@ class _PageModel:
         # Indirect ExtGState dictionaries with a /BM entry, by protection role.
         self.blend_states: set[ObjectRef] = set()
         self.protected_blend_states: set[ObjectRef] = set()
+        self.direct_blends: set[tuple[ObjectRef, str]] = set()
         self._active: list[ObjectRef] = []
         self._glyphs: dict[tuple[ObjectRef, int, int, bool], _GlyphUse] = {}
         self._masks: set[tuple[ObjectRef, int]] = set()
@@ -1110,6 +1111,8 @@ class _PageModel:
         if isinstance(entry, IndirectObject):
             roles = self.protected_blend_states if scope.protected else self.blend_states
             roles.add(_ref(entry))
+        elif isinstance(entry, DictionaryObject) and not scope.protected and self._active:
+            self.direct_blends.add((self._active[-1], str(name)))
 
     def _xobject(self, scope: _Scope, state: _State, operands: list[PdfObject]) -> None:
         if len(operands) != 1 or not isinstance(operands[0], NameObject):
@@ -1843,6 +1846,7 @@ class _PageUses:
     protected: set[ObjectRef]
     blend_states: set[ObjectRef]
     protected_blend_states: set[ObjectRef]
+    direct_blends: set[tuple[ObjectRef, str]]
 
     @classmethod
     def from_model(cls, model: _PageModel) -> _PageUses:
@@ -1854,6 +1858,7 @@ class _PageUses:
             model.protected,
             model.blend_states,
             model.protected_blend_states,
+            model.direct_blends,
         )
 
 
@@ -2047,13 +2052,18 @@ def _check_state_blends(before: PdfObject, after: PdfObject, *, swaps: bool) -> 
 
 
 def _check_resource_blends(
-    before: DictionaryObject, after: DictionaryObject, *, swaps: bool
+    before: DictionaryObject,
+    after: DictionaryObject,
+    *,
+    swaps: bool,
+    shading_changed: bool = False,
+    selected_names: set[str] | None = None,
 ) -> None:
     """Check that revised resources differ only in the blend modes of direct ExtGStates."""
     if set(before) != set(after) or any(
         not _same_raw_entry(before.raw_get(key), after.raw_get(key))
         for key in before
-        if key != "/ExtGState"
+        if key != "/ExtGState" and (key != "/Shading" or not shading_changed)
     ):
         raise fail("blend resources changed outside their blend modes")
     states, updated = before.raw_get("/ExtGState"), after.raw_get("/ExtGState")
@@ -2064,16 +2074,83 @@ def _check_resource_blends(
     ):
         raise fail("blend resources changed outside their blend modes")
     for key in states:
-        _check_state_blends(states.raw_get(key), updated.raw_get(key), swaps=swaps)
+        _check_state_blends(
+            states.raw_get(key),
+            updated.raw_get(key),
+            swaps=swaps and (selected_names is None or str(key) in selected_names),
+        )
+
+
+def _check_revised_shading_names(
+    before: DictionaryObject,
+    after: DictionaryObject,
+    ref: ObjectRef,
+    selected: set[tuple[ObjectRef, str]],
+) -> None:
+    """Allow only selected direct shading names to change in a stream's resources."""
+    first = _dictionary(resolved_get(before, "/Shading"))
+    second = _dictionary(resolved_get(after, "/Shading"))
+    if first is None or second is None or set(first) != set(second):
+        raise fail("appearance shading names differ")
+    for name in first:
+        if (ref, str(name)) not in selected and not _same_raw_entry(
+            first.raw_get(name), second.raw_get(name)
+        ):
+            raise fail("unselected appearance shading changed")
+
+
+def _resource_category_changed(
+    before: DictionaryObject, after: DictionaryObject, name: str
+) -> bool:
+    """Compare one resource category, including its presence."""
+    if (name in before) != (name in after):
+        return True
+    return name in before and not _same_raw_entry(before.raw_get(name), after.raw_get(name))
+
+
+def _check_revised_stream_resource_values(
+    first: DictionaryObject,
+    second: DictionaryObject,
+    ref: ObjectRef,
+    selected: tuple[set[tuple[ObjectRef, str]], set[tuple[ObjectRef, str]]],
+    *,
+    swaps: bool,
+) -> None:
+    """Check a stream's combined shading and blend resource changes."""
+    selected_direct, direct_blends = selected
+    shading_changed = _resource_category_changed(first, second, "/Shading")
+    if shading_changed:
+        _check_revised_shading_names(first, second, ref, selected_direct)
+    blend_changed = _resource_category_changed(first, second, "/ExtGState")
+    names = {name for owner, name in direct_blends if owner == ref}
+    if not blend_changed and shading_changed and not names:
+        if set(first) != set(second) or any(
+            not _same_raw_entry(first.raw_get(key), second.raw_get(key))
+            for key in first
+            if key != "/Shading"
+        ):
+            raise fail("appearance shading resources changed outside shadings")
+        return
+    if not swaps or not names:
+        raise fail("blend resource revision is outside inverted content")
+    _check_resource_blends(
+        first,
+        second,
+        swaps=swaps,
+        shading_changed=shading_changed,
+        selected_names=names,
+    )
 
 
 def _check_stream_blend_revisions(
     plan: TransformPlan,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     originals: list[_PageUses],
+    selected_direct: set[tuple[ObjectRef, str]],
 ) -> set[ObjectRef]:
     """Check Form and appearance resource revisions that swap direct ExtGState blend modes."""
     streams = set().union(*(originals[index].streams for index in plan.selected_pages))
+    direct_blends = set().union(*(originals[index].direct_blends for index in plan.selected_pages))
     protected = set().union(*(model.protected for model in originals))
     operation = plan.operation
     swaps = (
@@ -2094,20 +2171,9 @@ def _check_stream_blend_revisions(
         second = _dictionary(resolved_get(after, "/Resources")) if after is not None else None
         if first is None or second is None:
             raise fail("revised resources are not dictionaries")
-        if "/Shading" in first and not _same_raw_entry(
-            first.raw_get("/Shading"), second.raw_get("/Shading")
-        ):
-            if set(first) != set(second) or any(
-                not _same_raw_entry(first.raw_get(key), second.raw_get(key))
-                for key in first
-                if key != "/Shading"
-            ):
-                raise fail("appearance shading resources changed outside shadings")
-            revised.add(ref)
-            continue
-        if not swaps:
-            raise fail("blend resource revision is outside inverted content")
-        _check_resource_blends(first, second, swaps=swaps)
+        _check_revised_stream_resource_values(
+            first, second, ref, (selected_direct, direct_blends), swaps=swaps
+        )
         revised.add(ref)
     return revised
 
@@ -2227,7 +2293,7 @@ def _check_contract(
         ),
     )
     blend_revisions = _check_blend_revisions(plan, decoders, originals)
-    blend_revisions |= _check_stream_blend_revisions(plan, decoders, originals)
+    blend_revisions |= _check_stream_blend_revisions(plan, decoders, originals, selected_direct)
     if not changed_objects <= (
         selected_shading_refs | image_revisions | annotation_revisions | blend_revisions
     ):

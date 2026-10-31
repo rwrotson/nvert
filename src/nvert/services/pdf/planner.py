@@ -66,6 +66,7 @@ from nvert.services.pdf.writer import (
     _open_source,
     _owner_resources,
     _raw_dict,
+    _raw_entries_at,
 )
 
 logger = logging.getLogger(__name__)
@@ -1280,6 +1281,36 @@ def _appearance_shadings(
     return tuple(remaining), tuple(revisions), ()
 
 
+def _merge_appearance_blends(
+    appearances: tuple[ObjectRevision, ...], blends: tuple[ObjectRevision, ...]
+) -> tuple[ObjectRevision, ...]:
+    """Combine shading and blend edits to the same appearance resources."""
+    shading_by_ref = {revision.ref: revision for revision in appearances}
+    combined = []
+    for revision in blends:
+        shading = shading_by_ref.pop(revision.ref, None)
+        if shading is None:
+            combined.append(revision)
+            continue
+        blend_resources = _raw_entries_at(revision.entries[0][1], 0)
+        shading_resources = _raw_entries_at(shading.entries[0][1], 0)
+        category = _entry(shading_resources, "/Shading")
+        if category is None:
+            raise ValueError("appearance shading revision has no shading category")
+        value = _raw_dict(blend_resources, {"/Shading": category})
+        combined.append(ObjectRevision(revision.ref, (("/Resources", value),)))
+    combined.extend(shading_by_ref.values())
+    return tuple(combined)
+
+
+def _group_inline_edits(edits: tuple[InlineEdit, ...]) -> dict[int, tuple[InlineEdit, ...]]:
+    """Group inline image edits by their page."""
+    grouped: dict[int, list[InlineEdit]] = defaultdict(list)
+    for edit in edits:
+        grouped[edit.page_index].append(edit)
+    return {index: tuple(page_edits) for index, page_edits in grouped.items()}
+
+
 def _plan_strict_bytes(
     source: bytes,
     operation: ColorOperation,
@@ -1328,12 +1359,10 @@ def _plan_strict_bytes(
         pages.colors = _color_resolver(decoder, policy, chosen, operation)
         image_result = plan_images(decoder, inventory, chosen, operation, policy)
         inline_result = plan_inline_images(decoder, inventory, chosen, operation, policy)
-        grouped_inline: dict[int, list[InlineEdit]] = defaultdict(list)
-        for edit in inline_result.edits:
-            grouped_inline[edit.page_index].append(edit)
-        pages.inline_edits = {index: tuple(edits) for index, edits in grouped_inline.items()}
+        pages.inline_edits = _group_inline_edits(inline_result.edits)
         annotation_result = plan_annotations(source, inventory, operation, policy)
         blend_result = plan_blends(source, inventory, operation, policy, chosen)
+        resource_revisions = _merge_appearance_blends(appearance_revisions, blend_result.revisions)
         blockers.extend(
             _located_blocker(
                 native.pages, item.code, item.page_index, item.span_index, item.message
@@ -1355,10 +1384,9 @@ def _plan_strict_bytes(
                 selected,
                 (
                     *shading_result.revisions,
-                    *appearance_revisions,
+                    *resource_revisions,
                     *image_result.revisions,
                     *annotation_result.revisions,
-                    *blend_result.revisions,
                 ),
                 shading_result.revisions,
             )
@@ -1373,10 +1401,9 @@ def _plan_strict_bytes(
             revisions, isolation = routing.revisions, routing.isolation
             object_revisions = (
                 *shading_result.revisions,
-                *appearance_revisions,
+                *resource_revisions,
                 *image_result.revisions,
                 *annotation_result.revisions,
-                *blend_result.revisions,
             )
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             # XFA-aware viewers would show the original form over a recolored document.
