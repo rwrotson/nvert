@@ -164,6 +164,7 @@ class _Shading:
     kind: str
     value: DictionaryObject
     protected: bool = False
+    direct_binding: tuple[ObjectRef, str] | None = None
 
 
 @dataclass(slots=True)
@@ -898,7 +899,13 @@ class _PageModel:
         if not isinstance(entry, (IndirectObject, DictionaryObject)):
             raise fail("shading resource is invalid")
         identity = _ref(entry) if isinstance(entry, IndirectObject) else ObjectRef(0, 0)
-        self.shadings.append(_Shading(identity, "shading", shading, scope.protected))
+        resource_ref = getattr(scope.resources, "indirect_reference", None)
+        binding = (
+            (ObjectRef(resource_ref.idnum, resource_ref.generation), str(name))
+            if identity.number == 0 and isinstance(resource_ref, IndirectObject)
+            else None
+        )
+        self.shadings.append(_Shading(identity, "shading", shading, scope.protected, binding))
         # Soft-mask shadings only define coverage: they end the first-mark search like the
         # native candidate but never hide the page.
         kind = "mask_shading" if scope.protected else "shading"
@@ -1630,16 +1637,20 @@ def _check_stitching_children(
     ):
         raise fail("stitching function children differ")
     for old, new in zip(children, updated, strict=True):
-        _check_function_structure(old, new, channels, target, depth + 1)
+        _check_function_structure(old, new, channels, target, (depth + 1, False))
 
 
 def _function_pair(
-    first: PdfObject, second: PdfObject
+    first: PdfObject, second: PdfObject, *, allow_direct_copy: bool
 ) -> tuple[DictionaryObject, DictionaryObject, int]:
     if (
         (isinstance(first, IndirectObject) or isinstance(second, IndirectObject))
         and not _same_raw_entry(first, second)
-        and not (isinstance(first, IndirectObject) and isinstance(second, DictionaryObject))
+        and not (
+            allow_direct_copy
+            and isinstance(first, IndirectObject)
+            and isinstance(second, DictionaryObject)
+        )
     ):
         raise fail("shading function reference differs")
     original = first.get_object()
@@ -1656,13 +1667,13 @@ def _check_function_array(
     first: ArrayObject,
     second: PdfObject,
     target: tuple[Decimal, ...] | None,
-    depth: int,
+    context: tuple[int, bool],
 ) -> None:
     if not isinstance(second, ArrayObject) or len(first) != len(second):
         raise fail("shading function array differs")
     for index, (old, new) in enumerate(zip(first, second, strict=True)):
         child_target = None if target is None else (target[index],)
-        _check_function_structure(old, new, 1, child_target, depth + 1)
+        _check_function_structure(old, new, 1, child_target, (context[0] + 1, context[1]))
 
 
 def _check_function_structure(
@@ -1670,14 +1681,15 @@ def _check_function_structure(
     second: PdfObject,
     channels: int,
     target: tuple[Decimal, ...] | None,
-    depth: int = 0,
+    context: tuple[int, bool] = (0, False),
 ) -> None:
+    depth, allow_direct_copy = context
     if depth > _MAX_FUNCTION_DEPTH:
         raise fail("shading function nesting is too deep")
     if isinstance(first, ArrayObject):
-        _check_function_array(first, second, target, depth)
+        _check_function_array(first, second, target, context)
         return
-    original, updated, kind = _function_pair(first, second)
+    original, updated, kind = _function_pair(first, second, allow_direct_copy=allow_direct_copy)
     if (
         isinstance(first, IndirectObject)
         and isinstance(second, DictionaryObject)
@@ -1734,6 +1746,7 @@ def _compare_shading(
             second.raw_get("/Function"),
             channels,
             target,
+            (0, before.ref.number == 0),
         )
     _check_shading_function(before, after, channels, target, decoders)
 
@@ -1842,16 +1855,37 @@ class _PageUses:
         )
 
 
+def _selected_shading(before: _Shading, plan: TransformPlan, selected_page: bool) -> bool:
+    return (
+        selected_page
+        and not before.protected
+        and not isinstance(plan.operation, Background)
+        and plan.selector.shadings
+        and plan.selector.selects(before.kind)
+    )
+
+
+def _record_selected_shading(
+    before: _Shading,
+    after: _Shading,
+    selected_refs: set[ObjectRef],
+    selected_direct: set[tuple[ObjectRef, str]],
+) -> None:
+    selected_refs.update(_shading_refs(before))
+    if after.direct_binding is not None:
+        selected_direct.add(after.direct_binding)
+
+
 def _check_page_shadings(
     models: tuple[_PageModel, _PageModel],
     plan: TransformPlan,
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
-    refs: tuple[set[ObjectRef], set[ObjectRef]],
+    refs: tuple[set[ObjectRef], set[ObjectRef], set[tuple[ObjectRef, str]]],
     *,
     selected_page: bool = True,
 ) -> bool:
     original, updated = models
-    selected_refs, changed_refs = refs
+    selected_refs, changed_refs, selected_direct = refs
     if len(original.shadings) != len(updated.shadings):
         raise fail("shading uses differ")
     for before, after in zip(original.shadings, updated.shadings, strict=True):
@@ -1859,13 +1893,7 @@ def _check_page_shadings(
             _compare_shading(before, after, plan, decoders)
         elif changed_refs & _shading_refs(before):
             raise fail("unselected page shading was revised")
-        selected = (
-            selected_page
-            and not before.protected
-            and not isinstance(plan.operation, Background)
-            and plan.selector.shadings
-            and plan.selector.selects(before.kind)
-        )
+        selected = _selected_shading(before, plan, selected_page)
         if (
             not selected
             and before.ref.number == 0
@@ -1873,7 +1901,7 @@ def _check_page_shadings(
         ):
             raise fail("unselected direct shading changed")
         if selected:
-            selected_refs.update(_shading_refs(before))
+            _record_selected_shading(before, after, selected_refs, selected_direct)
         elif changed_refs & _shading_refs(before):
             raise fail("unselected shading was revised")
     return any(changed_refs & _shading_refs(shading) for shading in original.shadings)
@@ -2102,6 +2130,7 @@ def _check_contract(
     tagged = inventories[0].catalog_features.structure_tree
     affected = []
     selected_shading_refs: set[ObjectRef] = set()
+    selected_direct: set[tuple[ObjectRef, str]] = set()
     originals: list[_PageUses] = []
     screens = _Screens.create(policy)
     for page_index in range(inventories[0].page_count):
@@ -2146,7 +2175,7 @@ def _check_contract(
             (original, updated),
             plan,
             decoders,
-            (selected_shading_refs, changed_objects),
+            (selected_shading_refs, changed_objects, selected_direct),
             selected_page=page_index in plan.selected_pages,
         )
         if (
@@ -2159,6 +2188,11 @@ def _check_contract(
             or page_index in annotation_pages
         ):
             affected.append(page_index)
+    planned_direct = {
+        (copy.new, name) for copy in plan.isolation.copies for name, _ in copy.shadings
+    }
+    if not planned_direct <= selected_direct:
+        raise fail("resource copy changes an unselected direct shading")
     check_inline_images(
         decoders,
         inventories[0],

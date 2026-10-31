@@ -641,8 +641,14 @@ class ShadingPlanner:
         if raw_function is None:
             raise _unsupported("function entry is missing")
         if isinstance(function, ArrayObject):
-            self._function_array(function, inputs, data.channels, data.target)
-            return {}
+            inline = self._function_array(
+                function,
+                inputs,
+                data.channels,
+                data.target,
+                inline_exponential=data.ref.number == 0,
+            )
+            return {} if inline is None else {"/Function": inline}
         request = _FunctionRequest(inputs, data.channels, data.target)
         inline = self._function(
             function,
@@ -658,14 +664,30 @@ class ShadingPlanner:
         inputs: int,
         channels: int,
         target: tuple[Decimal, ...] | None,
-    ) -> None:
+        *,
+        inline_exponential: bool = False,
+    ) -> bytes | None:
         if len(functions) != channels or any(
             not isinstance(item, IndirectObject) for item in functions
         ):
             raise _unsupported("function array needs indirect scalar functions")
+        updated = []
         for index, item in enumerate(functions):
+            if (
+                inline_exponential
+                and resolved_get(item.get_object(), "/FunctionType") != _EXPONENTIAL
+            ):
+                raise _unsupported("direct shading function array needs type-2 functions")
             child_target = None if target is None else (target[index],)
-            self._function(item, b"", _FunctionRequest(inputs, 1, child_target))
+            inline = self._function(
+                item,
+                b"",
+                _FunctionRequest(inputs, 1, child_target),
+                inline_exponential=inline_exponential,
+            )
+            if inline is not None:
+                updated.append(inline)
+        return b"[" + b" ".join(updated) + b"]" if inline_exponential else None
 
     @staticmethod
     def _background_change(data: _ShadingData) -> dict[str, bytes]:

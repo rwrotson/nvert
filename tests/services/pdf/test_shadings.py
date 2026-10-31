@@ -207,6 +207,60 @@ def test_direct_shading_verifier_rejects_wrong_resource_copy(content_pdf: Build)
         verify_transform(source, _candidate(source, forged), forged)
 
 
+def test_direct_shading_verifier_rejects_unused_changed_binding(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        result = _direct_resources(pdf)
+        result.Shading.S1 = _direct_resources(pdf).Shading.S0
+        return result
+
+    source = content_pdf(b"/S0 sh", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    copy = plan.isolation.copies[0]
+    forged_copy = replace(copy, shadings=(*copy.shadings, ("/S1", copy.shadings[0][1])))
+    forged = replace(plan, isolation=replace(plan.isolation, copies=(forged_copy,)))
+
+    with pytest.raises(VerificationError, match="unselected direct shading"):
+        verify_transform(source, _candidate(source, forged), forged)
+
+
+def test_direct_shading_array_inlines_indirect_scalar_functions(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        functions = pikepdf.Array(
+            [
+                pdf.make_indirect(
+                    pikepdf.Dictionary(
+                        FunctionType=2,
+                        Domain=[0, 1],
+                        C0=[value],
+                        C1=[value],
+                        N=1,
+                    )
+                )
+                for value in (0.2, 0.4, 0.6)
+            ]
+        )
+        shading = pikepdf.Dictionary(
+            ShadingType=2,
+            ColorSpace=pikepdf.Name.DeviceRGB,
+            Coords=[0, 0, 100, 100],
+            Function=functions,
+        )
+        return pikepdf.Dictionary(Shading=pikepdf.Dictionary(S0=shading))
+
+    pdf = pikepdf.open(BytesIO(content_pdf(b"/S0 sh", resources=resources)))
+    second = pdf.add_blank_page(page_size=(100, 100))
+    second.obj.Resources = pdf.pages[0].obj.Resources
+    second.obj.Contents = pdf.make_stream(b"/S0 sh")
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, SetColor((255, 0, 0)), TransformPolicy(pages=(0,)))
+
+    assert not plan.rejected, plan.blockers
+    verify_transform(source, _candidate(source, plan), plan)
+
+
 def test_page_selection_rejects_direct_shading_object_changes(content_pdf: Build) -> None:
     pdf = pikepdf.open(BytesIO(_source(content_pdf, 2)))
     pdf.add_blank_page(page_size=(100, 100))

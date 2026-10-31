@@ -584,7 +584,7 @@ def test_contract_rejects_a_revised_soft_mask_shading() -> None:
     assert [use.protected for use in model.shadings] == [True]
     with pytest.raises(VerificationError, match="unselected shading was revised"):
         _check_page_shadings(
-            (model, model), plan, (decoder, decoder), (set(), _masked_shading_refs(source))
+            (model, model), plan, (decoder, decoder), (set(), _masked_shading_refs(source), set())
         )
 
 

@@ -12,6 +12,7 @@ from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import RejectionCode, VerificationError
 from nvert.services.pdf.functions import parse_function
 from nvert.services.pdf.shadings import _number_array
+from nvert.services.pdf.types import ObjectRef, ObjectRevision
 from nvert.services.pdf.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -171,3 +172,16 @@ def test_shared_calculator_rejects_conflicting_channel_targets(content_pdf: Buil
     source = content_pdf(b"/S0 sh", resources=resources)
     plan = plan_bytes(source, SetColor((255, 0, 0)))
     assert RejectionCode.UNSAFE_RESOURCE_ISOLATION in {item.code for item in plan.blockers}
+
+
+def test_indirect_shading_cannot_inline_its_function(content_pdf: Build) -> None:
+    source = _source(content_pdf, 2)
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].obj.Resources.Shading.S0.objgen)
+    inline = b"<< /FunctionType 2 /Domain [0 1] /C0 [0.8 0.6 0.4] /C1 [0.2 0.4 0.6] /N 1 >>"
+    forged = replace(plan, object_revisions=(ObjectRevision(ref, (("/Function", inline),)),))
+
+    with pytest.raises(VerificationError, match="function reference differs"):
+        verify_transform(source, _candidate(source, forged), forged)
