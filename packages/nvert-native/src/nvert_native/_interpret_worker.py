@@ -95,6 +95,15 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
             }
             for paint in page.paints
         ],
+        "text_coverage": [
+            {
+                "operator_span": use.operator_span,
+                "invocation": use.invocation,
+                "axis": use.axis,
+                "extent": [use.extent],
+            }
+            for use in page.text_coverage
+        ],
         "shadings": [
             {
                 "instruction": use.instruction,

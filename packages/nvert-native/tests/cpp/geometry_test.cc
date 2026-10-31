@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 #include <cstddef>
+#include <numbers>
 #include <string>
 
 #include <gtest/gtest.h>
@@ -89,6 +90,129 @@ TEST(GeometryTest, FirstRectangleFillIsTheCandidate) {
   ASSERT_EQ(page.paints.size(), 2);
   EXPECT_TRUE(page.paints[1].has_bbox);
   EXPECT_EQ(page.paints[1].bbox, (Box{10, 10, 15, 15}));
+}
+
+TEST(GeometryTest, TextCoverageUsesFontBoxAndTextTransform) {
+  const std::string font =
+      "<< /Font << /F1 << /Subtype /Type1 /BaseFont /Helvetica >> >> >>";
+  const PageInterpretation page = Interpret(
+      "BT /F1 12 Tf (A) Tj 0 1 -1 0 0 0 Tm (A) Tj "
+      "1 1 0 1 0 0 Tm (A) Tj ET",
+      font);
+
+  ASSERT_EQ(page.text_coverage.size(), 3);
+  EXPECT_EQ(page.text_coverage[0].axis, "y");
+  EXPECT_DOUBLE_EQ(page.text_coverage[0].extent, 48);
+  EXPECT_EQ(page.text_coverage[1].axis, "x");
+  EXPECT_DOUBLE_EQ(page.text_coverage[1].extent, 48);
+  EXPECT_EQ(page.text_coverage[2].axis, "unknown");
+}
+
+TEST(GeometryTest, TextCoverageReadsDescriptorsAndCidOrientation) {
+  const std::string descriptor =
+      "<< /Font << /F1 << /Subtype /Type1 /FontDescriptor "
+      "<< /FontBBox [0 -200 1000 800] >> >> "
+      "/F2 << /Subtype /Type0 /Encoding /Identity-H "
+      "/DescendantFonts [<< /FontDescriptor "
+      "<< /FontBBox [0 -200 1000 800] >> >>] >> "
+      "/F3 << /Subtype /Type0 /Encoding /Identity-V "
+      "/DescendantFonts [<< /FontDescriptor "
+      "<< /FontBBox [0 -200 1000 800] >> >>] >> >> >>";
+  const PageInterpretation page = Interpret(
+      "BT /F1 12 Tf (A) Tj /F2 12 Tf <0041> Tj "
+      "/F3 12 Tf <0041> Tj ET",
+      descriptor);
+
+  ASSERT_EQ(page.text_coverage.size(), 3);
+  EXPECT_EQ(page.text_coverage[0].axis, "y");
+  EXPECT_DOUBLE_EQ(page.text_coverage[0].extent, 12);
+  EXPECT_EQ(page.text_coverage[1].axis, "y");
+  EXPECT_EQ(page.text_coverage[2].axis, "unknown");
+}
+
+TEST(GeometryTest, InvalidCidAndType3MetricsHaveUnknownCoverage) {
+  for (const std::string& font : {
+           std::string("/Subtype /Type0 /Encoding 1 /DescendantFonts [<< >>]"),
+           std::string(
+               "/Subtype /Type0 /Encoding /Identity-H /DescendantFonts 1"),
+           std::string(
+               "/Subtype /Type0 /Encoding /Identity-H /DescendantFonts []"),
+           std::string("/Subtype /Type0 /DescendantFonts [<< >>]"),
+       }) {
+    const PageInterpretation page = Interpret(
+        "BT /F1 12 Tf (A) Tj ET", "<< /Font << /F1 << " + font + " >> >> >>");
+    ASSERT_EQ(page.text_coverage.size(), 1);
+    EXPECT_EQ(page.text_coverage[0].axis, "unknown");
+  }
+  TestPdf pdf;
+  const QPDFObjectHandle font = pdf.Parse(
+      "<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1 1] "
+      "/CharProcs << >> /Encoding << /Differences [65 /A] >> >>");
+  font.getKey("/CharProcs")
+      .replaceKey("/A", pdf.Stream("1 0 d0 0 g 0 0 1 1 re f"));
+  const QPDFObjectHandle resources = pdf.Parse("<< /Font << >> >>");
+  resources.getKey("/Font").replaceKey("/F1", font);
+  pdf.AddPage({"BT /F1 12 Tf (A) Tj ET"}, resources);
+  const PageInterpretation page = pdf.Interpret();
+  ASSERT_EQ(page.text_coverage.size(), 1);
+  EXPECT_EQ(page.text_coverage[0].axis, "unknown");
+}
+
+TEST(GeometryTest, MalformedTextStateAndStrokeWidthLoseTheirProof) {
+  const PageInterpretation page = Interpret(
+      "BT /F1 12 Tf 1 2 Tm (A) Tj 1 0 0 1 0 0 Tm "
+      "0 Tz (A) Tj /Bad Tz (A) Tj ET 0 w 0 0 m 10 0 l S "
+      "-1 w 0 0 m 10 0 l S 0 M 0 0 m 10 0 l S",
+      "<< /Font << /F1 << /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+
+  ASSERT_EQ(page.text_coverage.size(), 3);
+  EXPECT_EQ(page.text_coverage[0].axis, "unknown");
+  EXPECT_EQ(page.text_coverage[1].axis, "unknown");
+  EXPECT_EQ(page.text_coverage[2].axis, "unknown");
+  ASSERT_EQ(page.paints.size(), 6);
+  EXPECT_FALSE(page.paints[3].has_bbox);
+  EXPECT_FALSE(page.paints[4].has_bbox);
+  EXPECT_FALSE(page.paints[5].has_bbox);
+  const PageInterpretation malformed = Interpret("/Bad w 0 0 m 10 0 l S");
+  ASSERT_EQ(malformed.paints.size(), 1);
+  EXPECT_FALSE(malformed.paints[0].has_bbox);
+}
+
+TEST(GeometryTest, StrokeBoundsIncludeWidthAndMiterLimit) {
+  const PageInterpretation page =
+      Interpret("2 w 1 M 0 50 m 100 50 l S 100 w 0 50 m 100 50 l S");
+
+  ASSERT_EQ(page.paints.size(), 2);
+  const double corner = std::numbers::sqrt2;
+  const Box first_bounds = {-corner, 50 - corner, 100 + corner, 50 + corner};
+  EXPECT_EQ(page.paints[0].bbox, first_bounds);
+  const double wide_radius = 50 * corner;
+  const Box wide_bounds = {-wide_radius, 50 - wide_radius, 100 + wide_radius,
+                           50 + wide_radius};
+  EXPECT_EQ(page.paints[1].bbox, wide_bounds);
+}
+
+TEST(GeometryTest, GraphicsStateSetsStrokeGeometry) {
+  const PageInterpretation page =
+      Interpret("/Wide gs 0 50 m 100 50 l S /Bad gs 0 50 m 100 50 l S",
+                "<< /ExtGState << /Wide << /LW 100 /ML 1 >> "
+                "/Bad << /LW /Invalid >> >> >>");
+
+  ASSERT_EQ(page.paints.size(), 2);
+  const double radius = 50 * std::numbers::sqrt2;
+  const Box wide_bounds = {-radius, 50 - radius, 100 + radius, 50 + radius};
+  EXPECT_EQ(page.paints[0].bbox, wide_bounds);
+  EXPECT_FALSE(page.paints[1].has_bbox);
+}
+
+TEST(GeometryTest, StrokedTextHasUnknownCoverage) {
+  const PageInterpretation page = Interpret(
+      "BT /F1 12 Tf 1 Tr (A) Tj 0 Tr (A) Tj ET",
+      "<< /Font << /F1 << /Subtype /Type1 /BaseFont /Helvetica >> >> >>");
+
+  ASSERT_EQ(page.text_coverage.size(), 2);
+  EXPECT_EQ(page.text_coverage[0].axis, "unknown");
+  EXPECT_EQ(page.text_coverage[1].axis, "y");
 }
 
 TEST(GeometryTest, TransformsComposeAndRestore) {
@@ -331,7 +455,8 @@ TEST(GeometryTest, GlyphMarksHaveUnknownGeometry) {
   TestPdf pdf;
   const QPDFObjectHandle font = pdf.Parse(
       "<< /Type /Font /Subtype /Type3 /CharProcs << >> "
-      "/Encoding << /Differences [97 /a] >> >>");
+      "/Encoding << /Differences [97 /a] >> "
+      "/FontBBox [0 0 1 1] /FontMatrix [1 0 0 1 0 0] >>");
   font.getKey("/CharProcs")
       .replaceKey("/a", pdf.Stream("1 0 d0 1 0 0 rg 0 0 1 1 re f"));
   const QPDFObjectHandle resources = pdf.Parse("<< /Font << >> >>");
@@ -342,6 +467,8 @@ TEST(GeometryTest, GlyphMarksHaveUnknownGeometry) {
   EXPECT_EQ(page.background.kind, "other");
   EXPECT_FALSE(page.background.geometry_known);
   EXPECT_FALSE(page.paints.at(0).has_bbox);
+  ASSERT_EQ(page.text_coverage.size(), 1);
+  EXPECT_EQ(page.text_coverage[0].axis, "y");
 }
 
 // A page with one indirect shading /S and, optionally, a Form /X that uses it.

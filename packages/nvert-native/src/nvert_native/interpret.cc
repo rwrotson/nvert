@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <numbers>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -62,8 +63,13 @@ struct GraphicsState {
   bool type3_font = false;
   // The selected Type 3 font dictionary when type3_font is set.
   QPDFObjectHandle font;
+  double font_size = 0.0;
+  double horizontal_scale = 1.0;
   // Geometry facts reported for background classification.
   Matrix ctm = kIdentity;
+  double line_width = 1.0;
+  double miter_limit = 10.0;
+  bool stroke_geometry_known = true;
   bool geometry_known = true;
   std::vector<ClipBox> clips;
   bool clipped = false;
@@ -1003,8 +1009,27 @@ class ContentInterpreter {
     }
   }
 
-  void ExecuteStateOnly(const std::string& /*op*/,
-                        std::size_t /*operator_span*/) {}
+  void ExecuteStateOnly(const std::string& op, std::size_t /*operator_span*/) {
+    if (op == "w" || op == "M") {
+      std::array<double, 1> value{};
+      if (!OperandNumbers(&value) || value[0] < (op == "M" ? 1.0 : 0.0)) {
+        current_.stroke_geometry_known = false;
+      } else if (op == "w") {
+        current_.line_width = value[0];
+      } else {
+        current_.miter_limit = value[0];
+      }
+    } else if (op == "Tm") {
+      if (!OperandNumbers(&text_matrix_)) text_geometry_known_ = false;
+    } else if (op == "Tz") {
+      std::array<double, 1> value{};
+      if (!OperandNumbers(&value)) {
+        text_geometry_known_ = false;
+      } else {
+        current_.horizontal_scale = value[0] / 100.0;
+      }
+    }
+  }
 
   // Tracks ri; other operands leave the intent unchanged.
   void ExecuteRenderingIntent(const std::string& /*op*/,
@@ -1137,8 +1162,10 @@ class ContentInterpreter {
 
   void ExecutePaint(const std::string& op, std::size_t operator_span) {
     const std::size_t start = in_path_ ? path_start_ : FirstSpan(operator_span);
-    const bool has_bbox =
+    bool has_bbox =
         in_path_ && path_valid_ && path_has_box_ && current_.geometry_known;
+    const bool clip_has_bbox = has_bbox;
+    Box paint_box = path_box_;
     if (!in_path_) ResetPath();
     in_path_ = false;
     if (op == "n") {
@@ -1153,8 +1180,22 @@ class ContentInterpreter {
     } else if (!fill) {
       kind = "path_stroke";
     }
-    AddPaint(kind, fill, stroke, start, operator_span, has_bbox, path_box_);
-    ApplyPendingClip(has_bbox);
+    if (stroke) {
+      const double radius =
+          current_.line_width *
+          std::max(std::numbers::sqrt2, current_.miter_limit) / 2.0;
+      const double dx = radius * std::hypot(current_.ctm[0], current_.ctm[2]);
+      const double dy = radius * std::hypot(current_.ctm[1], current_.ctm[3]);
+      has_bbox = has_bbox && current_.stroke_geometry_known &&
+                 current_.line_width > 0 && std::isfinite(dx) &&
+                 std::isfinite(dy);
+      if (has_bbox) {
+        paint_box = {paint_box[0] - dx, paint_box[1] - dy, paint_box[2] + dx,
+                     paint_box[3] + dy};
+      }
+    }
+    AddPaint(kind, fill, stroke, start, operator_span, has_bbox, paint_box);
+    ApplyPendingClip(clip_has_bbox);
   }
 
   // Intersects the clip bounds with a box; an empty result stays degenerate.
@@ -1367,6 +1408,10 @@ class ContentInterpreter {
             begin ? "nested BT" : "ET without BT");
     }
     in_text_ = begin;
+    if (begin) {
+      text_matrix_ = kIdentity;
+      text_geometry_known_ = true;
+    }
     // Text shown in modes 4 to 7 adds to the clipping path at ET.
     if (!begin && text_clip_) current_.clipped = true;
     text_clip_ = false;
@@ -1379,6 +1424,11 @@ class ContentInterpreter {
       return;
     }
     const QPDFObjectHandle font = Lookup("/Font", operands_[0].value);
+    const Operand& size_operand = operands_[1];
+    const std::string real = size_operand.kind == "integer"
+                                 ? size_operand.value + ".0"
+                                 : size_operand.value;
+    current_.font_size = QPDFObjectHandle::parse(real).getNumericValue();
     if (!font.isDictionary()) {
       // Viewers substitute a simple font; the text color still applies.
       SelectFont(QPDFObjectHandle::newNull());
@@ -1415,6 +1465,9 @@ class ContentInterpreter {
       Block("INVALID_CONTENT", operator_span, "text shown outside BT/ET");
     }
     if (current_.render_mode >= 4) text_clip_ = true;
+    if (current_.render_mode != 3 && current_.render_mode != 7 && !protected_) {
+      RecordTextCoverage(operator_span);
+    }
     if (current_.type3_font) {
       ShowType3(op, operator_span);
       return;
@@ -1425,6 +1478,104 @@ class ContentInterpreter {
     if (fill || stroke) {
       AddPaint("text", fill, stroke, FirstSpan(operator_span), operator_span);
     }
+  }
+
+  static bool ReadFontGeometry(QPDFObjectHandle font, Box* font_box,
+                               Matrix* font_matrix) {
+    if (font.isDictionary() &&
+        font.getKey("/Subtype").isNameAndEquals("/Type0")) {
+      const QPDFObjectHandle encoding = font.getKey("/Encoding");
+      const QPDFObjectHandle descendants = font.getKey("/DescendantFonts");
+      if (!encoding.isName() || !encoding.getName().ends_with("-H") ||
+          !descendants.isArray() || descendants.getArrayNItems() != 1) {
+        font = QPDFObjectHandle::newNull();
+      } else {
+        font = descendants.getArrayItem(0);
+      }
+    }
+    const QPDFObjectHandle descriptor = font.isDictionary()
+                                            ? font.getKey("/FontDescriptor")
+                                            : QPDFObjectHandle::newNull();
+    QPDFObjectHandle box_object = QPDFObjectHandle::newNull();
+    if (font.isDictionary() &&
+        font.getKey("/Subtype").isNameAndEquals("/Type3")) {
+      box_object = font.getKey("/FontBBox");
+    } else if (descriptor.isDictionary()) {
+      box_object = descriptor.getKey("/FontBBox");
+    }
+    bool known = font.isDictionary() && ReadBox(box_object, font_box);
+    if (!known && font.isDictionary()) {
+      const QPDFObjectHandle base = font.getKey("/BaseFont");
+      static const std::set<std::string> kCoreFonts = {"/Courier",
+                                                       "/Courier-Bold",
+                                                       "/Courier-Oblique",
+                                                       "/Courier-BoldOblique",
+                                                       "/Helvetica",
+                                                       "/Helvetica-Bold",
+                                                       "/Helvetica-Oblique",
+                                                       "/Helvetica-BoldOblique",
+                                                       "/Times-Roman",
+                                                       "/Times-Bold",
+                                                       "/Times-Italic",
+                                                       "/Times-BoldItalic",
+                                                       "/Symbol",
+                                                       "/ZapfDingbats"};
+      if (base.isName() && kCoreFonts.contains(base.getName())) {
+        *font_box = {-2000, -2000, 2000, 2000};
+        known = true;
+      }
+    }
+    *font_matrix = {0.001, 0, 0, 0.001, 0, 0};
+    if (font.isDictionary() &&
+        font.getKey("/Subtype").isNameAndEquals("/Type3")) {
+      known = known && font.hasKey("/FontMatrix") &&
+              ReadMatrix(font.getKey("/FontMatrix"), font_matrix);
+    }
+    return known;
+  }
+
+  void RecordTextCoverage(std::size_t operator_span) {
+    std::string axis = "unknown";
+    double extent = 0.0;
+    Box font_box{};
+    Matrix font_matrix{};
+    const bool known = ReadFontGeometry(current_.font, &font_box, &font_matrix);
+    const bool stroked_text =
+        current_.render_mode == 1 || current_.render_mode == 2 ||
+        current_.render_mode == 5 || current_.render_mode == 6;
+    if (known && !stroked_text && text_geometry_known_ &&
+        current_.geometry_known && std::isfinite(current_.font_size) &&
+        std::isfinite(current_.horizontal_scale)) {
+      const Matrix scale = {current_.font_size * current_.horizontal_scale,
+                            0,
+                            0,
+                            current_.font_size,
+                            0,
+                            0};
+      const Matrix matrix = Compose(
+          Compose(Compose(font_matrix, scale), text_matrix_), current_.ctm);
+      bool has_box = false;
+      Box bounds{};
+      for (const auto& [x, y] : {std::pair{font_box[0], font_box[1]},
+                                 std::pair{font_box[2], font_box[1]},
+                                 std::pair{font_box[2], font_box[3]},
+                                 std::pair{font_box[0], font_box[3]}}) {
+        Extend(matrix, x, y, &has_box, &bounds);
+      }
+      if (AllFinite(matrix) && AllFinite(bounds)) {
+        if (matrix[1] == 0 && bounds[3] > bounds[1]) {
+          axis = "y";
+          extent = bounds[3] - bounds[1];
+        } else if (matrix[0] == 0 && bounds[2] > bounds[0]) {
+          axis = "x";
+          extent = bounds[2] - bounds[0];
+        }
+      }
+    }
+    result_->text_coverage.push_back({.operator_span = operator_span,
+                                      .invocation = invocation_,
+                                      .axis = axis,
+                                      .extent = extent});
   }
 
   // The single-byte codes that a text-show operator shows, or false after
@@ -1758,6 +1909,18 @@ class ContentInterpreter {
     }
     RecordBlend(name, state, operator_span);
     ApplyTransparency(state);
+    for (const auto& [key, minimum, target] :
+         {std::tuple{"/LW", 0.0, &GraphicsState::line_width},
+          std::tuple{"/ML", 1.0, &GraphicsState::miter_limit}}) {
+      if (!state.hasKey(key)) continue;
+      const QPDFObjectHandle value = state.getKey(key);
+      if (!value.isNumber() || !std::isfinite(value.getNumericValue()) ||
+          value.getNumericValue() < minimum) {
+        current_.stroke_geometry_known = false;
+      } else {
+        current_.*target = value.getNumericValue();
+      }
+    }
     const QPDFObjectHandle intent = state.getKey("/RI");
     if (intent.isName()) current_.intent = IntentName(intent.getName());
     ApplyOverprint(state);
@@ -1771,6 +1934,7 @@ class ContentInterpreter {
         return;
       }
       SelectFont(font.getArrayItem(0));
+      current_.font_size = font.getArrayItem(1).getNumericValue();
     }
   }
 
@@ -1951,6 +2115,8 @@ class ContentInterpreter {
   std::size_t compatibility_depth_ = 0;
   bool in_path_ = false;
   bool in_text_ = false;
+  Matrix text_matrix_ = kIdentity;
+  bool text_geometry_known_ = true;
   // The current path's transformed bounds and shape.
   bool path_valid_ = false;
   bool path_has_box_ = false;

@@ -2497,6 +2497,11 @@ passing files, and one expected unsupported-color-space rejection, with no new f
 
 ### Stage 4: background operations
 
+Follow-up: text shows are now bounded across an axis perpendicular to their advance when the
+font box and text transform are known. An unknown or page-sized extent blocks `background`;
+stroked text remains unproven. Path strokes use bounds expanded by their width and miter limit,
+including values from ExtGState. The contract verifier calculates these facts independently.
+
 Implement conservative explicit-background proof, canvas prelude generation, inversion canvas
 defaults, and `--canvas preserve` at the service-policy level.
 

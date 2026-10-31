@@ -177,6 +177,7 @@ NB_MODULE(_core, module) {
   using nvert_native::PaintUse;
   using nvert_native::ReaderSummary;
   using nvert_native::ShadingUse;
+  using nvert_native::TextCoverage;
 
   nb::class_<ReaderSummary>(module, "ReaderSummary")
       .def_ro("pdf_version", &ReaderSummary::pdf_version)
@@ -227,6 +228,11 @@ NB_MODULE(_core, module) {
       .def_ro("invocation", &PaintUse::invocation)
       .def_ro("has_bbox", &PaintUse::has_bbox)
       .def_ro("bbox", &PaintUse::bbox);
+  nb::class_<TextCoverage>(module, "TextCoverage")
+      .def_ro("operator_span", &TextCoverage::operator_span)
+      .def_ro("invocation", &TextCoverage::invocation)
+      .def_ro("axis", &TextCoverage::axis)
+      .def_ro("extent", &TextCoverage::extent);
   nb::class_<ShadingUse>(module, "ShadingUse")
       .def_ro("instruction", &ShadingUse::instruction)
       .def_ro("kind", &ShadingUse::kind)
@@ -311,6 +317,7 @@ NB_MODULE(_core, module) {
       .def_ro("invocations", &PageInterpretation::invocations)
       .def_ro("color_ops", &PageInterpretation::color_ops)
       .def_ro("paints", &PageInterpretation::paints)
+      .def_ro("text_coverage", &PageInterpretation::text_coverage)
       .def_ro("shadings", &PageInterpretation::shadings)
       .def_ro("blends", &PageInterpretation::blends)
       .def_ro("blockers", &PageInterpretation::blockers)

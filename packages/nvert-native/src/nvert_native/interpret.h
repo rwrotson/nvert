@@ -155,6 +155,15 @@ struct PaintUse {
   Box bbox;
 };
 
+// A sufficient bound on a text show's extent across one page axis.
+// An unknown axis cannot establish that the text leaves the page visible.
+struct TextCoverage {
+  std::size_t operator_span;
+  std::size_t invocation;
+  std::string axis;
+  double extent;
+};
+
 // One direct shading or shading-pattern use in an interpreted invocation.
 struct ShadingUse {
   std::size_t instruction;
@@ -206,6 +215,7 @@ struct PageInterpretation {
   std::vector<Invocation> invocations;
   std::vector<ColorOp> color_ops;
   std::vector<PaintUse> paints;
+  std::vector<TextCoverage> text_coverage;
   std::vector<ShadingUse> shadings;
   std::vector<BlendUse> blends;
   // At most kMaxRecordedBlockers entries; blocker_count counts all of them.

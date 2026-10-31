@@ -45,6 +45,12 @@ class PaintUse:
     has_bbox: bool
     bbox: list[float]
 
+class TextCoverage:
+    operator_span: int
+    invocation: int
+    axis: str
+    extent: float
+
 class ShadingUse:
     instruction: int
     kind: str
@@ -122,6 +128,7 @@ class PageInterpretation:
     invocations: list[Invocation]
     color_ops: list[ColorOp]
     paints: list[PaintUse]
+    text_coverage: list[TextCoverage]
     shadings: list[ShadingUse]
     blends: list[BlendUse]
     blockers: list[Blocker]

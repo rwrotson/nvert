@@ -14,7 +14,7 @@ type _FloatBox = tuple[float, float, float, float]
 
 # A proof tolerates gaps of this many default user space units, far below a device pixel.
 COVER_TOLERANCE = 1e-3
-_FILL_KINDS = frozenset({"path_fill", "path_fill_stroke", "stencil_mask"})
+_FILL_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask"})
 _CANVAS_GROUP_SPACES = frozenset({"/DeviceRGB", "/DeviceGray"})
 # Black and white survive the conversion into these spaces and back to the screen.
 _CONVERTED_GROUP_SPACES = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
@@ -112,7 +112,7 @@ def _proof_failure(page: NativePage, box: _FloatBox) -> str | None:
 def _hides_page(page: NativePage, invocation: int, bbox: _FloatBox | None, box: _FloatBox) -> bool:
     """Report whether a mark outside glyphs and annotations may cover the visible box."""
     owner = page.invocations[invocation]
-    # Glyph geometry is unknown, but glyphs are small; they never hide a background.
+    # Text shows have separate cross-axis coverage records, including Type 3 glyphs.
     # Annotations draw above the page and are recolored with it; they never hide it.
     if owner.kind == "type3_glyph" or owner.annotation:
         return False
@@ -140,6 +140,16 @@ def _covering_marks(page: NativePage, box: _FloatBox, proven: int | None) -> lis
         (image.operator_span, "an opaque image may cover the page")
         for image in page.images
         if image.opaque and _hides_page(page, image.invocation, image.bbox, box)
+    )
+    marks.extend(
+        (use.operator_span, "text may cover the page")
+        for use in page.text_coverage
+        if not page.invocations[use.invocation].annotation
+        and (
+            use.axis == "unknown"
+            or use.extent
+            >= (box[2] - box[0] if use.axis == "x" else box[3] - box[1]) - COVER_TOLERANCE
+        )
     )
     return sorted(marks)
 

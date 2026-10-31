@@ -292,6 +292,7 @@ _PAGE_FIELDS = frozenset(
         "invocations",
         "color_ops",
         "paints",
+        "text_coverage",
         "shadings",
         "blends",
         "blockers",
@@ -367,6 +368,16 @@ class IsolatedPaint:
     # Overprint is enabled for the channel when the paint runs.
     fill_overprint: bool = False
     stroke_overprint: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class IsolatedTextCoverage:
+    """Bound one text show across a page axis when its font metrics permit it."""
+
+    operator_span: int
+    invocation: int
+    axis: str
+    extent: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -497,6 +508,7 @@ class IsolatedPage:
     images: tuple[IsolatedImage, ...] = ()
     shadings: tuple[IsolatedShading, ...] = ()
     blends: tuple[IsolatedBlend, ...] = ()
+    text_coverage: tuple[IsolatedTextCoverage, ...] = ()
 
 
 def _interpret_command(
@@ -1154,6 +1166,22 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         _parse_paint(record, page, ops)
         for record in _records(value["paints"], "paints", len(spans))
     )
+    text_coverage = []
+    for record in _records(value["text_coverage"], "text_coverage", len(spans)):
+        operator_span = _integer(record, "operator_span", 0, len(spans) - 1)
+        invocation = _integer(record, "invocation", 0, len(invocations) - 1)
+        axis = _label(record, "axis", frozenset({"x", "y", "unknown"}))
+        extent = _floats(record, "extent", 1)[0]
+        if (
+            spans[operator_span].raw not in _CALLER_OPERATORS["type3_glyph"]
+            or not invocations[invocation].first_span
+            <= operator_span
+            < invocations[invocation].end_span
+            or (axis == "unknown") != (extent == 0)
+            or extent < 0
+        ):
+            raise _protocol("invalid worker text coverage")
+        text_coverage.append(IsolatedTextCoverage(operator_span, invocation, axis, extent))
     shadings = tuple(
         _parse_shading(record, page)
         for record in _records(value["shadings"], "shadings", len(spans))
@@ -1180,6 +1208,7 @@ def _parse_page(value: dict[str, object], policy: WorkerPolicy, page_index: int)
         spans=spans,
         color_ops=ops,
         paints=paints,
+        text_coverage=tuple(text_coverage),
         blockers=blockers,
         blocker_count=blocker_count,
         images_skipped=images_skipped,

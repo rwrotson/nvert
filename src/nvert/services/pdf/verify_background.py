@@ -20,7 +20,9 @@ IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 _GAP = 1e-3
 # Canvas operands are written exactly; pypdf parses them as floats.
 _OPERAND_TOLERANCE = 1e-6
-_COVERING_KINDS = frozenset({"path_fill", "path_fill_stroke", "stencil_mask", "shading"})
+_COVERING_KINDS = frozenset(
+    {"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask", "shading"}
+)
 # Page group spaces that show any canvas color exactly, that convert only black and white
 # exactly, and that show only gray.
 _EXACT_GROUP_SPACES = frozenset({"/DeviceRGB", "/DeviceGray"})
@@ -195,6 +197,7 @@ class Marks:
 
     first: FirstMark | None = None
     marks: list[Mark] = field(default_factory=list)
+    text_coverage: list[tuple[str, float]] = field(default_factory=list)
 
 
 def _inside(corners: list[tuple[float, float]], point: tuple[float, float]) -> bool:
@@ -259,7 +262,10 @@ def classify(marks: Marks, geometry: PageGeometry | None) -> tuple[Classificatio
     box = tuple(float(value) for value in geometry.crop_box)
     visible: FloatBox = (box[0], box[1], box[2], box[3])
     proven = _proven(marks.first, visible)
+    if _text_may_cover(marks.text_coverage, visible):
+        return "ambiguous", None
     for mark in marks.marks:
+        # Type 3 glyphs are accounted for by their enclosing text show.
         if mark.glyph or mark.paint == proven:
             continue
         # A shading fills its whole clip; images hide the page only when opaque.
@@ -270,6 +276,15 @@ def classify(marks: Marks, geometry: PageGeometry | None) -> tuple[Classificatio
         if mark.bounds is None or _bounds_contain(mark.bounds, visible):
             return "ambiguous", None
     return ("explicit", proven) if proven is not None else ("implicit", None)
+
+
+def _text_may_cover(coverage: list[tuple[str, float]], visible: FloatBox) -> bool:
+    """Report whether a text show lacks a proof of a visible page strip."""
+    for axis, extent in coverage:
+        dimension = visible[2] - visible[0] if axis == "x" else visible[3] - visible[1]
+        if axis == "unknown" or extent >= dimension - _GAP:
+            return True
+    return False
 
 
 def check_canvas_group(geometry: PageGeometry, color: tuple[int, int, int]) -> None:

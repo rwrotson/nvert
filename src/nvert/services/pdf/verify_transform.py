@@ -1,5 +1,6 @@
 import hashlib
 import itertools
+import math
 import re
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
@@ -172,8 +173,14 @@ class _State:
     render_mode: int = 0
     # The selected font when it is a Type 3 font.
     font: DictionaryObject | None = None
+    font_object: DictionaryObject | None = None
+    font_size: float = 0.0
+    horizontal_scale: float = 1.0
     # Geometry facts for background classification.
     ctm: Matrix = IDENTITY
+    line_width: float = 1.0
+    miter_limit: float = 10.0
+    stroke_geometry_known: bool = True
     known: bool = True
     clips: tuple[tuple[Matrix, tuple[float, float, float, float]], ...] = ()
     clipped: bool = False
@@ -212,6 +219,8 @@ class _Scope:
     path: PathShape = field(default_factory=PathShape)
     pending_clip: bool = False
     text_clip: bool = False
+    text_matrix: Matrix = IDENTITY
+    text_geometry_known: bool = True
     # Open marked-content sequences; True for optional content.
     marked: list[bool] = field(default_factory=list)
 
@@ -436,6 +445,137 @@ def _four(value: object) -> tuple[float, float, float, float] | None:
     return None if items is None else (items[0], items[1], items[2], items[3])
 
 
+_CORE_FONTS = frozenset(
+    {
+        "/Courier",
+        "/Courier-Bold",
+        "/Courier-Oblique",
+        "/Courier-BoldOblique",
+        "/Helvetica",
+        "/Helvetica-Bold",
+        "/Helvetica-Oblique",
+        "/Helvetica-BoldOblique",
+        "/Times-Roman",
+        "/Times-Bold",
+        "/Times-Italic",
+        "/Times-BoldItalic",
+        "/Symbol",
+        "/ZapfDingbats",
+    }
+)
+
+
+def _horizontal_font(font: DictionaryObject) -> DictionaryObject | None:
+    """Resolve a horizontal CID font to the dictionary holding its metrics."""
+    subtype = resolved_get(font, "/Subtype")
+    if subtype != "/Type0":
+        return font
+    encoding = resolved_get(font, "/Encoding")
+    descendants = resolved_get(font, "/DescendantFonts")
+    if (
+        not isinstance(encoding, NameObject)
+        or not str(encoding).endswith("-H")
+        or not isinstance(descendants, ArrayObject)
+        or len(descendants) != 1
+    ):
+        return None
+    return _dictionary(descendants[0])
+
+
+def _font_geometry(
+    font: DictionaryObject,
+) -> tuple[tuple[float, float, float, float], Matrix] | None:
+    """Return a declared font box and matrix suitable for a conservative proof."""
+    subtype = resolved_get(font, "/Subtype")
+    resolved_font = _horizontal_font(font)
+    if resolved_font is None:
+        return None
+    descriptor = _dictionary(resolved_get(resolved_font, "/FontDescriptor"))
+    box = _four(resolved_get(resolved_font, "/FontBBox")) if subtype == "/Type3" else None
+    if box is None and descriptor is not None:
+        box = _four(resolved_get(descriptor, "/FontBBox"))
+    base = resolved_get(resolved_font, "/BaseFont")
+    if box is None and isinstance(base, NameObject) and base in _CORE_FONTS:
+        box = (-2000.0, -2000.0, 2000.0, 2000.0)
+    font_matrix = (
+        _six(resolved_get(resolved_font, "/FontMatrix"))
+        if subtype == "/Type3"
+        else (0.001, 0.0, 0.0, 0.001, 0.0, 0.0)
+    )
+    if box is None or font_matrix is None:
+        return None
+    return box, font_matrix
+
+
+def _text_coverage(scope: _Scope, state: _State) -> tuple[str, float]:
+    """Bound a horizontal text run across an axis perpendicular to its advance."""
+    if (
+        state.font_object is None
+        or state.render_mode in _STROKE_MODES
+        or not scope.text_geometry_known
+        or not state.known
+    ):
+        return "unknown", 0.0
+    geometry = _font_geometry(state.font_object)
+    if geometry is None:
+        return "unknown", 0.0
+    box, font_matrix = geometry
+    scale: Matrix = (state.font_size * state.horizontal_scale, 0.0, 0.0, state.font_size, 0.0, 0.0)
+    matrix = compose(compose(compose(font_matrix, scale), scope.text_matrix), state.ctm)
+    bounds = box_bounds(matrix, box) if finite(matrix) else None
+    if bounds is None or not finite(bounds):
+        return "unknown", 0.0
+    if matrix[1] == 0 and bounds[3] > bounds[1]:
+        return "y", bounds[3] - bounds[1]
+    if matrix[0] == 0 and bounds[2] > bounds[0]:
+        return "x", bounds[2] - bounds[0]
+    return "unknown", 0.0
+
+
+def _text_stroke_state(
+    scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes
+) -> bool:
+    """Track the state needed to bound text or stroked paths."""
+    if operator == b"Tm":
+        values = numbers(operands, 6)
+        if values is None:
+            scope.text_geometry_known = False
+        else:
+            scope.text_matrix = _matrix(values)
+    elif operator == b"Tz":
+        values = numbers(operands, 1)
+        if values is None:
+            scope.text_geometry_known = False
+        else:
+            state.horizontal_scale = values[0] / 100
+    elif operator in {b"w", b"M"}:
+        values = numbers(operands, 1)
+        if values is None or values[0] < (1 if operator == b"M" else 0):
+            state.stroke_geometry_known = False
+        elif operator == b"w":
+            state.line_width = values[0]
+        else:
+            state.miter_limit = values[0]
+    else:
+        return False
+    return True
+
+
+def _graphics_stroke_state(state: _State, graphics: DictionaryObject) -> None:
+    """Read stroke dimensions supplied by an extended graphics state."""
+    for key, minimum in (("/LW", 0.0), ("/ML", 1.0)):
+        value = resolved_get(graphics, key)
+        if value is None:
+            continue
+        parsed = numbers([value], 1) if isinstance(value, PdfObject) else None
+        if parsed is None or parsed[0] < minimum:
+            state.stroke_geometry_known = False
+        elif key == "/LW":
+            state.line_width = parsed[0]
+        else:
+            state.miter_limit = parsed[0]
+
+
 def _geometry(scope: _Scope, state: _State, operands: list[PdfObject], operator: bytes) -> bool:
     """Track geometry state; return True for an operator that only affects it."""
     if operator == b"cm":
@@ -445,6 +585,8 @@ def _geometry(scope: _Scope, state: _State, operands: list[PdfObject], operator:
             state.ctm = ctm
         else:
             state.known = False
+    elif _text_stroke_state(scope, state, operands, operator):
+        pass
     elif operator in _PATH_CONSTRUCTION:
         scope.path.add(state.ctm, operator, operands)
     elif operator in {b"W", b"W*"}:
@@ -466,6 +608,9 @@ def _sequence(scope: _Scope, state: _State, operands: list[PdfObject], operator:
         # Text shown in modes 4 to 7 adds to the clipping path at ET.
         state.clipped = state.clipped or (operator == b"ET" and scope.text_clip)
         scope.text_clip = False
+        if operator == b"BT":
+            scope.text_matrix = IDENTITY
+            scope.text_geometry_known = True
     else:
         return False
     return True
@@ -664,7 +809,10 @@ class _PageModel:
         if operator == b"Tr" and len(operands) == 1 and isinstance(operands[0], NumberObject):
             state.render_mode = int(operands[0])
         elif operator == b"Tf" and operands:
-            state.font = _type3_font(_resource(scope.resources, "/Font", operands[0]))
+            state.font_object = _dictionary(_resource(scope.resources, "/Font", operands[0]))
+            state.font = _type3_font(state.font_object)
+            size = numbers(operands[1:], 1)
+            state.font_size = size[0] if size is not None else 0.0
         elif operator == b"gs" and len(operands) == 1:
             self._graphics_state(scope, state, operands[0])
         elif operator == b"d1" and scope.glyph:
@@ -725,6 +873,24 @@ class _PageModel:
         if operator in _PATH_PAINTS:
             kind, fill, stroke = _PATH_PAINTS[operator]
             bounds, single = scope.path.close(known=state.known)
+            if stroke:
+                radius = state.line_width * max(math.sqrt(2.0), state.miter_limit) / 2
+                dx = radius * math.hypot(state.ctm[0], state.ctm[2])
+                dy = radius * math.hypot(state.ctm[1], state.ctm[3])
+                if (
+                    bounds is None
+                    or not state.stroke_geometry_known
+                    or state.line_width <= 0
+                    or not finite((dx, dy))
+                ):
+                    bounds = None
+                else:
+                    bounds = (
+                        bounds[0] - dx,
+                        bounds[1] - dy,
+                        bounds[2] + dx,
+                        bounds[3] + dy,
+                    )
             paint = (state.fill if fill else None, state.stroke if stroke else None)
             self._add(scope, state, kind, *paint, bounds=bounds, single=single)
         elif operator == b"n":
@@ -860,9 +1026,13 @@ class _PageModel:
             raise fail("missing graphics state")
         self._blend_state(scope, graphics, name)
         _apply_transparency(state, graphics)
+        _graphics_stroke_state(state, graphics)
         font = resolved_get(graphics, "/Font")
         if isinstance(font, ArrayObject) and font:
+            state.font_object = _dictionary(font[0])
             state.font = _type3_font(font[0])
+            size = numbers(font[1:2], 1)
+            state.font_size = size[0] if size is not None else 0.0
         mask = _dictionary(resolved_get(graphics, "/SMask"))
         if mask is None:
             return
@@ -923,6 +1093,8 @@ class _PageModel:
             raise fail("text inside a Type 3 glyph")
         if state.render_mode >= _CLIPPING_TEXT_MODE:
             scope.text_clip = True
+        if state.render_mode not in {3, 7} and not scope.protected and not self._annotations:
+            self.marks.text_coverage.append(_text_coverage(scope, state))
         if state.font is None:
             mode = state.render_mode
             fill = state.fill if mode in _FILL_MODES else None

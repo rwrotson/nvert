@@ -219,7 +219,7 @@ def test_unprovable_covering_fills_are_ambiguous(source: bytes) -> None:
     [
         _pdf(b"0 0 1 1 re f 1 g 0 0 50 50 re f"),
         _pdf(b"1 g 0 0 99 100 re f"),
-        _pdf(b"1 g 0 0 100 100 re S"),
+        _pdf(b"1 g 10 10 m 20 20 l S"),
         _pdf(),
     ],
     ids=["small", "narrow", "stroke", "empty"],
@@ -227,6 +227,139 @@ def test_unprovable_covering_fills_are_ambiguous(source: bytes) -> None:
 def test_pages_without_a_covering_fill_show_the_canvas(source: bytes) -> None:
     assert _kind(source) == "implicit"
     _verified(source, plan_bytes(source, Background(_GRAY)))
+
+
+def _font_resources(_: pikepdf.Pdf) -> pikepdf.Dictionary:
+    font = pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1)
+    font.BaseFont = pikepdf.Name.Helvetica
+    return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+
+@pytest.mark.parametrize(("size", "kind"), [(12, "implicit"), (100, "ambiguous")])
+def test_text_height_controls_background_coverage(size: int, kind: str) -> None:
+    source = _pdf(
+        b"BT /F1 " + str(size).encode() + b" Tf 1 0 0 1 0 0 Tm (A) Tj ET",
+        resources=_font_resources,
+    )
+
+    assert _kind(source) == kind
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def test_text_without_proven_font_bounds_is_ambiguous() -> None:
+    def resources(_: pikepdf.Pdf) -> pikepdf.Dictionary:
+        font = pikepdf.Dictionary(Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1)
+        font.BaseFont = pikepdf.Name.Custom
+        return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+    source = _pdf(b"BT /F1 12 Tf (A) Tj ET", resources=resources)
+
+    assert _kind(source) == "ambiguous"
+    _verified(source, plan_bytes(source, Invert()))
+
+
+@pytest.mark.parametrize(
+    ("matrix", "kind"), [(b"0 1 -1 0 0 0", "implicit"), (b"1 1 0 1 0 0", "ambiguous")]
+)
+def test_text_transform_requires_a_bounded_cross_axis(matrix: bytes, kind: str) -> None:
+    source = _pdf(b"BT /F1 12 Tf " + matrix + b" Tm (A) Tj ET", resources=_font_resources)
+
+    assert _kind(source) == kind
+    _verified(source, plan_bytes(source, Invert()))
+
+
+@pytest.mark.parametrize(
+    ("encoding", "kind"), [("/Identity-H", "implicit"), ("/Identity-V", "ambiguous")]
+)
+def test_cid_text_coverage_uses_horizontal_metrics(encoding: str, kind: str) -> None:
+    def resources(_: pikepdf.Pdf) -> pikepdf.Dictionary:
+        descriptor = pikepdf.Dictionary(FontBBox=pikepdf.Array([0, -200, 1000, 800]))
+        descendant = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.CIDFontType2,
+            FontDescriptor=descriptor,
+        )
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type0,
+            Encoding=pikepdf.Name(encoding),
+            DescendantFonts=pikepdf.Array([descendant]),
+        )
+        return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+    source = _pdf(b"BT /F1 12 Tf <0041> Tj ET", resources=resources)
+
+    assert _kind(source) == kind
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def test_custom_font_descriptor_bounds_small_text() -> None:
+    def resources(_: pikepdf.Pdf) -> pikepdf.Dictionary:
+        font = pikepdf.Dictionary(
+            Type=pikepdf.Name.Font,
+            Subtype=pikepdf.Name.Type1,
+            BaseFont=pikepdf.Name.Custom,
+            FontDescriptor=pikepdf.Dictionary(FontBBox=pikepdf.Array([0, -200, 1000, 800])),
+        )
+        return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+    source = _pdf(b"BT /F1 12 Tf (A) Tj ET", resources=resources)
+
+    assert _kind(source) == "implicit"
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def test_wide_stroke_may_hide_the_background() -> None:
+    source = _pdf(b"100 w 0 50 m 100 50 l S")
+
+    assert _kind(source) == "ambiguous"
+
+
+def test_graphics_state_line_width_may_hide_the_background() -> None:
+    source = _pdf(b"/S gs 0 50 m 100 50 l S", resources=_state(LW=100, ML=1))
+
+    assert _kind(source) == "ambiguous"
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def test_invalid_graphics_state_stroke_width_is_ambiguous() -> None:
+    source = _pdf(b"/S gs 0 50 m 100 50 l S", resources=_state(LW=pikepdf.Name.Invalid))
+
+    assert _kind(source) == "ambiguous"
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def test_stroked_text_has_unproven_coverage() -> None:
+    source = _pdf(b"BT /F1 12 Tf 1 Tr (A) Tj ET", resources=_font_resources)
+
+    assert _kind(source) == "ambiguous"
+    _verified(source, plan_bytes(source, Invert()))
+
+
+def _type3_resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+    font = pikepdf.Dictionary(
+        Type=pikepdf.Name.Font,
+        Subtype=pikepdf.Name.Type3,
+        FontBBox=pikepdf.Array([0, 0, 1, 1]),
+        FontMatrix=pikepdf.Array([1, 0, 0, 1, 0, 0]),
+        CharProcs=pikepdf.Dictionary(A=pdf.make_stream(b"1 0 d0 0 g 0 0 1 1 re f")),
+        Encoding=pikepdf.Dictionary(Differences=pikepdf.Array([65, pikepdf.Name.A])),
+        FirstChar=65,
+        LastChar=65,
+        Widths=pikepdf.Array([1]),
+    )
+    return pikepdf.Dictionary(Font=pikepdf.Dictionary(F1=font))
+
+
+@pytest.mark.parametrize(("size", "kind"), [(12, "implicit"), (100, "ambiguous")])
+def test_type3_text_coverage_uses_each_show(size: int, kind: str) -> None:
+    source = _pdf(
+        b"BT /F1 " + str(size).encode() + b" Tf 1 0 0 1 0 0 Tm (A) Tj 0 -20 Td (A) Tj ET",
+        resources=_type3_resources,
+    )
+
+    assert _kind(source) == kind
+    _verified(source, plan_bytes(source, Invert()))
 
 
 @pytest.mark.parametrize(
@@ -797,6 +930,14 @@ def test_contract_layer_rejects_an_ambiguous_background_plan() -> None:
     source = _pdf(b"0 g 1 1 1 1 re f 1 g 0 0 100 100 re f")
     plan = plan_bytes(source, _PRESERVE)
     forged = replace(plan, operation=Background(_GRAY), revisions=(), affected_pages=())
+
+    assert "ambiguous" in _contract_failure(source, forged, source)
+
+
+def test_contract_layer_rejects_a_background_under_large_text() -> None:
+    source = _pdf(b"BT /F1 100 Tf (A) Tj ET", resources=_font_resources)
+    plan = plan_bytes(source, Background(_GRAY))
+    forged = replace(plan, blockers=())
 
     assert "ambiguous" in _contract_failure(source, forged, source)
 
