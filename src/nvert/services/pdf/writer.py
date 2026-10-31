@@ -531,7 +531,9 @@ def _inherited_resources(snapshot: _SourceSnapshot, page: ObjectRef) -> bytes | 
 
 def _owner_resources(snapshot: _SourceSnapshot, owner: ObjectRef) -> _RawEntries:
     """Return the raw entries of a page's effective or a Form's own resource dictionary."""
-    if owner in snapshot.forms:
+    if owner in snapshot.forms or (
+        owner in snapshot.content_streams and owner not in snapshot.pages
+    ):
         resources = _entry(_object_entries(snapshot, owner), "/Resources")
     elif owner in snapshot.pages:
         resources = _inherited_resources(snapshot, owner)
@@ -542,8 +544,17 @@ def _owner_resources(snapshot: _SourceSnapshot, owner: ObjectRef) -> _RawEntries
     return _dictionary_entries(snapshot, resources, 0)
 
 
-def _resource_copy(snapshot: _SourceSnapshot, copy: ResourceCopy) -> generic.DictionaryObject:
-    entries = _owner_resources(snapshot, copy.owner)
+def _resource_copy(
+    snapshot: _SourceSnapshot,
+    copy: ResourceCopy,
+    resource_revisions: dict[ObjectRef, bytes] | None = None,
+) -> generic.DictionaryObject:
+    revised = (resource_revisions or {}).get(copy.owner)
+    entries = (
+        _dictionary_entries(snapshot, revised, 0)
+        if revised is not None
+        else _owner_resources(snapshot, copy.owner)
+    )
     replaced: dict[str, generic.PdfObject] = {}
     for category_name, bindings in (
         ("/XObject", {name: _reference(ref) for name, ref in copy.bindings}),
@@ -624,7 +635,10 @@ def _canvas_stream(canvas: PageCanvas) -> generic.StreamObject:
 
 
 def _new_objects(
-    snapshot: _SourceSnapshot, isolation: ResourceIsolation, canvases: Sequence[PageCanvas]
+    snapshot: _SourceSnapshot,
+    isolation: ResourceIsolation,
+    canvases: Sequence[PageCanvas],
+    object_revisions: Sequence[ObjectRevision] = (),
 ) -> tuple[_Objects, _Objects]:
     """Build the new objects in allocation order and the updated page dictionaries."""
     if not isolation.empty and snapshot.inventory.encrypted:
@@ -634,10 +648,15 @@ def _new_objects(
     if refs != expected:
         raise WriterError(RejectionCode.INVALID_PLAN, "new object numbers differ from the plan")
     created: dict[ObjectRef, generic.PdfObject] = {}
+    resource_revisions = {
+        revision.ref: revision.entries[0][1]
+        for revision in object_revisions
+        if len(revision.entries) == 1 and revision.entries[0][0] == "/Resources"
+    }
     for clone in isolation.clones:
         created[clone.new] = _clone_stream(snapshot, clone)
     for copy in isolation.copies:
-        created[copy.new] = _resource_copy(snapshot, copy)
+        created[copy.new] = _resource_copy(snapshot, copy, resource_revisions)
     for canvas in canvases:
         created[canvas.stream] = _canvas_stream(canvas)
     return [(ref, created[ref]) for ref in refs], _page_updates(snapshot, isolation, canvases)
@@ -871,7 +890,7 @@ def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-onl
             raise WriterError(RejectionCode.INVALID_PLAN, "object revisions overlap")
         stream_entries = _content_resource_entries(snapshot, object_revisions)
         edits = _content_edits(snapshot, revisions, stream_entries)
-        added, replaced = _new_objects(snapshot, isolation, canvases)
+        added, replaced = _new_objects(snapshot, isolation, canvases, object_revisions)
         remaining = [item for item in object_revisions if item.ref not in snapshot.content_streams]
         if {item.ref for item in remaining} & {ref for ref, _ in replaced}:
             raise WriterError(RejectionCode.INVALID_PLAN, "object revisions overlap")

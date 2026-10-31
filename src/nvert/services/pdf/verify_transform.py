@@ -903,6 +903,8 @@ class _PageModel:
         binding = (
             (ObjectRef(resource_ref.idnum, resource_ref.generation), str(name))
             if identity.number == 0 and isinstance(resource_ref, IndirectObject)
+            else (self._active[-1], str(name))
+            if identity.number == 0 and self._active
             else None
         )
         self.shadings.append(_Shading(identity, "shading", shading, scope.protected, binding))
@@ -1874,6 +1876,7 @@ def _record_selected_shading(
     selected_refs.update(_shading_refs(before))
     if after.direct_binding is not None:
         selected_direct.add(after.direct_binding)
+        selected_refs.add(after.direct_binding[0])
 
 
 def _check_page_shadings(
@@ -2083,7 +2086,7 @@ def _check_stream_blend_revisions(
         if {name for name, _ in revision.entries} != {"/Resources"}:
             continue
         ref = revision.ref
-        if not swaps or ref not in streams or ref in protected:
+        if ref not in streams or ref in protected:
             raise fail("resource revision is outside inverted content")
         before = _dictionary(IndirectObject(ref.number, ref.generation, decoders[0].reader))
         after = _dictionary(IndirectObject(ref.number, ref.generation, decoders[1].reader))
@@ -2091,6 +2094,19 @@ def _check_stream_blend_revisions(
         second = _dictionary(resolved_get(after, "/Resources")) if after is not None else None
         if first is None or second is None:
             raise fail("revised resources are not dictionaries")
+        if "/Shading" in first and not _same_raw_entry(
+            first.raw_get("/Shading"), second.raw_get("/Shading")
+        ):
+            if set(first) != set(second) or any(
+                not _same_raw_entry(first.raw_get(key), second.raw_get(key))
+                for key in first
+                if key != "/Shading"
+            ):
+                raise fail("appearance shading resources changed outside shadings")
+            revised.add(ref)
+            continue
+        if not swaps:
+            raise fail("blend resource revision is outside inverted content")
         _check_resource_blends(first, second, swaps=swaps)
         revised.add(ref)
     return revised

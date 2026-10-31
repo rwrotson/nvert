@@ -31,7 +31,7 @@ from nvert.services.pdf import writer as writer_module
 from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import VerificationError, WriterError
 from nvert.services.pdf.report import transform_report
-from nvert.services.pdf.types import InspectionPolicy, ObjectRef, PageCanvas
+from nvert.services.pdf.types import InspectionPolicy, ObjectRef, ObjectRevision, PageCanvas
 from nvert.services.pdf.verify import (
     _effective_resources,
     _marks_structure,
@@ -678,10 +678,11 @@ def test_byte_layer_rejects_an_extra_new_object(monkeypatch: pytest.MonkeyPatch)
         snapshot: writer_module._SourceSnapshot,
         isolation: ResourceIsolation,
         canvases: Sequence[PageCanvas],
+        object_revisions: Sequence[ObjectRevision],
     ) -> tuple[
         list[tuple[ObjectRef, generic.PdfObject]], list[tuple[ObjectRef, generic.PdfObject]]
     ]:
-        added, pages = original(snapshot, isolation, canvases)
+        added, pages = original(snapshot, isolation, canvases, object_revisions)
         last = added[-1][0]
         return [*added, (ObjectRef(last.number + 1, 0), writer_module._RawValue(b"null"))], pages
 
@@ -727,9 +728,13 @@ def test_byte_layer_rejects_a_copy_with_an_extra_rebinding(
     plan = plan_bytes(source, _RED_TO_BLUE, _TEXT_ONLY)
     original = writer_module._resource_copy
 
-    def rebind_more(snapshot: writer_module._SourceSnapshot, copy: ResourceCopy) -> object:
+    def rebind_more(
+        snapshot: writer_module._SourceSnapshot,
+        copy: ResourceCopy,
+        resource_revisions: dict[ObjectRef, bytes],
+    ) -> object:
         extra = (*copy.bindings, ("/Other", copy.bindings[0][1]))
-        return original(snapshot, replace(copy, bindings=extra))
+        return original(snapshot, replace(copy, bindings=extra), resource_revisions)
 
     monkeypatch.setattr(writer_module, "_resource_copy", rebind_more)
 
@@ -1011,9 +1016,11 @@ def test_byte_layer_rejects_a_copy_that_does_not_rebind(monkeypatch: pytest.Monk
     original = writer_module._resource_copy
 
     def unbound(
-        snapshot: writer_module._SourceSnapshot, copy: ResourceCopy
+        snapshot: writer_module._SourceSnapshot,
+        copy: ResourceCopy,
+        resource_revisions: dict[ObjectRef, bytes],
     ) -> generic.DictionaryObject:
-        return original(snapshot, replace(copy, bindings=()))
+        return original(snapshot, replace(copy, bindings=()), resource_revisions)
 
     monkeypatch.setattr(writer_module, "_resource_copy", unbound)
 

@@ -59,6 +59,14 @@ from nvert.services.pdf.types import (
     PageGeometry,
     ResourceIsolation,
 )
+from nvert.services.pdf.writer import (
+    _dictionary_entries,
+    _entry,
+    _object_entries,
+    _open_source,
+    _owner_resources,
+    _raw_dict,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1210,6 +1218,68 @@ def _attach_direct_shadings(pages: _Pages, edits: tuple[DirectShadingEdit, ...])
     ]
 
 
+def _appearance_uses(native: NativeInterpretation) -> dict[ObjectRef, set[tuple[int, int]]]:
+    """Index each appearance invocation across the complete document."""
+    appearances: dict[ObjectRef, set[tuple[int, int]]] = defaultdict(set)
+    for page in native.pages:
+        for index, invocation in enumerate(page.invocations):
+            if invocation.kind == "appearance":
+                appearances[ObjectRef(invocation.object_number, invocation.generation)].add(
+                    (page.page_index, index)
+                )
+    return appearances
+
+
+def _appearance_shadings(
+    source: bytes,
+    inventory: DocumentInventory,
+    policy: TransformPolicy,
+    native: NativeInterpretation,
+    edits: tuple[DirectShadingEdit, ...],
+) -> tuple[tuple[DirectShadingEdit, ...], tuple[ObjectRevision, ...], tuple[PlanBlocker, ...]]:
+    """Revise direct shading resources of appearances used only by selected invocations."""
+    appearances = _appearance_uses(native)
+    grouped: dict[ObjectRef, dict[str, bytes]] = defaultdict(dict)
+    chosen: dict[ObjectRef, set[tuple[int, int]]] = defaultdict(set)
+    remaining = []
+    for edit in edits:
+        invocation = native.pages[edit.page_index].invocations[edit.invocation]
+        if invocation.kind != "appearance":
+            remaining.append(edit)
+            continue
+        ref = ObjectRef(invocation.object_number, invocation.generation)
+        grouped[ref][edit.name] = edit.value
+        chosen[ref].add((edit.page_index, edit.invocation))
+    blockers = tuple(
+        PlanBlocker(
+            RejectionCode.UNSAFE_RESOURCE_ISOLATION,
+            None,
+            ref,
+            None,
+            "appearance shading is also used outside selected content",
+        )
+        for ref in grouped
+        if chosen[ref] != appearances[ref]
+    )
+    if blockers or not grouped:
+        return tuple(remaining), (), blockers
+    snapshot = _open_source(source, inventory.input_sha256, policy.inspection)
+    revisions = []
+    for ref, bindings in grouped.items():
+        stream = _object_entries(snapshot, ref)
+        raw = _entry(stream, "/Resources")
+        if raw is None:
+            raise ValueError("appearance has no resources")
+        resources = _owner_resources(snapshot, ref)
+        shading = _entry(resources, "/Shading")
+        if shading is None:
+            raise ValueError("appearance has no shading resources")
+        names = _dictionary_entries(snapshot, shading, 0)
+        changed = _raw_dict(resources, {"/Shading": _raw_dict(names, bindings)})
+        revisions.append(ObjectRevision(ref, (("/Resources", changed),)))
+    return tuple(remaining), tuple(revisions), ()
+
+
 def _plan_strict_bytes(
     source: bytes,
     operation: ColorOperation,
@@ -1237,6 +1307,9 @@ def _plan_strict_bytes(
         qpdf_version, lcms_version = native.qpdf_version, native.lcms_version
         shading_result, shading_failures = plan_shadings(
             source, inventory, operation, policy, chosen
+        )
+        direct_edits, appearance_revisions, appearance_blockers = _appearance_shadings(
+            source, inventory, policy, native, shading_result.direct
         )
         for page_index, span_index, failure in shading_failures:
             span = native.pages[page_index].spans[span_index]
@@ -1267,10 +1340,14 @@ def _plan_strict_bytes(
             )
             for item in blend_result.failures
         )
-        images_recolored = image_result.recolored
-        inline_recolored = len(inline_result.edits)
-        blockers.extend(_object_blockers(image_result, inline_result, annotation_result))
-        _plan_selected_pages(pages, native.pages, selected, shading_result.direct)
+        images_recolored, inline_recolored = image_result.recolored, len(inline_result.edits)
+        blockers.extend(
+            (
+                *appearance_blockers,
+                *_object_blockers(image_result, inline_result, annotation_result),
+            )
+        )
+        _plan_selected_pages(pages, native.pages, selected, direct_edits)
         blockers.extend(
             _selection_blockers(
                 inventory,
@@ -1278,6 +1355,7 @@ def _plan_strict_bytes(
                 selected,
                 (
                     *shading_result.revisions,
+                    *appearance_revisions,
                     *image_result.revisions,
                     *annotation_result.revisions,
                     *blend_result.revisions,
@@ -1295,6 +1373,7 @@ def _plan_strict_bytes(
             revisions, isolation = routing.revisions, routing.isolation
             object_revisions = (
                 *shading_result.revisions,
+                *appearance_revisions,
                 *image_result.revisions,
                 *annotation_result.revisions,
                 *blend_result.revisions,

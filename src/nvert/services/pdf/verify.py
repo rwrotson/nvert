@@ -671,9 +671,16 @@ def _check_copy_shadings(
 
 
 def _check_copy(
-    original: pikepdf.Pdf, candidate: pikepdf.Pdf, copy: ResourceCopy, known: _KnownObjects
+    original: pikepdf.Pdf,
+    candidate: pikepdf.Pdf,
+    copy: ResourceCopy,
+    known: _KnownObjects,
+    revised_resources: set[ObjectRef] | None = None,
 ) -> None:
-    source = _effective_resources(original, copy.owner)
+    # A Form's own resources may have a planned blend-mode revision before they are copied.
+    source = _effective_resources(
+        candidate if copy.owner in (revised_resources or set()) else original, copy.owner
+    )
     created = candidate.get_object((copy.new.number, copy.new.generation))
     if not isinstance(created, pikepdf.Dictionary) or isinstance(created, pikepdf.Stream):
         raise VerificationError("resource copy is not a dictionary", check="isolation")
@@ -794,18 +801,25 @@ def _check_isolation(
     original: pikepdf.Pdf,
     candidate: pikepdf.Pdf,
     isolation: ResourceIsolation,
-    clone_content: dict[ObjectRef, bytes],
+    expected: _Expected,
     snapshot: _DecoderSnapshot,
 ) -> None:
     known = _KnownObjects(
         frozenset(original.get_xref_table()), frozenset(candidate.get_xref_table())
     )
     tagged = "/StructTreeRoot" in original.Root
+    revised_resources = {
+        item.ref
+        for item in expected.objects
+        if any(name == "/Resources" for name, _ in item.entries)
+    }
     for clone in isolation.clones:
-        _check_clone(original, candidate, clone, clone_content[clone.new], snapshot, tagged=tagged)
+        _check_clone(
+            original, candidate, clone, expected.clones[clone.new], snapshot, tagged=tagged
+        )
     copies = {copy.new: copy for copy in isolation.copies}
     for copy in isolation.copies:
-        _check_copy(original, candidate, copy, known)
+        _check_copy(original, candidate, copy, known, revised_resources)
     for update in isolation.updates:
         shared = copies.get(update.resources)
         if shared is None:
@@ -1142,7 +1156,7 @@ def _verify_candidate(
         _check_existing_objects(
             original, updated, snapshot, expected_content, (updates, object_revisions)
         )
-        _check_isolation(original, updated, isolation, expected.clones, snapshot)
+        _check_isolation(original, updated, isolation, expected, snapshot)
         for canvas in expected.canvases:
             _check_canvas(updated, canvas, snapshot)
         _check_xref_objects(

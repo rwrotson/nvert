@@ -149,6 +149,36 @@ def test_direct_shading_in_form_publishes_and_verifies(content_pdf: Build) -> No
     verify_transform(source, _candidate(source, plan), plan)
 
 
+def test_direct_shading_in_appearance_publishes_and_verifies(content_pdf: Build) -> None:
+    pdf = pikepdf.open(BytesIO(content_pdf(b"0 0 100 100 re n")))
+    appearance = pdf.make_stream(
+        b"/S0 sh",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=[0, 0, 100, 100],
+        Resources=_direct_resources(pdf),
+    )
+    annotation = pdf.make_indirect(
+        pikepdf.Dictionary(
+            Type=pikepdf.Name.Annot,
+            Subtype=pikepdf.Name.Square,
+            Rect=[0, 0, 100, 100],
+            AP=pikepdf.Dictionary(N=appearance),
+        )
+    )
+    pdf.pages[0].obj.Annots = pikepdf.Array([annotation])
+    output = BytesIO()
+    pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as result:
+        shading = result.pages[0].obj.Annots[0].AP.N.Resources.Shading.S0
+        assert [float(value) for value in shading.Function.C0] == pytest.approx([0.8, 0.6, 0.4])
+
+
 def test_shared_form_direct_shading_keeps_unselected_page(content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         form = pdf.make_stream(b"/S0 sh", Type=pikepdf.Name.XObject, Subtype=pikepdf.Name.Form)

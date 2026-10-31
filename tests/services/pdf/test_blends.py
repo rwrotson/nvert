@@ -179,6 +179,38 @@ def test_direct_blend_states_of_forms_are_revised_through_their_resources(paint:
         assert form.read_bytes().startswith(b"/G0 gs")
 
 
+def test_cloned_form_keeps_dual_direct_blend_mode() -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    shading = pikepdf.Dictionary(
+        ShadingType=2,
+        ColorSpace=pikepdf.Name.DeviceRGB,
+        Coords=[0, 0, 100, 100],
+        Function=pikepdf.Dictionary(FunctionType=2, Domain=[0, 1], C0=[0, 0, 0], C1=[1, 1, 1], N=1),
+    )
+    form = pdf.make_stream(
+        b"/G0 gs /S0 sh",
+        Type=pikepdf.Name.XObject,
+        Subtype=pikepdf.Name.Form,
+        BBox=[0, 0, 100, 100],
+        Resources=pikepdf.Dictionary(
+            Shading=pikepdf.Dictionary(S0=shading),
+            ExtGState=pikepdf.Dictionary(G0=pikepdf.Dictionary(BM=pikepdf.Name.Multiply)),
+        ),
+    )
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(F0=form))
+    page.obj.Contents = pdf.make_stream(b"/F0 Do")
+    source = _saved(pdf)
+    plan = plan_bytes(source, Invert())
+    assert not plan.rejected, plan.blockers
+    assert plan.isolation.clones
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as output:
+        live = output.pages[0].Resources.XObject.F0
+        assert str(live.Resources.ExtGState.G0.BM) == "/Screen"
+
+
 def _forged(plan: TransformPlan, ref_entry: str, raw: bytes) -> TransformPlan:
     revisions = tuple(
         replace(revision, entries=((ref_entry, raw),))

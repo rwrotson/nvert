@@ -509,7 +509,11 @@ class ShadingPlanner:
     ) -> tuple[tuple[bytes, bytes], ...]:
         owner = self._resource_scope(page, use)[1]
         page_ref = self._inventory.page_refs[page.page_index]
-        forms = {item.stream for item in self._inventory.resource_streams if item.kind == "form"}
+        forms = {
+            item.stream
+            for item in self._inventory.resource_streams
+            if item.kind in {"form", "appearance"}
+        }
         if (
             owner != page_ref
             and owner not in forms
