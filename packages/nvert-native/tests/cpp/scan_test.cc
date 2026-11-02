@@ -214,6 +214,25 @@ TEST(ScanTest, ScansSelfTerminatingFilteredInlineImages) {
   EXPECT_EQ(spans.back().raw, "g");
 }
 
+TEST(ScanTest, PreservesWrappedBilevelInlineDataWithBoundedOuterFilter) {
+  for (const std::string& filter : {"/CCF", "/JBIG2Decode"}) {
+    const std::string content =
+        "BI /W 1 /H 1 /CS /G /BPC 1 /F [/AHx " + filter + "] ID 00> EI 0.5 g";
+    const std::vector<LexicalSpan> spans = ScanOne(content);
+    const auto data = std::ranges::find_if(spans, [](const LexicalSpan& span) {
+      return span.kind == "inline_image";
+    });
+    ASSERT_NE(data, spans.end());
+    EXPECT_EQ(data->raw, "00>");
+    EXPECT_EQ(spans.back().raw, "g");
+    const std::string direct =
+        "BI /W 1 /H 1 /CS /G /BPC 1 /F " + filter + " ID x EI";
+    EXPECT_TRUE(ErrorMessage([&] {
+                  ScanOne(direct);
+                }).starts_with("UNSUPPORTED_INLINE_IMAGE:"));
+  }
+}
+
 TEST(ScanTest, AcceptsFullFilteredInlineNamesAndRunLengthRepeat) {
   const std::string content =
       "BI /W 1 /H 1 /CS /G /BPC 8 /Filter /ASCIIHexDecode ID 78> EI "

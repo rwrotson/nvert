@@ -1328,6 +1328,7 @@ def _plan_strict_bytes(
     object_revisions: tuple[ObjectRevision, ...] = ()
     images_recolored = 0
     inline_recolored = 0
+    image_result = ImageEdits((), (), 0, ())
     isolation = ResourceIsolation()
     canvases: tuple[PageCanvas, ...] = ()
     affected: tuple[int, ...] = ()
@@ -1450,10 +1451,10 @@ def _plan_strict_bytes(
         ),
         qpdf_version=qpdf_version,
         lcms_version=lcms_version,
-        profiles=_profiles(tally.specs),
+        profiles=_profiles(tally.specs | image_result.profile_specs),
         cmyk_profile=policy.cmyk_profile,
         cmyk_conversion=policy.cmyk_conversion,
-        approximate=CMYK_FORMULA in tally.specs,
+        approximate=CMYK_FORMULA in tally.specs or CMYK_FORMULA in image_result.profile_specs,
         revisions=revisions,
         object_revisions=object_revisions,
         isolation=isolation,

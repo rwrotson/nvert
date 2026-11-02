@@ -2313,6 +2313,59 @@ def test_skip_preserves_indexed_inline_image(
     assert b"0.8 g" in content
 
 
+@pytest.mark.parametrize(
+    ("bits", "before", "after"), [(8, b"\x00\x01", b"\x01\x00"), (1, b"\x40", b"\x80")]
+)
+def test_recolor_indexed_inline_image_with_existing_palette_colors(
+    content_pdf: Build, bits: int, before: bytes, after: bytes
+) -> None:
+    image = (
+        b"BI /W 2 /H 1 /CS [/I /G 1 <00ff>] /BPC "
+        + str(bits).encode("ascii")
+        + b" ID "
+        + before
+        + b" EI"
+    )
+    source = content_pdf(image)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
+    assert scan_inline_images(content)[0].data == after
+
+
+@pytest.mark.parametrize(
+    ("palette", "sample", "decode"),
+    [
+        (b"<0010>", b"\x00", b""),
+        (b"<00ff>", b"\x02", b""),
+        (b"<00ff>", b"\x00", b" /D [0 1]"),
+    ],
+)
+def test_recolor_indexed_inline_rejects_unrepresentable_or_ambiguous_samples(
+    content_pdf: Build, palette: bytes, sample: bytes, decode: bytes
+) -> None:
+    image = (
+        b"BI /W 1 /H 1 /CS [/I /G 1 " + palette + b"] /BPC 8" + decode + b" ID " + sample + b" EI"
+    )
+    source = content_pdf(image)
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+
+
+def test_packed_indexed_inline_rejects_target_outside_bit_depth(content_pdf: Build) -> None:
+    source = content_pdf(b"BI /W 1 /H 1 /CS [/I /G 2 <0080ff>] /BPC 1 ID \x00 EI")
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+
+
 _SPLIT_OPERANDS = (
     b"/P <</MCID",
     b" 0 >>BDC 0.2 g BT /F1 1 Tf [(a)",
@@ -3490,6 +3543,29 @@ def test_skip_preserves_filtered_inline_image(content_pdf: Build) -> None:
         content = b"".join(stream.read_bytes() for stream in pdf.pages[0].Contents)
     assert inline in content
     assert b"0.8 g" in content
+
+
+@pytest.mark.parametrize(
+    ("filter_name", "encoded"),
+    [
+        (b"/CCF", b"00>"),
+        (b"/JBIG2Decode", b"00>"),
+    ],
+)
+def test_wrapped_bilevel_inline_data_is_preserved_only_in_skip_mode(
+    content_pdf: Build, filter_name: bytes, encoded: bytes
+) -> None:
+    inline = b"BI /W 1 /H 1 /CS /G /BPC 1 /F [/AHx " + filter_name + b"] ID " + encoded + b" EI"
+    source = content_pdf(inline + b" 0.2 g 0 0 1 1 re f")
+
+    skipped = plan_bytes(source, Invert(canvas="preserve"))
+    recolored = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not skipped.rejected, skipped.blockers
+    assert skipped.counts.images_skipped == 1
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in recolored.blockers}
+    candidate = append_content_batch_revision(source, skipped.input_sha256, skipped.revisions)
+    verify_transform(source, candidate, skipped)
 
 
 @pytest.mark.parametrize(

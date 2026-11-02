@@ -3097,8 +3097,11 @@ other six retain narrower open cases after subsequent expansions:
 - [x] Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
   Eight-bit ICCBased (one or three components), CalGray, and CalRGB images are rewritten as 16-bit
   DeviceGray or DeviceRGB screen colors, because 8-bit CIE samples cannot meet the 0.001 screen
-  tolerance; the verifier converts each distinct source color independently. `/Decode`, color
-  keys, Lab, and images with more than 65,536 distinct colors remain blocked.
+  tolerance; the verifier converts each distinct source color independently. Qualified Lab images
+  also use their `/Decode` ranges, and 8-bit DeviceCMYK images use the document output intent, an
+  explicit source profile, or the opt-in approximate formula. Sixteen-bit DeviceGray and DeviceRGB
+  samples retain their precision. Color keys and images with more than 65,536 distinct colors
+  remain blocked in the CIE conversion path.
 - [ ] Recolor Image XObjects in shared or nested Form XObjects, with resource isolation (12).
   Repeated and nested invocations, inherited resources, and multiple safe Form owners now qualify.
   Images in annotation appearances qualify when every annotation that shows the appearance is
@@ -3123,6 +3126,13 @@ other six retain narrower open cases after subsequent expansions:
   engine, including remaining shared-resource and Widget cases and indirect or CMYK `/MK` colors.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
+
+Further qualified image cases (2026-11-02): direct DeviceGray and DeviceRGB Indexed inline
+palettes remap indices only when their target colors already exist in the palette. Inline
+CCITT and JBIG2 data can be preserved by `images=skip` when an outer ASCIIHex, ASCII85, or
+RunLength filter gives the image data an unambiguous end. A standalone CCITT or JBIG2 inline
+filter remains unsupported, as does pixel recoloring of either codec. Named inline color
+spaces, Indexed XObjects over CIE or CMYK bases, and wider shading transformations remain open.
 
 ### Stage 7: CLI and release qualification
 

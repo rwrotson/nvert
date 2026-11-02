@@ -54,6 +54,7 @@ PLAIN_FILTERS = _filter_spellings("/ASCIIHexDecode", "/ASCII85Decode", "/RunLeng
 FLATE_FILTERS = _filter_spellings("/FlateDecode")
 LZW_FILTERS = _filter_spellings("/LZWDecode")
 DCT_FILTERS = _filter_spellings("/DCTDecode")
+PRESERVED_FILTERS = _filter_spellings("/CCITTFaxDecode", "/JBIG2Decode")
 _COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS | DCT_FILTERS
 _MIN_FILTER_CHAIN_LENGTH = 1
 _MIN_ALIGNED_FILTERS = 2
@@ -99,6 +100,7 @@ class InlineImage:
     params_present: bool = False
     decode_reversals: tuple[bool, ...] | None = ()
     predictor: int | None = 1
+    palette: tuple[ColorFamily, int, bytes] | None = None
 
 
 def skip_comment(stream: BytesIO) -> None:
@@ -169,8 +171,10 @@ def _filters(raw_filter: PdfObject | None) -> tuple[str, ...]:
         ):
             raise ValueError("inline image filter chain is unsupported")
         names = tuple(str(item) for item in raw_filter)
-        if any(name not in PLAIN_FILTERS for name in names[:-1]) or names[-1] not in (
-            PLAIN_FILTERS | _COMPRESSED_FILTERS
+        if (
+            any(name not in PLAIN_FILTERS for name in names[:-1])
+            or names[-1] not in (PLAIN_FILTERS | _COMPRESSED_FILTERS | PRESERVED_FILTERS)
+            or (names[-1] in PRESERVED_FILTERS and len(names) < _MIN_ALIGNED_FILTERS)
         ):
             raise ValueError("inline image filter chain is unsupported")
         return names
@@ -593,6 +597,7 @@ def _flate_length(data: bytes) -> int:
 
 def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) -> InlineImage:
     """Read one inline image after its BI operator, which begins at the start offset."""
+    settings = _settings(stream)
     (
         family,
         channels,
@@ -606,7 +611,20 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         params_present,
         decode_reversals,
         predictor,
-    ) = _format(_settings(stream))
+    ) = _format(settings)
+    palette = None
+    if family == "Indexed":
+        space = _single(settings, "/CS", "/ColorSpace")
+        if not isinstance(space, ArrayObject):
+            raise ValueError("inline Indexed color space is unsupported")
+        base = _CHANNELS[str(space[1])][0]
+        if base in ("DeviceGray", "DeviceRGB"):
+            lookup = (
+                space[3].original_bytes
+                if isinstance(space[3], TextStringObject)
+                else bytes(space[3])
+            )
+            palette = (base, int(space[2]), lookup)
     offset = stream.tell()
     length = _filtered_length(stream, filters[0], max_lzw_clear_codes) if filters else samples
     stream.seek(offset)
@@ -639,6 +657,7 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         params_present,
         decode_reversals,
         predictor,
+        palette,
     )
 
 

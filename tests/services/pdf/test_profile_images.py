@@ -18,13 +18,35 @@ from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import VerificationError
 from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.types import ObjectRef
-from nvert.services.pdf.verify_images import _check_bilevel_decode, _check_profile_image
+from nvert.services.pdf.verify_images import (
+    _check_bilevel_decode,
+    _check_image_pixels,
+    _check_profile_image,
+)
 from nvert.services.pdf.verify_transform import verify_transform
 from nvert.services.pdf.writer import append_content_batch_revision
 
 _RECOLOR = TransformPolicy(images="recolor")
 _INVERT = Invert(canvas="preserve")
 _WHITE_POINT = pikepdf.Array([0.9505, 1.0, 1.089])
+
+
+def _device_image_source(
+    samples: bytes, *, bits: int, space: pikepdf.Name, **entries: object
+) -> bytes:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(samples)
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width, image.Height, image.BitsPerComponent = 1, 1, bits
+    image.ColorSpace = space
+    for key, value in entries.items():
+        image[f"/{key}"] = value
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    return output.getvalue()
 
 
 def _space(pdf: pikepdf.Pdf, kind: str, icc_profile: Callable[..., bytes]) -> pikepdf.Array:
@@ -41,6 +63,8 @@ def _space(pdf: pikepdf.Pdf, kind: str, icc_profile: Callable[..., bytes]) -> pi
                 pikepdf.Dictionary(WhitePoint=_WHITE_POINT, Gamma=pikepdf.Array([2.2, 2.2, 2.2])),
             ]
         )
+    if kind == "lab":
+        return pikepdf.Array([pikepdf.Name.Lab, pikepdf.Dictionary(WhitePoint=_WHITE_POINT)])
     return pikepdf.Array(
         [pikepdf.Name.CalGray, pikepdf.Dictionary(WhitePoint=_WHITE_POINT, Gamma=2.2)]
     )
@@ -74,7 +98,289 @@ def _candidate(source: bytes, plan: TransformPlan) -> bytes:
     )
 
 
-@pytest.mark.parametrize("kind", ["icc_rgb", "icc_gray", "calrgb", "calgray"])
+@pytest.mark.parametrize("channels", [1, 3])
+def test_wide_device_images_recolor_without_losing_precision(channels: int) -> None:
+    samples = (0, 1, 32768, 65535) * channels
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(b"".join(value.to_bytes(2, "big") for value in samples))
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width, image.Height, image.BitsPerComponent = 4, 1, 16
+    image.ColorSpace = pikepdf.Name.DeviceGray if channels == 1 else pikepdf.Name.DeviceRGB
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        data = updated.pages[0].Resources.XObject.Im.read_bytes()
+        assert data == b"".join((65535 - value).to_bytes(2, "big") for value in samples)
+
+
+def test_cmyk_image_with_explicit_formula_is_marked_approximate() -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(b"\x00\x00\x00\x00")
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width, image.Height, image.BitsPerComponent = 1, 1, 8
+    image.ColorSpace = pikepdf.Name.DeviceCMYK
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, _INVERT, TransformPolicy(images="recolor", cmyk_conversion="formula"))
+
+    assert not plan.rejected, plan.blockers
+    assert plan.approximate
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        converted = updated.pages[0].Resources.XObject.Im
+        assert converted.ColorSpace == pikepdf.Name.DeviceRGB
+        assert converted.BitsPerComponent == 16
+
+
+def test_cmyk_image_requires_source_profile() -> None:
+    source = _device_image_source(b"\x00\x00\x00\x00", bits=8, space=pikepdf.Name.DeviceCMYK)
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert plan.rejected
+
+
+def test_cmyk_image_uses_supplied_profile(cmyk_profile: bytes) -> None:
+    source = _device_image_source(b"\x10\x20\x30\x40", bits=8, space=pikepdf.Name.DeviceCMYK)
+
+    plan = plan_bytes(source, _INVERT, TransformPolicy(images="recolor", cmyk_profile=cmyk_profile))
+
+    assert not plan.rejected, plan.blockers
+    assert not plan.approximate
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_cmyk_image_uses_output_intent(cmyk_profile: bytes) -> None:
+    source = _device_image_source(b"\x10\x20\x30\x40", bits=8, space=pikepdf.Name.DeviceCMYK)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        pdf.Root.OutputIntents = pikepdf.Array(
+            [
+                pikepdf.Dictionary(
+                    Type=pikepdf.Name.OutputIntent,
+                    S=pikepdf.Name.GTS_PDFX,
+                    DestOutputProfile=pdf.make_stream(cmyk_profile, N=4),
+                )
+            ]
+        )
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert not plan.rejected, plan.blockers
+    assert not plan.approximate
+    verify_transform(source, _candidate(source, plan), plan)
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        {"Mask": pikepdf.Array([0, 0])},
+        {"Decode": pikepdf.Array([0, 0])},
+        {"DecodeParms": pikepdf.Dictionary(Predictor=2)},
+        {"Alternates": pikepdf.Array([])},
+    ],
+)
+def test_wide_device_image_rejects_unsafe_formats(entries: dict[str, object]) -> None:
+    source = _device_image_source(b"\x00\x01", bits=16, space=pikepdf.Name.DeviceGray, **entries)
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+
+
+@pytest.mark.parametrize("predictor", [1, 2])
+def test_wide_device_image_requires_identity_predictor(predictor: int) -> None:
+    samples = b"\x00\x01"
+    source = _device_image_source(samples, bits=16, space=pikepdf.Name.DeviceGray)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        image.write(zlib.compress(samples), filter=pikepdf.Name.FlateDecode)
+        image.DecodeParms = pikepdf.Dictionary(
+            Predictor=predictor, Columns=1, Colors=1, BitsPerComponent=16
+        )
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    if predictor == 1:
+        assert not plan.rejected, plan.blockers
+        verify_transform(source, _candidate(source, plan), plan)
+    else:
+        assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+        with pikepdf.open(BytesIO(source)) as pdf:
+            ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+        decoder = IndependentContentDecoder(source, inspect_bytes(source))
+        with pytest.raises(VerificationError, match="predictor"):
+            _check_image_pixels((decoder, decoder), ref, _INVERT)
+
+
+def test_wide_device_image_rejects_truncated_samples() -> None:
+    source = _device_image_source(b"\x00", bits=16, space=pikepdf.Name.DeviceGray)
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+
+
+def test_wide_image_verifier_rejects_zero_width() -> None:
+    source = _device_image_source(b"\x00\x01", bits=16, space=pikepdf.Name.DeviceGray)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        image = pdf.pages[0].Resources.XObject.Im
+        image.Width = 0
+        ref = ObjectRef(*image.objgen)
+        output = BytesIO()
+        pdf.save(output)
+    invalid = output.getvalue()
+    decoder = IndependentContentDecoder(invalid, inspect_bytes(invalid))
+
+    with pytest.raises(VerificationError, match="dimensions"):
+        _check_image_pixels((decoder, decoder), ref, _INVERT)
+
+
+@pytest.mark.parametrize(
+    "decode",
+    [pikepdf.Array([0, 100]), pikepdf.Array([0, 100, -80, 80, "bad", 60])],
+)
+def test_lab_image_rejects_invalid_decode(
+    icc_profile: Callable[..., bytes], decode: pikepdf.Array
+) -> None:
+    source, _ = _profile_image_pdf("lab", icc_profile, Decode=decode)
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+
+
+def test_verifier_rejects_forged_wide_device_pixel() -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(b"\x00\x01")
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width, image.Height, image.BitsPerComponent = 1, 1, 16
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    source = output.getvalue()
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+    (revision,) = plan.object_revisions
+    forged = replace(revision, decoded=b"\x00\x01")
+    wrong = replace(plan, object_revisions=(forged,))
+
+    with pytest.raises(VerificationError, match="16-bit image samples differ"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+def test_lab_image_with_explicit_decode_is_verified(icc_profile: Callable[..., bytes]) -> None:
+    source, _ = _profile_image_pdf(
+        "lab", icc_profile, Decode=pikepdf.Array([0, 100, -80, 80, -60, 60])
+    )
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        image = updated.pages[0].Resources.XObject.Im
+        assert "/Decode" not in image
+        assert image.ColorSpace == pikepdf.Name.DeviceRGB
+
+
+def test_lab_verifier_requires_decode_removal(icc_profile: Callable[..., bytes]) -> None:
+    source, _ = _profile_image_pdf(
+        "lab", icc_profile, Decode=pikepdf.Array([0, 100, -80, 80, -60, 60])
+    )
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+    (revision,) = plan.object_revisions
+    wrong_revision = replace(
+        revision, entries=tuple(entry for entry in revision.entries if entry[0] != "/Decode")
+    )
+    wrong = replace(plan, object_revisions=(wrong_revision,))
+
+    with pytest.raises(VerificationError, match="16-bit device image"):
+        verify_transform(source, _candidate(source, wrong), wrong)
+
+
+def test_wide_device_image_honors_reversed_decode() -> None:
+    pdf = pikepdf.new()
+    page = pdf.add_blank_page(page_size=(100, 100))
+    image = pdf.make_stream(b"\x00\x01\xff\xff")
+    image.Type, image.Subtype = pikepdf.Name.XObject, pikepdf.Name.Image
+    image.Width, image.Height, image.BitsPerComponent = 2, 1, 16
+    image.ColorSpace = pikepdf.Name.DeviceGray
+    image.Decode = pikepdf.Array([1, 0])
+    page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+    page.obj.Contents = pdf.make_stream(b"/Im Do")
+    output = BytesIO()
+    pdf.save(output, compress_streams=False)
+    source = output.getvalue()
+
+    plan = plan_bytes(source, _INVERT, _RECOLOR)
+
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as updated:
+        assert updated.pages[0].Resources.XObject.Im.read_bytes() == b"\xff\xfe\x00\x00"
+
+
+def test_wide_gray_image_rejects_chromatic_target() -> None:
+    source = _device_image_source(b"\x20\x00", bits=16, space=pikepdf.Name.DeviceGray)
+
+    plan = plan_bytes(source, SetColor((255, 0, 0)), _RECOLOR)
+
+    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    ("candidate_samples", "entries", "operation", "message"),
+    [
+        (b"\x00\x01", {"Mask": pikepdf.Array([0, 0])}, _INVERT, "format"),
+        (b"\x00", {}, _INVERT, "sample count"),
+        (b"\x00\x01", {}, SetColor((255, 0, 0)), "color family"),
+    ],
+)
+def test_wide_image_verifier_rejects_unsafe_source_or_output(
+    candidate_samples: bytes, entries: dict[str, object], operation: Invert | SetColor, message: str
+) -> None:
+    source = _device_image_source(b"\x00\x01", bits=16, space=pikepdf.Name.DeviceGray, **entries)
+    candidate = _device_image_source(
+        candidate_samples, bits=16, space=pikepdf.Name.DeviceGray, **entries
+    )
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+    decoders = (
+        IndependentContentDecoder(source, inspect_bytes(source)),
+        IndependentContentDecoder(candidate, inspect_bytes(candidate)),
+    )
+
+    with pytest.raises(VerificationError, match=message):
+        _check_image_pixels(decoders, ref, operation)
+
+
+@pytest.mark.parametrize("kind", ["icc_rgb", "icc_gray", "calrgb", "calgray", "lab"])
 def test_cie_images_become_verified_wide_screen_images(
     icc_profile: Callable[..., bytes], kind: str
 ) -> None:
@@ -94,10 +400,11 @@ def test_cie_images_become_verified_wide_screen_images(
     assert len(data) == 2 * 4 * channels
     # The black sample becomes white; its components stay inside the screen tolerance.
     black = data[4 * channels : 6 * channels]
-    assert all(
-        int.from_bytes(black[offset : offset + 2], "big") >= 65_535 - 66
-        for offset in range(0, len(black), 2)
-    )
+    if kind != "lab":
+        assert all(
+            int.from_bytes(black[offset : offset + 2], "big") >= 65_535 - 66
+            for offset in range(0, len(black), 2)
+        )
 
 
 def test_verifier_rejects_a_forged_wide_sample(icc_profile: Callable[..., bytes]) -> None:
@@ -160,7 +467,6 @@ def _replace_space(source: bytes, space: object) -> bytes:
 @pytest.mark.parametrize(
     "space",
     [
-        pikepdf.Array([pikepdf.Name.Lab, pikepdf.Dictionary(WhitePoint=_WHITE_POINT)]),
         pikepdf.Array([pikepdf.Name.Separation, pikepdf.Name.Spot, pikepdf.Name.DeviceRGB]),
     ],
 )

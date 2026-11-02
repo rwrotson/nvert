@@ -1,5 +1,5 @@
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import ROUND_HALF_EVEN, Decimal
 
 from pypdf.generic import (
     ArrayObject,
@@ -19,6 +19,7 @@ from nvert.services.pdf.operations import Background, Invert, PaintOperation, Se
 from nvert.services.pdf.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf.planner import TransformPlan
 from nvert.services.pdf.profiles import SCREEN_TOLERANCE, ScreenTable
+from nvert.services.pdf.resolve import SpaceBuilder
 from nvert.services.pdf.spaces import CieSpace, CieSpec, SpaceError, build_base_space
 from nvert.services.pdf.types import (
     DocumentInventory,
@@ -634,8 +635,12 @@ def _image_expectation(
     return _ImageExpectation(source, before, expected, channels, packed)
 
 
-def _profile_spec(source: StreamObject, decoder: IndependentContentDecoder) -> CieSpec | None:
+def _profile_spec(
+    source: StreamObject, decoder: IndependentContentDecoder, plan: TransformPlan | None = None
+) -> CieSpec | None:
     space = resolved_get(source, "/ColorSpace")
+    if space == "/DeviceCMYK" and plan is not None:
+        return SpaceBuilder(decoder, plan.cmyk_profile, plan.cmyk_conversion).cmyk
     if not isinstance(space, ArrayObject):
         return None
     try:
@@ -644,22 +649,39 @@ def _profile_spec(source: StreamObject, decoder: IndependentContentDecoder) -> C
         return None
     if (
         not isinstance(base, CieSpace)
-        or base.spec.kind not in ("icc", "calgray", "calrgb")
+        or base.spec.kind not in ("icc", "calgray", "calrgb", "lab")
         or base.spec.channels not in (1, 3)
     ):
         return None
     return base.spec
 
 
-def _check_profile_format(source: StreamObject, candidate: StreamObject, channels: int) -> int:
+def _profile_lab_decode(source: StreamObject, spec: CieSpec) -> tuple[tuple[Decimal, Decimal], ...]:
+    raw = resolved_get(source, "/Decode")
+    if raw is None:
+        return spec.bounds()
+    if (
+        not isinstance(raw, ArrayObject)
+        or len(raw) != spec.channels * 2
+        or any(not isinstance(item, (int, float)) or isinstance(item, bool) for item in raw)
+    ):
+        raise fail("Lab image Decode mapping is unqualified")
+    return tuple(
+        (Decimal(str(raw[index])), Decimal(str(raw[index + 1]))) for index in range(0, 6, 2)
+    )
+
+
+def _check_profile_format(
+    source: StreamObject, candidate: StreamObject, channels: int, *, lab: bool = False
+) -> int:
     """Check the 8-bit CIE source and its 16-bit device rewrite; return the pixel count."""
     family = "/DeviceGray" if channels == 1 else "/DeviceRGB"
     width, height = resolved_get(source, "/Width"), resolved_get(source, "/Height")
+    candidate_decode = resolved_get(candidate, "/Decode")
     if (
         resolved_get(source, "/BitsPerComponent") != _IMAGE_BITS
-        or any(
-            key in source for key in ("/Decode", "/Matte", "/SMaskInData", "/Alternates", "/OPI")
-        )
+        or any(key in source for key in ("/Matte", "/SMaskInData", "/Alternates", "/OPI"))
+        or (not lab and "/Decode" in source)
         or isinstance(resolved_get(source, "/Mask"), ArrayObject)
         or not isinstance(width, int)
         or not isinstance(height, int)
@@ -670,7 +692,7 @@ def _check_profile_format(source: StreamObject, candidate: StreamObject, channel
     if (
         resolved_get(candidate, "/ColorSpace") != family
         or resolved_get(candidate, "/BitsPerComponent") != _WIDE_MASK_BITS
-        or "/Decode" in candidate
+        or (candidate_decode is not None and not isinstance(candidate_decode, NullObject))
         or resolved_get(candidate, "/Width") != width
         or resolved_get(candidate, "/Height") != height
     ):
@@ -679,10 +701,15 @@ def _check_profile_format(source: StreamObject, candidate: StreamObject, channel
 
 
 def _check_wide_samples(
-    before: bytes, after: bytes, channels: int, expected: dict[bytes, tuple[Decimal, ...]]
+    before: bytes,
+    after: bytes,
+    channels: int,
+    output_channels: int,
+    expected: dict[bytes, tuple[Decimal, ...]],
 ) -> None:
     for index, offset in enumerate(range(0, len(before), channels)):
-        actual = after[2 * offset : 2 * (offset + channels)]
+        output_offset = index * 2 * output_channels
+        actual = after[output_offset : output_offset + 2 * output_channels]
         values = [
             Decimal(int.from_bytes(actual[item : item + 2], "big")) / _WIDE_MAX
             for item in range(0, len(actual), 2)
@@ -696,25 +723,40 @@ def _check_profile_image(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
     operation: PaintOperation,
+    plan: TransformPlan | None = None,
 ) -> bool:
     """Check a CIE image rewritten as 16-bit screen color; False if it is not one."""
     source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
     candidate = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
     if not isinstance(source, StreamObject) or not isinstance(candidate, StreamObject):
         return False
-    spec = _profile_spec(source, decoders[0])
+    spec = _profile_spec(source, decoders[0], plan)
     if spec is None:
         return False
     channels = spec.channels
-    pixels = _check_profile_format(source, candidate, channels)
+    pixels = _check_profile_format(source, candidate, channels, lab=spec.kind == "lab")
     before = decoders[0].decode_stream(ref)
     after = decoders[1].decode_stream(ref)
-    if len(before) != pixels * channels or len(after) != 2 * len(before):
+    output_channels = 1 if channels == 1 else 3
+    if len(before) != pixels * channels or len(after) != pixels * 2 * output_channels:
         raise fail("revised profile image sample count differs")
     samples = {before[offset : offset + channels] for offset in range(0, len(before), channels)}
-    sources = {sample: tuple(Decimal(item) / _MAX_CODE for item in sample) for sample in samples}
+    decode = _profile_lab_decode(source, spec) if spec.kind == "lab" else None
+    sources = {
+        sample: spec.clamp(
+            tuple(
+                low + (high - low) * Decimal(value) / _MAX_CODE
+                for value, (low, high) in zip(sample, decode, strict=True)
+            )
+        )
+        if decode is not None
+        else tuple(Decimal(item) / _MAX_CODE for item in sample)
+        for sample in samples
+    }
     table = ScreenTable(decoders[0].policy)
     profile = decoders[0].decode_stream(spec.stream) if spec.stream is not None else b""
+    if plan is not None and resolved_get(source, "/ColorSpace") == "/DeviceCMYK":
+        profile = profile or plan.cmyk_profile or b""
     table.load({spec: list(sources.values())}, {spec: profile} if profile else {})
     family = "DeviceGray" if channels == 1 else "DeviceRGB"
     expected: dict[bytes, tuple[Decimal, ...]] = {}
@@ -726,7 +768,7 @@ def _check_profile_image(
         if target.family != family:
             raise fail("revised profile image target leaves its family")
         expected[sample] = target.components
-    _check_wide_samples(before, after, channels, expected)
+    _check_wide_samples(before, after, channels, output_channels, expected)
     _check_masks(decoders, ref, source, pixels)
     return True
 
@@ -804,12 +846,14 @@ def _check_image_pixels(
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
     ref: ObjectRef,
     operation: PaintOperation,
+    plan: TransformPlan | None = None,
 ) -> None:
     """Check an image's decoded samples against the requested color operation."""
     if (
         _check_rgb_dct_decode(decoders, ref, operation)
         or _check_bilevel_decode(decoders, ref, operation)
-        or _check_profile_image(decoders, ref, operation)
+        or _check_profile_image(decoders, ref, operation, plan)
+        or _check_wide_device_image(decoders, ref, operation)
     ):
         return
     image = _image_expectation(decoders[0], ref, operation)
@@ -832,6 +876,77 @@ def _check_image_pixels(
         _check_image_mask_pixels(decoders, ref, mask_ref, pixels)
     if explicit_ref is not None:
         _check_explicit_mask_pixels(decoders, ref, explicit_ref, pixels)
+
+
+def _check_wide_device_image(
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    ref: ObjectRef,
+    operation: PaintOperation,
+) -> bool:
+    source = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
+    if (
+        not isinstance(source, StreamObject)
+        or resolved_get(source, "/BitsPerComponent") != _WIDE_MASK_BITS
+    ):
+        return False
+    family = str(resolved_get(source, "/ColorSpace"))
+    if family not in ("/DeviceGray", "/DeviceRGB") or any(
+        key in source
+        for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Alternates", "/OPI")
+    ):
+        raise fail("16-bit image format is unqualified")
+    channels = 1 if family == "/DeviceGray" else 3
+    width, height = resolved_get(source, "/Width"), resolved_get(source, "/Height")
+    if not isinstance(width, int) or not isinstance(height, int) or width <= 0 or height <= 0:
+        raise fail("16-bit image dimensions are invalid")
+    _qualified_image_filter(source, width, channels, _WIDE_MASK_BITS)
+    _check_wide_predictor(source)
+    flags = _image_decode(source, indexed=False, channels=channels) or (False,) * channels
+    before, after = (decoder.decode_stream(ref) for decoder in decoders)
+    stride = channels * 2
+    if len(before) != width * height * stride or len(after) != len(before):
+        raise fail("16-bit image sample count differs")
+    expected = bytearray()
+    for offset in range(0, len(before), stride):
+        expected.extend(
+            _expected_wide_pixel(before[offset : offset + stride], channels, flags, operation)
+        )
+    if after != expected:
+        raise fail("16-bit image samples differ from operation")
+    return True
+
+
+def _check_wide_predictor(source: StreamObject) -> None:
+    parameters = resolved_get(source, "/DecodeParms")
+    if parameters is None:
+        return
+    values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
+    if any(
+        isinstance(resolved, DictionaryObject) and resolved_get(resolved, "/Predictor", 1) != 1
+        for item in values
+        for resolved in (item.get_object() if isinstance(item, IndirectObject) else item,)
+    ):
+        raise fail("16-bit image predictor is unqualified")
+
+
+def _expected_wide_pixel(
+    pixel: bytes, channels: int, flags: tuple[bool, ...], operation: PaintOperation
+) -> bytes:
+    values = [int.from_bytes(pixel[index : index + 2], "big") for index in range(0, len(pixel), 2)]
+    shown = tuple(
+        Decimal(_WIDE_MAX - code if flags[index] else code) / _WIDE_MAX
+        for index, code in enumerate(values)
+    )
+    color_family: ColorFamily = "DeviceGray" if channels == 1 else "DeviceRGB"
+    target = expected_color(PaintColor(color_family, shown), operation)
+    if target.family != color_family:
+        raise fail("16-bit image target leaves its color family")
+    result = bytearray()
+    for index, component in enumerate(target.components):
+        encoded = Decimal(1) - component if flags[index] else component
+        code = int((encoded * _WIDE_MAX).to_integral_value(rounding=ROUND_HALF_EVEN))
+        result.extend(code.to_bytes(2, "big"))
+    return bytes(result)
 
 
 def _rgb_dct(source: StreamObject) -> bool:
@@ -986,15 +1101,24 @@ def check_image_revisions(
     image_uses, protected_images = uses
     if refs & protected_images or not refs <= image_uses:
         raise fail("revised image has no unprotected page use")
-    if refs and inventory.catalog_features.output_intents:
+    if (
+        refs
+        and inventory.catalog_features.output_intents
+        and any(not _source_is_cmyk(decoders[0], ref) for ref in refs)
+    ):
         raise fail("revised image may be remapped by an output intent")
     operation = _image_operation(plan, refs)
     if operation is None:
         return
     for ref in refs:
-        _check_image_pixels(decoders, ref, operation)
+        _check_image_pixels(decoders, ref, operation, plan)
     for ref in image_uses - refs - protected_images:
         _check_unrevised_image(decoders[0], ref, operation)
+
+
+def _source_is_cmyk(decoder: IndependentContentDecoder, ref: ObjectRef) -> bool:
+    source = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
+    return isinstance(source, StreamObject) and resolved_get(source, "/ColorSpace") == "/DeviceCMYK"
 
 
 def _image_operation(plan: TransformPlan, refs: set[ObjectRef]) -> PaintOperation | None:

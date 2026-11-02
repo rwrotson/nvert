@@ -568,6 +568,10 @@ struct InlineHeader {
       dct_final = true;
       return true;
     }
+    if (value == "/CCITTFaxDecode" || value == "/JBIG2Decode") {
+      lossless_final = true;
+      return true;
+    }
     throw std::runtime_error("UNSUPPORTED_INLINE_IMAGE: image filter chain");
   }
 

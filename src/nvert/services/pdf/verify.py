@@ -392,13 +392,16 @@ def _allowed_image_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set
     ):
         return {"/Mask"}
     space = original.get("/ColorSpace")
-    if (
+    if space == "/DeviceCMYK" or (
         isinstance(space, pikepdf.Array)
         and len(space) > 0
-        and space[0] in ("/ICCBased", "/CalGray", "/CalRGB")
+        and space[0] in ("/ICCBased", "/CalGray", "/CalRGB", "/Lab")
     ):
         # A CIE image is rewritten as 16-bit screen color; verify_images checks its samples.
-        return {"/ColorSpace", "/BitsPerComponent"}
+        allowed = {"/ColorSpace", "/BitsPerComponent"}
+        if isinstance(space, pikepdf.Array) and space[0] == "/Lab" and "/Decode" in original:
+            allowed.add("/Decode")
+        return allowed
     return set()
 
 

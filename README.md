@@ -70,6 +70,10 @@ With `--images skip`, an opaque image that covers a page keeps its colors, and a
 beneath it stays hidden. The report includes only coverage proven from an unclipped image or
 axis-aligned image tiles. Such pages are listed in `opaque_image_pages` in JSON output and in the
 report's `background` section, together with the added canvases and recolored backgrounds.
+Qualified `--images recolor` cases include 16-bit Gray/RGB images, 8-bit Lab images with
+`/Decode`, 8-bit profiled CMYK images, and inline Indexed images with reusable palette colors.
+CMYK image formula conversion is marked approximate. CCITT/JBIG2 inline images with an
+ASCIIHex, ASCII85, or RunLength wrapper can be preserved in skip mode.
 
 `--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner
 checks the entire document for shared resources, then transforms only the requested pages.

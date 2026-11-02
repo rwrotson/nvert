@@ -7,11 +7,17 @@ from pypdf.errors import PdfReadError
 
 from nvert.services.pdf.decode import IndependentContentDecoder, _png_prediction
 from nvert.services.pdf.errors import InspectionError
-from nvert.services.pdf.images import recolor_packed_gray, recolor_samples
+from nvert.services.pdf.images import (
+    _IndexedPalette,
+    _recolor_indices,
+    recolor_packed_gray,
+    recolor_samples,
+)
 from nvert.services.pdf.inline_syntax import (
     DCT_FILTERS,
     FLATE_FILTERS,
     LZW_FILTERS,
+    PRESERVED_FILTERS,
     InlineImage,
     decode_inline_samples,
     has_end_word,
@@ -26,6 +32,7 @@ from nvert.services.pdf.operations import (
     PaintOperation,
     TransformPolicy,
 )
+from nvert.services.pdf.pixels import map_packed
 from nvert.services.pdf.types import DocumentInventory, ObjectRef
 
 _MAX_INLINE_ENCODED_BYTES = 4 * 1024 * 1024
@@ -128,25 +135,50 @@ def _predict_samples(samples: bytes, image: InlineImage) -> bytes:
     return bytes(output)
 
 
+def _recolor_indexed_inline(image: InlineImage, samples: bytes, operation: PaintOperation) -> bytes:
+    if image.palette is None or image.decode_present:
+        raise ValueError("inline Indexed palette or Decode is unsupported")
+    palette = _IndexedPalette(*image.palette)
+    if image.bits == _EIGHT_BITS:
+        return _recolor_indices(samples, palette, operation)
+    max_index = (1 << image.bits) - 1
+
+    def remap(code: int) -> int:
+        target = _recolor_indices(bytes((code,)), palette, operation)[0]
+        if target > max_index:
+            raise ValueError("inline Indexed target exceeds image bit depth")
+        return target
+
+    return map_packed(samples, image.bits, image.width, remap)
+
+
+def _updated_inline_samples(image: InlineImage, samples: bytes, operation: PaintOperation) -> bytes:
+    if image.family == "Indexed":
+        return _recolor_indexed_inline(image, samples, operation)
+    if image.family not in ("DeviceGray", "DeviceRGB"):
+        raise ValueError("inline image color space recoloring is unsupported")
+    if image.bits != _EIGHT_BITS:
+        return recolor_packed_gray(
+            samples, image.bits, image.width, operation, image.decode_reversals or ()
+        )
+    return recolor_samples(samples, image.family, operation, image.decode_reversals or ())
+
+
 def recolor_inline_samples(
     image: InlineImage,
     operation: PaintOperation,
     *,
     max_lzw_clear_codes: int = INLINE_MAX_CLEAR_CODES,
 ) -> bytes:
-    """Apply a color operation to every complete Gray or RGB pixel."""
-    if image.family not in ("DeviceGray", "DeviceRGB"):
+    """Apply a color operation to every qualified inline pixel."""
+    if image.family not in ("DeviceGray", "DeviceRGB", "Indexed"):
         raise ValueError("inline image color space recoloring is unsupported")
-    if any(name in DCT_FILTERS for name in image.filters):
-        raise ValueError("inline JPEG recoloring is unsupported")
+    if any(name in DCT_FILTERS | PRESERVED_FILTERS for name in image.filters):
+        raise ValueError("inline compressed image recoloring is unsupported")
     samples = decode_inline_samples(image, max_lzw_clear_codes=max_lzw_clear_codes)
     if image.decode_reversals is None:
         raise ValueError("inline image Decode recoloring is unsupported")
-    updated = (
-        recolor_packed_gray(samples, image.bits, image.width, operation, image.decode_reversals)
-        if image.bits != _EIGHT_BITS
-        else recolor_samples(samples, image.family, operation, image.decode_reversals)
-    )
+    updated = _updated_inline_samples(image, samples, operation)
     if updated == samples:
         return image.data
     try:

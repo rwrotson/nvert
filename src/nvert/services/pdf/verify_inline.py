@@ -7,6 +7,7 @@ from nvert.services.pdf.colors import ColorFamily
 from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.inline_syntax import (
     DCT_FILTERS,
+    PRESERVED_FILTERS,
     InlineImage,
     decode_inline_samples,
     has_end_word,
@@ -21,7 +22,11 @@ from nvert.services.pdf.types import (
 from nvert.services.pdf.verify_common import (
     fail,
 )
-from nvert.services.pdf.verify_images import expected_image_bytes, expected_packed_bytes
+from nvert.services.pdf.verify_images import (
+    _expected_indexed_bytes,
+    expected_image_bytes,
+    expected_packed_bytes,
+)
 
 _IMAGE_BITS = 8
 
@@ -31,6 +36,8 @@ def _check_recolor_format(image: InlineImage) -> ColorFamily:
         raise fail("inline image color space recoloring is unsupported")
     if any(name in DCT_FILTERS for name in image.filters):
         raise fail("inline JPEG recoloring is unsupported")
+    if any(name in PRESERVED_FILTERS for name in image.filters):
+        raise fail("inline compressed image recoloring is unsupported")
     return image.family
 
 
@@ -59,25 +66,49 @@ def _check_inline_pair(
 def _check_recolored_pair(
     before: InlineImage, after: InlineImage, operation: PaintOperation, clear_codes: int
 ) -> None:
-    family = _check_recolor_format(before)
-    if before.decode_reversals is None:
-        raise fail("inline image Decode recoloring is unsupported")
+    _check_inline_recolor_source(before)
     try:
         original = decode_inline_samples(before, max_lzw_clear_codes=clear_codes)
         updated = decode_inline_samples(after, max_lzw_clear_codes=clear_codes)
     except ValueError as error:
         raise fail("inline image data is unsupported") from error
-    expected = (
-        expected_packed_bytes(
-            original, (before.bits, before.width), operation, before.decode_reversals
-        )
-        if before.bits != _IMAGE_BITS
-        else expected_image_bytes(original, family, operation, before.decode_reversals)
-    )
+    expected = _expected_inline_samples(before, original, operation)
     if updated != expected or (expected == original and after.data != before.data):
         raise fail("inline image pixels differ from operation")
     if has_end_word(after.data) and not has_end_word(before.data):
         raise fail("revised inline image data contains an EI word")
+
+
+def _check_inline_recolor_source(before: InlineImage) -> None:
+    if any(name in PRESERVED_FILTERS for name in before.filters):
+        raise fail("inline compressed image recoloring is unsupported")
+    if before.family == "Indexed":
+        if before.palette is None:
+            raise fail("inline image color space recoloring is unsupported")
+        if before.decode_present:
+            raise fail("inline Indexed Decode is unsupported")
+    if before.family != "Indexed":
+        _check_recolor_format(before)
+    if before.decode_reversals is None:
+        raise fail("inline image Decode recoloring is unsupported")
+
+
+def _expected_inline_samples(
+    before: InlineImage, original: bytes, operation: PaintOperation
+) -> bytes:
+    if before.family == "Indexed" and before.palette is not None:
+        if before.bits == _IMAGE_BITS:
+            return _expected_indexed_bytes(original, *before.palette, operation)
+        return expected_packed_bytes(
+            original, (before.bits, before.width), operation, (), before.palette
+        )
+    if before.bits != _IMAGE_BITS:
+        return expected_packed_bytes(
+            original, (before.bits, before.width), operation, before.decode_reversals or ()
+        )
+    return expected_image_bytes(
+        original, _check_recolor_format(before), operation, before.decode_reversals or ()
+    )
 
 
 def check_inline_images(

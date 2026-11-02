@@ -30,6 +30,7 @@ from nvert.services.pdf.operations import (
 )
 from nvert.services.pdf.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf.profiles import ScreenTable
+from nvert.services.pdf.resolve import SpaceBuilder
 from nvert.services.pdf.spaces import CieSpace, CieSpec, SpaceError, build_base_space
 from nvert.services.pdf.types import (
     DocumentInventory,
@@ -53,7 +54,7 @@ _PNG_PREDICTORS = range(10, 16)
 _MAX_SAMPLE = 255
 _WIDE_MAX = 65_535
 _MAX_PROFILE_COLORS = 65_536
-_PROFILE_KINDS = frozenset({"icc", "calgray", "calrgb"})
+_PROFILE_KINDS = frozenset({"icc", "calgray", "calrgb", "lab"})
 _CHAIN_LENGTH = 2
 _INDEXED_SPACE_LENGTH = 4
 _SIMPLE_SPACES: dict[str, ColorFamily] = {
@@ -80,6 +81,7 @@ class ImageEdits:
     affected_pages: tuple[int, ...]
     recolored: int
     failures: tuple[ImageFailure, ...]
+    profile_specs: frozenset[CieSpec] = frozenset()
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,6 +93,7 @@ class _Context:
     safe_form_owners: frozenset[ObjectRef]
     operation: ColorOperation
     policy: InspectionPolicy
+    cmyk: _ProfileImage | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,7 +267,9 @@ def _qualified_filters(
 
 
 def _shape(
-    stream: StreamObject, decoder: IndependentContentDecoder
+    stream: StreamObject,
+    decoder: IndependentContentDecoder,
+    cmyk: _ProfileImage | None = None,
 ) -> tuple[ColorFamily | _IndexedPalette | _PackedImage | _ProfileImage, int]:
     if resolved_get(stream, "/Subtype") != "/Image" or not _sampled(stream):
         raise ValueError("object is not a color image")
@@ -272,6 +277,8 @@ def _shape(
     family: ColorFamily | _IndexedPalette | _ProfileImage | None = (
         _indexed_palette(space, decoder) or _profile_image(space, decoder)
         if isinstance(space, ArrayObject)
+        else cmyk
+        if space == "/DeviceCMYK"
         else _SIMPLE_SPACES.get(str(space))
     )
     bits = resolved_get(stream, "/BitsPerComponent")
@@ -332,8 +339,10 @@ def _profile_image(space: ArrayObject, decoder: IndependentContentDecoder) -> _P
 def _profile_shape(
     stream: StreamObject, image: _ProfileImage, width: int, height: int, bits: int
 ) -> tuple[_ProfileImage, int]:
-    if bits != _BITS_PER_SAMPLE or "/Decode" in stream:
+    if bits != _BITS_PER_SAMPLE or ("/Decode" in stream and image.spec.kind != "lab"):
         raise ValueError("profile image depth or Decode mapping is not qualified")
+    if image.spec.kind == "lab":
+        _lab_decode(stream, image.spec)
     if isinstance(resolved_get(stream, "/Mask"), ArrayObject):
         raise ValueError("profile image color key mask is not qualified")
     channels = image.spec.channels
@@ -346,8 +355,26 @@ def _wide_sample(value: Decimal) -> bytes:
     return int(scaled).to_bytes(2, "big")
 
 
+def _lab_decode(stream: StreamObject, spec: CieSpec) -> tuple[tuple[Decimal, Decimal], ...]:
+    default = spec.bounds()
+    raw = resolved_get(stream, "/Decode")
+    if raw is None:
+        return default
+    if not isinstance(raw, ArrayObject) or len(raw) != spec.channels * 2:
+        raise ValueError("Lab image Decode mapping is not qualified")
+    if any(not isinstance(value, (int, float)) or isinstance(value, bool) for value in raw):
+        raise ValueError("Lab image Decode mapping is not qualified")
+    return tuple(
+        (Decimal(str(raw[index])), Decimal(str(raw[index + 1]))) for index in range(0, 6, 2)
+    )
+
+
 def _recolor_profile(
-    data: bytes, image: _ProfileImage, operation: ColorOperation, policy: InspectionPolicy
+    data: bytes,
+    image: _ProfileImage,
+    operation: ColorOperation,
+    policy: InspectionPolicy,
+    stream: StreamObject,
 ) -> bytes:
     """Convert each distinct sample to screen color, apply the operation, and write 16 bits."""
     if isinstance(operation, Background):
@@ -356,8 +383,17 @@ def _recolor_profile(
     samples = {data[offset : offset + channels] for offset in range(0, len(data), channels)}
     if len(samples) > _MAX_PROFILE_COLORS:
         raise ValueError("profile image has too many distinct colors to convert")
+    decode = _lab_decode(stream, image.spec) if image.spec.kind == "lab" else None
     sources = {
-        sample: tuple(Decimal(value) / _MAX_SAMPLE for value in sample) for sample in samples
+        sample: image.spec.clamp(
+            tuple(
+                low + (high - low) * Decimal(value) / _MAX_SAMPLE
+                for value, (low, high) in zip(sample, decode, strict=True)
+            )
+        )
+        if decode is not None
+        else tuple(Decimal(value) / _MAX_SAMPLE for value in sample)
+        for sample in samples
     }
     table = ScreenTable(policy)
     table.load(
@@ -522,10 +558,13 @@ def _explicit_mask(stream: StreamObject, decoder: IndependentContentDecoder, pix
 
 
 def _samples(
-    stream: StreamObject, decoder: IndependentContentDecoder, ref: ObjectRef
+    stream: StreamObject,
+    decoder: IndependentContentDecoder,
+    ref: ObjectRef,
+    cmyk: _ProfileImage | None = None,
 ) -> tuple[bytes, ColorFamily | _IndexedPalette | _PackedImage | _ProfileImage, tuple[bool, ...]]:
     """Decode a qualified image with device or converted screen colors."""
-    family, expected = _shape(stream, decoder)
+    family, expected = _shape(stream, decoder, cmyk)
     channels = (
         family.spec.channels
         if isinstance(family, _ProfileImage)
@@ -539,7 +578,11 @@ def _samples(
         else isinstance(family, _IndexedPalette)
     )
     max_index = (1 << family.bits) - 1 if isinstance(family, _PackedImage) else _MAX_SAMPLE
-    reversals = _decode_map(stream, indexed=indexed, channels=channels, max_index=max_index)
+    reversals = (
+        ()
+        if isinstance(family, _ProfileImage) and family.spec.kind == "lab"
+        else _decode_map(stream, indexed=indexed, channels=channels, max_index=max_index)
+    )
     pixels = (
         family.width * family.height if isinstance(family, _PackedImage) else expected // channels
     )
@@ -836,14 +879,17 @@ def _recolor_use(
     # A protected invocation, such as a soft-mask group, marks everything it invokes.
     if ref in context.protected or page.invocations[image.invocation].protected:
         raise ValueError("image has a protected or shared resource role")
-    if context.inventory.catalog_features.output_intents or any(
-        item.category == "/ColorSpace" and item.name in ("/DefaultGray", "/DefaultRGB")
-        for item in (*page_resources, *resources)
-    ):
-        raise ValueError("image device color may be remapped by a profile")
     value = IndirectObject(ref.number, ref.generation, context.decoder.reader).get_object()
     if not isinstance(value, StreamObject):
         raise ValueError("image reference does not name a stream")
+    if _device_image_remapped(value, page_resources, resources, context):
+        raise ValueError("image device color may be remapped by a profile")
+    return _recolor_image_stream(value, ref, context)
+
+
+def _recolor_image_stream(
+    value: StreamObject, ref: ObjectRef, context: _Context
+) -> ObjectRevision | None:
     if _stencil(value):
         # A stencil mask paints the current fill color, which content edits already handle.
         return None
@@ -853,18 +899,109 @@ def _recolor_use(
     dct_revision = _rgb_dct_revision(value, context.decoder, ref, context.operation)
     if dct_revision is not None:
         return dct_revision
+    if resolved_get(value, "/BitsPerComponent") == _WIDE_MASK_BITS:
+        return _wide_device_revision(value, context.decoder, ref, context.operation)
     return _sample_revision(value, ref, context)
+
+
+def _device_image_remapped(
+    value: StreamObject,
+    page_resources: tuple[ResourceBinding, ...],
+    resources: tuple[ResourceBinding, ...],
+    context: _Context,
+) -> bool:
+    cmyk = resolved_get(value, "/ColorSpace") == "/DeviceCMYK"
+    return (context.inventory.catalog_features.output_intents and not cmyk) or any(
+        item.category == "/ColorSpace"
+        and item.name in (("/DefaultCMYK",) if cmyk else ("/DefaultGray", "/DefaultRGB"))
+        for item in (*page_resources, *resources)
+    )
+
+
+def _wide_predictor_qualified(stream: StreamObject) -> bool:
+    parameters = resolved_get(stream, "/DecodeParms")
+    if parameters is None:
+        return True
+    values = parameters if isinstance(parameters, ArrayObject) else (parameters,)
+    return all(
+        not isinstance(resolved, DictionaryObject) or resolved_get(resolved, "/Predictor", 1) == 1
+        for item in values
+        for resolved in (item.get_object() if isinstance(item, IndirectObject) else item,)
+    )
+
+
+def _wide_pixel(
+    sample: bytes, family: ColorFamily, flags: tuple[bool, ...], operation: ColorOperation
+) -> bytes:
+    if isinstance(operation, Background):
+        raise ValueError("background operation does not recolor images")
+    codes = [int.from_bytes(sample[index : index + 2], "big") for index in range(0, len(sample), 2)]
+    shown = tuple(
+        Decimal(_WIDE_MAX - code if flags[index] else code) / _WIDE_MAX
+        for index, code in enumerate(codes)
+    )
+    color = operation.apply(ColorValue(family, shown))
+    if color.family != family:
+        raise ValueError("target color cannot be represented in the image color space")
+    return b"".join(
+        _wide_sample(Decimal(1) - value if flags[index] else value)
+        for index, value in enumerate(color.components)
+    )
+
+
+def _wide_device_revision(
+    stream: StreamObject,
+    decoder: IndependentContentDecoder,
+    ref: ObjectRef,
+    operation: ColorOperation,
+) -> ObjectRevision:
+    """Recolor 16-bit device samples without reducing their precision."""
+    if isinstance(operation, Background):
+        raise ValueError("background operation does not recolor images")
+    family = _SIMPLE_SPACES.get(str(resolved_get(stream, "/ColorSpace")))
+    if (
+        family is None
+        or not _sampled(stream)
+        or any(
+            key in stream
+            for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Alternates", "/OPI")
+        )
+    ):
+        raise ValueError("16-bit image format is not qualified")
+    width, height = _dimensions(stream)
+    channels = 1 if family == "DeviceGray" else 3
+    _qualified_filters(stream, width, channels, _WIDE_MASK_BITS)
+    if not _wide_predictor_qualified(stream):
+        raise ValueError("16-bit image predictor is not qualified")
+    reversals = _decode_map(stream, indexed=False, channels=channels)
+    decoded = decoder.decode_stream(ref)
+    if len(decoded) != width * height * channels * 2:
+        raise ValueError("16-bit image sample count differs from its dimensions")
+    flags = reversals or (False,) * channels
+    targets: dict[bytes, bytes] = {}
+    result = bytearray()
+    stride = channels * 2
+    for offset in range(0, len(decoded), stride):
+        sample = decoded[offset : offset + stride]
+        target = targets.get(sample)
+        if target is None:
+            target = _wide_pixel(sample, family, flags, operation)
+            targets[sample] = target
+        result.extend(target)
+    return ObjectRevision(ref, (), hashlib.sha256(decoded).hexdigest(), bytes(result))
 
 
 def _sample_revision(
     value: StreamObject, ref: ObjectRef, context: _Context
 ) -> ObjectRevision | None:
-    decoded, family, reversals = _samples(value, context.decoder, ref)
+    decoded, family, reversals = _samples(value, context.decoder, ref, context.cmyk)
     if isinstance(family, _ProfileImage):
-        updated = _recolor_profile(decoded, family, context.operation, context.policy)
+        updated = _recolor_profile(decoded, family, context.operation, context.policy, value)
         space = b"/DeviceGray" if family.spec.channels == 1 else b"/DeviceRGB"
-        rewritten = (("/ColorSpace", space), ("/BitsPerComponent", b"16"))
-        return ObjectRevision(ref, rewritten, hashlib.sha256(decoded).hexdigest(), updated)
+        rewritten = [("/ColorSpace", space), ("/BitsPerComponent", b"16")]
+        if "/Decode" in value:
+            rewritten.append(("/Decode", b"null"))
+        return ObjectRevision(ref, tuple(rewritten), hashlib.sha256(decoded).hexdigest(), updated)
     updated, mask = _updated_image_samples(value, decoded, family, context.operation, reversals)
     if updated == decoded:
         return None
@@ -1056,7 +1193,7 @@ def _image_context(
     inventory: DocumentInventory,
     pages: tuple[NativePage, ...],
     operation: ColorOperation,
-    policy: InspectionPolicy,
+    policy: TransformPolicy,
 ) -> _Context:
     roles: dict[ObjectRef, list[ObjectRef]] = defaultdict(list)
     for resource in inventory.resource_streams:
@@ -1074,6 +1211,18 @@ def _image_context(
         and scope.stream not in protected_forms
         and scope.stream not in shared_appearances
     )
+    builder = SpaceBuilder(decoder, policy.cmyk_profile, policy.cmyk_conversion)
+    spec = builder.cmyk
+    cmyk = (
+        _ProfileImage(
+            spec,
+            decoder.decode_stream(spec.stream)
+            if spec.stream is not None
+            else policy.cmyk_profile or b"",
+        )
+        if spec is not None
+        else None
+    )
     return _Context(
         inventory,
         decoder,
@@ -1081,7 +1230,8 @@ def _image_context(
         {ref: tuple(owners) for ref, owners in roles.items()},
         safe_form_owners,
         operation,
-        policy,
+        policy.inspection,
+        cmyk,
     )
 
 
@@ -1099,10 +1249,11 @@ def plan_images(
         or not any(image.object_number for page in pages for image in page.images)
     ):
         return ImageEdits((), (), 0, ())
-    context = _image_context(decoder, inventory, pages, operation, policy.inspection)
+    context = _image_context(decoder, inventory, pages, operation, policy)
     revised: dict[ObjectRef, ObjectRevision] = {}
     affected: set[int] = set()
     failures: list[ImageFailure] = []
+    specs: set[CieSpec] = set()
     for page in pages:
         for image in page.images:
             span = page.spans[image.operator_span]
@@ -1117,6 +1268,13 @@ def plan_images(
             if revision is not None:
                 revised[ref] = revision
                 affected.add(page.page_index)
+                value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
+                if (
+                    isinstance(value, StreamObject)
+                    and resolved_get(value, "/ColorSpace") == "/DeviceCMYK"
+                    and context.cmyk is not None
+                ):
+                    specs.add(context.cmyk.spec)
     return ImageEdits(
         tuple(
             revised[ref] for ref in sorted(revised, key=lambda item: (item.number, item.generation))
@@ -1124,4 +1282,5 @@ def plan_images(
         tuple(sorted(affected)),
         len(revised),
         tuple(failures),
+        frozenset(specs),
     )

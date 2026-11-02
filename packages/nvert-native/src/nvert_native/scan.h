@@ -66,13 +66,15 @@ inline constexpr std::array<InlineName, 4> kInlineColorSpaces = {{
     {.abbreviation = "/I", .name = "/Indexed", .channels = 0},
 }};
 
-inline constexpr std::array<InlineName, 6> kInlineFilters = {{
+inline constexpr std::array<InlineName, 8> kInlineFilters = {{
     {.abbreviation = "/AHx", .name = "/ASCIIHexDecode", .channels = 0},
     {.abbreviation = "/A85", .name = "/ASCII85Decode", .channels = 0},
     {.abbreviation = "/RL", .name = "/RunLengthDecode", .channels = 0},
     {.abbreviation = "/Fl", .name = "/FlateDecode", .channels = 0},
     {.abbreviation = "/LZW", .name = "/LZWDecode", .channels = 0},
     {.abbreviation = "/DCT", .name = "/DCTDecode", .channels = 0},
+    {.abbreviation = "/CCF", .name = "/CCITTFaxDecode", .channels = 0},
+    {.abbreviation = "/JBIG2Decode", .name = "/JBIG2Decode", .channels = 0},
 }};
 
 inline constexpr std::array<int, 4> kInlineBitDepths = {1, 2, 4, 8};
