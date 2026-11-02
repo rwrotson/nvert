@@ -355,6 +355,10 @@ def test_sampled_function_rejects_overflowing_interpolation_span() -> None:
         (b"{ dup 0.5 lt { pop 0 } if }", (0.25,), (0.0,)),
         (b"{ dup 0.5 lt { pop 0 } if }", (0.75,), (0.75,)),
         (b"{ dup 2 copy pop pop 1 index add exch pop }", (2.0,), (4.0,)),
+        (b"{ pop 7 0 copy }", (0.0,), (7.0,)),
+        (b"{ pop 0 2147483647 bitshift }", (0.0,), (0.0,)),
+        (b"{ pop -1 31 bitshift }", (0.0,), (-1000.0,)),
+        (b"{ pop -1 -2147483648 bitshift }", (0.0,), (-1.0,)),
         (b"{ 1 2 3 3 1 roll pop pop }", (5.0,), (5.0, 3.0)),
         (b"{ 1 eq 2 2 ne or true eq { 1 } { 0 } ifelse }", (1.0,), (1.0,)),
         (b"{ 1 ge 1 2 le and 1 1 lt not and { 1 } { 0 } ifelse }", (1.0,), (1.0,)),
@@ -430,6 +434,16 @@ def test_calculator_bounds_its_stack() -> None:
     deep = b"{ " + b"1 " * 101 + b"}"
     with pytest.raises(FunctionError, match="overflow"):
         _calculator(deep)(1.0)
+
+
+def test_calculator_rejects_large_bitshift_before_allocating_result() -> None:
+    with pytest.raises(FunctionError, match="integer is out of range"):
+        _calculator(b"{ pop 1 2147483647 bitshift }")(0.0)
+
+
+def test_calculator_runs_many_sequential_conditionals() -> None:
+    program = b"{ " + b"true { } if " * 1000 + b"}"
+    assert _calculator(program)(0.5) == (0.5,)
 
 
 def test_calculator_rejects_deep_procedures() -> None:

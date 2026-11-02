@@ -469,6 +469,15 @@ def _logical(a: Number, b: Number, operation: Callable[[int, int], int]) -> Numb
     return _bounded_integer(operation(_integer(a), _integer(b)))
 
 
+def _bitshift(value: Number, amount: Number) -> int:
+    integer, shift = _integer(value), _integer(amount)
+    if shift >= 0:
+        if integer != 0 and shift > MAX_INTEGER.bit_length():
+            raise FunctionError("calculator integer is out of range")
+        return _bounded_integer(integer << shift)
+    return integer >> -shift
+
+
 def _compare(a: Number, b: Number, operation: Callable[[float, float], bool]) -> bool:
     if isinstance(a, bool) or isinstance(b, bool):
         if not (isinstance(a, bool) and isinstance(b, bool)) or operation not in (_EQ, _NE):
@@ -545,9 +554,7 @@ _BINARY: dict[str, Callable[[Number, Number], Number]] = {
     "and": lambda a, b: _logical(a, b, lambda x, y: x & y),
     "or": lambda a, b: _logical(a, b, lambda x, y: x | y),
     "xor": lambda a, b: _logical(a, b, lambda x, y: x ^ y),
-    "bitshift": lambda a, b: (
-        _integer(a) << _integer(b) if _integer(b) >= 0 else _integer(a) >> -_integer(b)
-    ),
+    "bitshift": _bitshift,
     "eq": lambda a, b: _compare(a, b, _EQ),
     "ne": lambda a, b: _compare(a, b, _NE),
     "gt": lambda a, b: _compare(a, b, lambda x, y: x > y),
@@ -580,7 +587,8 @@ def _copy(stack: list[Number]) -> None:
     count = _integer(_pop(stack, 1)[0])
     if count < 0 or count > len(stack):
         raise FunctionError("calculator copy is out of range")
-    stack.extend(stack[len(stack) - count :])
+    if count:
+        stack.extend(stack[-count:])
 
 
 def _index(stack: list[Number]) -> None:
@@ -623,13 +631,13 @@ def _operator(name: str, stack: list[Number]) -> None:
 
 def _conditional(program: Program, index: int, procedure: Program, stack: list[Number]) -> int:
     """Run `proc if` or `proc proc ifelse` and return the index after the conditional."""
-    rest = program[index:]
-    if rest[:1] == ["if"]:
+    if index < len(program) and program[index] == "if":
         if _boolean(_pop(stack, 1)[0]):
             _run(procedure, stack)
         return index + 1
-    if len(rest) >= 2 and isinstance(rest[0], list) and rest[1] == "ifelse":  # noqa: PLR2004 - two procedures
-        _run(procedure if _boolean(_pop(stack, 1)[0]) else rest[0], stack)
+    other = program[index] if index + 1 < len(program) else None
+    if isinstance(other, list) and program[index + 1] == "ifelse":
+        _run(procedure if _boolean(_pop(stack, 1)[0]) else other, stack)
         return index + 2
     raise FunctionError("calculator procedure has no conditional")
 
