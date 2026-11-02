@@ -1449,12 +1449,25 @@ def _check_shading_background(
     if original is None:
         return
     updated = resolved_get(second, "/Background")
-    if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
-        raise fail("shading background differs")
-    for index, (old, new) in enumerate(zip(original, updated, strict=True)):
-        expected = 1 - float(old) if target is None else float(target[index])
-        if abs(float(new) - expected) > _TOLERANCE:
+    count = 1 if resolved_get(first, "/ColorSpace") == "/DeviceGray" else 3
+    old_values = _shading_numbers(original, count, "shading background")
+    new_values = _shading_numbers(updated, count, "shading background")
+    for index, (old, new) in enumerate(zip(old_values, new_values, strict=True)):
+        expected = 1 - old if target is None else float(target[index])
+        if abs(new - expected) > _TOLERANCE:
             raise fail("shading background differs")
+
+
+def _shading_numbers(value: object, count: int, label: str) -> tuple[float, ...]:
+    if not isinstance(value, ArrayObject) or len(value) != count:
+        raise fail(f"{label} differs")
+    try:
+        numbers = tuple(float(item) for item in value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise fail(f"{label} is invalid") from error
+    if not all(math.isfinite(item) for item in numbers):
+        raise fail(f"{label} is invalid")
+    return numbers
 
 
 def _check_mesh_decode(
@@ -1467,14 +1480,18 @@ def _check_mesh_decode(
         raise fail("mesh packed data changed")
     original = resolved_get(before.value, "/Decode")
     updated = resolved_get(after.value, "/Decode")
-    if not isinstance(original, ArrayObject) or not isinstance(updated, ArrayObject):
-        raise fail("mesh Decode differs")
-    for index, (old, new) in enumerate(zip(original, updated, strict=True)):
-        expected = float(old)
+    channels = 1 if resolved_get(before.value, "/ColorSpace") == "/DeviceGray" else 3
+    count = _MESH_COORDINATE_VALUES + (
+        2 if resolved_get(before.value, "/Function") is not None else 2 * channels
+    )
+    old_values = _shading_numbers(original, count, "mesh Decode")
+    new_values = _shading_numbers(updated, count, "mesh Decode")
+    for index, (old, new) in enumerate(zip(old_values, new_values, strict=True)):
+        expected = old
         if resolved_get(before.value, "/Function") is None and index >= _MESH_COORDINATE_VALUES:
             channel = (index - _MESH_COORDINATE_VALUES) // 2
             expected = 1 - expected if target is None else float(target[channel])
-        if abs(float(new) - expected) > _TOLERANCE:
+        if abs(new - expected) > _TOLERANCE:
             raise fail("mesh color Decode differs")
 
 

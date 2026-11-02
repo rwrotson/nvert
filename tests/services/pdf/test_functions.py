@@ -442,8 +442,32 @@ def test_calculator_rejects_deep_procedures() -> None:
 def test_calculator_rejects_numeric_overflow() -> None:
     program = b"{" + b"9" * 400 + b" 2 mod}"
 
-    with pytest.raises(FunctionError, match="numeric"):
+    with pytest.raises(FunctionError, match="out of range"):
         _calculator(program)(0.0)
+
+
+@pytest.mark.parametrize(
+    ("program", "expected"),
+    [
+        (b"{ 2147483647 2147483646 sub exch pop }", (1.0,)),
+        (b"{ -2147483648 3 mod exch pop }", (-2.0,)),
+        (b"{ -2147483648 -1 idiv exch pop }", None),
+        (b"{ 2147483647 1 add exch pop }", None),
+        (b"{ -2147483648 neg exch pop }", None),
+    ],
+)
+def test_calculator_integer_bounds(program: bytes, expected: tuple[float, ...] | None) -> None:
+    function = _calculator(program)
+    if expected is None:
+        with pytest.raises(FunctionError, match="integer is out of range"):
+            function(0.0)
+    else:
+        assert function(0.0) == expected
+
+
+def test_calculator_rejects_integer_literal_outside_supported_range() -> None:
+    with pytest.raises(FunctionError, match="integer is out of range"):
+        parse_program(b"{ 2147483648 }")
 
 
 @pytest.mark.parametrize(

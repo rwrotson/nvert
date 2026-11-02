@@ -2695,9 +2695,10 @@ resolves each color op, and converts all base colors in one worker call. Nonzero
 DeviceN that mixes `None` with colorants, and tint transforms with the wrong dimensions are
 rejected. `functions.py` evaluates functions of types 0 (Order 1, every BitsPerSample, multilinear
 in up to four inputs), 2, 3, and 4, the last with a strict parser and bounded stack for the
-PostScript calculator; 5d reuses it. Indexed colors change by selecting an existing entry whose
-screen color is the target; a fractional index is accepted below one half, where truncating and
-rounding viewers agree. Separation and DeviceN colors are shown through their tint transform; they
+PostScript calculator; 5d reuses it. Calculator integers use exact arithmetic within the signed
+32-bit range and reject out-of-range literals or results. Indexed colors change by selecting an
+existing entry whose screen color is the target; a fractional index is accepted below one half,
+where truncating and rounding viewers agree. Separation and DeviceN colors are shown through their tint transform; they
 change only by a device setter after a reset or in a local set and restore pair, never when an
 ExtGState of the scope can enable overprint, and a space that names only `None` paints nothing and
 is never edited. Under `DefaultGray` or `DefaultRGB`, device colors convert through the default

@@ -489,6 +489,38 @@ def test_shading_object_mutation_is_rejected(content_pdf: Build) -> None:
         verify_transform(source, _candidate(source, forged), forged)
 
 
+@pytest.mark.parametrize(
+    ("kind", "entry", "invalid"),
+    [
+        (2, "/Background", b"[0.8 0.6]"),
+        (5, "/Decode", b"[0 100 0 100 1 0 1 0 1]"),
+    ],
+)
+def test_shading_verifier_rejects_wrong_array_length(
+    content_pdf: Build, kind: int, entry: str, invalid: bytes
+) -> None:
+    source = _source(content_pdf, kind, with_function=kind == 2)
+    if kind == 2:
+        with pikepdf.open(BytesIO(source)) as pdf:
+            pdf.pages[0].obj.Resources.Shading.S0.Background = pikepdf.Array([0.2, 0.4, 0.6])
+            output = BytesIO()
+            pdf.save(output)
+        source = output.getvalue()
+    plan = plan_bytes(source, Invert(canvas="preserve"))
+    assert not plan.rejected, plan.blockers
+    revision = plan.object_revisions[0]
+    altered = replace(
+        revision,
+        entries=tuple(
+            (name, invalid if name == entry else value) for name, value in revision.entries
+        ),
+    )
+    forged = replace(plan, object_revisions=(altered, *plan.object_revisions[1:]))
+
+    with pytest.raises(VerificationError, match=r"background differs|mesh Decode differs"):
+        verify_transform(source, _candidate(source, forged), forged)
+
+
 def test_calculator_rewrite_requires_exact_affine_suffix(content_pdf: Build) -> None:
     source = _source(content_pdf, 1)
     plan = plan_bytes(source, Invert(canvas="preserve"))

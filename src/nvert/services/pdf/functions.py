@@ -16,6 +16,8 @@ MAX_DEPTH = 8
 MAX_PROGRAM_BYTES = 64 * 1024
 MAX_PROCEDURE_DEPTH = 64
 MAX_STACK = 100
+MIN_INTEGER = -(1 << 31)
+MAX_INTEGER = (1 << 31) - 1
 _BITS = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
 _TOKEN = re.compile(rb"[{}]|[^\s{}()<>\[\]/%]+")
 _NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
@@ -335,9 +337,10 @@ def _atom(token: bytes) -> float | int | bool | str:
     if _NUMBER.fullmatch(token):
         text = token.decode("ascii")
         try:
-            return float(text) if "." in text else int(text)
+            number = float(text) if "." in text else int(text)
         except (OverflowError, ValueError) as error:
             raise FunctionError("calculator number is out of range") from error
+        return _bounded_integer(number) if isinstance(number, int) else number
     if token in (b"true", b"false"):
         return token == b"true"
     name = token.decode("ascii", "replace")
@@ -392,9 +395,15 @@ def _real(value: Number) -> float:
 def _integer(value: Number) -> int:
     if isinstance(value, float) and value.is_integer():
         # floor, ceiling, round, and truncate return integral reals that viewers use as integers.
-        return int(value)
+        return _bounded_integer(int(value))
     if isinstance(value, bool) or not isinstance(value, int):
         raise FunctionError("calculator operand is not an integer")
+    return _bounded_integer(value)
+
+
+def _bounded_integer(value: int) -> int:
+    if not MIN_INTEGER <= value <= MAX_INTEGER:
+        raise FunctionError("calculator integer is out of range")
     return value
 
 
@@ -417,15 +426,19 @@ def _div(a: Number, b: Number) -> float:
 
 
 def _idiv(a: Number, b: Number) -> int:
-    if _integer(b) == 0:
+    dividend, divisor = _integer(a), _integer(b)
+    if divisor == 0:
         raise FunctionError("calculator division by zero")
-    return int(_integer(a) / _integer(b))
+    quotient = abs(dividend) // abs(divisor)
+    return _bounded_integer(-quotient if (dividend < 0) != (divisor < 0) else quotient)
 
 
 def _mod(a: Number, b: Number) -> int:
-    if _integer(b) == 0:
+    dividend, divisor = _integer(a), _integer(b)
+    if divisor == 0:
         raise FunctionError("calculator division by zero")
-    return int(math.fmod(_integer(a), _integer(b)))
+    remainder = abs(dividend) % abs(divisor)
+    return -remainder if dividend < 0 else remainder
 
 
 def _log(value: Number, base: float | None) -> float:
@@ -434,21 +447,26 @@ def _log(value: Number, base: float | None) -> float:
     return math.log(_real(value)) if base is None else math.log(_real(value), base)
 
 
-def _arithmetic(a: Number, b: Number, operation: Callable[[float, float], float]) -> Number:
+def _arithmetic(
+    a: Number,
+    b: Number,
+    operation: Callable[[float, float], float],
+    integer_operation: Callable[[int, int], int],
+) -> Number:
     if (
         not isinstance(a, bool)
         and not isinstance(b, bool)
         and isinstance(a, int)
         and isinstance(b, int)
     ):
-        return int(operation(a, b))
+        return _bounded_integer(integer_operation(a, b))
     return _number_result(operation(_real(a), _real(b)))
 
 
 def _logical(a: Number, b: Number, operation: Callable[[int, int], int]) -> Number:
     if isinstance(a, bool) and isinstance(b, bool):
         return bool(operation(a, b))
-    return operation(_integer(a), _integer(b))
+    return _bounded_integer(operation(_integer(a), _integer(b)))
 
 
 def _compare(a: Number, b: Number, operation: Callable[[float, float], bool]) -> bool:
@@ -474,7 +492,7 @@ def _round(value: Number) -> Number:
 
 
 def _cvi(value: Number) -> int:
-    return math.trunc(_real(value))
+    return _bounded_integer(math.trunc(_real(value)))
 
 
 def _power(base: Number, exponent: Number) -> float:
@@ -516,9 +534,9 @@ _UNARY: dict[str, Callable[[Number], Number]] = {
     "not": lambda a: (not a) if isinstance(a, bool) else ~_integer(a),
 }
 _BINARY: dict[str, Callable[[Number, Number], Number]] = {
-    "add": lambda a, b: _arithmetic(a, b, lambda x, y: x + y),
-    "sub": lambda a, b: _arithmetic(a, b, lambda x, y: x - y),
-    "mul": lambda a, b: _arithmetic(a, b, lambda x, y: x * y),
+    "add": lambda a, b: _arithmetic(a, b, lambda x, y: x + y, lambda x, y: x + y),
+    "sub": lambda a, b: _arithmetic(a, b, lambda x, y: x - y, lambda x, y: x - y),
+    "mul": lambda a, b: _arithmetic(a, b, lambda x, y: x * y, lambda x, y: x * y),
     "div": _div,
     "idiv": _idiv,
     "mod": _mod,
@@ -628,5 +646,7 @@ def _run(program: Program, stack: list[Number]) -> None:
             _operator(item, stack)
         else:
             stack.append(item)
+        if stack and isinstance(stack[-1], int) and not isinstance(stack[-1], bool):
+            _bounded_integer(stack[-1])
         if len(stack) > MAX_STACK:
             raise FunctionError("calculator stack overflow")
