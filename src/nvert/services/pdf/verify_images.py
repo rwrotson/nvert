@@ -755,7 +755,11 @@ def _check_bilevel_decode(
     The existing-object check already requires identical encoded data, filter, and parameters.
     """
     original = IndirectObject(ref.number, ref.generation, decoders[0].reader).get_object()
-    if not isinstance(original, StreamObject) or str(resolved_get(original, "/Filter")) not in (
+    if not isinstance(original, StreamObject):
+        return False
+    raw_filter = resolved_get(original, "/Filter")
+    filters = raw_filter if isinstance(raw_filter, ArrayObject) else (raw_filter,)
+    if not filters or str(filters[-1]) not in (
         "/CCITTFaxDecode",
         "/CCF",
         "/JBIG2Decode",
@@ -764,10 +768,14 @@ def _check_bilevel_decode(
     updated = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
     if (
         not isinstance(updated, StreamObject)
+        or len(filters) != 1
         or not isinstance(operation, Invert)
         or resolved_get(original, "/ColorSpace") != "/DeviceGray"
         or resolved_get(original, "/BitsPerComponent") != 1
-        or any(key in original for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData"))
+        or any(
+            key in original
+            for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Alternates", "/OPI")
+        )
     ):
         raise fail("CCITT or JBIG2 image revision is unqualified")
     before = _bilevel_decode(original)
@@ -783,10 +791,13 @@ def _bilevel_decode(stream: StreamObject) -> tuple[float, float]:
     if (
         not isinstance(decode, ArrayObject)
         or len(decode) != 2  # noqa: PLR2004 - one pair for one gray component
-        or any(not isinstance(item, (int, float)) for item in decode)
+        or any(not isinstance(item, (int, float)) or isinstance(item, bool) for item in decode)
     ):
         raise fail("CCITT or JBIG2 Decode mapping is invalid")
-    return (float(decode[0]), float(decode[1]))
+    pair = (float(decode[0]), float(decode[1]))
+    if pair not in ((0.0, 1.0), (1.0, 0.0)):
+        raise fail("CCITT or JBIG2 Decode mapping is unqualified")
+    return pair
 
 
 def _check_image_pixels(

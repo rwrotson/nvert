@@ -2827,6 +2827,11 @@ rewrite or relaxation of the T2 oracle is authorized by this exception. Closure 
 Implement lossless pixel recoloring for qualified formats, palette handling, protected alpha/masks,
 and supported annotation appearance/default-appearance color edits.
 
+The qualification rules below record the initial Stage 6 subset. Later expansion notes in this
+section and the Stage 7 progress notes supersede its listed blockers where they describe added
+support, including CIE images, annotation appearances, rich text, static XFA, and
+`/NeedAppearances`.
+
 #### Image policy
 
 The service-level `images=skip|recolor` policy selects image handling. `skip` preserves every image
@@ -3076,7 +3081,8 @@ per file (`0db186f17008610751debcc2d23cdd347f61536a99dc0bd0de39f9b81ed4eedd`) pu
 and 1,136 T3 passes, with zero new failures against the preceding run.
 
 Remaining Stage 6 expansion work, ordered by smoke-corpus impact where measured. The qualified
-Stage 6 acceptance above is complete; all seven extensions remain open:
+Stage 6 acceptance above is complete; one of the seven tracked extensions is complete, and the
+other six retain narrower open cases after subsequent expansions:
 
 - [ ] Qualify remaining color DCT operations, JPX, CCITT, and JBIG2 image data where pixel
   recoloring can preserve the required color and coverage semantics (unqualified filter chains
@@ -3111,12 +3117,10 @@ Stage 6 acceptance above is complete; all seven extensions remain open:
   dictionaries now qualify for grayscale and RGB JPEG XObjects in `images=recolor`.
   LZW `/EarlyChange 0` remains blocked: a long encoded stream decodes differently in pypdf and
   the independent LZW decoder, so it fails the decoder-agreement requirement.
-- [ ] Recolor `/Alternates` versions with the base image, rich-text field styles, and viewer-drawn
-  button colors through generated appearance streams.
-- [ ] Extend annotation appearance handling to programs with text, graphics-state operators,
-  resources, or shared streams, and to Widgets with `/AP` or indirect or CMYK `/MK` colors. A
-  direct static Button Widget with simple path appearances and consistent named states now
-  qualifies.
+- [ ] Recolor `/Alternates` versions with the base image and viewer-drawn button colors through
+  generated appearance streams. Rich-text colors now qualify under the later Stage 7 rules.
+- [ ] Extend annotation appearance handling beyond the appearances now interpreted by the native
+  engine, including remaining shared-resource and Widget cases and indirect or CMYK `/MK` colors.
 
 Suggested handoff: `feat(pdf): recolor supported images and appearance streams safely`.
 

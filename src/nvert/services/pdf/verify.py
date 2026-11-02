@@ -385,11 +385,7 @@ def _allowed_image_entries(original: pikepdf.Dictionary | pikepdf.Stream) -> set
         return set()
     if original.get("/ColorSpace") == "/DeviceRGB" and _rgb_dct_filter(original.get("/Filter")):
         return {"/Decode"}
-    if original.get("/ColorSpace") == "/DeviceGray" and original.get("/Filter") in (
-        "/CCITTFaxDecode",
-        "/CCF",
-        "/JBIG2Decode",
-    ):
+    if original.get("/ColorSpace") == "/DeviceGray" and _bilevel_filter(original.get("/Filter")):
         return {"/Decode"}
     if original.get("/ColorSpace") in ("/DeviceGray", "/DeviceRGB") and isinstance(
         original.get("/Mask"), pikepdf.Array
@@ -449,6 +445,13 @@ def _rgb_dct_filter(value: object) -> bool:
         in ("/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx", "/RunLengthDecode", "/RL")
         and names[1] in ("/DCTDecode", "/DCT")
     )
+
+
+def _bilevel_filter(value: object) -> bool:
+    names = (
+        tuple(str(item) for item in value) if isinstance(value, pikepdf.Array) else (str(value),)
+    )
+    return len(names) == 1 and names[0] in ("/CCITTFaxDecode", "/CCF", "/JBIG2Decode")
 
 
 def _check_widget_characteristics(

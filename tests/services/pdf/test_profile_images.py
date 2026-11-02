@@ -18,7 +18,7 @@ from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import VerificationError
 from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.types import ObjectRef
-from nvert.services.pdf.verify_images import _check_profile_image
+from nvert.services.pdf.verify_images import _check_bilevel_decode, _check_profile_image
 from nvert.services.pdf.verify_transform import verify_transform
 from nvert.services.pdf.writer import append_content_batch_revision
 
@@ -369,11 +369,14 @@ def _bilevel_pdf(filter_name: str, **entries: object) -> bytes:
 
 
 @pytest.mark.parametrize("filter_name", ["/CCITTFaxDecode", "/JBIG2Decode"])
+@pytest.mark.parametrize("filter_array", [False, True])
 @pytest.mark.parametrize(("decode", "flipped"), [(None, [1, 0]), ([1, 0], [0, 1])])
 def test_bilevel_images_invert_through_decode_only(
-    filter_name: str, decode: list[int] | None, flipped: list[int]
+    filter_name: str, filter_array: bool, decode: list[int] | None, flipped: list[int]
 ) -> None:
     entries = {} if decode is None else {"Decode": pikepdf.Array(decode)}
+    if filter_array:
+        entries["Filter"] = pikepdf.Array([pikepdf.Name(filter_name)])
     source = _bilevel_pdf(filter_name, **entries)
 
     plan = plan_bytes(source, _INVERT, _RECOLOR)
@@ -411,3 +414,14 @@ def test_bilevel_verifier_rejects_an_unflipped_decode() -> None:
 
     with pytest.raises(VerificationError, match="does not invert"):
         verify_transform(source, _candidate(source, wrong), wrong)
+
+
+@pytest.mark.parametrize("entry", ["Alternates", "OPI"])
+def test_bilevel_verifier_rejects_unqualified_source_metadata(entry: str) -> None:
+    source = _bilevel_pdf("/JBIG2Decode", **{entry: pikepdf.Dictionary()})
+    inventory = inspect_bytes(source)
+    decoder = IndependentContentDecoder(source, inventory)
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+    with pytest.raises(VerificationError, match="revision is unqualified"):
+        _check_bilevel_decode((decoder, decoder), ref, _INVERT)
