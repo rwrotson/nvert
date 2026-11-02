@@ -215,10 +215,16 @@ def _unpack(data: bytes, bits: int, count: int) -> list[int]:
     if bits % 8 == 0:
         width = bits // 8
         return [int.from_bytes(data[i * width : (i + 1) * width], "big") for i in range(count)]
-    value = int.from_bytes(data[: (count * bits + 7) // 8], "big")
-    total = ((count * bits + 7) // 8) * 8
     mask = (1 << bits) - 1
-    return [(value >> (total - (index + 1) * bits)) & mask for index in range(count)]
+    samples = []
+    for index in range(count):
+        start_bit = index * bits
+        end_bit = start_bit + bits
+        start_byte = start_bit // 8
+        end_byte = (end_bit + 7) // 8
+        word = int.from_bytes(data[start_byte:end_byte], "big")
+        samples.append((word >> (8 * end_byte - end_bit)) & mask)
+    return samples
 
 
 def _multilinear(

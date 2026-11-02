@@ -17,6 +17,7 @@ from nvert.services.pdf.functions import (
     MAX_DEPTH,
     MAX_PROCEDURE_DEPTH,
     MAX_PROGRAM_BYTES,
+    MAX_SAMPLES,
     FunctionError,
     parse_function,
     parse_program,
@@ -197,6 +198,43 @@ def test_sampled_functions_interpolate_samples(bits: int) -> None:
 
     assert function((0.5,)) == pytest.approx((0.5,))
     assert function((1.0,)) == pytest.approx((1.0,))
+
+
+def test_sampled_function_unpacks_maximum_one_bit_stream() -> None:
+    function = parse_function(
+        _stream(
+            b"\xaa" * (MAX_SAMPLES // 8),
+            FunctionType=NumberObject(0),
+            Domain=_array(0, MAX_SAMPLES - 1),
+            Range=_array(0, 1),
+            Size=_array(MAX_SAMPLES),
+            BitsPerSample=NumberObject(1),
+        ),
+        _read,
+    )
+
+    assert function((0,)) == (1.0,)
+    assert function((MAX_SAMPLES // 2,)) == (1.0,)
+    assert function((MAX_SAMPLES - 1,)) == (0.0,)
+
+
+def test_sampled_function_unpacks_twelve_bit_samples_across_bytes() -> None:
+    samples = (0x123, 0xABC, 0xDEF)
+    packed = ((samples[0] << 24) | (samples[1] << 12) | samples[2]) << 4
+    function = parse_function(
+        _stream(
+            packed.to_bytes(5, "big"),
+            FunctionType=NumberObject(0),
+            Domain=_array(0, 2),
+            Range=_array(0, 1),
+            Size=_array(3),
+            BitsPerSample=NumberObject(12),
+        ),
+        _read,
+    )
+
+    for index, sample in enumerate(samples):
+        assert function((index,)) == pytest.approx((sample / 0xFFF,))
 
 
 def test_sampled_functions_use_encode_decode_and_two_inputs() -> None:
