@@ -205,6 +205,27 @@ def test_unused_forms_need_not_contain_content_syntax(tmp_path: Path, content_pd
     _published(tmp_path, content_pdf(b"0.2 g 1 1 2 2 re f", resources=resources))
 
 
+def test_unused_form_with_invalid_filter_does_not_block_publication(
+    tmp_path: Path, content_pdf: Build
+) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        unused = pdf.make_stream(
+            b"not zlib data",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=[0, 0, 1, 1],
+        )
+        unused.Filter = pikepdf.Name.FlateDecode
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Unused=unused))
+
+    source = content_pdf(b"0.2 g 1 1 2 2 re f", resources=resources)
+    _published(tmp_path, source, Invert(canvas="preserve"))
+
+    invoked = content_pdf(b"/Unused Do", resources=resources)
+    with pytest.raises(InspectionError, match="UNSUPPORTED_FILTER"):
+        plan_bytes(invoked, Invert(canvas="preserve"))
+
+
 def test_table_trailers_keep_cross_reference_stream_keys(
     tmp_path: Path, content_pdf: Build
 ) -> None:
