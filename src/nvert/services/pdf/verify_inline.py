@@ -1,16 +1,20 @@
 from bisect import bisect_right
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from itertools import accumulate
+
+from pypdf.generic import DictionaryObject, IndirectObject, PdfObject
 
 from nvert.services.pdf.colors import ColorFamily
 from nvert.services.pdf.decode import IndependentContentDecoder
+from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.inline_syntax import (
     DCT_FILTERS,
     PRESERVED_FILTERS,
     InlineImage,
     decode_inline_samples,
     has_end_word,
+    resolve_named_inline,
     scan_inline_images,
 )
 from nvert.services.pdf.operations import Background, PaintOperation
@@ -18,6 +22,7 @@ from nvert.services.pdf.planner import TransformPlan
 from nvert.services.pdf.types import (
     DocumentInventory,
     ObjectRef,
+    PageResources,
 )
 from nvert.services.pdf.verify_common import (
     fail,
@@ -29,6 +34,14 @@ from nvert.services.pdf.verify_images import (
 )
 
 _IMAGE_BITS = 8
+
+
+@dataclass(frozen=True, slots=True)
+class _CheckContext:
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder]
+    plan: TransformPlan
+    clear_codes: int
+    selected: set[ObjectRef]
 
 
 def _check_recolor_format(image: InlineImage) -> ColorFamily:
@@ -122,8 +135,13 @@ def check_inline_images(
     revised = {revision.stream for revision in plan.revisions}
     cloned_sources = {clone.source for clone in plan.isolation.clones}
     selected = (executed - cloned_sources) | revised
-    for page in inventory.page_contents:
-        _check_inline_page(decoders, page.streams, plan, clear_codes, selected)
+    context = _CheckContext(decoders, plan, clear_codes, selected)
+    for page_index, page in enumerate(inventory.page_contents):
+        _check_inline_page(
+            context,
+            page.streams,
+            _page_resolver(decoders[0], inventory.page_resources[page_index]),
+        )
     for ref in {item.stream for item in inventory.resource_streams} | set(inventory.glyph_streams):
         if ref not in selected:
             continue
@@ -131,7 +149,49 @@ def check_inline_images(
         _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True))
     for clone in plan.isolation.clones:
         streams = (decoders[0].decode_stream(clone.source), decoders[1].decode_stream(clone.new))
-        _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True))
+        clone_page_index = next(
+            (
+                index
+                for index, page in enumerate(inventory.page_contents)
+                if clone.source in page.streams
+            ),
+            None,
+        )
+        resolver = (
+            _page_resolver(decoders[0], inventory.page_resources[clone_page_index])
+            if clone_page_index is not None
+            else None
+        )
+        _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True), resolver)
+
+
+def _page_resolver(
+    decoder: IndependentContentDecoder, page: PageResources
+) -> Callable[[InlineImage], InlineImage]:
+    def resolve(image: InlineImage) -> InlineImage:
+        if page.owner is None or image.resource_name is None:
+            raise ValueError("inline image has no page color resources")
+        owner = IndirectObject(
+            page.owner.number, page.owner.generation, decoder.reader
+        ).get_object()
+        if not isinstance(owner, DictionaryObject):
+            raise ValueError("inline image resource owner is invalid")
+        resources = resolved_get(owner, "/Resources")
+        colors = (
+            resolved_get(resources, "/ColorSpace")
+            if isinstance(resources, DictionaryObject)
+            else None
+        )
+        value = (
+            resolved_get(colors, image.resource_name)
+            if isinstance(colors, DictionaryObject)
+            else None
+        )
+        if not isinstance(value, PdfObject):
+            raise ValueError("inline image color space resource is missing")
+        return resolve_named_inline(image, value)
+
+    return resolve
 
 
 def _everywhere(*, selected: bool) -> Callable[[int], bool]:
@@ -139,22 +199,24 @@ def _everywhere(*, selected: bool) -> Callable[[int], bool]:
 
 
 def _check_inline_page(
-    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+    context: _CheckContext,
     refs: tuple[ObjectRef, ...],
-    plan: TransformPlan,
-    clear_codes: int,
-    selected: set[ObjectRef],
+    resolver: Callable[[InlineImage], InlineImage],
 ) -> None:
     # A page's content is the concatenation of its streams, which may split composite operands.
-    original = [decoders[0].decode_stream(ref) for ref in refs]
-    updated = [decoders[1].decode_stream(ref) for ref in refs]
+    original = [context.decoders[0].decode_stream(ref) for ref in refs]
+    updated = [context.decoders[1].decode_stream(ref) for ref in refs]
     ends = tuple(accumulate(len(part) + 1 for part in original))
 
     def owner_selected(offset: int) -> bool:
-        return refs[min(bisect_right(ends, offset), len(refs) - 1)] in selected
+        return refs[min(bisect_right(ends, offset), len(refs) - 1)] in context.selected
 
     _check_inline_bytes(
-        (b"\n".join(original), b"\n".join(updated)), plan, clear_codes, owner_selected
+        (b"\n".join(original), b"\n".join(updated)),
+        context.plan,
+        context.clear_codes,
+        owner_selected,
+        resolver,
     )
 
 
@@ -163,6 +225,7 @@ def _check_inline_bytes(
     plan: TransformPlan,
     clear_codes: int,
     is_selected: Callable[[int], bool],
+    resolver: Callable[[InlineImage], InlineImage] | None = None,
 ) -> None:
     try:
         original = scan_inline_images(streams[0], max_lzw_clear_codes=clear_codes)
@@ -173,4 +236,12 @@ def _check_inline_bytes(
         raise fail("inline image count changed")
     for before, after in zip(original, updated, strict=True):
         selected = is_selected(before.offset)
-        _check_inline_pair(before, after, plan, clear_codes, selected=selected)
+        checked_before, checked_after = before, after
+        if selected and plan.images == "recolor" and before.family == "Named":
+            if resolver is None:
+                raise fail("named inline image has no page resources")
+            try:
+                checked_before, checked_after = resolver(before), resolver(after)
+            except ValueError as error:
+                raise fail("named inline color space is unsupported") from error
+        _check_inline_pair(checked_before, checked_after, plan, clear_codes, selected=selected)

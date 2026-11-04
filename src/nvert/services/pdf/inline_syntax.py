@@ -1,6 +1,6 @@
 import re
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from io import BytesIO
 from typing import Literal, cast
 
@@ -101,6 +101,7 @@ class InlineImage:
     decode_reversals: tuple[bool, ...] | None = ()
     predictor: int | None = 1
     palette: tuple[ColorFamily, int, bytes] | None = None
+    resource_name: str | None = None
 
 
 def skip_comment(stream: BytesIO) -> None:
@@ -612,19 +613,8 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         decode_reversals,
         predictor,
     ) = _format(settings)
-    palette = None
-    if family == "Indexed":
-        space = _single(settings, "/CS", "/ColorSpace")
-        if not isinstance(space, ArrayObject):
-            raise ValueError("inline Indexed color space is unsupported")
-        base = _CHANNELS[str(space[1])][0]
-        if base in ("DeviceGray", "DeviceRGB"):
-            lookup = (
-                space[3].original_bytes
-                if isinstance(space[3], TextStringObject)
-                else bytes(space[3])
-            )
-            palette = (base, int(space[2]), lookup)
+    palette = _inline_palette(settings) if family == "Indexed" else None
+    resource_name = _inline_resource_name(settings) if family == "Named" else None
     offset = stream.tell()
     length = _filtered_length(stream, filters[0], max_lzw_clear_codes) if filters else samples
     stream.seek(offset)
@@ -658,6 +648,65 @@ def read_inline_image(stream: BytesIO, start: int, *, max_lzw_clear_codes: int) 
         decode_reversals,
         predictor,
         palette,
+        resource_name,
+    )
+
+
+def _inline_resource_name(settings: dict[str, PdfObject]) -> str:
+    space = _single(settings, "/CS", "/ColorSpace")
+    if not isinstance(space, NameObject):
+        raise ValueError("inline named color space is invalid")
+    return str(space)
+
+
+def _inline_palette(settings: dict[str, PdfObject]) -> tuple[ColorFamily, int, bytes] | None:
+    space = _single(settings, "/CS", "/ColorSpace")
+    if not isinstance(space, ArrayObject):
+        raise ValueError("inline Indexed color space is unsupported")
+    base = _CHANNELS[str(space[1])][0]
+    if base not in ("DeviceGray", "DeviceRGB"):
+        return None
+    lookup = space[3].original_bytes if isinstance(space[3], TextStringObject) else bytes(space[3])
+    return base, int(space[2]), lookup
+
+
+def resolve_named_inline(image: InlineImage, resource: PdfObject) -> InlineImage:
+    """Qualify a named inline image against one direct device or Indexed resource."""
+    if image.family != "Named" or image.resource_name is None:
+        raise ValueError("inline image has no named color space")
+    if isinstance(resource, NameObject):
+        selected = _CHANNELS.get(str(resource))
+        if selected is None or selected[0] not in ("DeviceGray", "DeviceRGB"):
+            raise ValueError("inline named color space is unsupported")
+        family, channels = selected
+        palette = None
+    elif isinstance(resource, ArrayObject):
+        family, channels = _indexed_space(resource)
+        base = _CHANNELS[str(resource[1])][0]
+        if base not in ("DeviceGray", "DeviceRGB"):
+            raise ValueError("inline named Indexed base is unsupported")
+        lookup = (
+            resource[3].original_bytes
+            if isinstance(resource[3], TextStringObject)
+            else bytes(resource[3])
+        )
+        palette = (base, int(resource[2]), lookup)
+    else:
+        raise ValueError("inline named color space is unsupported")
+    if image.bits != _EIGHT_BITS and channels != 1:
+        raise ValueError("inline named packed color space is unsupported")
+    _validate_dct_format(image.filters, image.bits, family)
+    samples = ((image.width * channels * image.bits + 7) // 8) * image.height
+    if samples > MAX_INLINE_SAMPLES:
+        raise ValueError("inline named image sample count exceeds the qualified limit")
+    return replace(
+        image,
+        family=family,
+        channels=channels,
+        samples=samples,
+        decode_reversals=(),
+        predictor=1,
+        palette=palette,
     )
 
 

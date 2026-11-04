@@ -15,10 +15,12 @@ from nvert.services.pdf import (
     apply_transform,
     inspect_document,
     plan_bytes,
+    verify_transform,
 )
 from nvert.services.pdf.errors import InspectionError, WriterError
 from nvert.services.pdf.inline_syntax import scan_inline_images
 from nvert.services.pdf.publish import publish_comment_probe
+from nvert.services.pdf.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
 
@@ -321,7 +323,7 @@ def test_streams_that_only_libqpdf_recovers_are_rejected_before_writing(
     assert raised.value.code is RejectionCode.MALFORMED_INPUT
 
 
-def test_inline_images_in_named_color_spaces_are_preserved_but_not_recolored(
+def test_inline_images_in_named_device_spaces_can_be_recolored(
     tmp_path: Path, content_pdf: Build
 ) -> None:
     def resources(_pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
@@ -338,7 +340,12 @@ def test_inline_images_in_named_color_spaces_are_preserved_but_not_recolored(
     assert published == content.replace(b"0.2 g", b"0.8 g", 1)
 
     recolor = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
-    assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in recolor.blockers}
+    assert not recolor.rejected, recolor.blockers
+    candidate = append_content_batch_revision(source, recolor.input_sha256, recolor.revisions)
+    verify_transform(source, candidate, recolor)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        published = b"".join(item.read_bytes() for item in pdf.pages[0].obj.Contents)
+    assert b"EFDFCF>" in published
 
 
 def _one_page() -> bytes:

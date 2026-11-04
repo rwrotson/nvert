@@ -15,13 +15,15 @@ from nvert.services.pdf import (
 )
 from nvert.services.pdf import images as planner_images
 from nvert.services.pdf import inline_images as planner_inline
+from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import VerificationError
 from nvert.services.pdf.inline_syntax import InlineImage, scan_inline_images
+from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.lzw import INLINE_MAX_CLEAR_CODES
 from nvert.services.pdf.pixels import color_key_preserved, map_packed, unpack_codes
 from nvert.services.pdf.types import ObjectRef
 from nvert.services.pdf.verify_images import _expected_sample
-from nvert.services.pdf.verify_inline import _check_inline_pair
+from nvert.services.pdf.verify_inline import _check_inline_bytes, _check_inline_pair, _page_resolver
 from nvert.services.pdf.writer import append_content_batch_revision
 
 type Build = Callable[..., bytes]
@@ -106,6 +108,67 @@ def test_verifier_rejects_wrong_planner_inline_samples(
 
     with pytest.raises(VerificationError, match="inline image pixels differ"):
         verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_named_inline_verifier_requires_page_resources(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+    inline = b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI"
+
+    with pytest.raises(VerificationError, match="no page resources"):
+        _check_inline_bytes((inline, inline), plan, INLINE_MAX_CLEAR_CODES, lambda _: True)
+
+
+def test_named_inline_verifier_rejects_invalid_page_resource(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+    inline = b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI"
+
+    def invalid_resource(_image: InlineImage) -> InlineImage:
+        raise ValueError("missing color space")
+
+    with pytest.raises(VerificationError, match="named inline color space is unsupported"):
+        _check_inline_bytes(
+            (inline, inline), plan, INLINE_MAX_CLEAR_CODES, lambda _: True, invalid_resource
+        )
+
+
+def test_named_inline_verifier_rejects_missing_source_resource(content_pdf: Build) -> None:
+    inline = b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI"
+    source = content_pdf(inline)
+    inventory = inspect_bytes(source)
+    decoder = IndependentContentDecoder(source, inventory)
+    resolver = _page_resolver(decoder, inventory.page_resources[0])
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+
+    with pytest.raises(VerificationError, match="named inline color space is unsupported"):
+        _check_inline_bytes(
+            (inline, inline), plan, INLINE_MAX_CLEAR_CODES, lambda _: True, resolver
+        )
+
+
+def test_named_inline_verifier_rejects_missing_resource_owner(content_pdf: Build) -> None:
+    inline = b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI"
+    source = content_pdf(inline)
+    inventory = inspect_bytes(source)
+    decoder = IndependentContentDecoder(source, inventory)
+    resolver = _page_resolver(decoder, replace(inventory.page_resources[0], owner=None))
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+
+    with pytest.raises(VerificationError, match="named inline color space is unsupported"):
+        _check_inline_bytes(
+            (inline, inline), plan, INLINE_MAX_CLEAR_CODES, lambda _: True, resolver
+        )
+
+
+def test_inline_verifier_rejects_changed_image_syntax(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+    before = b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI"
+    after = b"BI /W 1 /H 1 /CS /G /BPC 3 ID x EI"
+
+    with pytest.raises(VerificationError, match="inline image syntax is unsupported"):
+        _check_inline_bytes((before, after), plan, INLINE_MAX_CLEAR_CODES, lambda _: True)
 
 
 def _forged_appearance(

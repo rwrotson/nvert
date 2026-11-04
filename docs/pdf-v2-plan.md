@@ -3131,8 +3131,14 @@ Further qualified image cases (2026-11-02): direct DeviceGray and DeviceRGB Inde
 palettes remap indices only when their target colors already exist in the palette. Inline
 CCITT and JBIG2 data can be preserved by `images=skip` when an outer ASCIIHex, ASCII85, or
 RunLength filter gives the image data an unambiguous end. A standalone CCITT or JBIG2 inline
-filter remains unsupported, as does pixel recoloring of either codec. Named inline color
-spaces, Indexed XObjects over CIE or CMYK bases, and wider shading transformations remain open.
+filter remains unsupported, as does pixel recoloring of either codec. Indexed XObjects over CIE
+or CMYK bases and wider shading transformations remain open.
+
+Further named inline qualification (2026-11-03): page content streams can recolor filtered
+inline images whose `/CS` names a direct DeviceGray, DeviceRGB, or direct Indexed resource in
+the page's effective `/Resources/ColorSpace` dictionary. The independent verifier resolves the
+resource from the original PDF before checking samples. Named spaces in Form streams and other
+space families remain blocked in recolor mode.
 
 ### Stage 7: CLI and release qualification
 

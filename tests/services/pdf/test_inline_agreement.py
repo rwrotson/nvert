@@ -1,11 +1,20 @@
+from dataclasses import replace
 from pathlib import Path
 
 import pikepdf
 import pytest
 from nvert_native import _core
+from pypdf.generic import (
+    ArrayObject,
+    ByteStringObject,
+    NameObject,
+    NumberObject,
+    PdfObject,
+    TextStringObject,
+)
 
 from nvert.services.pdf import native
-from nvert.services.pdf.inline_syntax import scan_inline_images
+from nvert.services.pdf.inline_syntax import resolve_named_inline, scan_inline_images
 
 # One header list for both inline parsers: they must accept and reject the same images.
 _HEADERS = [
@@ -82,6 +91,48 @@ def test_inline_parsers_agree_on_headers(
 
     assert _native_accepts(tmp_path, content) is accepted
     assert _python_accepts(content) is accepted
+
+
+def test_named_inline_accepts_text_lookup_in_resource_palette() -> None:
+    image = scan_inline_images(b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI")[0]
+    resource = ArrayObject(
+        [NameObject("/Indexed"), NameObject("/DeviceGray"), NumberObject(0), TextStringObject("A")]
+    )
+
+    qualified = resolve_named_inline(image, resource)
+
+    assert qualified.family == "Indexed"
+    assert qualified.palette == ("DeviceGray", 0, b"A")
+    assert qualified.samples == 1
+
+
+@pytest.mark.parametrize(
+    "resource",
+    [
+        NumberObject(1),
+        NameObject("/Unknown"),
+        ArrayObject(
+            [
+                NameObject("/Indexed"),
+                NameObject("/DeviceGray"),
+                NumberObject(1),
+                ByteStringObject(b"\x00"),
+            ]
+        ),
+    ],
+)
+def test_named_inline_rejects_unqualified_resource_syntax(resource: PdfObject) -> None:
+    image = scan_inline_images(b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI")[0]
+
+    with pytest.raises(ValueError, match=r"unsupported|length"):
+        resolve_named_inline(image, resource)
+
+
+def test_named_inline_resolution_requires_resource_name() -> None:
+    image = scan_inline_images(b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI")[0]
+
+    with pytest.raises(ValueError, match="no named color space"):
+        resolve_named_inline(replace(image, resource_name=None), NameObject("/DeviceGray"))
 
 
 @pytest.mark.parametrize(

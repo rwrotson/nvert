@@ -4,8 +4,10 @@ from bisect import bisect_right
 from dataclasses import dataclass
 
 from pypdf.errors import PdfReadError
+from pypdf.generic import DictionaryObject, IndirectObject, PdfObject
 
 from nvert.services.pdf.decode import IndependentContentDecoder, _png_prediction
+from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import InspectionError
 from nvert.services.pdf.images import (
     _IndexedPalette,
@@ -22,10 +24,11 @@ from nvert.services.pdf.inline_syntax import (
     decode_inline_samples,
     has_end_word,
     inline_clear_codes,
+    resolve_named_inline,
     scan_inline_images,
 )
 from nvert.services.pdf.lzw import INLINE_MAX_CLEAR_CODES, encode_lzw
-from nvert.services.pdf.native import NativeInvocation, NativePage
+from nvert.services.pdf.native import NativeInvocation, NativePage, NativeSpan
 from nvert.services.pdf.operations import (
     Background,
     ColorOperation,
@@ -210,8 +213,12 @@ def _scan_page(page_index: int, context: _PlanContext) -> None:
 
 
 def _replacement(
-    page_index: int, ref: ObjectRef, offset: int, raw: bytes, context: _PlanContext
+    page_index: int,
+    invocation: int,
+    span: NativeSpan,
+    context: _PlanContext,
 ) -> bytes:
+    ref = ObjectRef(span.object_number, span.generation)
     if ref not in context.cache:
         if ref in context.inventory.page_contents[page_index].streams:
             _scan_page(page_index, context)
@@ -223,16 +230,39 @@ def _replacement(
                     max_lzw_clear_codes=context.max_lzw_clear_codes,
                 )
             }
-    image = context.cache[ref][offset]
-    if image.data != raw:
+    image = context.cache[ref][span.offset]
+    if image.data != span.raw:
         raise ValueError("inline image parsers disagree on pixel bytes")
+    if image.family == "Named":
+        if invocation != 0 or image.resource_name is None:
+            raise ValueError("named inline images require page resources")
+        image = resolve_named_inline(
+            image, _page_color_resource(page_index, image.resource_name, context)
+        )
     if image.stencil:
-        return raw
+        return span.raw
     if image.params_present and image.predictor is None:
         raise ValueError("inline image DecodeParms recoloring is unsupported")
     return recolor_inline_samples(
         image, context.operation, max_lzw_clear_codes=context.max_lzw_clear_codes
     )
+
+
+def _page_color_resource(page_index: int, name: str, context: _PlanContext) -> PdfObject:
+    owner = context.inventory.page_resources[page_index].owner
+    if owner is None:
+        raise ValueError("inline image has no page color resources")
+    page = IndirectObject(owner.number, owner.generation, context.decoder.reader).get_object()
+    if not isinstance(page, DictionaryObject):
+        raise ValueError("inline image resource owner is invalid")
+    resources = resolved_get(page, "/Resources")
+    colors = (
+        resolved_get(resources, "/ColorSpace") if isinstance(resources, DictionaryObject) else None
+    )
+    value = resolved_get(colors, name) if isinstance(colors, DictionaryObject) else None
+    if not isinstance(value, PdfObject):
+        raise ValueError("inline image color space resource is missing")
+    return value
 
 
 def _remapped(page: NativePage, index: int, context: _PlanContext) -> bool:
@@ -285,7 +315,7 @@ def _plan_invocation(
                 raise ValueError("inline image device color may be remapped by a profile")
             if span_index <= item.operator_span:
                 raise ValueError("inline image data precedes its operator")
-            replacement = _replacement(page.page_index, ref, span.offset, span.raw, context)
+            replacement = _replacement(page.page_index, index, span, context)
         except (KeyError, ValueError, PdfReadError) as error:
             failures.append(InlineFailure(page.page_index, ref, span.offset, str(error)))
             continue
