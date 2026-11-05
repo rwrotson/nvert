@@ -171,6 +171,26 @@ def test_inline_verifier_rejects_changed_image_syntax(content_pdf: Build) -> Non
         _check_inline_bytes((before, after), plan, INLINE_MAX_CLEAR_CODES, lambda _: True)
 
 
+def test_inline_verifier_rejects_removed_image(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+    inline = b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI"
+
+    with pytest.raises(VerificationError, match="inline image count changed"):
+        _check_inline_bytes((inline, b""), plan, INLINE_MAX_CLEAR_CODES, lambda _: True)
+
+
+def test_inline_verifier_rejects_unsupported_color_space(content_pdf: Build) -> None:
+    source = content_pdf(b"0.2 g 0 0 1 1 re f")
+    plan = plan_bytes(source, Invert(canvas="preserve"), _RECOLOR)
+    image = replace(_gray(b"\x00"), family="DeviceCMYK", channels=4, samples=4)
+
+    with pytest.raises(
+        VerificationError, match="inline image color space recoloring is unsupported"
+    ):
+        _check_inline_pair(image, image, plan, INLINE_MAX_CLEAR_CODES, selected=True)
+
+
 def _forged_appearance(
     plan: TransformPlan, appearance: ObjectRef, replacement: bytes
 ) -> TransformPlan:

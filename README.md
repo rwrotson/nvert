@@ -72,8 +72,8 @@ axis-aligned image tiles. Such pages are listed in `opaque_image_pages` in JSON 
 report's `background` section, together with the added canvases and recolored backgrounds.
 Qualified `--images recolor` cases include 16-bit Gray/RGB images, 8-bit Lab images with
 `/Decode`, 8-bit profiled CMYK images, and inline Indexed images with reusable palette colors.
-Page content can also recolor inline images that name a direct Gray, RGB, or Indexed color
-space in `/Resources/ColorSpace`. CMYK image formula conversion is marked approximate.
+Page content and Forms with their own resources can recolor inline images that name a direct
+Gray, RGB, or Indexed color space in `/Resources/ColorSpace`. CMYK image formula conversion is marked approximate.
 CCITT/JBIG2 inline images with an ASCIIHex, ASCII85, or RunLength wrapper can be preserved
 in skip mode.
 

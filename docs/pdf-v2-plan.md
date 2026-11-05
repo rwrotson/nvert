@@ -3134,11 +3134,12 @@ RunLength filter gives the image data an unambiguous end. A standalone CCITT or 
 filter remains unsupported, as does pixel recoloring of either codec. Indexed XObjects over CIE
 or CMYK bases and wider shading transformations remain open.
 
-Further named inline qualification (2026-11-03): page content streams can recolor filtered
+Further named inline qualification (2026-11-04): page content streams can recolor filtered
 inline images whose `/CS` names a direct DeviceGray, DeviceRGB, or direct Indexed resource in
-the page's effective `/Resources/ColorSpace` dictionary. The independent verifier resolves the
-resource from the original PDF before checking samples. Named spaces in Form streams and other
-space families remain blocked in recolor mode.
+the page's effective `/Resources/ColorSpace` dictionary. Ordinary Form streams qualify when
+they own the named color space in their `/Resources/ColorSpace` dictionary. The independent
+verifier resolves the resource from the original PDF before checking samples. Forms without
+their own named color resource and other space families remain blocked in recolor mode.
 
 ### Stage 7: CLI and release qualification
 

@@ -2441,7 +2441,7 @@ def test_named_inline_recolor_rejects_unqualified_resource_shape(
     assert RejectionCode.UNSUPPORTED_IMAGE_TRANSFORM in {item.code for item in plan.blockers}
 
 
-def test_named_inline_in_form_stays_blocked(content_pdf: Build) -> None:
+def test_named_inline_in_form_uses_own_resources(content_pdf: Build) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         form = pdf.make_stream(
             b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI",
@@ -2451,6 +2451,30 @@ def test_named_inline_in_form_stays_blocked(content_pdf: Build) -> None:
             Resources=pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(R1=pikepdf.Name.DeviceGray)),
         )
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
+
+    source = content_pdf(b"/Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(source, plan.input_sha256, plan.revisions)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        form = pdf.pages[0].Resources.XObject.Fm
+        assert scan_inline_images(form.read_bytes())[0].data == b"FF>"
+
+
+def test_named_inline_in_form_without_own_resources_stays_blocked(content_pdf: Build) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        form = pdf.make_stream(
+            b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI",
+            Type=pikepdf.Name.XObject,
+            Subtype=pikepdf.Name.Form,
+            BBox=pikepdf.Array([0, 0, 1, 1]),
+        )
+        return pikepdf.Dictionary(
+            XObject=pikepdf.Dictionary(Fm=form),
+            ColorSpace=pikepdf.Dictionary(R1=pikepdf.Name.DeviceGray),
+        )
 
     source = content_pdf(b"/Fm Do", resources=resources)
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
@@ -4093,10 +4117,11 @@ def test_page_selection_recolors_only_image_on_selected_page(content_pdf: Build)
 def test_page_selection_clones_form_with_inline_image(content_pdf: Build) -> None:
     pdf = pikepdf.open(BytesIO(content_pdf(pages=((b"",), (b"",)))))
     form = pdf.make_stream(
-        b"BI /W 1 /H 1 /CS /G /BPC 8 ID x EI",
+        b"BI /W 1 /H 1 /CS /R1 /BPC 8 /F /AHx ID 00> EI",
         Type=pikepdf.Name.XObject,
         Subtype=pikepdf.Name.Form,
         BBox=pikepdf.Array([0, 0, 1, 1]),
+        Resources=pikepdf.Dictionary(ColorSpace=pikepdf.Dictionary(R1=pikepdf.Name.DeviceGray)),
     )
     for page in pdf.pages:
         page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
@@ -4122,8 +4147,8 @@ def test_page_selection_clones_form_with_inline_image(content_pdf: Build) -> Non
     with pikepdf.open(BytesIO(candidate)) as updated:
         first = updated.pages[0].Resources.XObject.Fm.read_bytes()
         second = updated.pages[1].Resources.XObject.Fm.read_bytes()
-        assert scan_inline_images(first)[0].data == b"\x87"
-        assert scan_inline_images(second)[0].data == b"x"
+        assert scan_inline_images(first)[0].data == b"FF>"
+        assert scan_inline_images(second)[0].data == b"00>"
 
 
 def test_page_selection_preserves_inline_image_on_unselected_page(content_pdf: Build) -> None:

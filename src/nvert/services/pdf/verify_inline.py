@@ -135,6 +135,7 @@ def check_inline_images(
     revised = {revision.stream for revision in plan.revisions}
     cloned_sources = {clone.source for clone in plan.isolation.clones}
     selected = (executed - cloned_sources) | revised
+    forms = {item.stream for item in inventory.resource_streams if item.kind == "form"}
     context = _CheckContext(decoders, plan, clear_codes, selected)
     for page_index, page in enumerate(inventory.page_contents):
         _check_inline_page(
@@ -146,7 +147,8 @@ def check_inline_images(
         if ref not in selected:
             continue
         streams = (decoders[0].decode_stream(ref), decoders[1].decode_stream(ref))
-        _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True))
+        resolver = _resource_resolver(decoders[0], ref) if ref in forms else None
+        _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True), resolver)
     for clone in plan.isolation.clones:
         streams = (decoders[0].decode_stream(clone.source), decoders[1].decode_stream(clone.new))
         clone_page_index = next(
@@ -157,23 +159,27 @@ def check_inline_images(
             ),
             None,
         )
-        resolver = (
-            _page_resolver(decoders[0], inventory.page_resources[clone_page_index])
-            if clone_page_index is not None
-            else None
-        )
+        resolver = None
+        if clone_page_index is not None:
+            resolver = _page_resolver(decoders[0], inventory.page_resources[clone_page_index])
+        elif clone.source in forms:
+            resolver = _resource_resolver(decoders[0], clone.source)
         _check_inline_bytes(streams, plan, clear_codes, _everywhere(selected=True), resolver)
 
 
 def _page_resolver(
     decoder: IndependentContentDecoder, page: PageResources
 ) -> Callable[[InlineImage], InlineImage]:
+    return _resource_resolver(decoder, page.owner)
+
+
+def _resource_resolver(
+    decoder: IndependentContentDecoder, owner_ref: ObjectRef | None
+) -> Callable[[InlineImage], InlineImage]:
     def resolve(image: InlineImage) -> InlineImage:
-        if page.owner is None or image.resource_name is None:
+        if owner_ref is None or image.resource_name is None:
             raise ValueError("inline image has no page color resources")
-        owner = IndirectObject(
-            page.owner.number, page.owner.generation, decoder.reader
-        ).get_object()
+        owner = IndirectObject(owner_ref.number, owner_ref.generation, decoder.reader).get_object()
         if not isinstance(owner, DictionaryObject):
             raise ValueError("inline image resource owner is invalid")
         resources = resolved_get(owner, "/Resources")

@@ -214,7 +214,7 @@ def _scan_page(page_index: int, context: _PlanContext) -> None:
 
 def _replacement(
     page_index: int,
-    invocation: int,
+    invocation: NativeInvocation,
     span: NativeSpan,
     context: _PlanContext,
 ) -> bytes:
@@ -234,11 +234,14 @@ def _replacement(
     if image.data != span.raw:
         raise ValueError("inline image parsers disagree on pixel bytes")
     if image.family == "Named":
-        if invocation != 0 or image.resource_name is None:
-            raise ValueError("named inline images require page resources")
-        image = resolve_named_inline(
-            image, _page_color_resource(page_index, image.resource_name, context)
+        if image.resource_name is None:
+            raise ValueError("named inline image has no resource name")
+        owner = (
+            ObjectRef(invocation.object_number, invocation.generation)
+            if invocation.kind == "form"
+            else context.inventory.page_resources[page_index].owner
         )
+        image = resolve_named_inline(image, _color_resource(owner, image.resource_name, context))
     if image.stencil:
         return span.raw
     if image.params_present and image.predictor is None:
@@ -248,14 +251,13 @@ def _replacement(
     )
 
 
-def _page_color_resource(page_index: int, name: str, context: _PlanContext) -> PdfObject:
-    owner = context.inventory.page_resources[page_index].owner
+def _color_resource(owner: ObjectRef | None, name: str, context: _PlanContext) -> PdfObject:
     if owner is None:
         raise ValueError("inline image has no page color resources")
-    page = IndirectObject(owner.number, owner.generation, context.decoder.reader).get_object()
-    if not isinstance(page, DictionaryObject):
+    source = IndirectObject(owner.number, owner.generation, context.decoder.reader).get_object()
+    if not isinstance(source, DictionaryObject):
         raise ValueError("inline image resource owner is invalid")
-    resources = resolved_get(page, "/Resources")
+    resources = resolved_get(source, "/Resources")
     colors = (
         resolved_get(resources, "/ColorSpace") if isinstance(resources, DictionaryObject) else None
     )
@@ -315,7 +317,7 @@ def _plan_invocation(
                 raise ValueError("inline image device color may be remapped by a profile")
             if span_index <= item.operator_span:
                 raise ValueError("inline image data precedes its operator")
-            replacement = _replacement(page.page_index, index, span, context)
+            replacement = _replacement(page.page_index, invocation, span, context)
         except (KeyError, ValueError, PdfReadError) as error:
             failures.append(InlineFailure(page.page_index, ref, span.offset, str(error)))
             continue
