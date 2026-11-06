@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pikepdf
 import pytest
-from PIL import Image
+from PIL import Image, TiffImagePlugin
 
 from nvert.services.pdf import (
     Background,
@@ -358,6 +358,48 @@ def test_planned_unfiltered_image_recolor_matches_rendered_inversion(
     inverted = _planned_inversion(original, tmp_path, policy=TransformPolicy(images="recolor"))
 
     _assert_inverted(original, inverted, dpi)
+
+
+@pytest.mark.parametrize("dpi", [72, 144])
+def test_bilevel_ccitt_set_matches_independent_gray_image(tmp_path: Path, dpi: int) -> None:
+    tiff = BytesIO()
+    Image.new("1", (8, 1), 1).save(tiff, format="TIFF", compression="group4")
+    with Image.open(BytesIO(tiff.getvalue())) as encoded_image:
+        assert isinstance(encoded_image, TiffImagePlugin.TiffImageFile)
+        offsets = encoded_image.tag_v2[273]
+        lengths = encoded_image.tag_v2[279]
+        offset = offsets[0] if isinstance(offsets, tuple) else offsets
+        length = lengths[0] if isinstance(lengths, tuple) else lengths
+    encoded = tiff.getvalue()[offset : offset + length]
+
+    def document(*, compressed: bool) -> bytes:
+        pdf = pikepdf.new()
+        page = pdf.add_blank_page(page_size=(PAGE_WIDTH, PAGE_HEIGHT))
+        image = pdf.make_stream(encoded if compressed else bytes([128]) * 8)
+        image.Type = pikepdf.Name.XObject
+        image.Subtype = pikepdf.Name.Image
+        image.Width, image.Height = 8, 1
+        image.BitsPerComponent = 1 if compressed else 8
+        image.ColorSpace = pikepdf.Name.DeviceGray
+        if compressed:
+            image.Filter = pikepdf.Name.CCITTFaxDecode
+            image.DecodeParms = pikepdf.Dictionary(K=-1, Columns=8)
+        page.obj.Resources = pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im0=image))
+        page.obj.Contents = pdf.make_stream(IMAGE_DRAW)
+        output = BytesIO()
+        pdf.save(output, compress_streams=False)
+        return output.getvalue()
+
+    original = document(compressed=True)
+    expected = document(compressed=False)
+    revised = _planned_inversion(
+        original, tmp_path, SetColor((128, 128, 128)), TransformPolicy(images="recolor")
+    )
+    for engine in ENGINES:
+        assert (
+            identity_tier(_render(revised, engine, dpi), _render(expected, engine, dpi)).status
+            == "PASS"
+        )
 
 
 @pytest.mark.parametrize("dpi", [72, 144])

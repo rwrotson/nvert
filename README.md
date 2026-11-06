@@ -75,7 +75,8 @@ Qualified `--images recolor` cases include 16-bit Gray/RGB images, 8-bit Lab ima
 Page content and Forms with their own resources can recolor inline images that name a direct
 Gray, RGB, or Indexed color space in `/Resources/ColorSpace`. CMYK image formula conversion is marked approximate.
 CCITT/JBIG2 inline images with an ASCIIHex, ASCII85, or RunLength wrapper can be preserved
-in skip mode.
+in skip mode. Qualified 1-bit CCITT/JBIG2 Image XObjects can invert, take a neutral set color,
+or replace a black or white endpoint through `/Decode` without rewriting their compressed data.
 
 `--pages` accepts comma-separated page numbers and ranges such as `1,3-5`. The planner
 checks the entire document for shared resources, then transforms only the requested pages.

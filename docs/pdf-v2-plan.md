@@ -3093,7 +3093,9 @@ other six retain narrower open cases after subsequent expansions:
   JPEG samples; other color DCT operations remain blocked until their decoder semantics match the
   rendered source. One-bit DeviceGray CCITT and JBIG2 images now invert through `/Decode` alone,
   with their encoded data, filter, and parameters byte-identical; other operations, masks, and JPX
-  (whose `/Decode` viewers ignore) remain blocked.
+  (whose `/Decode` viewers ignore) remain blocked. Neutral `set` and endpoint `replace`
+  operations on qualified 1-bit CCITT/JBIG2 images also edit only `/Decode`; targets that
+  require DeviceRGB remain blocked.
 - [x] Qualify ICCBased, CalRGB, and other image color spaces through the Stage 5 profile path (15).
   Eight-bit ICCBased (one or three components), CalGray, and CalRGB images are rewritten as 16-bit
   DeviceGray or DeviceRGB screen colors, because 8-bit CIE samples cannot meet the 0.001 screen

@@ -792,7 +792,7 @@ def _check_bilevel_decode(
     ref: ObjectRef,
     operation: PaintOperation,
 ) -> bool:
-    """Check a 1-bit CCITT or JBIG2 image inverted only through /Decode.
+    """Check a 1-bit CCITT or JBIG2 image transformed through /Decode.
 
     The existing-object check already requires identical encoded data, filter, and parameters.
     """
@@ -808,37 +808,58 @@ def _check_bilevel_decode(
     ):
         return False
     updated = IndirectObject(ref.number, ref.generation, decoders[1].reader).get_object()
+    if not isinstance(updated, StreamObject) or len(filters) != 1:
+        raise fail("CCITT or JBIG2 image revision is unqualified")
+    _check_bilevel_format(original)
+    expected = _expected_bilevel_decode(original, operation)
+    actual = _bilevel_decode(updated, source=False)
+    if any(
+        abs(left - right) > Decimal("0.000001")
+        for left, right in zip(actual, expected, strict=True)
+    ):
+        raise fail("CCITT or JBIG2 Decode mapping differs from operation")
+    return True
+
+
+def _check_bilevel_format(source: StreamObject) -> None:
     if (
-        not isinstance(updated, StreamObject)
-        or len(filters) != 1
-        or not isinstance(operation, Invert)
-        or resolved_get(original, "/ColorSpace") != "/DeviceGray"
-        or resolved_get(original, "/BitsPerComponent") != 1
+        resolved_get(source, "/ColorSpace") != "/DeviceGray"
+        or resolved_get(source, "/BitsPerComponent") != 1
         or any(
-            key in original
+            key in source
             for key in ("/Mask", "/SMask", "/Matte", "/SMaskInData", "/Alternates", "/OPI")
         )
     ):
         raise fail("CCITT or JBIG2 image revision is unqualified")
-    before = _bilevel_decode(original)
-    if _bilevel_decode(updated) != (before[1], before[0]):
-        raise fail("CCITT or JBIG2 Decode mapping does not invert the image")
-    return True
 
 
-def _bilevel_decode(stream: StreamObject) -> tuple[float, float]:
+def _expected_bilevel_decode(
+    stream: StreamObject, operation: PaintOperation
+) -> tuple[Decimal, Decimal]:
+    before = _bilevel_decode(stream)
+    targets = tuple(
+        expected_color(PaintColor("DeviceGray", (value,)), operation) for value in before
+    )
+    if any(target.family != "DeviceGray" for target in targets):
+        raise fail("CCITT or JBIG2 target cannot be represented as gray")
+    return (targets[0].components[0], targets[1].components[0])
+
+
+def _bilevel_decode(stream: StreamObject, *, source: bool = True) -> tuple[Decimal, Decimal]:
     decode = resolved_get(stream, "/Decode")
     if decode is None:
-        return (0.0, 1.0)
+        return (Decimal(0), Decimal(1))
     if (
         not isinstance(decode, ArrayObject)
         or len(decode) != 2  # noqa: PLR2004 - one pair for one gray component
         or any(not isinstance(item, (int, float)) or isinstance(item, bool) for item in decode)
     ):
         raise fail("CCITT or JBIG2 Decode mapping is invalid")
-    pair = (float(decode[0]), float(decode[1]))
-    if pair not in ((0.0, 1.0), (1.0, 0.0)):
+    pair = (Decimal(str(decode[0])), Decimal(str(decode[1])))
+    if source and pair not in ((Decimal(0), Decimal(1)), (Decimal(1), Decimal(0))):
         raise fail("CCITT or JBIG2 Decode mapping is unqualified")
+    if not source and any(not Decimal(0) <= value <= Decimal(1) for value in pair):
+        raise fail("CCITT or JBIG2 Decode mapping is out of range")
     return pair
 
 
@@ -1141,6 +1162,14 @@ def _check_unrevised_image(
     value = IndirectObject(ref.number, ref.generation, decoder.reader).get_object()
     if isinstance(value, StreamObject) and stencil_mask(value):
         return
+    if isinstance(value, StreamObject):
+        raw_filter = resolved_get(value, "/Filter")
+        filters = raw_filter if isinstance(raw_filter, ArrayObject) else (raw_filter,)
+        if len(filters) == 1 and str(filters[0]) in ("/CCITTFaxDecode", "/CCF", "/JBIG2Decode"):
+            _check_bilevel_format(value)
+            if _expected_bilevel_decode(value, operation) != _bilevel_decode(value):
+                raise fail("page image was not recolored")
+            return
     if isinstance(value, StreamObject) and _rgb_dct(value):
         raise fail("page image was not recolored")
     image = _image_expectation(decoder, ref, operation)

@@ -9,6 +9,7 @@ import pytest
 from nvert.services.pdf import (
     Invert,
     RejectionCode,
+    Replace,
     SetColor,
     TransformPlan,
     TransformPolicy,
@@ -22,6 +23,7 @@ from nvert.services.pdf.verify_images import (
     _check_bilevel_decode,
     _check_image_pixels,
     _check_profile_image,
+    _check_unrevised_image,
 )
 from nvert.services.pdf.verify_transform import verify_transform
 from nvert.services.pdf.writer import append_content_batch_revision
@@ -697,10 +699,46 @@ def test_bilevel_images_invert_through_decode_only(
         assert updated.read_raw_bytes() == original.read_raw_bytes()
 
 
-def test_bilevel_images_reject_other_operations_and_masks() -> None:
+@pytest.mark.parametrize("filter_name", ["/CCITTFaxDecode", "/JBIG2Decode"])
+@pytest.mark.parametrize(
+    ("operation", "expected"),
+    [
+        (SetColor((128, 128, 128)), [128 / 255, 128 / 255]),
+        (Replace((0, 0, 0), (128, 128, 128)), [128 / 255, 1]),
+        (Replace((255, 255, 255), (0, 0, 0)), [0, 0]),
+    ],
+)
+def test_bilevel_images_recolor_through_decode_only(
+    filter_name: str, operation: SetColor | Replace, expected: list[float]
+) -> None:
+    source = _bilevel_pdf(filter_name)
+    plan = plan_bytes(source, operation, _RECOLOR)
+
+    assert not plan.rejected, plan.blockers
+    candidate = _candidate(source, plan)
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(source)) as before, pikepdf.open(BytesIO(candidate)) as after:
+        original = before.pages[0].Resources.XObject.Im
+        updated = after.pages[0].Resources.XObject.Im
+        assert [float(item) for item in updated.Decode] == pytest.approx(expected, abs=0.000001)
+        assert updated.read_raw_bytes() == original.read_raw_bytes()
+
+
+def test_bilevel_unmatched_replace_keeps_image_unchanged() -> None:
+    source = _bilevel_pdf("/CCITTFaxDecode")
+    plan = plan_bytes(source, Replace((128, 128, 128), (0, 0, 0)), _RECOLOR)
+
+    assert not plan.rejected, plan.blockers
+    assert not plan.object_revisions
+    verify_transform(source, source, plan)
+
+
+def test_bilevel_images_reject_non_gray_targets_and_masks() -> None:
     assert any(
-        "only inversion" in item.message
-        for item in plan_bytes(_bilevel_pdf("/JBIG2Decode"), SetColor((0, 0, 0)), _RECOLOR).blockers
+        "cannot be represented as gray" in item.message
+        for item in plan_bytes(
+            _bilevel_pdf("/JBIG2Decode"), SetColor((255, 0, 0)), _RECOLOR
+        ).blockers
     )
     masked = _bilevel_pdf("/JBIG2Decode", Mask=pikepdf.Array([0, 0]))
     assert any(
@@ -718,7 +756,7 @@ def test_bilevel_verifier_rejects_an_unflipped_decode() -> None:
     (revision,) = plan.object_revisions
     wrong = replace(plan, object_revisions=(replace(revision, entries=(("/Decode", b"[0 1]"),)),))
 
-    with pytest.raises(VerificationError, match="does not invert"):
+    with pytest.raises(VerificationError, match="differs from operation"):
         verify_transform(source, _candidate(source, wrong), wrong)
 
 
@@ -731,3 +769,13 @@ def test_bilevel_verifier_rejects_unqualified_source_metadata(entry: str) -> Non
         ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
     with pytest.raises(VerificationError, match="revision is unqualified"):
         _check_bilevel_decode((decoder, decoder), ref, _INVERT)
+
+
+def test_bilevel_verifier_rejects_unqualified_unrevised_image() -> None:
+    source = _bilevel_pdf("/JBIG2Decode", Mask=pikepdf.Array([0, 0]))
+    decoder = IndependentContentDecoder(source, inspect_bytes(source))
+    with pikepdf.open(BytesIO(source)) as pdf:
+        ref = ObjectRef(*pdf.pages[0].Resources.XObject.Im.objgen)
+
+    with pytest.raises(VerificationError, match="revision is unqualified"):
+        _check_unrevised_image(decoder, ref, Replace((128, 128, 128), (0, 0, 0)))

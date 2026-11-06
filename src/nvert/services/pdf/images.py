@@ -15,7 +15,14 @@ from pypdf.generic import (
     TextStringObject,
 )
 
-from nvert.services.pdf.colors import ColorFamily, ColorValue, channel, clamp, quantize
+from nvert.services.pdf.colors import (
+    ColorFamily,
+    ColorValue,
+    channel,
+    clamp,
+    format_number,
+    quantize,
+)
 from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import InspectionError
@@ -896,9 +903,8 @@ def _recolor_image_stream(
     if _stencil(value):
         # A stencil mask paints the current fill color, which content edits already handle.
         return None
-    bilevel_revision = _bilevel_revision(value, ref, context.operation)
-    if bilevel_revision is not None:
-        return bilevel_revision
+    if _bilevel_filter(value):
+        return _bilevel_revision(value, ref, context.operation)
     dct_revision = _rgb_dct_revision(value, context.decoder, ref, context.operation)
     if dct_revision is not None:
         return dct_revision
@@ -1038,20 +1044,31 @@ def _opaque_rgb_jpeg_soft_mask(
         raise ValueError("RGB JPEG soft mask requires full opacity")
 
 
-def _bilevel_revision(
-    stream: StreamObject, ref: ObjectRef, operation: ColorOperation
-) -> ObjectRevision | None:
-    """Invert a 1-bit CCITT or JBIG2 gray image through /Decode, leaving its data encoded."""
+def _bilevel_filter(stream: StreamObject) -> bool:
+    """Report whether a stream's final filter produces bilevel image samples."""
     raw_filter = resolved_get(stream, "/Filter")
     names = (
         tuple(str(item) for item in raw_filter)
         if isinstance(raw_filter, ArrayObject)
         else (str(raw_filter),)
     )
-    if not names or names[-1] not in _BILEVEL_FILTERS:
+    return bool(names) and names[-1] in _BILEVEL_FILTERS
+
+
+def _bilevel_revision(
+    stream: StreamObject, ref: ObjectRef, operation: ColorOperation
+) -> ObjectRevision | None:
+    """Transform a 1-bit CCITT or JBIG2 gray image through /Decode."""
+    if isinstance(operation, Background):
         return None
-    if len(names) != 1 or not isinstance(operation, Invert):
-        raise ValueError("CCITT and JBIG2 images support only inversion of a single filter")
+    raw_filter = resolved_get(stream, "/Filter")
+    names = (
+        tuple(str(item) for item in raw_filter)
+        if isinstance(raw_filter, ArrayObject)
+        else (str(raw_filter),)
+    )
+    if len(names) != 1:
+        raise ValueError("CCITT and JBIG2 images require a single filter")
     if (
         resolved_get(stream, "/ColorSpace") != "/DeviceGray"
         or resolved_get(stream, "/BitsPerComponent") != 1
@@ -1065,8 +1082,16 @@ def _bilevel_revision(
     current = (0, 1) if decode is None else tuple(decode) if isinstance(decode, ArrayObject) else ()
     if current not in ((0, 1), (1, 0)):
         raise ValueError("CCITT or JBIG2 Decode mapping is not qualified")
-    flipped = b"[1 0]" if current == (0, 1) else b"[0 1]"
-    return ObjectRevision(ref, (("/Decode", flipped),))
+    target = tuple(
+        operation.apply(ColorValue("DeviceGray", (Decimal(value),))) for value in current
+    )
+    if any(color.family != "DeviceGray" for color in target):
+        raise ValueError("CCITT or JBIG2 target cannot be represented as gray")
+    updated = tuple(color.components[0] for color in target)
+    if updated == tuple(Decimal(value) for value in current):
+        return None
+    encoded = b"[" + b" ".join(format_number(value) for value in updated) + b"]"
+    return ObjectRevision(ref, (("/Decode", encoded),))
 
 
 def _rgb_dct_revision(
