@@ -862,6 +862,7 @@ def _recolor_use(
     image: NativeImage,
     page: NativePage,
     context: _Context,
+    cached: dict[ObjectRef, ObjectRevision | None],
 ) -> ObjectRevision | None:
     ref = ObjectRef(image.object_number, image.generation)
     page_resources = context.inventory.page_resources[page.page_index].bindings
@@ -884,7 +885,9 @@ def _recolor_use(
         raise ValueError("image reference does not name a stream")
     if _device_image_remapped(value, page_resources, resources, context):
         raise ValueError("image device color may be remapped by a profile")
-    return _recolor_image_stream(value, ref, context)
+    if ref not in cached:
+        cached[ref] = _recolor_image_stream(value, ref, context)
+    return cached[ref]
 
 
 def _recolor_image_stream(
@@ -1251,6 +1254,7 @@ def plan_images(
         return ImageEdits((), (), 0, ())
     context = _image_context(decoder, inventory, pages, operation, policy)
     revised: dict[ObjectRef, ObjectRevision] = {}
+    cached: dict[ObjectRef, ObjectRevision | None] = {}
     affected: set[int] = set()
     failures: list[ImageFailure] = []
     specs: set[CieSpec] = set()
@@ -1261,7 +1265,7 @@ def plan_images(
                 continue
             ref = ObjectRef(image.object_number, image.generation)
             try:
-                revision = _recolor_use(image, page, context)
+                revision = _recolor_use(image, page, context, cached)
             except (InspectionError, ValueError) as error:
                 failures.append(ImageFailure(page.page_index, ref, span.offset, str(error)))
                 continue

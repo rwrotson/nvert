@@ -320,8 +320,7 @@ forbidden_modules = [
     "nvert.services.pdf.blends", "nvert.services.pdf.images",
     "nvert.services.pdf.inline_images",
 ]
-# The verifier reads TransformPlan from the planner, which imports these modules.
-allow_indirect_imports = true
+allow_indirect_imports = false
 
 [[tool.importlinter.contracts]]
 name = "Application does not depend on local render qualification"

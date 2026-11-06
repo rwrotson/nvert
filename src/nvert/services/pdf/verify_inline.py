@@ -18,7 +18,7 @@ from nvert.services.pdf.inline_syntax import (
     scan_inline_images,
 )
 from nvert.services.pdf.operations import Background, PaintOperation
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.types import (
     DocumentInventory,
     ObjectRef,

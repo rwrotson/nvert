@@ -16,13 +16,8 @@ from nvert.services.pdf.operations import (
     SetColor,
     TransformPolicy,
 )
-from nvert.services.pdf.planner import (
-    PlanBlocker,
-    PlanCounts,
-    TransformPlan,
-    plan_bytes,
-    plan_transform,
-)
+from nvert.services.pdf.plan_types import PlanBlocker, PlanCounts, TransformPlan
+from nvert.services.pdf.planner import plan_bytes, plan_transform
 from nvert.services.pdf.publish import (
     PublicationOptions,
     PublicationResult,

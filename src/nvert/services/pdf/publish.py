@@ -10,7 +10,7 @@ from typing import BinaryIO, Literal
 
 from nvert.services.pdf.errors import InspectionError, PublicationError, RejectionCode
 from nvert.services.pdf.inspect import inspect_bytes, open_regular_input
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.types import (
     ContentRevision,
     InspectionPolicy,

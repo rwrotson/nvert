@@ -16,7 +16,7 @@ from nvert.services.pdf import (
 )
 from nvert.services.pdf.blend_syntax import blend_modes, dual_blend_value
 from nvert.services.pdf.errors import VerificationError, WriterError
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.types import ObjectRevision
 from nvert.services.pdf.writer import append_content_batch_revision
 

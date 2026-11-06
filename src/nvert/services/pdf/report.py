@@ -23,7 +23,7 @@ from nvert.services.pdf.operations import (
     SetColor,
     TransformPolicy,
 )
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.publish import (
     PublicationOptions,
     TransformResult,

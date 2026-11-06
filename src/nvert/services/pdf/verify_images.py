@@ -17,7 +17,7 @@ from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.operations import Background, Invert, PaintOperation, SetColor
 from nvert.services.pdf.pixels import color_key_preserved, map_packed, unpack_codes
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.profiles import SCREEN_TOLERANCE, ScreenTable
 from nvert.services.pdf.resolve import SpaceBuilder
 from nvert.services.pdf.spaces import CieSpace, CieSpec, SpaceError, build_base_space

@@ -12,7 +12,7 @@ from nvert.services.pdf import Invert, RejectionCode, SetColor, plan_bytes, veri
 from nvert.services.pdf.appearance_syntax import invisible_annotation
 from nvert.services.pdf.background import canvas_failure
 from nvert.services.pdf.errors import VerificationError
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.types import ObjectRef, ObjectRevision, PageGeometry, PageGroup
 from nvert.services.pdf.writer import append_content_batch_revision
 

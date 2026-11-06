@@ -25,7 +25,7 @@ from nvert.services.pdf.colors import RGB8, ColorFamily, ColorValue
 from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.entries import resolved_get, unresolved_get
 from nvert.services.pdf.operations import Background, PaintOperation
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.rich_text_syntax import (
     RichText,
     encode_text,

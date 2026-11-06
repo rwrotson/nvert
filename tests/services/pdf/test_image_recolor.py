@@ -13,6 +13,7 @@ from pypdf import PdfReader
 from pypdf._codecs._codecs import LzwCodec
 from pypdf.generic import ArrayObject, DictionaryObject, NameObject, NumberObject, StreamObject
 
+import nvert.services.pdf.images as image_module
 from nvert.services.pdf import (
     Background,
     ImagePolicy,
@@ -1047,7 +1048,9 @@ def test_image_in_single_form_recolors(content_pdf: Build) -> None:
         assert image.read_bytes() == b"\x87"
 
 
-def test_image_in_repeated_form_recolors_once(content_pdf: Build) -> None:
+def test_image_in_repeated_form_recolors_once(
+    content_pdf: Build, monkeypatch: pytest.MonkeyPatch
+) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         image = _image(pdf, b"x", gray=True)
         form = pdf.make_stream(
@@ -1060,9 +1063,21 @@ def test_image_in_repeated_form_recolors_once(content_pdf: Build) -> None:
         return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Fm=form))
 
     source = content_pdf(b"/Fm Do /Fm Do", resources=resources)
+    calls = 0
+    original = image_module._recolor_image_stream
+
+    def counted(
+        stream: StreamObject, ref: ObjectRef, context: image_module._Context
+    ) -> ObjectRevision | None:
+        nonlocal calls
+        calls += 1
+        return original(stream, ref, context)
+
+    monkeypatch.setattr(image_module, "_recolor_image_stream", counted)
     plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
 
     assert not plan.rejected, plan.blockers
+    assert calls == 1
     assert plan.counts.images_recolored == 1
     candidate = append_content_batch_revision(
         source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions

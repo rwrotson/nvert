@@ -53,7 +53,7 @@ from nvert.services.pdf.operations import (
     PaintSelector,
     SetColor,
 )
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.profiles import SCREEN_TOLERANCE, ScreenTable
 from nvert.services.pdf.resolve import SpaceBuilder, has_no_own_color, load_colors, screen_color
 from nvert.services.pdf.spaces import (

@@ -22,7 +22,7 @@ from nvert.services.pdf.action_syntax import (
     trigger_failure,
 )
 from nvert.services.pdf.errors import VerificationError
-from nvert.services.pdf.planner import TransformPlan
+from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.rich_text_syntax import (
     encode_text,
     parse_default_style,
