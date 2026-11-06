@@ -172,7 +172,7 @@ def _indexed_palette(raw: object, decoder: IndependentContentDecoder) -> _Indexe
 
 
 def _integer_parameter_is(value: DictionaryObject, name: str, default: int, expected: int) -> bool:
-    item = value.get(name, default)
+    item = resolved_get(value, name, default)
     return isinstance(item, int) and not isinstance(item, bool) and item == expected
 
 

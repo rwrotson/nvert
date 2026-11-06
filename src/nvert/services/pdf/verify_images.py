@@ -58,7 +58,7 @@ def is_image_revision(decoder: IndependentContentDecoder, ref: ObjectRef) -> boo
 def _image_integer_parameter_is(
     entry: DictionaryObject, name: str, default: int, expected: int
 ) -> bool:
-    item = entry.get(name, default)
+    item = resolved_get(entry, name, default)
     return isinstance(item, int) and not isinstance(item, bool) and item == expected
 
 

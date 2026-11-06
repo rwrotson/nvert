@@ -2154,6 +2154,28 @@ def test_identity_predictor_accepts_explicit_image_dimensions(content_pdf: Build
 
 
 @pytest.mark.parametrize("field", ["Predictor", "Columns", "Colors", "BitsPerComponent"])
+def test_image_accepts_indirect_predictor_integer(content_pdf: Build, field: str) -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        image = _image(pdf, b"\x20", gray=True)
+        parameters = pikepdf.Dictionary(Predictor=1, Columns=1, Colors=1, BitsPerComponent=8)
+        key = f"/{field}"
+        parameters[key] = pdf.make_indirect(pikepdf.Integer(int(parameters[key])))
+        image.DecodeParms = parameters
+        return pikepdf.Dictionary(XObject=pikepdf.Dictionary(Im=image))
+
+    source = content_pdf(b"/Im Do", resources=resources)
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(images="recolor"))
+
+    assert not plan.rejected, plan.blockers
+    candidate = append_content_batch_revision(
+        source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
+    )
+    verify_transform(source, candidate, plan)
+    with pikepdf.open(BytesIO(candidate)) as pdf:
+        assert pdf.pages[0].Resources.XObject.Im.read_bytes() == b"\xdf"
+
+
+@pytest.mark.parametrize("field", ["Predictor", "Columns", "Colors", "BitsPerComponent"])
 def test_image_rejects_boolean_predictor_parameters(content_pdf: Build, field: str) -> None:
     def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
         image = _image(pdf, b"\x20", gray=True)

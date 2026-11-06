@@ -3120,6 +3120,8 @@ other six retain narrower open cases after subsequent expansions:
   dictionaries now qualify for grayscale and RGB JPEG XObjects in `images=recolor`.
   LZW `/EarlyChange 0` remains blocked: a long encoded stream decodes differently in pypdf and
   the independent LZW decoder, so it fails the decoder-agreement requirement.
+  Indirect integer values in qualified Image XObject predictor dictionaries are resolved by the
+  planner and verifier.
 - [ ] Recolor `/Alternates` versions with the base image and viewer-drawn button colors through
   generated appearance streams. Rich-text colors now qualify under the later Stage 7 rules.
 - [ ] Extend annotation appearance handling beyond the appearances now interpreted by the native
