@@ -1,4 +1,4 @@
-# Render-oracle tolerances. Changing a value requires updating Section 9.7 of docs/pdf-v2-plan.md.
+# Render-oracle tolerances. Changing a value requires updating Section 9.7 of agents/plans/pdf-v2-plan.md.
 
 [t1_box_pt]
 value = 0.01

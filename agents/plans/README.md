@@ -1,0 +1,9 @@
+# Implementation plans
+
+| Plan | Applies to |
+| --- | --- |
+| [PDF V2](pdf-v2-plan.md) | PDF engine design, preservation contract, and staged release qualification |
+
+For work with multiple independently verifiable stages, save the agreed plan in this directory before implementation and link it here. Reuse an existing plan when it covers the work. Include the goal, accepted decisions, stage boundaries, and acceptance checks.
+
+Read the applicable guides linked from [AGENTS.md](../../AGENTS.md) and the relevant plan sections before each stage. After verifying a stage, record its outcome, checks, evidence, and next stage in the same plan. Send the one-line English Conventional Commit message and wait for the user to continue.

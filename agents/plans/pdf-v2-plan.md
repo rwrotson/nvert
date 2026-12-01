@@ -831,7 +831,7 @@ independent of the planner under test.
 `pyproject.toml` keep CI unaffected:
 
 - A `qa` dependency group (`uv add --group qa`): `pypdfium2`, `pymupdf`, `numpy`, `pillow`. The CI
-  sync step and the `AGENTS.md` install command use `uv sync --locked --all-groups --no-group qa`.
+  sync step and the `agents/docs/development.md` install command use `uv sync --locked --all-groups --no-group qa`.
 - The main mypy `files` and pytest run exclude `qa/` and `tests/qa/` (`--ignore=tests/qa`), because
   they cannot import without the `qa` group. Ruff still lints `qa/` in `poe lint`.
 - Local poe tasks: `qa-typecheck` (strict mypy over `qa` and `tests/qa`), `qa-test` (pytest over
@@ -3387,7 +3387,7 @@ Suggested handoff: `feat(cli): expose and qualify the V2 PDF color engine`.
 
 For a new implementation session, use:
 
-> Read AGENTS.md and docs/pdf-v2-plan.md. Implement the first incomplete V2 stage. Preserve the
+> Read AGENTS.md and agents/plans/pdf-v2-plan.md. Implement the first incomplete V2 stage. Preserve the
 > accepted decisions and exact preservation contract. Do not use V1 as an architectural foundation
 > or silently fall back to it. Run the stage's checks, update its status and evidence in the plan,
 > and stop at the stage boundary. Do not create commits.

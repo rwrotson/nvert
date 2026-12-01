@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Literal
 
 INVENTORY_SCHEMA_VERSION = 14
-# Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (docs/pdf-v2-plan.md).
+# Measured on 248 MiB inputs: peak RSS about 5x the input, under 5 s (agents/plans/pdf-v2-plan.md).
 _DEFAULT_PDF_BYTES = 256 * 1024 * 1024
 # The diagnostic probe appends a PDF comment line, which cannot change page rendering.
 DIAGNOSTIC_COMMENT = b"\n% nvert preservation probe\n"
