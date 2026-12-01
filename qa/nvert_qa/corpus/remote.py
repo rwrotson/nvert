@@ -8,7 +8,7 @@ import zlib
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterator
 from http.client import HTTPMessage, HTTPResponse
-from typing import IO, BinaryIO
+from typing import IO, BinaryIO, override
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
@@ -30,7 +30,8 @@ type Opener = Callable[[Request], HTTPResponse]
 
 
 class _HttpsRedirects(HTTPRedirectHandler):
-    def redirect_request(  # noqa: PLR0913, PLR0917 - inherited urllib callback signature
+    @override
+    def redirect_request(
         self,
         request: Request,
         fp: IO[bytes],
@@ -134,24 +135,29 @@ class RangeFile(io.RawIOBase):
             self._blocks.popitem(last=False)
         return data
 
+    @override
     def readable(self) -> bool:
         """Report that the object can be read."""
         return True
 
+    @override
     def seekable(self) -> bool:
         """Report that the object supports random access."""
         return True
 
+    @override
     def tell(self) -> int:
         """Return the current offset."""
         return self._position
 
+    @override
     def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
         """Move the read offset."""
         base = {io.SEEK_SET: 0, io.SEEK_CUR: self._position, io.SEEK_END: self.size}[whence]
         self._position = max(0, base + offset)
         return self._position
 
+    @override
     def readinto(self, buffer: memoryview | bytearray) -> int:  # type: ignore[override]  # RawIOBase accepts any writable buffer
         """Fill the buffer from the current offset."""
         view = memoryview(buffer).cast("B")

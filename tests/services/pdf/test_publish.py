@@ -8,6 +8,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from typing import override
 
 import pikepdf
 import pytest
@@ -964,6 +965,7 @@ class _AlteredRead(io.BufferedReader):
         super().__init__(io.FileIO(path, "rb"))
         self._data = data
 
+    @override
     def read(self, size: int | None = -1, /) -> bytes:
         return self._data
 

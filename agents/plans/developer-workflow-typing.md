@@ -26,10 +26,19 @@ Next stage is 2, [Explicit overrides](#2-explicit-overrides).
 
 ## 2. Explicit overrides
 
-Status: Pending.
+Status: Verified on 2026-12-01.
 
 - Enable mypy's `explicit-override` error code and add `typing.override` to the methods reported by mypy, including test overrides. The planning run reported 10 methods in five files.
 - Run `uv run poe check` without weakening existing checks.
+
+Verification on 2026-12-01
+
+- Mypy passed for 157 files after the ten planned annotations. The QA type check uses the same mypy configuration and passed for 26 files after six additional annotations in the corpus reader. Removed the Ruff suppressions made redundant by `@override`.
+- `uv run poe check` exited successfully with an isolated temporary uv cache, offline and without syncing, after the default cache was denied by the sandbox. All 2,834 application tests and 301 native tests passed. Pytest-cov displayed 94.95% against the 95% threshold. The effective whole-percent precision rounds the gate result to 95%. Stage 1 already confirmed the unrounded shortfall on clean `HEAD`.
+- C++ format, lint, coverage, sanitizer, and scanner fuzz checks passed in the full run. Three allocator tests skipped in the sanitizer build because it has no accounted allocator.
+- All 13 corpus tests, `poe fmt-check`, `poe quick`, the strict ProperDocs build, and `git diff --check` passed. Stopped the optional full QA test run after the focused corpus suite passed.
+
+Next stage is 3, [Constants and leaf classes](#3-constants-and-leaf-classes).
 
 ## 3. Constants and leaf classes
 

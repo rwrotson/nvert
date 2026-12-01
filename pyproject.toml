@@ -141,6 +141,7 @@ files = [
 exclude = ["^tests/qa/"]
 exclude_gitignore = true
 strict = true
+enable_error_code = ["explicit-override"]
 disallow_any_unimported = true
 warn_unused_ignores = true
 plugins = ["pydantic.mypy"]

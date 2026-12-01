@@ -3,7 +3,7 @@ import re
 from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
-from typing import BinaryIO
+from typing import BinaryIO, override
 
 import pikepdf
 from pyhanko.pdf_utils import generic
@@ -56,6 +56,7 @@ class _BoundedRevisionOutput(BytesIO):
         super().__init__()
         self._limit = limit
 
+    @override
     def write(self, data: Buffer) -> int:
         if self.tell() + memoryview(data).nbytes > self._limit:
             raise WriterError(RejectionCode.RESOURCE_LIMIT, "revision output exceeds byte limit")
@@ -227,11 +228,12 @@ class _RawName(generic.NameObject):
 
     raw: bytes
 
+    @override
     def write_to_stream(
         self,
         stream: BinaryIO,
-        handler: object = None,  # noqa: ARG002 - pyHanko's write interface
-        container_ref: object = None,  # noqa: ARG002 - pyHanko's write interface
+        handler: object = None,
+        container_ref: object = None,
     ) -> None:
         stream.write(self.raw)
 
@@ -242,11 +244,12 @@ class _RawValue(generic.PdfObject):
     def __init__(self, raw: bytes) -> None:
         self.raw = raw
 
+    @override
     def write_to_stream(
         self,
         stream: BinaryIO,
-        handler: object = None,  # noqa: ARG002 - pyHanko's write interface
-        container_ref: object = None,  # noqa: ARG002 - pyHanko's write interface
+        handler: object = None,
+        container_ref: object = None,
     ) -> None:
         stream.write(self.raw)
 
@@ -283,9 +286,11 @@ class _PreservationWriter(IncrementalPdfFileWriter):
         # pyHanko expects the last allocated ID, not the next free one.
         self._lastobj_id = next_number - 1
 
+    @override
     def _update_meta(self) -> None:
         pass
 
+    @override
     def _populate_trailer(self, trailer: generic.DictionaryObject) -> None:
         super()._populate_trailer(trailer)  # type: ignore[no-untyped-call]
         # pyHanko and pypdf inherit keys from earlier trailers, but qpdf reads only the last one.
@@ -298,6 +303,7 @@ class _PreservationWriter(IncrementalPdfFileWriter):
             for key in latest.keys() & (TrailerDictionary.non_trailer_keys - {"/XRefStm"}):
                 trailer[generic.NameObject(key)] = latest.raw_get(key)
 
+    @override
     def _write_header(self, stream: BinaryIO) -> None:
         super()._write_header(stream)  # type: ignore[no-untyped-call]
         # An object header must follow a delimiter; the source may end in trailing bytes.

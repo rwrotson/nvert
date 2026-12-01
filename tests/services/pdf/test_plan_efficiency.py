@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import override
 
 import pytest
 
@@ -19,6 +20,7 @@ _RECOLOR = TransformPolicy(images="recolor")
 class _CountingInvert(Invert):
     calls: list[ColorValue] = field(default_factory=list)
 
+    @override
     def apply(self, value: ColorValue) -> ColorValue:
         self.calls.append(value)
         return super().apply(value)

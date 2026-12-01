@@ -1,5 +1,5 @@
 import json
-from typing import Any
+from typing import Any, override
 
 import typer
 from typer.core import TyperGroup
@@ -28,7 +28,8 @@ def _json_error(error: PdfError, hint: str | None) -> dict[str, object]:
 class PdfErrorGroup(TyperGroup):
     """Report PDF service errors with stable command exit codes."""
 
-    def invoke(self, ctx: Any) -> Any:  # noqa: ANN401 - Typer passes its vendored context
+    @override
+    def invoke(self, ctx: Any) -> Any:
         """Convert expected PDF failures to stderr diagnostics."""
         try:
             return super().invoke(ctx)

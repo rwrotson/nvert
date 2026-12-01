@@ -5,7 +5,7 @@ from email.utils import parseaddr
 from functools import cache
 from importlib import metadata
 from pathlib import Path
-from typing import Self, TypedDict, cast
+from typing import Self, TypedDict, cast, override
 
 
 class DependencyDict(TypedDict):
@@ -128,6 +128,7 @@ class Meta:
     def __getitem__(self, item: str) -> str | list[ContactDict] | list[DependencyDict] | None:
         return cast(str | list[ContactDict] | list[DependencyDict] | None, self.data.get(item))
 
+    @override
     def __str__(self) -> str:
         return str(self.data)
 
