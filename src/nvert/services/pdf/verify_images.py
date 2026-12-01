@@ -1,5 +1,6 @@
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
+from typing import Final, final
 
 from pypdf.generic import (
     ArrayObject,
@@ -33,20 +34,22 @@ from nvert.services.pdf.verify_common import (
     stencil_mask,
 )
 
-_MAX_CODE = 255
-_WIDE_MAX = 65_535
-_IMAGE_BITS = 8
-_WIDE_MASK_BITS = 16
-_DECODE_PAIR_TOLERANCE = 0.00000001
-_TIFF_PREDICTOR = 2
-_PNG_PREDICTORS = range(10, 16)
-_INDEXED_SPACE_LENGTH = 4
-_IMAGE_CHAIN_LENGTH = 2
-_IMAGE_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
-_IMAGE_PLAIN_FILTERS = frozenset(
+_MAX_CODE: Final[int] = 255
+_WIDE_MAX: Final[int] = 65_535
+_IMAGE_BITS: Final[int] = 8
+_WIDE_MASK_BITS: Final[int] = 16
+_DECODE_PAIR_TOLERANCE: Final[float] = 0.00000001
+_TIFF_PREDICTOR: Final[int] = 2
+_PNG_PREDICTORS: Final[range] = range(10, 16)
+_INDEXED_SPACE_LENGTH: Final[int] = 4
+_IMAGE_CHAIN_LENGTH: Final[int] = 2
+_IMAGE_BASE_FILTERS: Final[frozenset[str]] = frozenset(
+    {"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"}
+)
+_IMAGE_PLAIN_FILTERS: Final[frozenset[str]] = frozenset(
     {"/RunLengthDecode", "/RL", "/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"}
 )
-_IMAGE_DCT_FILTERS = frozenset({"/DCTDecode", "/DCT"})
+_IMAGE_DCT_FILTERS: Final[frozenset[str]] = frozenset({"/DCTDecode", "/DCT"})
 
 
 def is_image_revision(decoder: IndependentContentDecoder, ref: ObjectRef) -> bool:
@@ -537,6 +540,7 @@ def _image_color_key(
     return ranges
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _ImageExpectation:
     source: StreamObject

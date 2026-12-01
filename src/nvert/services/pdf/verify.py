@@ -1,9 +1,10 @@
 import hashlib
 import re
 import warnings
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO
+from typing import Final, final
 
 import pikepdf
 from pyhanko.pdf_utils.misc import PdfReadError as PyHankoReadError
@@ -52,26 +53,29 @@ from nvert.services.pdf.types import (
     VerificationReport,
 )
 
-_DOCUMENT_ID_PARTS = 2
-_EXPONENTIAL_FUNCTION = 2
-_STITCHING_FUNCTION = 3
-_CALCULATOR_FUNCTION = 4
-_SHADING_PATTERN = 2
+_DOCUMENT_ID_PARTS: Final[int] = 2
+_EXPONENTIAL_FUNCTION: Final[int] = 2
+_STITCHING_FUNCTION: Final[int] = 3
+_CALCULATOR_FUNCTION: Final[int] = 4
+_SHADING_PATTERN: Final[int] = 2
 # The entries a revision may change in each function type.
-_FUNCTION_ENTRIES = {
+_FUNCTION_ENTRIES: Final[Mapping[int, tuple[str, ...]]] = {
     0: ("/Decode", "/Range"),
     _EXPONENTIAL_FUNCTION: ("/C0", "/C1", "/Range"),
     _STITCHING_FUNCTION: ("/Range", "/Functions"),
     _CALCULATOR_FUNCTION: ("/Range",),
 }
 # pikepdf reports unmapped qpdf C++ exceptions, such as std::bad_cast, as RuntimeError.
-_QPDF_ERRORS: tuple[type[Exception], ...] = (RuntimeError,)
-_OBJECT_ZERO_ENTRY = re.compile(rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n")
-_CLASSIC_XREF_TABLE = re.compile(
+_QPDF_ERRORS: Final[tuple[type[Exception], ...]] = (RuntimeError,)
+_OBJECT_ZERO_ENTRY: Final[re.Pattern[bytes]] = re.compile(
+    rb"xref\n0 [1-9][0-9]*\n0000000000 65535 f \n"
+)
+_CLASSIC_XREF_TABLE: Final[re.Pattern[bytes]] = re.compile(
     rb"xref\n(?:[0-9]+ [1-9][0-9]*\n(?:[0-9]{10} [0-9]{5} [nf] \n)+)+\Z"
 )
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _DecoderSnapshot:
     reader: PdfReader
@@ -79,7 +83,7 @@ class _DecoderSnapshot:
 
 
 # Printable ASCII except PDF delimiters and the "#" escape character.
-_NAME_REGULAR = frozenset(range(0x21, 0x7F)) - frozenset(b"()<>[]{}/%#")
+_NAME_REGULAR: Final[frozenset[int]] = frozenset(range(0x21, 0x7F)) - frozenset(b"()<>[]{}/%#")
 
 
 def _name_token(key: str) -> bytes:
@@ -175,6 +179,7 @@ def _canonical_body(
     return value.unparse()
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _KnownObjects:
     original: frozenset[_ObjGen]
@@ -231,6 +236,7 @@ def _is_reference(value: object, ref: ObjectRef) -> bool:
     )
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _PageChange:
     """The page entries a plan replaces: a resource copy and a canvas stream."""
@@ -704,8 +710,8 @@ def _check_copy(
     _check_copy_shadings(source.get("/Shading"), created.get("/Shading"), copy, known)
 
 
-_STRUCTURE_PARENT_KEYS = ("/StructParent", "/StructParents")
-_PROPERTY_OPERATORS = frozenset({"BDC", "DP"})
+_STRUCTURE_PARENT_KEYS: Final[tuple[str, ...]] = ("/StructParent", "/StructParents")
+_PROPERTY_OPERATORS: Final[frozenset[str]] = frozenset({"BDC", "DP"})
 
 
 def _marks_structure(stream: pikepdf.Stream) -> bool:
@@ -868,6 +874,7 @@ def _serialized_object(value: PdfObject | None) -> bytes:
     return output.getvalue()
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _RevisionLayout:
     startxref: int
@@ -1110,6 +1117,7 @@ def _check_classic_trailer_tail(
         raise VerificationError("unexpected classic trailer bytes", check="revision_layout")
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Expected:
     """The decoded content of edited streams and clones, and the planned isolation."""

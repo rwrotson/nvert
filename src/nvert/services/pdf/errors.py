@@ -2,7 +2,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from enum import StrEnum
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal
 
 import pikepdf
 from pyhanko.pdf_utils.misc import PdfError as PyHankoError
@@ -110,7 +110,7 @@ class PublicationError(PdfError):
 # Third-party parsers signal malformed input through these types as well as their own bases.
 # AttributeError and AssertionError are excluded so that programming errors stay visible; see
 # `is_parser_assertion` for the one qualified AssertionError source.
-PARSER_ERRORS: tuple[type[Exception], ...] = (
+PARSER_ERRORS: Final[tuple[type[Exception], ...]] = (
     PyPdfError,
     PyHankoError,
     pikepdf.PdfError,

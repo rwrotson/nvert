@@ -1,8 +1,9 @@
 import re
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from io import BytesIO
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 from pypdf.generic import (
     ArrayObject,
@@ -22,26 +23,26 @@ from nvert.services.pdf.colors import ColorFamily
 from nvert.services.pdf.decode import _apply_predictor, decode_plain_filter, strict_flate
 from nvert.services.pdf.errors import InspectionError
 from nvert.services.pdf.lzw import INLINE_MAX_CLEAR_CODES, decode_lzw, inline_lzw_length
-from nvert.services.pdf.native import inline_header_names
+from nvert.services.pdf.native import InlineHeaderNames, inline_header_names
 
-WHITESPACE = b"\x00\t\n\f\r "
-DELIMITERS = WHITESPACE + b"()<>[]{}/%"
+WHITESPACE: Final[bytes] = b"\x00\t\n\f\r "
+DELIMITERS: Final[bytes] = WHITESPACE + b"()<>[]{}/%"
 # "Named" is a color space resource; its images are located and preserved, never recolored.
 type InlineFamily = ColorFamily | Literal["DeviceCMYK", "Indexed", "Named"]
 
 # Both inline parsers read their key, color space, filter, and depth names from one native table.
-_NAMES = inline_header_names()
-_CHANNELS: dict[str, tuple[InlineFamily, int]] = {
+_NAMES: Final[InlineHeaderNames] = inline_header_names()
+_CHANNELS: Final[Mapping[str, tuple[InlineFamily, int]]] = {
     spelling: (cast(InlineFamily, full[1:]), channels)
     for spelling, (full, channels) in _NAMES.color_spaces.items()
     if channels
 }
-_INDEXED = frozenset(
+_INDEXED: Final[frozenset[str]] = frozenset(
     spelling for spelling, (full, _) in _NAMES.color_spaces.items() if full == "/Indexed"
 )
-_PARAMETERS = frozenset(_NAMES.keys)
-_BIT_DEPTHS = _NAMES.bit_depths
-_DECODE_PARAMETER_KEYS = frozenset(
+_PARAMETERS: Final[frozenset[str]] = frozenset(_NAMES.keys)
+_BIT_DEPTHS: Final[frozenset[int]] = _NAMES.bit_depths
+_DECODE_PARAMETER_KEYS: Final[frozenset[str]] = frozenset(
     {"/Predictor", "/Columns", "/Colors", "/BitsPerComponent", "/EarlyChange"}
 )
 
@@ -50,34 +51,38 @@ def _filter_spellings(*names: str) -> frozenset[str]:
     return frozenset(spelling for spelling, full in _NAMES.filters.items() if full in names)
 
 
-PLAIN_FILTERS = _filter_spellings("/ASCIIHexDecode", "/ASCII85Decode", "/RunLengthDecode")
-FLATE_FILTERS = _filter_spellings("/FlateDecode")
-LZW_FILTERS = _filter_spellings("/LZWDecode")
-DCT_FILTERS = _filter_spellings("/DCTDecode")
-PRESERVED_FILTERS = _filter_spellings("/CCITTFaxDecode", "/JBIG2Decode")
-_COMPRESSED_FILTERS = FLATE_FILTERS | LZW_FILTERS | DCT_FILTERS
-_MIN_FILTER_CHAIN_LENGTH = 1
-_MIN_ALIGNED_FILTERS = 2
-_MAX_FILTER_CHAIN_LENGTH = 8
-MAX_INLINE_SAMPLES = 4 * 1024 * 1024
-MAX_INLINE_JPEG_BYTES = 8 * 1024 * 1024
-_EIGHT_BITS = 8
-_TIFF_PREDICTOR = 2
-_PNG_PREDICTORS = range(10, 16)
-_PNG_FIRST = 10
-_INDEXED_ELEMENTS = 4
-_MAX_INDEX = 255
-_JPEG_PREFIX = 0xFF
-_JPEG_RESTART_FIRST = 0xD0
-_JPEG_RESTART_LAST = 0xD7
-_JPEG_START = 0xD8
-_JPEG_END = 0xD9
-_JPEG_SCAN = 0xDA
-_JPEG_TEM = 0x01
-_JPEG_LENGTH_BYTES = 2
-_RUN_LENGTH_END = 128
+PLAIN_FILTERS: Final[frozenset[str]] = _filter_spellings(
+    "/ASCIIHexDecode", "/ASCII85Decode", "/RunLengthDecode"
+)
+FLATE_FILTERS: Final[frozenset[str]] = _filter_spellings("/FlateDecode")
+LZW_FILTERS: Final[frozenset[str]] = _filter_spellings("/LZWDecode")
+DCT_FILTERS: Final[frozenset[str]] = _filter_spellings("/DCTDecode")
+PRESERVED_FILTERS: Final[frozenset[str]] = _filter_spellings("/CCITTFaxDecode", "/JBIG2Decode")
+_COMPRESSED_FILTERS: Final[frozenset[str]] = FLATE_FILTERS | LZW_FILTERS | DCT_FILTERS
+_MIN_FILTER_CHAIN_LENGTH: Final[int] = 1
+_MIN_ALIGNED_FILTERS: Final[int] = 2
+_MAX_FILTER_CHAIN_LENGTH: Final[int] = 8
+MAX_INLINE_SAMPLES: Final[int] = 4 * 1024 * 1024
+MAX_INLINE_JPEG_BYTES: Final[int] = 8 * 1024 * 1024
+_EIGHT_BITS: Final[int] = 8
+_TIFF_PREDICTOR: Final[int] = 2
+_PNG_PREDICTORS: Final[range] = range(10, 16)
+_PNG_FIRST: Final[int] = 10
+_INDEXED_ELEMENTS: Final[int] = 4
+_MAX_INDEX: Final[int] = 255
+_JPEG_PREFIX: Final[int] = 0xFF
+_JPEG_RESTART_FIRST: Final[int] = 0xD0
+_JPEG_RESTART_LAST: Final[int] = 0xD7
+_JPEG_START: Final[int] = 0xD8
+_JPEG_END: Final[int] = 0xD9
+_JPEG_SCAN: Final[int] = 0xDA
+_JPEG_TEM: Final[int] = 0x01
+_JPEG_LENGTH_BYTES: Final[int] = 2
+_RUN_LENGTH_END: Final[int] = 128
 # Viewers that locate EI by searching the data stop at a delimited EI word.
-_END_WORD = re.compile(rb"[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ()<>\[\]{}/%]|\Z)")
+_END_WORD: Final[re.Pattern[bytes]] = re.compile(
+    rb"[\x00\t\n\f\r ]EI(?=[\x00\t\n\f\r ()<>\[\]{}/%]|\Z)"
+)
 
 
 @dataclass(frozen=True, slots=True)

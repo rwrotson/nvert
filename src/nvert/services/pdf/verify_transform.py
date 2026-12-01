@@ -3,10 +3,11 @@ import itertools
 import math
 import re
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from io import BytesIO
+from typing import Final, final
 
 from pypdf import PdfReader
 from pypdf.generic import (
@@ -108,49 +109,50 @@ from nvert.services.pdf.verify_images import check_image_revisions, is_image_rev
 from nvert.services.pdf.verify_inline import check_inline_images
 
 # pypdf parses reals as floats; comparison allows the plan's six-place target encoding.
-_TOLERANCE = 1e-6
-_SHADING_PATTERN = 2
-_STITCHING_FUNCTION = 3
-_CALCULATOR_FUNCTION = 4
-_EXPONENTIAL_FUNCTION = 2
-_MAX_FUNCTION_DEPTH = 8
-_MESH_TYPES = frozenset({4, 5, 6, 7})
-_MESH_COORDINATE_VALUES = 4
-_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
-_COMPONENTS = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
-_DEVICE_OPERATORS: dict[bytes, DeviceFamily] = {
+_TOLERANCE: Final[float] = 1e-6
+_SHADING_PATTERN: Final[int] = 2
+_STITCHING_FUNCTION: Final[int] = 3
+_CALCULATOR_FUNCTION: Final[int] = 4
+_EXPONENTIAL_FUNCTION: Final[int] = 2
+_MAX_FUNCTION_DEPTH: Final[int] = 8
+_MESH_TYPES: Final[frozenset[int]] = frozenset({4, 5, 6, 7})
+_MESH_COORDINATE_VALUES: Final[int] = 4
+_NUMBER: Final[re.Pattern[bytes]] = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)\Z")
+_COMPONENTS: Final[Mapping[str, int]] = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
+_DEVICE_OPERATORS: Final[Mapping[bytes, DeviceFamily]] = {
     b"g": "DeviceGray",
     b"rg": "DeviceRGB",
     b"k": "DeviceCMYK",
 }
-_COLOR_OPERATORS = frozenset(
+_COLOR_OPERATORS: Final[frozenset[bytes]] = frozenset(
     {b"g", b"G", b"rg", b"RG", b"k", b"K", b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"}
 )
 # Path-painting operators: paint kind, uses fill, uses stroke.
-_PATH_PAINTS = {
+_PATH_PAINTS: Final[Mapping[bytes, tuple[str, bool, bool]]] = {
     **dict.fromkeys((b"S", b"s"), ("path_stroke", False, True)),
     **dict.fromkeys((b"f", b"F", b"f*"), ("path_fill", True, False)),
     **dict.fromkeys((b"B", b"B*", b"b", b"b*"), ("path_fill_stroke", True, True)),
 }
-_TEXT_SHOWS = frozenset({b"Tj", b"TJ", b"'", b'"'})
-_PATH_CONSTRUCTION = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
-_CLIPPING_TEXT_MODE = 4
-_FILL_MODES = frozenset({0, 2, 4, 6})
-_STROKE_MODES = frozenset({1, 2, 5, 6})
+_TEXT_SHOWS: Final[frozenset[bytes]] = frozenset({b"Tj", b"TJ", b"'", b'"'})
+_PATH_CONSTRUCTION: Final[frozenset[bytes]] = frozenset({b"m", b"l", b"c", b"v", b"y", b"h", b"re"})
+_CLIPPING_TEXT_MODE: Final[int] = 4
+_FILL_MODES: Final[frozenset[int]] = frozenset({0, 2, 4, 6})
+_STROKE_MODES: Final[frozenset[int]] = frozenset({1, 2, 5, 6})
 # Nested Form, soft-mask, and glyph executions; deeper content is not verified.
-_MAX_DEPTH = 12
-_NORMAL_BLENDS = frozenset({"/Normal", "/Compatible"})
-_MAX_CODE = 255
+_MAX_DEPTH: Final[int] = 12
+_NORMAL_BLENDS: Final[frozenset[str]] = frozenset({"/Normal", "/Compatible"})
+_MAX_CODE: Final[int] = 255
 
 type _Operation = tuple[list[PdfObject], bytes]
 type _RawColorOp = tuple[bytes, tuple[Decimal | None, ...]]
 
 
-_BLACK = PaintColor("DeviceGray", (Decimal(0),), DeviceSpace("DeviceGray"))
+_BLACK: Final[PaintColor] = PaintColor("DeviceGray", (Decimal(0),), DeviceSpace("DeviceGray"))
 # The color of the text that shows a Type 3 glyph, inside the glyph description.
-_INHERITED = PaintColor("Inherited", ())
+_INHERITED: Final[PaintColor] = PaintColor("Inherited", ())
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Paint:
     kind: str
@@ -158,6 +160,7 @@ class _Paint:
     stroke: PaintColor | None
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Shading:
     ref: ObjectRef
@@ -167,6 +170,7 @@ class _Shading:
     direct_binding: tuple[ObjectRef, str] | None = None
 
 
+@final
 @dataclass(slots=True)
 class _State:
     fill: PaintColor = _BLACK
@@ -198,6 +202,7 @@ class _State:
         return replace(self)
 
 
+@final
 @dataclass(slots=True)
 class _GlyphUse:
     """Record which text colors a glyph description paints with."""
@@ -235,6 +240,7 @@ class _GlyphUse:
         )
 
 
+@final
 @dataclass(slots=True)
 class _Scope:
     """Describe one executed content stream."""
@@ -475,7 +481,7 @@ def _four(value: object) -> tuple[float, float, float, float] | None:
     return None if items is None else (items[0], items[1], items[2], items[3])
 
 
-_CORE_FONTS = frozenset(
+_CORE_FONTS: Final[frozenset[str]] = frozenset(
     {
         "/Courier",
         "/Courier-Bold",
@@ -650,9 +656,10 @@ def _sequence(scope: _Scope, state: _State, operands: list[PdfObject], operator:
 
 
 # Recently invoked streams kept parsed; shared Forms usually repeat on consecutive pages.
-_PARSED_STREAMS = 64
+_PARSED_STREAMS: Final[int] = 64
 
 
+@final
 class _ParsedStreams:
     """Decode and parse each invoked stream once per verification, keeping recent ones."""
 
@@ -686,6 +693,7 @@ class _ParsedStreams:
         return self._remember(self._raw, ref, _raw_color_ops(self.operations(ref)[1]))
 
 
+@final
 class _PageModel:
     """Model one page and every Form, soft mask, and glyph it executes, without native records."""
 
@@ -1238,6 +1246,7 @@ def _converted(color: PaintColor | None) -> bool:
     )
 
 
+@final
 class _Screens:
     """Map colors of the original and candidate to equivalent screen colors."""
 
@@ -1853,6 +1862,7 @@ def _compare_protected(
             raise fail("soft-mask content changed")
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _PageUses:
     """Keep only references needed after a page's paints have been checked."""

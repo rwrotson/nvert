@@ -1,9 +1,10 @@
 import hashlib
 import logging
 from collections import defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Literal
+from typing import Final, Literal, final
 
 from nvert.services.pdf.annotations import AnnotationEdits, plan_annotations
 from nvert.services.pdf.background import (
@@ -70,23 +71,23 @@ from nvert.services.pdf.writer import (
 
 logger = logging.getLogger(__name__)
 
-_CMYK_CHANNELS = 4
+_CMYK_CHANNELS: Final[int] = 4
 
-PLAN_SCHEMA_VERSION = 10
-_INITIAL = -1
-_EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
-_INHERITED = -2
-_RESET_OPERATORS = frozenset({"cs", "CS"})
-_DEVICE_SPACE_NAMES = frozenset({b"/DeviceGray", b"/DeviceRGB"})
-_COMPONENT_OPERATORS = frozenset({"sc", "SC", "scn", "SCN"})
-_FAMILIES: dict[str, ColorFamily] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
-_WHITE: RGB8 = (255, 255, 255)
-_BLACK: RGB8 = (0, 0, 0)
-_ASSUMPTIONS: dict[ColorFamily, str] = {
+PLAN_SCHEMA_VERSION: Final[int] = 10
+_INITIAL: Final[int] = -1
+_EMPTY_SHA256: Final[str] = hashlib.sha256(b"").hexdigest()
+_INHERITED: Final[int] = -2
+_RESET_OPERATORS: Final[frozenset[str]] = frozenset({"cs", "CS"})
+_DEVICE_SPACE_NAMES: Final[frozenset[bytes]] = frozenset({b"/DeviceGray", b"/DeviceRGB"})
+_COMPONENT_OPERATORS: Final[frozenset[str]] = frozenset({"sc", "SC", "scn", "SCN"})
+_FAMILIES: Final[Mapping[str, ColorFamily]] = {"DeviceGray": "DeviceGray", "DeviceRGB": "DeviceRGB"}
+_WHITE: Final[RGB8] = (255, 255, 255)
+_BLACK: Final[RGB8] = (0, 0, 0)
+_ASSUMPTIONS: Final[Mapping[ColorFamily, str]] = {
     "DeviceGray": "DeviceGray is interpreted as neutral screen gray",
     "DeviceRGB": "DeviceRGB is interpreted as encoded sRGB",
 }
-_SPACE_ASSUMPTIONS = {
+_SPACE_ASSUMPTIONS: Final[Mapping[str, str]] = {
     "icc": "ICCBased colors are converted with Little CMS {version} to encoded sRGB, or to gray"
     " with the sRGB tone curve, using the relative colorimetric intent without black-point"
     " compensation",
@@ -106,6 +107,7 @@ type Channel = Literal["fill", "stroke"]
 type _UseKey = tuple[Channel, int]
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Edit:
     occurrence: int
@@ -117,6 +119,7 @@ class _Edit:
     sequence: int
 
 
+@final
 @dataclass(slots=True)
 class _Tally:
     paints: int = 0
@@ -132,6 +135,7 @@ class _Tally:
     colorants: bool = False
 
 
+@final
 @dataclass(slots=True)
 class _Shared:
     """State that the page planners of one document share."""
@@ -215,6 +219,7 @@ def _wrap(instruction: bytes) -> bytes:
     return b"\n" + instruction + b"\n"
 
 
+@final
 class _PagePlanner:
     """Plan the edits of one interpreted page."""
 
@@ -811,6 +816,7 @@ def plan_transform(
     return plan_bytes(_read_source(source, selected), operation, selected)
 
 
+@final
 @dataclass(slots=True)
 class _Pages:
     """Plan pages in order and collect what routing and canvas allocation consume."""
@@ -1074,6 +1080,7 @@ def _plan_selected_pages(
     _attach_direct_shadings(pages, direct)
 
 
+@final
 @dataclass(slots=True)
 class _PreparedSource:
     inventory: DocumentInventory

@@ -1,12 +1,13 @@
 import getpass
 import sys
 from pathlib import Path
+from typing import Final
 
 from typer import BadParameter
 
 from nvert.services.pdf.errors import PdfError, RejectionCode
 
-_MAX_PASSWORD_BYTES = 4096
+_MAX_PASSWORD_BYTES: Final[int] = 4096
 
 
 def _prompt_password() -> str:

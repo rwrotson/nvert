@@ -2,11 +2,11 @@ import hashlib
 import os
 import re
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Final, Literal, final
 
 from pyhanko.pdf_utils.reader import PdfFileReader
 from pypdf import PdfReader
@@ -56,13 +56,13 @@ from nvert.services.pdf.types import (
 )
 
 # AssertionError is narrowed to pyHanko input checks by `require_parser_failure`.
-_INSPECTION_FAILURES: tuple[type[Exception], ...] = (OSError, *PARSER_ERRORS, AssertionError)
+_INSPECTION_FAILURES: Final[tuple[type[Exception], ...]] = (OSError, *PARSER_ERRORS, AssertionError)
 # Producers write versions that ISO 32000 never defined, such as 1.8, 1.9, or 2.9; readers treat
 # them as the latest known version of their major number.
-_VERSION = re.compile(r"[12]\.\d\Z")
-_CATALOG_VERSION = re.compile(r"/[12]\.\d\Z")
-_LATEST_MINOR = {1: 7, 2: 0}
-_RESOURCE_CATEGORIES = (
+_VERSION: Final[re.Pattern[str]] = re.compile(r"[12]\.\d\Z")
+_CATALOG_VERSION: Final[re.Pattern[str]] = re.compile(r"/[12]\.\d\Z")
+_LATEST_MINOR: Final[Mapping[int, int]] = {1: 7, 2: 0}
+_RESOURCE_CATEGORIES: Final[tuple[str, ...]] = (
     "/ColorSpace",
     "/ExtGState",
     "/Font",
@@ -111,10 +111,11 @@ def _resolve_allocated(reader: PdfReader, value: IndirectObject, ref: ObjectRef)
 
 # Catalog and trailer subtrees that never affect rendering. A reference in them to an undefined
 # object is the null object (ISO 32000-2, 7.3.10); elsewhere it remains a rejection.
-_NON_RENDERING_CATALOG_KEYS = frozenset({"/Outlines", "/StructTreeRoot"})
-_NON_RENDERING_TRAILER_KEYS = frozenset({"/Info"})
+_NON_RENDERING_CATALOG_KEYS: Final[frozenset[str]] = frozenset({"/Outlines", "/StructTreeRoot"})
+_NON_RENDERING_TRAILER_KEYS: Final[frozenset[str]] = frozenset({"/Info"})
 
 
+@final
 class _Reachability:
     def __init__(self, reader: PdfReader, limit: int) -> None:
         self.reader = reader
@@ -534,9 +535,9 @@ def _page_annotations(
     return tuple(result)
 
 
-_DOCUMENT_ID_PARTS = 2
+_DOCUMENT_ID_PARTS: Final[int] = 2
 # ISO 32000-2, Annex F: the linearization dictionary is the first object, in the first 1024 bytes.
-_LINEARIZATION_WINDOW = 1024
+_LINEARIZATION_WINDOW: Final[int] = 1024
 
 
 def _id_part(value: PdfObject) -> str:

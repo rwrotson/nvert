@@ -1,5 +1,6 @@
 from collections import defaultdict
 from dataclasses import dataclass, field
+from typing import Final, final
 
 from nvert.services.pdf.blend_syntax import dual_blend_value
 from nvert.services.pdf.errors import RejectionCode
@@ -21,7 +22,7 @@ from nvert.services.pdf.writer import (
 )
 
 # Invocations that run a stream over the resources in its own dictionary.
-_OWN_RESOURCE_KINDS = frozenset({"form", "appearance"})
+_OWN_RESOURCE_KINDS: Final[frozenset[str]] = frozenset({"form", "appearance"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +44,7 @@ class BlendEdits:
     failures: tuple[BlendFailure, ...]
 
 
+@final
 @dataclass(slots=True)
 class _Uses:
     # Protection roles and inverted pages of each indirect ExtGState, or of the Form or

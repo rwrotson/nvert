@@ -1,5 +1,6 @@
 import base64
 import sys
+from typing import Final
 
 from nvert_native import (
     BackgroundCandidate,
@@ -11,7 +12,11 @@ from nvert_native import (
 from nvert_native._worker import run_bounded
 
 # Native errors that already start with a stable rejection code.
-_CODED_PREFIXES = ("RESOURCE_LIMIT:", "MALFORMED_INPUT:", "UNSUPPORTED_FILTER:")
+_CODED_PREFIXES: Final[tuple[str, ...]] = (
+    "RESOURCE_LIMIT:",
+    "MALFORMED_INPUT:",
+    "UNSUPPORTED_FILTER:",
+)
 
 
 def _background_record(candidate: BackgroundCandidate) -> dict[str, object]:

@@ -3,7 +3,7 @@ import re
 from collections.abc import Buffer, Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
-from typing import BinaryIO, override
+from typing import BinaryIO, Final, final, override
 
 import pikepdf
 from pyhanko.pdf_utils import generic
@@ -48,9 +48,12 @@ from nvert.services.pdf.types import (
 type _RawEntries = tuple[tuple[bytes, bytes], ...]
 type _Edit = tuple[ObjectRef, _RawEntries, bytes]
 # Entries the writer sets for each new revision, plus pyHanko's xref stream entries.
-_REVISION_TRAILER_KEYS = frozenset({"/Prev", "/Size", "/ID"}) | TrailerDictionary.non_trailer_keys
+_REVISION_TRAILER_KEYS: Final[frozenset[str]] = (
+    frozenset({"/Prev", "/Size", "/ID"}) | TrailerDictionary.non_trailer_keys
+)
 
 
+@final
 class _BoundedRevisionOutput(BytesIO):
     def __init__(self, limit: int) -> None:
         super().__init__()
@@ -106,12 +109,12 @@ def _after_pdf_word(data: bytes, cursor: int) -> int:
     return cursor
 
 
-_REFERENCE = re.compile(
+_REFERENCE: Final[re.Pattern[bytes]] = re.compile(
     rb"\d+[\x00\t\n\x0c\r ]+\d+[\x00\t\n\x0c\r ]+R(?=[\x00\t\n\x0c\r ()<>\[\]{}/%]|\Z)"
 )
-_NAME_ESCAPE = re.compile(rb"#([0-9A-Fa-f]{2})")
+_NAME_ESCAPE: Final[re.Pattern[bytes]] = re.compile(rb"#([0-9A-Fa-f]{2})")
 # Entries the writer sets for the re-encoded stream data.
-_ENCODING_KEYS = frozenset({b"/Length", b"/Filter", b"/DecodeParms"})
+_ENCODING_KEYS: Final[frozenset[bytes]] = frozenset({b"/Length", b"/Filter", b"/DecodeParms"})
 
 
 def _skip_space(data: bytes, cursor: int) -> int:
@@ -223,6 +226,7 @@ def _name_text(raw: bytes) -> str:
     )
 
 
+@final
 class _RawName(generic.NameObject):
     """Write a dictionary key with its original spelling."""
 
@@ -238,6 +242,7 @@ class _RawName(generic.NameObject):
         stream.write(self.raw)
 
 
+@final
 class _RawValue(generic.PdfObject):
     """Write a dictionary value with its original bytes, keeping number spellings exact."""
 
@@ -274,6 +279,7 @@ def _raw_name(raw: bytes) -> _RawName:
     return name
 
 
+@final
 class _PreservationWriter(IncrementalPdfFileWriter):
     output_version = (1, 0)
 
@@ -323,6 +329,7 @@ def _malformed(message: str) -> WriterError:
     return WriterError(RejectionCode.MALFORMED_INPUT, message)
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _SourceSnapshot:
     data: bytes
@@ -464,7 +471,9 @@ def _replacement_stream(
     return replacement
 
 
-_REFERENCE_VALUE = re.compile(rb"(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R\Z")
+_REFERENCE_VALUE: Final[re.Pattern[bytes]] = re.compile(
+    rb"(\d+)[\x00\t\n\x0c\r ]+(\d+)[\x00\t\n\x0c\r ]+R\Z"
+)
 
 
 def _object_stream_offset(snapshot: _SourceSnapshot, ref: ObjectRef) -> tuple[bytes, int]:
@@ -796,7 +805,7 @@ def _stream_object_strings(
     }
 
 
-_HEX_STRING = re.compile(rb"<([0-9A-Fa-f\x00\t\n\x0c\r ]*)>\Z")
+_HEX_STRING: Final[re.Pattern[bytes]] = re.compile(rb"<([0-9A-Fa-f\x00\t\n\x0c\r ]*)>\Z")
 
 
 def _revision_value(raw: bytes, *, encrypted: bool) -> generic.PdfObject:

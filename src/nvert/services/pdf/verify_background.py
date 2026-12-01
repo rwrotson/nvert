@@ -2,7 +2,7 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Literal
+from typing import Final, Literal, final
 
 from pypdf.generic import ContentStream, FloatObject, NameObject, NumberObject, PdfObject
 
@@ -15,22 +15,22 @@ type Matrix = tuple[float, float, float, float, float, float]
 type FloatBox = tuple[float, float, float, float]
 type Classification = Literal["explicit", "implicit", "ambiguous"]
 
-IDENTITY: Matrix = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+IDENTITY: Final[Matrix] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
 # The same gap a proof tolerates in default user space units (Section 6.3).
-_GAP = 1e-3
+_GAP: Final[float] = 1e-3
 # Canvas operands are written exactly; pypdf parses them as floats.
-_OPERAND_TOLERANCE = 1e-6
-_COVERING_KINDS = frozenset(
+_OPERAND_TOLERANCE: Final[float] = 1e-6
+_COVERING_KINDS: Final[frozenset[str]] = frozenset(
     {"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask", "shading"}
 )
 # Page group spaces that show any canvas color exactly, that convert only black and white
 # exactly, and that show only gray.
-_EXACT_GROUP_SPACES = frozenset({"/DeviceRGB", "/DeviceGray"})
-_CONVERTING_GROUP_SPACES = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
-_GRAY_GROUP_SPACES = frozenset({"/DeviceGray", "/CalGray"})
-_ICC_GROUP_COMPONENTS = frozenset({1, 3, 4})
-_EXTREME_COLORS = frozenset({(0, 0, 0), (255, 255, 255)})
-_GRAY_ICC_COMPONENTS = 1
+_EXACT_GROUP_SPACES: Final[frozenset[str]] = frozenset({"/DeviceRGB", "/DeviceGray"})
+_CONVERTING_GROUP_SPACES: Final[frozenset[str]] = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
+_GRAY_GROUP_SPACES: Final[frozenset[str]] = frozenset({"/DeviceGray", "/CalGray"})
+_ICC_GROUP_COMPONENTS: Final[frozenset[int]] = frozenset({1, 3, 4})
+_EXTREME_COLORS: Final[frozenset[tuple[int, int, int]]] = frozenset({(0, 0, 0), (255, 255, 255)})
+_GRAY_ICC_COMPONENTS: Final[int] = 1
 
 
 def _fail(message: str) -> VerificationError:
@@ -252,6 +252,7 @@ def _cover_events(
     return sorted(events), sorted(y_edges)
 
 
+@final
 class _SweepCoverage:
     def __init__(self, ys: list[float]) -> None:
         self.ys = ys

@@ -1,5 +1,7 @@
+from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Final, final
 
 from pypdf import PdfReader
 from pypdf.generic import (
@@ -52,17 +54,17 @@ from nvert.services.pdf.writer import (
     _SourceSnapshot,
 )
 
-_RGB_CHANNELS = 3
-_GRAY_CHANNELS = 1
-_PUSHBUTTON_FLAG = 1 << 16
-_RADIO_FLAG = 1 << 15
-_RICH_TEXT_FLAG = 1 << 25
-_MAX_FIELD_DEPTH = 32
+_RGB_CHANNELS: Final[int] = 3
+_GRAY_CHANNELS: Final[int] = 1
+_PUSHBUTTON_FLAG: Final[int] = 1 << 16
+_RADIO_FLAG: Final[int] = 1 << 15
+_RICH_TEXT_FLAG: Final[int] = 1 << 25
+_MAX_FIELD_DEPTH: Final[int] = 32
 # Field types whose viewer-drawn value uses the default appearance and /MK colors.
-_TEXT_FIELDS = ("/Tx", "/Ch")
-_BLACK: RGB8 = (0, 0, 0)
+_TEXT_FIELDS: Final[tuple[str, ...]] = ("/Tx", "/Ch")
+_BLACK: Final[RGB8] = (0, 0, 0)
 
-_COLOR_ENTRIES = {
+_COLOR_ENTRIES: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
     "/Link": (("/C", "path_stroke"),),
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
@@ -70,9 +72,13 @@ _COLOR_ENTRIES = {
     "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
 # Typed colors that a recolored appearance stream of any other subtype accompanies.
-_APPEARANCE_ENTRIES = (("/C", "path_stroke"), ("/IC", "path_fill"))
+_APPEARANCE_ENTRIES: Final[tuple[tuple[str, str], ...]] = (
+    ("/C", "path_stroke"),
+    ("/IC", "path_fill"),
+)
 
 
+@final
 @dataclass(slots=True)
 class _Source:
     """Open the raw source snapshot only when a revision needs raw entries."""

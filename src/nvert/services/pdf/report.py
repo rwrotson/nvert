@@ -6,7 +6,7 @@ from contextlib import suppress
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 from nvert.services.pdf.errors import (
     PdfError,
@@ -32,8 +32,8 @@ from nvert.services.pdf.publish import (
 )
 from nvert.services.pdf.types import DocumentInventory, ObjectRef
 
-REPORT_SCHEMA_VERSION = 10
-_DEPENDENCIES = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
+REPORT_SCHEMA_VERSION: Final[int] = 10
+_DEPENDENCIES: Final[tuple[str, ...]] = ("nvert", "nvert-native", "pikepdf", "pyhanko", "pypdf")
 
 
 class ReportPublicationError(PublicationError):

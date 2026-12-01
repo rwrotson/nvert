@@ -6,7 +6,7 @@ from collections.abc import Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Final, Literal
 
 from nvert.services.pdf.errors import InspectionError, PublicationError, RejectionCode
 from nvert.services.pdf.inspect import inspect_bytes, open_regular_input
@@ -51,9 +51,11 @@ def _check_destination(source: Path, destination: Path, overwrite: bool) -> None
 
 
 # The process umask applies, as for any newly created file.
-_OUTPUT_MODE = 0o666
+_OUTPUT_MODE: Final[int] = 0o666
 # Filesystems that cannot sync a directory report one of these after the link already exists.
-_UNSUPPORTED_DIRECTORY_SYNC = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP})
+_UNSUPPORTED_DIRECTORY_SYNC: Final[frozenset[int]] = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
+)
 
 
 def _sync_directory(directory_fd: int, destination: Path) -> None:

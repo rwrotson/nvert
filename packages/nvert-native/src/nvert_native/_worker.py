@@ -4,6 +4,7 @@ import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from typing import Final, final
 
 from nvert_native import ScanPolicy, _core, inspect_file, scan_page
 
@@ -22,9 +23,9 @@ def _apply_cpu_limit(seconds: int) -> None:
 
 # Address space also holds the interpreter, shared libraries, and allocator reservations that the
 # allocation budget does not count, so RLIMIT_AS gets this much room above it.
-_ADDRESS_SPACE_HEADROOM = 1024 * 1024 * 1024
-_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
-_JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x100
+_ADDRESS_SPACE_HEADROOM: Final[int] = 1024 * 1024 * 1024
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: Final[int] = 9
+_JOB_OBJECT_LIMIT_PROCESS_MEMORY: Final[int] = 0x100
 
 
 def _apply_memory_limit(limit: int) -> None:
@@ -52,6 +53,7 @@ def _apply_job_memory_limit(limit: int) -> None:
     import ctypes  # noqa: PLC0415 - Windows-only foreign function access
     from ctypes import wintypes  # noqa: PLC0415 - Windows-only foreign function access
 
+    @final
     class _BasicLimits(ctypes.Structure):
         _fields_ = (
             ("PerProcessUserTimeLimit", wintypes.LARGE_INTEGER),
@@ -65,6 +67,7 @@ def _apply_job_memory_limit(limit: int) -> None:
             ("SchedulingClass", wintypes.DWORD),
         )
 
+    @final
     class _IoCounters(ctypes.Structure):
         _fields_ = tuple(
             (name, ctypes.c_ulonglong)
@@ -78,6 +81,7 @@ def _apply_job_memory_limit(limit: int) -> None:
             )
         )
 
+    @final
     class _ExtendedLimits(ctypes.Structure):
         _fields_ = (
             ("BasicLimitInformation", _BasicLimits),

@@ -1,7 +1,8 @@
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Final
 
 from pypdf.generic import (
     ArrayObject,
@@ -17,20 +18,20 @@ from pypdf.generic import (
 from nvert.services.pdf.colors import ColorFamily, ColorValue, parse_number
 from nvert.services.pdf.entries import resolved_get
 
-_DA_LIMIT = 4096
-_DA_WHITESPACE = b"\x00\t\n\f\r "
+_DA_LIMIT: Final[int] = 4096
+_DA_WHITESPACE: Final[bytes] = b"\x00\t\n\f\r "
 # Arrays, names (an empty name included), numbers, and operators of a default appearance.
-_DA_TOKEN = re.compile(
+_DA_TOKEN: Final[re.Pattern[bytes]] = re.compile(
     rb"\[[^\[\]]*\]|/[^\x00\t\n\f\r ()<>\[\]{}/%]*|[+-]?(?:\d+\.?\d*|\.\d+)|[A-Za-z*'\"]+"
 )
-_IMPLICIT_BLACK = ColorValue("DeviceGray", (Decimal(0),))
-_FILL_OPERATORS = {b"g": 1, b"rg": 3}
-_STROKE_OPERATORS = {b"G": 1, b"RG": 3}
-_CMYK_OPERATORS = frozenset({b"k", b"K"})
-_CMYK_COMPONENTS = 4
-_SPACE_OPERATORS = frozenset({b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"})
+_IMPLICIT_BLACK: Final[ColorValue] = ColorValue("DeviceGray", (Decimal(0),))
+_FILL_OPERATORS: Final[Mapping[bytes, int]] = {b"g": 1, b"rg": 3}
+_STROKE_OPERATORS: Final[Mapping[bytes, int]] = {b"G": 1, b"RG": 3}
+_CMYK_OPERATORS: Final[frozenset[bytes]] = frozenset({b"k", b"K"})
+_CMYK_COMPONENTS: Final[int] = 4
+_SPACE_OPERATORS: Final[frozenset[bytes]] = frozenset({b"cs", b"CS", b"sc", b"SC", b"scn", b"SCN"})
 # Marks a color instruction in the shape of a default appearance.
-_COLOR_SLOT = (b"<color>",)
+_COLOR_SLOT: Final[tuple[bytes, ...]] = (b"<color>",)
 
 type Instruction = tuple[tuple[bytes, ...], bytes]
 
@@ -112,8 +113,8 @@ def _device_color(operands: tuple[bytes, ...], count: int) -> ColorValue | None:
 
 
 # Annotation flags that keep an annotation off the screen: Hidden and NoView.
-_INVISIBLE_FLAGS = 2 | 32
-_RECT_ITEMS = 4
+_INVISIBLE_FLAGS: Final[int] = 2 | 32
+_RECT_ITEMS: Final[int] = 4
 
 
 def invisible_annotation(node: DictionaryObject) -> bool:

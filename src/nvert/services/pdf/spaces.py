@@ -1,9 +1,9 @@
 import hashlib
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Final, Literal
 
 from pypdf.generic import (
     ArrayObject,
@@ -28,15 +28,15 @@ type DeviceFamily = Literal["DeviceGray", "DeviceRGB", "DeviceCMYK"]
 type Components = tuple[Decimal, ...]
 type StreamDecoder = Callable[[ObjectRef], bytes]
 
-DEVICE_CHANNELS: dict[DeviceFamily, int] = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
-_ICC_CHANNELS = frozenset({1, 3, 4})
-_MISSING_CMYK = "DeviceCMYK requires a source profile"
-_ZERO = Decimal(0)
-_ONE = Decimal(1)
-_HUNDRED = Decimal(100)
-_BYTE = Decimal(255)
-_MAX_COLORANTS = 32
-_MAX_HIVAL = 255
+DEVICE_CHANNELS: Final[dict[DeviceFamily, int]] = {"DeviceGray": 1, "DeviceRGB": 3, "DeviceCMYK": 4}
+_ICC_CHANNELS: Final[frozenset[int]] = frozenset({1, 3, 4})
+_MISSING_CMYK: Final[str] = "DeviceCMYK requires a source profile"
+_ZERO: Final[Decimal] = Decimal(0)
+_ONE: Final[Decimal] = Decimal(1)
+_HUNDRED: Final[Decimal] = Decimal(100)
+_BYTE: Final[Decimal] = Decimal(255)
+_MAX_COLORANTS: Final[int] = 32
+_MAX_HIVAL: Final[int] = 255
 
 
 class SpaceError(Exception):
@@ -83,7 +83,7 @@ class CieSpec:
         )
 
 
-CMYK_FORMULA = CieSpec("cmyk_formula", 4)
+CMYK_FORMULA: Final[CieSpec] = CieSpec("cmyk_formula", 4)
 
 
 @dataclass(frozen=True, slots=True)
@@ -494,7 +494,7 @@ def build_space(value: PdfObject, decode: StreamDecoder, cmyk: CieSpec | None = 
     return build_base_space(value, decode, cmyk)
 
 
-_DEFAULT_KEYS: dict[DeviceFamily, str] = {
+_DEFAULT_KEYS: Final[Mapping[DeviceFamily, str]] = {
     "DeviceGray": "/DefaultGray",
     "DeviceRGB": "/DefaultRGB",
     "DeviceCMYK": "/DefaultCMYK",

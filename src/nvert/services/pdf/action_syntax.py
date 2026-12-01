@@ -1,5 +1,6 @@
 import re
 from collections.abc import Sequence
+from typing import Final
 
 from pypdf.generic import (
     ArrayObject,
@@ -13,23 +14,23 @@ from pypdf.generic import (
 from nvert.services.pdf.entries import resolved_get
 
 # Actions that navigate, submit, reset, or show fields without running a script.
-_STATIC_ACTIONS = frozenset(
+_STATIC_ACTIONS: Final[frozenset[str]] = frozenset(
     {"/GoTo", "/GoToR", "/GoToE", "/URI", "/Named", "/ResetForm", "/SubmitForm", "/Hide", "/Thread"}
 )
-_MAX_ACTIONS = 64
-_MAX_SCRIPT_BYTES = 1 << 20
-_MAX_NAME_TREE_DEPTH = 16
+_MAX_ACTIONS: Final[int] = 64
+_MAX_SCRIPT_BYTES: Final[int] = 1 << 20
+_MAX_NAME_TREE_DEPTH: Final[int] = 16
 # A script that names a color, an icon setter, or rich text, or that builds code at run time,
 # could repaint what the transformation recolored. Escapes are decoded before the search.
-_UNSAFE_SCRIPT = re.compile(
+_UNSAFE_SCRIPT: Final[re.Pattern[bytes]] = re.compile(
     rb"color|icon\s*\(|richvalue|defaultstyle|\beval\b|unescape|fromcharcode", re.IGNORECASE
 )
-_CODE_CONSTRUCTOR = re.compile(rb"\bFunction\s*\(")
-_ESCAPE = re.compile(rb"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})")
-_NUMBER_FORMAT = re.compile(rb"AFNumber_Format\s*\(([^)]*)\)")
+_CODE_CONSTRUCTOR: Final[re.Pattern[bytes]] = re.compile(rb"\bFunction\s*\(")
+_ESCAPE: Final[re.Pattern[bytes]] = re.compile(rb"\\u([0-9A-Fa-f]{4})|\\x([0-9A-Fa-f]{2})")
+_NUMBER_FORMAT: Final[re.Pattern[bytes]] = re.compile(rb"AFNumber_Format\s*\(([^)]*)\)")
 # AFNumber_Format draws negative numbers in red unless its negStyle argument is 0 or 2.
-_BLACK_NEGATIVE_STYLES = frozenset({b"0", b"2"})
-_NEG_STYLE_INDEX = 2
+_BLACK_NEGATIVE_STYLES: Final[frozenset[bytes]] = frozenset({b"0", b"2"})
+_NEG_STYLE_INDEX: Final[int] = 2
 
 
 def _resolved(value: object) -> object:

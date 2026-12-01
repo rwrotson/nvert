@@ -2,6 +2,7 @@ from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import ROUND_HALF_EVEN, Decimal
+from typing import Final
 
 from nvert.services.pdf.colors import ColorValue, clamp
 from nvert.services.pdf.errors import InspectionError, RejectionCode
@@ -12,12 +13,12 @@ from nvert.services.pdf.types import InspectionPolicy, ObjectRef
 # A written CIE-based color reproduces its screen target within a quarter of an 8-bit step, so
 # an 8-bit target still quantizes exactly. Little CMS clips colors outside the gamut, so the round
 # trip, not the range of the inverse result, decides whether a target is representable.
-SCREEN_TOLERANCE = Decimal("0.001")
-_PLACES = Decimal("0.000001")
+SCREEN_TOLERANCE: Final[Decimal] = Decimal("0.001")
+_PLACES: Final[Decimal] = Decimal("0.000001")
 # Colorant rounding can put a color for an in-gamut screen color slightly outside its range;
 # the written value is clamped and must still pass the round-trip check. Relative to the range.
-_GAMUT_SLACK = Decimal("0.001")
-_ONE = Decimal(1)
+_GAMUT_SLACK: Final[Decimal] = Decimal("0.001")
+_ONE: Final[Decimal] = Decimal(1)
 
 
 @dataclass(frozen=True, slots=True)

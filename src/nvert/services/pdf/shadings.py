@@ -3,6 +3,7 @@ import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 from decimal import Decimal
+from typing import Final, final
 
 from pypdf.generic import (
     ArrayObject,
@@ -43,18 +44,18 @@ from nvert.services.pdf.writer import (
     _referenced_value,
 )
 
-_MESH_TYPES = frozenset({4, 5, 6, 7})
-_BITS_COMPONENT = frozenset({1, 2, 4, 8, 12, 16})
-_BITS_COORDINATE = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
-_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
-_MAX_FUNCTION_DEPTH = 8
-_SAMPLED = 0
-_EXPONENTIAL = 2
-_STITCHING = 3
-_CALCULATOR = 4
-_SHADING_PATTERN = 2
-_LATTICE_MESH = 5
-_MIN_VERTICES_PER_ROW = 2
+_MESH_TYPES: Final[frozenset[int]] = frozenset({4, 5, 6, 7})
+_BITS_COMPONENT: Final[frozenset[int]] = frozenset({1, 2, 4, 8, 12, 16})
+_BITS_COORDINATE: Final[frozenset[int]] = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
+_NUMBER: Final[re.Pattern[bytes]] = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_MAX_FUNCTION_DEPTH: Final[int] = 8
+_SAMPLED: Final[int] = 0
+_EXPONENTIAL: Final[int] = 2
+_STITCHING: Final[int] = 3
+_CALCULATOR: Final[int] = 4
+_SHADING_PATTERN: Final[int] = 2
+_LATTICE_MESH: Final[int] = 5
+_MIN_VERTICES_PER_ROW: Final[int] = 2
 
 
 class ShadingError(ValueError):
@@ -84,6 +85,7 @@ class DirectShadingEdit:
     value: bytes
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _FunctionRequest:
     inputs: int
@@ -92,6 +94,7 @@ class _FunctionRequest:
     depth: int = 0
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _ShadingData:
     ref: ObjectRef
@@ -103,6 +106,7 @@ class _ShadingData:
     function: PdfObject | None
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _FunctionData:
     kind: int
@@ -112,6 +116,7 @@ class _FunctionData:
     ref: ObjectRef | None
 
 
+@final
 @dataclass(slots=True)
 class _UseCollection:
     flags: dict[ObjectRef, set[bool]] = field(default_factory=lambda: defaultdict(set))

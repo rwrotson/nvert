@@ -1,7 +1,8 @@
 import hashlib
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Final, final
 
 from nvert.services.pdf.errors import RejectionCode
 from nvert.services.pdf.native import NativeInvocation, NativePage, NativeSpan
@@ -22,9 +23,9 @@ type RoutingBlocker = tuple[RejectionCode, ObjectRef | None, str]
 # A binding target: the original object, or the clone of an occurrence key.
 type _Target = ObjectRef | int
 
-_EMPTY: frozenset[PatchKey] = frozenset()
+_EMPTY: Final[frozenset[PatchKey]] = frozenset()
 # Streams that no resource copy rebinds, so a shared one keeps one variant.
-_FIXED_KINDS = {
+_FIXED_KINDS: Final[Mapping[str, str]] = {
     "type3_glyph": "Type 3 glyph description",
     "pattern": "tiling pattern",
     "uncolored_pattern": "tiling pattern",
@@ -32,8 +33,8 @@ _FIXED_KINDS = {
     "appearance": "annotation appearance",
 }
 # Marked-content operators whose property list can hold an /MCID.
-_PROPERTY_OPERATORS = frozenset({b"BDC", b"DP"})
-_TOKEN_SEPARATORS = frozenset({"space", "comment"})
+_PROPERTY_OPERATORS: Final[frozenset[bytes]] = frozenset({b"BDC", b"DP"})
+_TOKEN_SEPARATORS: Final[frozenset[str]] = frozenset({"space", "comment"})
 
 
 def _marks_structure(spans: Sequence[NativeSpan]) -> bool:
@@ -76,6 +77,7 @@ class Routing:
     affected_pages: tuple[int, ...]
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Key:
     """The result an occurrence needs: its patches and the targets of names in its scope."""
@@ -88,6 +90,7 @@ class _Key:
     pinned: bool
 
 
+@final
 @dataclass(slots=True)
 class _Use:
     page_index: int
@@ -95,6 +98,7 @@ class _Use:
     key: int
 
 
+@final
 @dataclass(slots=True)
 class _Page:
     index: int
@@ -114,6 +118,7 @@ def _sorted_refs(refs: set[ObjectRef]) -> list[ObjectRef]:
     return sorted(refs, key=lambda ref: (ref.number, ref.generation))
 
 
+@final
 class _Router:
     """Choose which occurrences keep each original stream and which get a clone."""
 
@@ -357,6 +362,7 @@ class _Router:
         return isolation, {page.index for page in self._pages if page.ref in updated_refs}
 
 
+@final
 class _Allocator:
     """Number new objects deterministically and share equal resource copies."""
 

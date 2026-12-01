@@ -1,8 +1,9 @@
 import hashlib
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
+from typing import Final, final
 
 from pypdf.generic import (
     ArrayObject,
@@ -48,23 +49,25 @@ from nvert.services.pdf.types import (
     ResourceStream,
 )
 
-_BASE_FILTERS = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
-_ASCII_FILTERS = frozenset({"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"})
-_PLAIN_FILTERS = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
-_DCT_FILTERS = frozenset({"/DCTDecode", "/DCT"})
+_BASE_FILTERS: Final[frozenset[str]] = frozenset({"/FlateDecode", "/Fl", "/LZWDecode", "/LZW"})
+_ASCII_FILTERS: Final[frozenset[str]] = frozenset(
+    {"/ASCII85Decode", "/A85", "/ASCIIHexDecode", "/AHx"}
+)
+_PLAIN_FILTERS: Final[frozenset[str]] = _ASCII_FILTERS | frozenset({"/RunLengthDecode", "/RL"})
+_DCT_FILTERS: Final[frozenset[str]] = frozenset({"/DCTDecode", "/DCT"})
 # Encoded bilevel data that only its /Decode mapping inverts; no decoder is needed.
-_BILEVEL_FILTERS = frozenset({"/CCITTFaxDecode", "/CCF", "/JBIG2Decode"})
-_BITS_PER_SAMPLE = 8
-_WIDE_MASK_BITS = 16
-_TIFF_PREDICTOR = 2
-_PNG_PREDICTORS = range(10, 16)
-_MAX_SAMPLE = 255
-_WIDE_MAX = 65_535
-_MAX_PROFILE_COLORS = 65_536
-_PROFILE_KINDS = frozenset({"icc", "calgray", "calrgb", "lab"})
-_CHAIN_LENGTH = 2
-_INDEXED_SPACE_LENGTH = 4
-_SIMPLE_SPACES: dict[str, ColorFamily] = {
+_BILEVEL_FILTERS: Final[frozenset[str]] = frozenset({"/CCITTFaxDecode", "/CCF", "/JBIG2Decode"})
+_BITS_PER_SAMPLE: Final[int] = 8
+_WIDE_MASK_BITS: Final[int] = 16
+_TIFF_PREDICTOR: Final[int] = 2
+_PNG_PREDICTORS: Final[range] = range(10, 16)
+_MAX_SAMPLE: Final[int] = 255
+_WIDE_MAX: Final[int] = 65_535
+_MAX_PROFILE_COLORS: Final[int] = 65_536
+_PROFILE_KINDS: Final[frozenset[str]] = frozenset({"icc", "calgray", "calrgb", "lab"})
+_CHAIN_LENGTH: Final[int] = 2
+_INDEXED_SPACE_LENGTH: Final[int] = 4
+_SIMPLE_SPACES: Final[Mapping[str, ColorFamily]] = {
     "/DeviceGray": "DeviceGray",
     "/DeviceRGB": "DeviceRGB",
 }
@@ -91,6 +94,7 @@ class ImageEdits:
     profile_specs: frozenset[CieSpec] = frozenset()
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Context:
     inventory: DocumentInventory
@@ -103,6 +107,7 @@ class _Context:
     cmyk: _ProfileImage | None
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _ProfileImage:
     """An 8-bit image in an ICCBased, CalGray, or CalRGB space, rewritten as 16-bit device color.
@@ -115,6 +120,7 @@ class _ProfileImage:
     profile: bytes
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _IndexedPalette:
     family: ColorFamily
@@ -122,6 +128,7 @@ class _IndexedPalette:
     lookup: bytes
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _PackedImage:
     bits: int

@@ -1,26 +1,27 @@
 import math
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Final
 
 from pypdf.generic import ArrayObject, DictionaryObject, NumberObject, PdfObject, StreamObject
 
 from nvert.services.pdf.entries import resolved_get
 
 # Bounds on untrusted function definitions and their evaluation.
-MAX_INPUTS = 4
-MAX_OUTPUTS = 32
-MAX_SAMPLES = 1 << 20
-MAX_STITCHED = 64
-MAX_DEPTH = 8
-MAX_PROGRAM_BYTES = 64 * 1024
-MAX_PROCEDURE_DEPTH = 64
-MAX_STACK = 100
-MIN_INTEGER = -(1 << 31)
-MAX_INTEGER = (1 << 31) - 1
-_BITS = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
-_TOKEN = re.compile(rb"[{}]|[^\s{}()<>\[\]/%]+")
-_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+MAX_INPUTS: Final[int] = 4
+MAX_OUTPUTS: Final[int] = 32
+MAX_SAMPLES: Final[int] = 1 << 20
+MAX_STITCHED: Final[int] = 64
+MAX_DEPTH: Final[int] = 8
+MAX_PROGRAM_BYTES: Final[int] = 64 * 1024
+MAX_PROCEDURE_DEPTH: Final[int] = 64
+MAX_STACK: Final[int] = 100
+MIN_INTEGER: Final[int] = -(1 << 31)
+MAX_INTEGER: Final[int] = (1 << 31) - 1
+_BITS: Final[frozenset[int]] = frozenset({1, 2, 4, 8, 12, 16, 24, 32})
+_TOKEN: Final[re.Pattern[bytes]] = re.compile(rb"[{}]|[^\s{}()<>\[\]/%]+")
+_NUMBER: Final[re.Pattern[bytes]] = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
 
 type Number = float | int | bool
 type Program = list[Program | float | int | bool | str]
@@ -522,7 +523,7 @@ def _power(base: Number, exponent: Number) -> float:
     return _number_result(result)
 
 
-_UNARY: dict[str, Callable[[Number], Number]] = {
+_UNARY: Final[Mapping[str, Callable[[Number], Number]]] = {
     "abs": lambda a: abs(a) if isinstance(a, int) and not isinstance(a, bool) else abs(_real(a)),
     "neg": lambda a: -a if isinstance(a, int) and not isinstance(a, bool) else -_real(a),
     "ceiling": lambda a: (
@@ -548,7 +549,7 @@ _UNARY: dict[str, Callable[[Number], Number]] = {
     "cvr": _real,
     "not": lambda a: (not a) if isinstance(a, bool) else ~_integer(a),
 }
-_BINARY: dict[str, Callable[[Number, Number], Number]] = {
+_BINARY: Final[Mapping[str, Callable[[Number, Number], Number]]] = {
     "add": lambda a, b: _arithmetic(a, b, lambda x, y: x + y, lambda x, y: x + y),
     "sub": lambda a, b: _arithmetic(a, b, lambda x, y: x - y, lambda x, y: x - y),
     "mul": lambda a, b: _arithmetic(a, b, lambda x, y: x * y, lambda x, y: x * y),
@@ -568,8 +569,10 @@ _BINARY: dict[str, Callable[[Number, Number], Number]] = {
     "lt": lambda a, b: _compare(a, b, lambda x, y: x < y),
     "le": lambda a, b: _compare(a, b, lambda x, y: x <= y),
 }
-_CONDITIONALS = frozenset({"if", "ifelse"})
-_OPERATORS = frozenset({*_UNARY, *_BINARY, "dup", "exch", "pop", "copy", "index", "roll"})
+_CONDITIONALS: Final[frozenset[str]] = frozenset({"if", "ifelse"})
+_OPERATORS: Final[frozenset[str]] = frozenset(
+    {*_UNARY, *_BINARY, "dup", "exch", "pop", "copy", "index", "roll"}
+)
 
 
 def _fail_value(message: str) -> float:
@@ -613,7 +616,7 @@ def _roll(stack: list[Number]) -> None:
     stack.extend(items[len(items) - shift :] + items[: len(items) - shift])
 
 
-_STACK: dict[str, Callable[[list[Number]], None]] = {
+_STACK: Final[Mapping[str, Callable[[list[Number]], None]]] = {
     "dup": _dup,
     "exch": _exch,
     "pop": _discard,

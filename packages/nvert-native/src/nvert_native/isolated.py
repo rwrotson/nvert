@@ -10,16 +10,17 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Final, final
 
 from nvert_native import InterpretPolicy, ScanPolicy
 
-_MIN_RESULT_BYTES = 256
-_INLINE_PREFIX_LENGTH = 2
-_SPAN_KINDS = frozenset(
+_MIN_RESULT_BYTES: Final[int] = 256
+_INLINE_PREFIX_LENGTH: Final[int] = 2
+_SPAN_KINDS: Final[frozenset[str]] = frozenset(
     {
         "array_close",
         "array_open",
@@ -246,18 +247,20 @@ def _check_span_sequence(spans: tuple[IsolatedSpan, ...], max_streams: int) -> N
         raise NativeWorkerError("WORKER_PROTOCOL", "worker exceeded stream limit")
 
 
-_COLOR_OPERATORS = frozenset({"g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"})
+_COLOR_OPERATORS: Final[frozenset[str]] = frozenset(
+    {"g", "G", "rg", "RG", "k", "K", "cs", "CS", "sc", "SC", "scn", "SCN"}
+)
 # Operators that select or use a named color space, lowercased.
-_SPACE_OPERATORS = frozenset({"cs", "sc", "scn"})
-_PAINT_KINDS = frozenset(
+_SPACE_OPERATORS: Final[frozenset[str]] = frozenset({"cs", "sc", "scn"})
+_PAINT_KINDS: Final[frozenset[str]] = frozenset(
     {"path_fill", "path_stroke", "path_fill_stroke", "text", "type3_text", "stencil_mask"}
 )
-_TEXT_KINDS = frozenset({"text", "type3_text"})
-_PATTERN_CALLERS = frozenset(
+_TEXT_KINDS: Final[frozenset[str]] = frozenset({"text", "type3_text"})
+_PATTERN_CALLERS: Final[frozenset[bytes]] = frozenset(
     {b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*", b"Tj", b"TJ", b"'", b'"', b"Do"}
 )
-_PROTECTED_KINDS = frozenset({"soft_mask", "uncolored_pattern"})
-_CALLER_OPERATORS = {
+_PROTECTED_KINDS: Final[frozenset[str]] = frozenset({"soft_mask", "uncolored_pattern"})
+_CALLER_OPERATORS: Final[Mapping[str, frozenset[bytes]]] = {
     "form": frozenset({b"Do"}),
     "type3_glyph": frozenset({b"Tj", b"TJ", b"'", b'"'}),
     "soft_mask": frozenset({b"gs"}),
@@ -265,10 +268,10 @@ _CALLER_OPERATORS = {
     "pattern": _PATTERN_CALLERS,
     "uncolored_pattern": _PATTERN_CALLERS,
 }
-_INHERITED_COLOR = -2
-_MAX_OBJECT_NUMBER = 2**31 - 1
-_MAX_GENERATION = 65_535
-_BLOCKER_CODES = frozenset(
+_INHERITED_COLOR: Final[int] = -2
+_MAX_OBJECT_NUMBER: Final[int] = 2**31 - 1
+_MAX_GENERATION: Final[int] = 65_535
+_BLOCKER_CODES: Final[frozenset[str]] = frozenset(
     {
         "INVALID_CONTENT",
         "MISSING_RESOURCE",
@@ -283,9 +286,9 @@ _BLOCKER_CODES = frozenset(
         "UNSUPPORTED_TYPE3_FONT",
     }
 )
-_MAX_RECORDED_BLOCKERS = 64
-_MAX_LABEL_LENGTH = 256
-_PAGE_FIELDS = frozenset(
+_MAX_RECORDED_BLOCKERS: Final[int] = 64
+_MAX_LABEL_LENGTH: Final[int] = 256
+_PAGE_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "page_index",
         "spans",
@@ -303,7 +306,7 @@ _PAGE_FIELDS = frozenset(
         "images",
     }
 )
-_BACKGROUND_FIELDS = frozenset(
+_BACKGROUND_FIELDS: Final[frozenset[str]] = frozenset(
     {
         "kind",
         "paint",
@@ -318,16 +321,20 @@ _BACKGROUND_FIELDS = frozenset(
         "grouped",
     }
 )
-_BOUNDED_PAINT_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask"})
-_IDENTITY: tuple[float, ...] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
-_ZERO_BOX: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0)
+_BOUNDED_PAINT_KINDS: Final[frozenset[str]] = frozenset(
+    {"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask"}
+)
+_IDENTITY: Final[tuple[float, ...]] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+_ZERO_BOX: Final[tuple[float, ...]] = (0.0, 0.0, 0.0, 0.0)
 
 # An affine matrix (a, b, c, d, e, f) and an axis-aligned box (x0, y0, x1, y1).
 type Matrix = tuple[float, float, float, float, float, float]
 type Box = tuple[float, float, float, float]
-_INTENTS = frozenset({"AbsoluteColorimetric", "Perceptual", "RelativeColorimetric", "Saturation"})
-_FILL_MODES = frozenset({0, 2, 4, 6})
-_STROKE_MODES = frozenset({1, 2, 5, 6})
+_INTENTS: Final[frozenset[str]] = frozenset(
+    {"AbsoluteColorimetric", "Perceptual", "RelativeColorimetric", "Saturation"}
+)
+_FILL_MODES: Final[frozenset[int]] = frozenset({0, 2, 4, 6})
+_STROKE_MODES: Final[frozenset[int]] = frozenset({1, 2, 5, 6})
 
 
 @dataclass(frozen=True, slots=True)
@@ -762,6 +769,7 @@ def _visible_invocations(invocations: tuple[IsolatedInvocation, ...]) -> list[fr
     return visible
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _PageRecords:
     spans: tuple[IsolatedSpan, ...]
@@ -1044,7 +1052,7 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
     )
 
 
-_BLEND_MODES = frozenset(
+_BLEND_MODES: Final[frozenset[str]] = frozenset(
     {
         "/Normal",
         "/Compatible",
@@ -1062,7 +1070,7 @@ _BLEND_MODES = frozenset(
         "/Luminosity",
     }
 )
-_MAX_BLEND_MODES = 16
+_MAX_BLEND_MODES: Final[int] = 16
 
 
 def _parse_blend(record: dict[str, object], page: _PageRecords) -> IsolatedBlend:
@@ -1097,6 +1105,7 @@ def _parse_blend(record: dict[str, object], page: _PageRecords) -> IsolatedBlend
     )
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _BackgroundRecords:
     paints: tuple[IsolatedPaint, ...]
@@ -1315,6 +1324,7 @@ def _worker_rss_bytes(pid: int) -> int:
     raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS")
 
 
+@final
 class _DarwinTaskInfo(ctypes.Structure):
     _fields_ = [
         ("virtual_size", ctypes.c_uint64),
@@ -1345,6 +1355,7 @@ def _darwin_rss_bytes(pid: int) -> int:
         raise NativeWorkerError("WORKER_LIMIT_UNAVAILABLE", "cannot measure worker RSS") from error
 
 
+@final
 class _WindowsMemoryCounters(ctypes.Structure):
     _fields_ = [
         ("cb", ctypes.c_uint32),
@@ -1361,7 +1372,7 @@ class _WindowsMemoryCounters(ctypes.Structure):
     ]
 
 
-_WINDOWS_QUERY_LIMITED_INFORMATION = 0x1000
+_WINDOWS_QUERY_LIMITED_INFORMATION: Final[int] = 0x1000
 
 
 def _windows_rss_bytes(pid: int) -> int:
@@ -1412,7 +1423,7 @@ def _completed_worker_with_peak(process: subprocess.Popen[bytes], limit: int) ->
     return code
 
 
-_RSS_PROBE_GRACE_SECONDS = 0.25
+_RSS_PROBE_GRACE_SECONDS: Final[float] = 0.25
 
 
 def _sample_rss_or_exit(
@@ -1509,7 +1520,9 @@ def _run_worker(command: list[str], policy: WorkerPolicy) -> None:
 
 
 # Limits that grow with the number of pages in one worker, so a smaller chunk can pass them.
-_SPLITTABLE_CODES = frozenset({"WORKER_RSS_LIMIT", "WORKER_MEMORY_LIMIT", "RESULT_LIMIT"})
+_SPLITTABLE_CODES: Final[frozenset[str]] = frozenset(
+    {"WORKER_RSS_LIMIT", "WORKER_MEMORY_LIMIT", "RESULT_LIMIT"}
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1626,9 +1639,9 @@ def scan_page_isolated(
 
 
 # Per-request color rejections; any other failure rejects the whole batch.
-_COLOR_REJECTIONS = ("UNSUPPORTED_COLOR_SPACE:", "RESOURCE_LIMIT:")
+_COLOR_REJECTIONS: Final[tuple[str, ...]] = ("UNSUPPORTED_COLOR_SPACE:", "RESOURCE_LIMIT:")
 # Channel counts and parameter counts of each CIE-based space kind.
-_SPACE_KINDS: dict[str, tuple[frozenset[int], int]] = {
+_SPACE_KINDS: Final[Mapping[str, tuple[frozenset[int], int]]] = {
     "icc": (frozenset({1, 3, 4}), 0),
     "calgray": (frozenset({1}), 4),
     "calrgb": (frozenset({3}), 15),

@@ -1,11 +1,11 @@
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Final, Literal
 
 from nvert.services.pdf.colors import RGB8, ColorValue
 from nvert.services.pdf.types import InspectionPolicy
 
-_PATH_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke"})
-TEXT_KINDS = frozenset({"text", "type3_text"})
+_PATH_KINDS: Final[frozenset[str]] = frozenset({"path_fill", "path_stroke", "path_fill_stroke"})
+TEXT_KINDS: Final[frozenset[str]] = frozenset({"text", "type3_text"})
 
 
 def _check_rgb8(value: RGB8) -> None:

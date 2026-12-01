@@ -1,18 +1,19 @@
 from collections.abc import Iterable, Iterator
+from typing import Final
 
 from nvert.services.pdf.errors import InspectionError, RejectionCode
 from nvert.services.pdf.layout import PDF_WHITESPACE
 
-_CLEAR = 256
-_END = 257
-_FIRST_DYNAMIC = 258
-_MAX_CODE = 4095
-_MAX_WIDTH = 12
-_BITS_PER_BYTE = 8
-_MAX_INLINE_ENCODED_BYTES = 8 * 1024 * 1024
+_CLEAR: Final[int] = 256
+_END: Final[int] = 257
+_FIRST_DYNAMIC: Final[int] = 258
+_MAX_CODE: Final[int] = 4095
+_MAX_WIDTH: Final[int] = 12
+_BITS_PER_BYTE: Final[int] = 8
+_MAX_INLINE_ENCODED_BYTES: Final[int] = 8 * 1024 * 1024
 # Matches kMaxClearCodes in the native inline image scanner (scan.cc).
-INLINE_MAX_CLEAR_CODES = 1_024
-_LITERALS = tuple(bytes((value,)) for value in range(_CLEAR))
+INLINE_MAX_CLEAR_CODES: Final[int] = 1_024
+_LITERALS: Final[tuple[bytes, ...]] = tuple(bytes((value,)) for value in range(_CLEAR))
 
 
 def _read_code(data: bytes, bit_offset: int, width: int) -> tuple[int, int]:

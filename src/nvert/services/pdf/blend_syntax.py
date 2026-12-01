@@ -1,7 +1,8 @@
 import re
+from typing import Final
 
 # Under inversion c -> 1 - c, 1 - B(1 - b, 1 - s) equals the dual mode applied to b and s.
-INVERSION_DUALS = {
+INVERSION_DUALS: Final[dict[str, str]] = {
     "/Normal": "/Normal",
     "/Compatible": "/Compatible",
     "/Multiply": "/Screen",
@@ -17,11 +18,11 @@ INVERSION_DUALS = {
     "/Color": "/Color",
     "/Luminosity": "/Luminosity",
 }
-NORMAL_BLEND_MODES = frozenset({"/Normal", "/Compatible"})
+NORMAL_BLEND_MODES: Final[frozenset[str]] = frozenset({"/Normal", "/Compatible"})
 
-_NAME = re.compile(rb"/[A-Za-z]+")
-_NAME_VALUE = re.compile(rb"\s*/[A-Za-z]+\s*")
-_ARRAY_VALUE = re.compile(rb"\s*\[(?:\s*/[A-Za-z]+)+\s*\]\s*")
+_NAME: Final[re.Pattern[bytes]] = re.compile(rb"/[A-Za-z]+")
+_NAME_VALUE: Final[re.Pattern[bytes]] = re.compile(rb"\s*/[A-Za-z]+\s*")
+_ARRAY_VALUE: Final[re.Pattern[bytes]] = re.compile(rb"\s*\[(?:\s*/[A-Za-z]+)+\s*\]\s*")
 
 
 def blend_modes(raw: bytes) -> tuple[str, ...]:

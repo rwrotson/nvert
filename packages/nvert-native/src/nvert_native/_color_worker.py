@@ -3,12 +3,13 @@ import binascii
 import json
 import sys
 from pathlib import Path
+from typing import Final
 
 from nvert_native import convert_space_colors
 from nvert_native._worker import run_bounded
 
 # Profile failures that reject one request rather than the whole batch.
-_REQUEST_PREFIXES = ("UNSUPPORTED_COLOR_SPACE:", "RESOURCE_LIMIT:")
+_REQUEST_PREFIXES: Final[tuple[str, ...]] = ("UNSUPPORTED_COLOR_SPACE:", "RESOURCE_LIMIT:")
 
 
 def _convert(request: object) -> dict[str, object]:

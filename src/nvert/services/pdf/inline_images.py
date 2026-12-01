@@ -2,6 +2,7 @@ import base64
 import zlib
 from bisect import bisect_right
 from dataclasses import dataclass
+from typing import Final, final
 
 from pypdf.errors import PdfReadError
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject
@@ -38,11 +39,11 @@ from nvert.services.pdf.operations import (
 from nvert.services.pdf.pixels import map_packed
 from nvert.services.pdf.types import DocumentInventory, ObjectRef
 
-_MAX_INLINE_ENCODED_BYTES = 4 * 1024 * 1024
-_EIGHT_BITS = 8
-_TIFF_PREDICTOR = 2
-_PNG_ADAPTIVE = 15
-_PNG_FIRST = 10
+_MAX_INLINE_ENCODED_BYTES: Final[int] = 4 * 1024 * 1024
+_EIGHT_BITS: Final[int] = 8
+_TIFF_PREDICTOR: Final[int] = 2
+_PNG_ADAPTIVE: Final[int] = 15
+_PNG_FIRST: Final[int] = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,6 +73,7 @@ class InlineEdits:
     failures: tuple[InlineFailure, ...]
 
 
+@final
 @dataclass(slots=True)
 class _PlanContext:
     inventory: DocumentInventory

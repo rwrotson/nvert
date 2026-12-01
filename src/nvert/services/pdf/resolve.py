@@ -1,8 +1,9 @@
 import hashlib
 from collections import defaultdict
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal
+from typing import Final, final
 
 from pypdf import PdfReader
 from pypdf.generic import (
@@ -45,10 +46,10 @@ from nvert.services.pdf.spaces import (
 )
 from nvert.services.pdf.types import InspectionPolicy, ObjectRef
 
-_INITIAL = -1
-_PLACES = Decimal("0.000001")
-_RESET_OPERATORS = frozenset({"cs", "CS"})
-_DEVICE_OPERATORS: dict[str, DeviceFamily] = {
+_INITIAL: Final[int] = -1
+_PLACES: Final[Decimal] = Decimal("0.000001")
+_RESET_OPERATORS: Final[frozenset[str]] = frozenset({"cs", "CS"})
+_DEVICE_OPERATORS: Final[Mapping[str, DeviceFamily]] = {
     "k": "DeviceCMYK",
     "K": "DeviceCMYK",
     "g": "DeviceGray",
@@ -56,7 +57,7 @@ _DEVICE_OPERATORS: dict[str, DeviceFamily] = {
     "rg": "DeviceRGB",
     "RG": "DeviceRGB",
 }
-_DEVICE_NAMES: dict[bytes, DeviceFamily] = {
+_DEVICE_NAMES: Final[Mapping[bytes, DeviceFamily]] = {
     b"/DeviceGray": "DeviceGray",
     b"/DeviceRGB": "DeviceRGB",
     b"/DeviceCMYK": "DeviceCMYK",
@@ -293,6 +294,7 @@ def encode_color(table: ScreenTable, space: Space, target: ColorValue) -> Compon
     return None
 
 
+@final
 @dataclass(slots=True)
 class _OpColor:
     space: Space | SpaceError

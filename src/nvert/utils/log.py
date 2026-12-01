@@ -1,17 +1,19 @@
 import logging
 import logging.handlers
 import sys
-from typing import TextIO, cast
+from typing import TextIO, cast, final
 
 import structlog
 
 from nvert.config import LogSettings, load_settings
 
 
+@final
 class _AppFileHandler(logging.handlers.RotatingFileHandler):
     """Mark file handlers for replacement when logging is reconfigured."""
 
 
+@final
 class _AppConsoleHandler(logging.StreamHandler[TextIO]):
     """Mark console handlers for replacement when logging is reconfigured."""
 

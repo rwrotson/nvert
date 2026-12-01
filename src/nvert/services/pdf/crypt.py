@@ -1,4 +1,5 @@
-from typing import Literal
+from collections.abc import Mapping
+from typing import Final, Literal
 
 from pyhanko.pdf_utils.crypt import AuthStatus
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -11,14 +12,14 @@ type _Method = Literal["RC4", "AESV2", "AESV3"]
 
 # (V, R, crypt filter method) combinations covered by writer and verifier tests. V1 and V2 have
 # no crypt filters; their RC4 key length follows /Length.
-_QUALIFIED_METHODS: dict[tuple[int, int, str | None], _Method] = {
+_QUALIFIED_METHODS: Final[Mapping[tuple[int, int, str | None], _Method]] = {
     (1, 2, None): "RC4",
     (2, 3, None): "RC4",
     (4, 4, "/V2"): "RC4",
     (4, 4, "/AESV2"): "AESV2",
     (5, 6, "/AESV3"): "AESV3",
 }
-_CRYPT_FILTER_VERSION = 4
+_CRYPT_FILTER_VERSION: Final[int] = 4
 
 
 def _unsupported(message: str) -> InspectionError:

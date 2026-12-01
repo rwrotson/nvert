@@ -1,9 +1,9 @@
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from io import BytesIO
 from threading import RLock
-from typing import BinaryIO, Literal
+from typing import BinaryIO, Final, Literal
 
 from pyhanko.pdf_utils import xref as pyhanko_xref
 from pyhanko.pdf_utils.generic import DictionaryObject
@@ -18,22 +18,24 @@ from nvert.services.pdf.errors import PARSER_ERRORS
 from nvert.services.pdf.layout import body_end, final_startxref, match_object_header
 from nvert.services.pdf.types import ObjectRef
 
-_ORPHANED_GENERATION = re.compile(
+_ORPHANED_GENERATION: Final[re.Pattern[str]] = re.compile(
     r"Object with id (\d+) has an orphaned generation: generation (\d+) "
 )
-_STARTXREF = re.compile(rb"startxref\s+(\d+)")
-_XREF_TABLE = re.compile(rb"(?<![A-Za-z])xref[ \t]*[\r\n]+")
-_SUBSECTION = re.compile(rb"[ \t]*(\d+)[ \t]+(\d+)[ \t]*[\r\n]+")
-_ENTRY_LENGTH = 20
-_SIZE_ENTRY = re.compile(rb"/Size\s+(\d+)")
-_OPTIONAL_SPACE = re.compile(
+_STARTXREF: Final[re.Pattern[bytes]] = re.compile(rb"startxref\s+(\d+)")
+_XREF_TABLE: Final[re.Pattern[bytes]] = re.compile(rb"(?<![A-Za-z])xref[ \t]*[\r\n]+")
+_SUBSECTION: Final[re.Pattern[bytes]] = re.compile(rb"[ \t]*(\d+)[ \t]+(\d+)[ \t]*[\r\n]+")
+_ENTRY_LENGTH: Final[int] = 20
+_SIZE_ENTRY: Final[re.Pattern[bytes]] = re.compile(rb"/Size\s+(\d+)")
+_OPTIONAL_SPACE: Final[re.Pattern[bytes]] = re.compile(
     rb"[\x00\t\n\x0c\r ]+(?=/|>>|\]|\[|<<)|(?:(?<=<<)|(?<=\[))[\x00\t\n\x0c\r ]+"
 )
-_DEAD_ZERO_ENTRY = b"0000000000 65536 f"
-_CHECK_FREED_REFS = pyhanko_xref._check_freed_refs  # wrapped by _tolerant_freed_refs
+_DEAD_ZERO_ENTRY: Final[bytes] = b"0000000000 65536 f"
+_CHECK_FREED_REFS: Final[Callable[[int, XRefSection, list[XRefSection]], None]] = (
+    pyhanko_xref._check_freed_refs
+)  # wrapped by _tolerant_freed_refs
 _XREF_READ_LOCK = RLock()
-_PREV = re.compile(rb"/Prev\s+(\d+)\b")
-_XREF_STM = re.compile(rb"/XRefStm\s+(\d+)\b")
+_PREV: Final[re.Pattern[bytes]] = re.compile(rb"/Prev\s+(\d+)\b")
+_XREF_STM: Final[re.Pattern[bytes]] = re.compile(rb"/XRefStm\s+(\d+)\b")
 
 
 def strict_pypdf_reader(source: bytes | BinaryIO, password: str = "") -> PdfReader:

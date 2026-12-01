@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterator, Sequence
+from typing import Final
 
-_BITS_PER_BYTE = 8
+_BITS_PER_BYTE: Final[int] = 8
 
 
 def row_bytes(width: int, bits: int) -> int:

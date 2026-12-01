@@ -1,6 +1,8 @@
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cache
+from typing import Final
 
 from nvert_native import InterpretPolicy, ScanPolicy, _core
 from nvert_native.isolated import (
@@ -88,14 +90,14 @@ type NativeImage = IsolatedImage
 type NativeColorRequest = ColorRequest
 type NativeColorResult = ColorResult
 
-_PASSTHROUGH_CODES = {
+_PASSTHROUGH_CODES: Final[Mapping[str, RejectionCode]] = {
     "INPUT_IO": RejectionCode.INPUT_IO,
     "MALFORMED_INPUT": RejectionCode.MALFORMED_INPUT,
     "RESOURCE_LIMIT": RejectionCode.RESOURCE_LIMIT,
     "SOURCE_CHANGED": RejectionCode.SOURCE_CHANGED,
     "UNSUPPORTED_FILTER": RejectionCode.UNSUPPORTED_FILTER,
 }
-_LIMIT_CODES = frozenset(
+_LIMIT_CODES: Final[frozenset[str]] = frozenset(
     {
         "RESULT_LIMIT",
         "WORKER_CPU_LIMIT",

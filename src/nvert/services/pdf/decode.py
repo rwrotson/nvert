@@ -4,6 +4,7 @@ import zlib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from io import BytesIO
+from typing import Final, final
 
 from PIL import Image, UnidentifiedImageError
 from pypdf import PdfReader, apply_configuration
@@ -18,13 +19,13 @@ from nvert.services.pdf.lzw import decode_lzw
 from nvert.services.pdf.readers import strict_pypdf_reader
 from nvert.services.pdf.types import DocumentInventory, InspectionPolicy, ObjectRef
 
-_PREDICTOR_BITS = 8
-_TIFF_PREDICTOR = 2
-_MAX_PREDICTOR_COLORS = 16
-_RUN_LENGTH_END = 128
-_DOUBLE_FILTER_CHAIN = 2
-_ASCII85_GROUP_LENGTH = 5
-_ASCII85_MAX_VALUE = 0xFFFFFFFF
+_PREDICTOR_BITS: Final[int] = 8
+_TIFF_PREDICTOR: Final[int] = 2
+_MAX_PREDICTOR_COLORS: Final[int] = 16
+_RUN_LENGTH_END: Final[int] = 128
+_DOUBLE_FILTER_CHAIN: Final[int] = 2
+_ASCII85_GROUP_LENGTH: Final[int] = 5
+_ASCII85_MAX_VALUE: Final[int] = 0xFFFFFFFF
 
 
 def strict_flate(data: bytes, remaining: int) -> bytes:
@@ -288,6 +289,7 @@ def _apply_predictor(data: bytes, parameters: DictionaryObject, remaining: int) 
             )
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _Budget:
     output: int

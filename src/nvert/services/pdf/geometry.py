@@ -2,6 +2,7 @@ import math
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Final, final
 
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -12,18 +13,19 @@ from nvert.services.pdf.entries import resolved_get
 from nvert.services.pdf.errors import InspectionError, RejectionCode
 from nvert.services.pdf.types import Box, ObjectRef, PageGeometry, PageGroup
 
-_INHERITED = frozenset({"/MediaBox", "/CropBox", "/Rotate"})
-_OWN = frozenset({"/UserUnit", "/Group"})
-_RECTANGLE = 4
-_ROTATION_STEP = 90
-_FULL_TURN = 360
-_ICC_SPACE_LENGTH = 2
+_INHERITED: Final[frozenset[str]] = frozenset({"/MediaBox", "/CropBox", "/Rotate"})
+_OWN: Final[frozenset[str]] = frozenset({"/UserUnit", "/Group"})
+_RECTANGLE: Final[int] = 4
+_ROTATION_STEP: Final[int] = 90
+_FULL_TURN: Final[int] = 360
+_ICC_SPACE_LENGTH: Final[int] = 2
 # pypdf parses reals as floats; exact values come from pyHanko's decimals.
-_TOLERANCE = 1e-9
+_TOLERANCE: Final[float] = 1e-9
 
 type _FloatBox = tuple[float, float, float, float]
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _View:
     """Page geometry as one parser reads it, comparable across parsers."""

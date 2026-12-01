@@ -1,19 +1,19 @@
 import re
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
-from typing import Literal
+from typing import Final, Literal
 
 type RGB8 = tuple[int, int, int]
 type ColorFamily = Literal["DeviceGray", "DeviceRGB"]
 
 # PDF real and integer syntax: an optional sign, digits, and at most one period.
-_PDF_NUMBER = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
-_ZERO = Decimal(0)
-_ONE = Decimal(1)
-_CHANNEL_MAX = Decimal(255)
+_PDF_NUMBER: Final[re.Pattern[bytes]] = re.compile(rb"[+-]?(?:\d+\.?\d*|\.\d+)")
+_ZERO: Final[Decimal] = Decimal(0)
+_ONE: Final[Decimal] = Decimal(1)
+_CHANNEL_MAX: Final[Decimal] = Decimal(255)
 # Six decimal places represent every 8-bit channel exactly after quantization.
-_TARGET_PLACES = Decimal("0.000001")
-COMPONENTS: dict[ColorFamily, int] = {"DeviceGray": 1, "DeviceRGB": 3}
+_TARGET_PLACES: Final[Decimal] = Decimal("0.000001")
+COMPONENTS: Final[dict[ColorFamily, int]] = {"DeviceGray": 1, "DeviceRGB": 3}
 
 
 def parse_number(raw: bytes) -> Decimal:

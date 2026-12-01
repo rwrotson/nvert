@@ -1,5 +1,6 @@
 import json
-from typing import Any, override
+from collections.abc import Mapping
+from typing import Any, Final, override
 
 import typer
 from typer.core import TyperGroup
@@ -8,7 +9,7 @@ from nvert.cli.context import AppContext
 from nvert.services.pdf.errors import PdfError, PublicationError, RejectionCode, VerificationError
 from nvert.utils.output import OutputFormat
 
-_HINTS = {
+_HINTS: Final[Mapping[RejectionCode, str]] = {
     RejectionCode.MISSING_SOURCE_PROFILE: (
         "Pass --cmyk-profile PATH, or --cmyk-conversion formula to accept approximate colors."
     ),

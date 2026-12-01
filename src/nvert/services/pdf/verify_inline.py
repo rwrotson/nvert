@@ -2,6 +2,7 @@ from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from itertools import accumulate
+from typing import Final, final
 
 from pypdf.generic import DictionaryObject, IndirectObject, PdfObject
 
@@ -33,9 +34,10 @@ from nvert.services.pdf.verify_images import (
     expected_packed_bytes,
 )
 
-_IMAGE_BITS = 8
+_IMAGE_BITS: Final[int] = 8
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _CheckContext:
     decoders: tuple[IndependentContentDecoder, IndependentContentDecoder]

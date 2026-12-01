@@ -1,4 +1,6 @@
+from collections.abc import Mapping
 from decimal import Decimal
+from typing import Final
 
 from pypdf import PdfReader
 from pypdf.generic import (
@@ -46,25 +48,28 @@ from nvert.services.pdf.verify_common import (
 )
 
 # Planned targets carry six decimal places; the verifier's exact targets differ by less.
-_COMPONENT_TOLERANCE = Decimal("0.000001")
-_PUSHBUTTON_FLAG = 1 << 16
-_RADIO_FLAG = 1 << 15
-_RICH_TEXT_FLAG = 1 << 25
-_MAX_FIELD_DEPTH = 32
-_TEXT_FIELDS = ("/Tx", "/Ch")
-_BLACK: RGB8 = (0, 0, 0)
+_COMPONENT_TOLERANCE: Final[Decimal] = Decimal("0.000001")
+_PUSHBUTTON_FLAG: Final[int] = 1 << 16
+_RADIO_FLAG: Final[int] = 1 << 15
+_RICH_TEXT_FLAG: Final[int] = 1 << 25
+_MAX_FIELD_DEPTH: Final[int] = 32
+_TEXT_FIELDS: Final[tuple[str, ...]] = ("/Tx", "/Ch")
+_BLACK: Final[RGB8] = (0, 0, 0)
 # The verifier's 8-bit targets may differ from planned ones by rounding.
-_RGB8_TOLERANCE = 1
-_RGB_CHANNELS = 3
-_GRAY_CHANNELS = 1
-_ANNOTATION_ENTRIES = {
+_RGB8_TOLERANCE: Final[int] = 1
+_RGB_CHANNELS: Final[int] = 3
+_GRAY_CHANNELS: Final[int] = 1
+_ANNOTATION_ENTRIES: Final[Mapping[str, tuple[tuple[str, str], ...]]] = {
     "/Link": (("/C", "path_stroke"),),
     "/Square": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/Circle": (("/C", "path_stroke"), ("/IC", "path_fill")),
     "/FreeText": (("/DA", "text"),),
     "/Widget": (("/MK", "path_fill"), ("/DA", "text")),
 }
-_APPEARANCE_ENTRIES = (("/C", "path_stroke"), ("/IC", "path_fill"))
+_APPEARANCE_ENTRIES: Final[tuple[tuple[str, str], ...]] = (
+    ("/C", "path_stroke"),
+    ("/IC", "path_fill"),
+)
 
 
 def _annotation_color(value: object) -> ColorValue:

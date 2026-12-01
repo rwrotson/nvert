@@ -1,15 +1,16 @@
 import re
+from typing import Final
 
-PDF_WHITESPACE = b"\x00\t\n\x0c\r "
-PDF_DELIMITERS = PDF_WHITESPACE + b"()<>[]{}/%"
-OBJECT_HEADER = re.compile(rb"(\d+)\s+(\d+)\s+obj\b")
+PDF_WHITESPACE: Final[bytes] = b"\x00\t\n\x0c\r "
+PDF_DELIMITERS: Final[bytes] = PDF_WHITESPACE + b"()<>[]{}/%"
+OBJECT_HEADER: Final[re.Pattern[bytes]] = re.compile(rb"(\d+)\s+(\d+)\s+obj\b")
 # Some producers misspell or omit the final %%EOF; readers locate the last startxref anyway.
-STARTXREF_TAIL = re.compile(
+STARTXREF_TAIL: Final[re.Pattern[bytes]] = re.compile(
     rb"[" + re.escape(PDF_WHITESPACE) + rb"]*startxref\s+(\d+)(?:\s+(?:%%EOF|%EOF|EOF|%))?\s*"
 )
-_EOF_MARKER = b"%%EOF"
+_EOF_MARKER: Final[bytes] = b"%%EOF"
 # Word boundaries keep text such as "object" in an appended web page from reading as PDF syntax.
-_STRUCTURAL_TOKEN = re.compile(
+_STRUCTURAL_TOKEN: Final[re.Pattern[bytes]] = re.compile(
     rb"(?<![A-Za-z])(?:obj|endobj|stream|endstream|xref|startxref|trailer)(?![A-Za-z])|%%EOF|%PDF"
 )
 

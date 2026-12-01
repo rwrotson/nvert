@@ -42,8 +42,17 @@ Next stage is 3, [Constants and leaf classes](#3-constants-and-leaf-classes).
 
 ## 3. Constants and leaf classes
 
-Status: Pending.
+Status: Verified on 2026-12-01.
 
 - Annotate actual module and class constants in `src/nvert` and the Python source of `nvert_native` with explicit `Final[T]`. Use read-only collection interfaces where existing usage allows them. Preserve runtime values and types. Exclude enum members, model fields, caches, and mutable state.
 - Use `@final` on internal concrete classes with no subclasses or extension role. Preserve subclassing for exported classes, protocols, Pydantic models, and extensible base classes. Document the convention for new code.
 - Run `uv run poe check` and review the diff for public type compatibility and preservation of constant values.
+
+Verification on 2026-12-01
+
+- Added explicit `Final[T]` to 330 application constants and 36 native package constants. Private lookup tables use `Mapping` where callers only read them. Retained concrete dictionary annotations for `COMPONENTS`, `DEVICE_CHANNELS`, and `INVERSION_DUALS` to preserve their public types. Marked 52 application classes and seven native package classes as final. Documented both conventions in the Python guide.
+- Compared both packages with clean `HEAD`. All 366 constant initializers, values, and runtime types matched, along with package export lists and 173 public-class subclass checks. No tracked Python class declares a newly final class as a base.
+- `uv run poe check` exited successfully with an isolated temporary uv cache, offline and without syncing. All 2,834 application tests and 301 native tests passed. Pytest-cov printed 94.98% against the 95% threshold. The configured whole-percent precision rounded the result to 95% for the exit status. C++ format, lint, coverage, sanitizer, and scanner fuzz checks passed. Three allocator tests skipped in the sanitizer build because it has no accounted allocator.
+- `poe quick`, `poe qa-typecheck`, the strict ProperDocs build, and `git diff --check` passed. The full QA suite is outside this stage's verification scope.
+
+Stage 3 completes this plan.

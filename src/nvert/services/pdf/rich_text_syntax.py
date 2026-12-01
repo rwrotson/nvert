@@ -1,25 +1,29 @@
 import codecs
 import re
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import Final, NoReturn
 from xml.parsers import expat
 
 from pypdf.generic import ByteStringObject, TextStringObject, create_string_object
 
 from nvert.services.pdf.colors import RGB8
 
-_MAX_RICH_TEXT = 1 << 16
-_UTF16_BOM = codecs.BOM_UTF16_BE
-_UTF8_BOM = codecs.BOM_UTF8
+_MAX_RICH_TEXT: Final[int] = 1 << 16
+_UTF16_BOM: Final[bytes] = codecs.BOM_UTF16_BE
+_UTF8_BOM: Final[bytes] = codecs.BOM_UTF8
 # A CSS declaration of a property that ends in "color", with its value up to the next
 # declaration, attribute quote, or tag.
-_COLOR_DECLARATION = re.compile(r"(?<![\w-])([\w-]*color)\s*:\s*([^;\"'<>]*)", re.IGNORECASE)
-_COLOR_ATTRIBUTE = re.compile(r"(?<![\w-])color\s*=", re.IGNORECASE)
-_HEX_COLOR = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
-_RGB_COLOR = re.compile(r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)", re.IGNORECASE)
-_MAX_CHANNEL = 255
-_SHORT_HEX = 3
-_FINAL = True
+_COLOR_DECLARATION: Final[re.Pattern[str]] = re.compile(
+    r"(?<![\w-])([\w-]*color)\s*:\s*([^;\"'<>]*)", re.IGNORECASE
+)
+_COLOR_ATTRIBUTE: Final[re.Pattern[str]] = re.compile(r"(?<![\w-])color\s*=", re.IGNORECASE)
+_HEX_COLOR: Final[re.Pattern[str]] = re.compile(r"#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
+_RGB_COLOR: Final[re.Pattern[str]] = re.compile(
+    r"rgb\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})\s*\)", re.IGNORECASE
+)
+_MAX_CHANNEL: Final[int] = 255
+_SHORT_HEX: Final[int] = 3
+_FINAL: Final[bool] = True
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,7 +1,7 @@
 import math
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Literal
+from typing import Final, Literal, final
 
 from nvert.services.pdf.colors import RGB8, ColorValue, format_number
 from nvert.services.pdf.native import NativePage
@@ -13,13 +13,15 @@ type _Matrix = tuple[float, float, float, float, float, float]
 type _FloatBox = tuple[float, float, float, float]
 
 # A proof tolerates gaps of this many default user space units, far below a device pixel.
-COVER_TOLERANCE = 1e-3
-_FILL_KINDS = frozenset({"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask"})
-_CANVAS_GROUP_SPACES = frozenset({"/DeviceRGB", "/DeviceGray"})
+COVER_TOLERANCE: Final[float] = 1e-3
+_FILL_KINDS: Final[frozenset[str]] = frozenset(
+    {"path_fill", "path_stroke", "path_fill_stroke", "stencil_mask"}
+)
+_CANVAS_GROUP_SPACES: Final[frozenset[str]] = frozenset({"/DeviceRGB", "/DeviceGray"})
 # Black and white survive the conversion into these spaces and back to the screen.
-_CONVERTED_GROUP_SPACES = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
-_GRAY_GROUP_SPACES = frozenset({"/DeviceGray", "/CalGray"})
-_EXTREME_CANVASES = frozenset({(0, 0, 0), (255, 255, 255)})
+_CONVERTED_GROUP_SPACES: Final[frozenset[str]] = frozenset({"/DeviceCMYK", "/CalRGB", "/CalGray"})
+_GRAY_GROUP_SPACES: Final[frozenset[str]] = frozenset({"/DeviceGray", "/CalGray"})
+_EXTREME_CANVASES: Final[frozenset[RGB8]] = frozenset({(0, 0, 0), (255, 255, 255)})
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,6 +99,7 @@ def _box_events(
     return sorted(events), sorted(ys)
 
 
+@final
 class _IntervalCover:
     def __init__(self, edges: list[float]) -> None:
         self.edges = edges

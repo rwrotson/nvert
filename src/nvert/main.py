@@ -1,4 +1,5 @@
 import sys
+from typing import Final
 
 from pydantic import ValidationError
 
@@ -7,7 +8,7 @@ from nvert.config import load_settings
 from nvert.utils.console import get_console
 from nvert.utils.log import setup_logging
 
-CONFIG_ERROR_EXIT_CODE = 2
+CONFIG_ERROR_EXIT_CODE: Final[int] = 2
 
 
 def main() -> None:

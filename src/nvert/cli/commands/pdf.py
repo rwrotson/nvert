@@ -2,7 +2,7 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, Final, cast, final
 
 from rich.markup import escape
 from typer import Argument, BadParameter, Context, Exit, Option
@@ -70,10 +70,10 @@ class Canvas(StrEnum):
     preserve = "preserve"
 
 
-_HEX_COLOR_LENGTH = 7
+_HEX_COLOR_LENGTH: Final[int] = 7
 
 
-_SIGNATURE_NOTE = " (signatures no longer cover the output)"
+_SIGNATURE_NOTE: Final[str] = " (signatures no longer cover the output)"
 
 
 def _opaque_image_note(pages: list[int]) -> str:
@@ -148,6 +148,7 @@ def _exit_if_partial(result: TransformResult | None) -> None:
         raise Exit(4)
 
 
+@final
 @dataclass(frozen=True, slots=True)
 class _FailureContext:
     report: Path | None
