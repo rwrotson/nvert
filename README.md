@@ -158,6 +158,7 @@ See `.env.example` and the generated configuration page in the documentation.
 uv sync --all-groups --no-group qa --locked
 uv run pre-commit install
 
+uv run poe quick       # lint, import contracts, and type checking during development
 uv run poe check       # Python and C++ quality gates, root and native tests, coverage, sanitizers
 uv run poe native-test # rebuild nvert-native and run its binding and worker tests
 uv run poe fmt

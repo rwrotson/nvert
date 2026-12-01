@@ -340,6 +340,7 @@ typecheck = "mypy"
 test = "pytest --cov"
 test-fast = "pytest"
 docs = "properdocs serve"
+quick = ["lint", "lint-imports", "typecheck"]
 check = ["fmt-check", "lint", "lint-imports", "typecheck", "test", "native-test", "cpp-check"]
 # Rebuilds the native extension so binding and worker tests never run against a stale build.
 native-test = "uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests"

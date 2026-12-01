@@ -31,9 +31,25 @@ repos:
     hooks:
       - id: actionlint
 
-  # Use versions locked in the project environment.
   - repo: local
     hooks:
+      - id: ignored-sources
+        name: no ignored source files
+        entry: |-
+          bash -c '
+          files=$(git ls-files --others --ignored --exclude-standard -- \
+            ":(glob)"{src,tests,qa,docs,agents,packages/nvert-native}"/**/"{"*.py","*.pyi","*.cc","*.h","*.md"} \
+            ":(glob,exclude)**/"{build,dist,node_modules,qa-reports,test_files,.corpus}"/**" \
+            ":(glob,exclude)**/"{__pycache__,.cache,.hypothesis,.import_linter_cache,.mypy_cache,.pytest_cache,.ruff_cache,.nox,.tox,.venv}"/**" \
+            ":(glob,exclude)docs/_build/**") || exit
+          if [ -n "$files" ]; then
+            printf "%s\n" "Ignored untracked source files:" "$files"
+            exit 1
+          fi'
+        language: system
+        pass_filenames: false
+        always_run: true
+      # Use versions locked in the project environment.
       - id: ruff-check
         name: ruff check
         entry: uv run --no-sync ruff check --fix
