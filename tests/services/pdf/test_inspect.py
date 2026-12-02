@@ -29,6 +29,7 @@ from nvert.services.pdf.inspect import (
     _page_refs,
     _resolve_allocated,
     _resource_streams,
+    open_regular_input,
 )
 from nvert.services.pdf.types import (
     AnnotationInventory,
@@ -42,6 +43,28 @@ from nvert.services.pdf.types import (
     ResourceStream,
 )
 from nvert.services.pdf.writer import append_comment_revision
+
+
+def test_regular_input_uses_binary_flag_without_nonblocking_support(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "input.pdf"
+    data = b"%PDF-1.7\r\n\x1a\r\n"
+    source.write_bytes(data)
+    real_open = os.open
+    binary = getattr(os, "O_BINARY", 1 << 27)
+
+    def open_binary(path: Path, flags: int) -> int:
+        assert flags == os.O_RDONLY | binary
+        if os.name != "nt":
+            flags &= ~binary
+        return real_open(path, flags)
+
+    monkeypatch.delattr(os, "O_NONBLOCK", raising=False)
+    monkeypatch.setattr(os, "O_BINARY", binary, raising=False)
+    monkeypatch.setattr(os, "open", open_binary)
+    with open_regular_input(source) as stream:
+        assert stream.read() == data
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:

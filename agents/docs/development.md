@@ -19,7 +19,7 @@
   )
   ```
 
-- See the [Poe tasks](../../pyproject.toml) for individual checks. `poe test-fast` skips coverage. `poe test` enforces 95% branch coverage. CI also runs lowest-dependency tests, package and docs builds, and security scans.
+- See the [Poe tasks](../../pyproject.toml) for individual checks. `poe test-fast` skips coverage. `poe test` enforces 95% combined statement and branch coverage with two decimal places. CI also runs lowest-dependency tests, package and docs builds, and security scans.
 - Use `poe fmt-check` and `poe lint` for non-rewriting checks. Ruff pre-commit hooks rewrite files. Set up local hooks with `uv run pre-commit install` and run them across all files with `uv run pre-commit run --all-files`. Run `uv run pre-commit run ignored-sources` to check for ignored untracked source and documentation files.
 - Keep package behavior and important module details in README or `docs/`. The configuration page is generated from `Settings` by `docs/gen_config_page.py`, and the API reference from source docstrings by `docs/gen_ref_pages.py`. Update these source inputs when changing the generated content.
 - Serve docs with `uv run poe docs`. Verify changes with `uv run --group docs properdocs build --strict`.

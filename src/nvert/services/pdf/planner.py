@@ -1,7 +1,7 @@
 import hashlib
 import logging
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Final, Literal, final
@@ -24,7 +24,7 @@ from nvert.services.pdf.inline_images import (
     InlineFailure,
     plan_inline_images,
 )
-from nvert.services.pdf.inspect import inspect_bytes
+from nvert.services.pdf.inspect import inspect_bytes, read_input_snapshot
 from nvert.services.pdf.lexical import validate_span_bytes
 from nvert.services.pdf.native import (
     NativeColorOp,
@@ -53,6 +53,7 @@ from nvert.services.pdf.spaces import CMYK_FORMULA, CieSpec, Components, SpaceEr
 from nvert.services.pdf.types import (
     ContentRevision,
     DocumentInventory,
+    InspectionPolicy,
     ObjectRef,
     ObjectRevision,
     PageCanvas,
@@ -796,24 +797,26 @@ def _routed_page(page: NativePage, edits: list[_Edit], occurrences: list[int]) -
     )
 
 
-def _read_source(source: Path, policy: TransformPolicy) -> bytes:
-    limit = policy.inspection.max_input_bytes
-    try:
-        with source.open("rb") as stream:
-            data = stream.read(limit + 1)
-    except OSError as error:
-        raise InspectionError(RejectionCode.INPUT_IO, "cannot read input") from error
-    if len(data) > limit:
-        raise InspectionError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
-    return data
-
-
 def plan_transform(
     source: Path, operation: ColorOperation, policy: TransformPolicy | None = None
 ) -> TransformPlan:
     """Plan a color transformation of a PDF file without writing output."""
     selected = policy or TransformPolicy()
-    return plan_bytes(_read_source(source, selected), operation, selected)
+    return plan_bytes(read_input_snapshot(source, selected.inspection), operation, selected)
+
+
+def plan_transform_with_inventory(
+    source: Path,
+    operation: ColorOperation,
+    inspection: InspectionPolicy,
+    *,
+    policy_for_pages: Callable[[int], TransformPolicy],
+) -> tuple[TransformPlan, DocumentInventory]:
+    """Resolve the page selection and plan from one inventoried file snapshot."""
+    snapshot = read_input_snapshot(source, inspection)
+    inventory = inspect_bytes(snapshot, inspection)
+    policy = replace(policy_for_pages(inventory.page_count), inspection=inspection)
+    return _plan_prepared(snapshot, operation, policy, _PreparedSource(inventory)), inventory
 
 
 @final
@@ -1214,10 +1217,9 @@ def _plan_strict_bytes(
     source: bytes,
     operation: ColorOperation,
     policy: TransformPolicy,
-    prepared: _PreparedSource | None = None,
+    prepared: _PreparedSource,
 ) -> TransformPlan:
     """Plan a color transformation of an immutable PDF snapshot."""
-    prepared = prepared or _PreparedSource(inspect_bytes(source, policy.inspection))
     inventory = prepared.inventory
     selected_pages, selected = _selected_pages(inventory, policy)
     tally = _Tally()
@@ -1389,12 +1391,17 @@ def plan_bytes(
 ) -> TransformPlan:
     """Plan strict or page-atomic partial edits for an immutable PDF snapshot."""
     selected = policy or TransformPolicy()
+    prepared = _PreparedSource(inspect_bytes(source, selected.inspection))
+    return _plan_prepared(source, operation, selected, prepared)
+
+
+def _plan_prepared(
+    source: bytes,
+    operation: ColorOperation,
+    selected: TransformPolicy,
+    prepared: _PreparedSource,
+) -> TransformPlan:
     strict_policy = replace(selected, allow_partial=False)
-    prepared = (
-        _PreparedSource(inspect_bytes(source, strict_policy.inspection))
-        if selected.allow_partial
-        else None
-    )
     plan = _plan_strict_bytes(source, operation, strict_policy, prepared)
     if not selected.allow_partial:
         return plan

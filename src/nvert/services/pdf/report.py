@@ -1,8 +1,7 @@
 import hashlib
 import json
 import os
-import secrets
-from contextlib import suppress
+from contextlib import ExitStack
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
@@ -14,7 +13,6 @@ from nvert.services.pdf.errors import (
     RejectionCode,
     VerificationError,
 )
-from nvert.services.pdf.inspect import inspect_document
 from nvert.services.pdf.operations import (
     Background,
     ColorOperation,
@@ -27,8 +25,10 @@ from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.publish import (
     PublicationOptions,
     TransformResult,
+    _apply_transform,
+    _PublicationDirectory,
+    _PublicationEntry,
     _publish_bytes,
-    apply_transform,
 )
 from nvert.services.pdf.types import DocumentInventory, ObjectRef
 
@@ -308,13 +308,14 @@ def check_report_destination(
     protected = (source,) if output is None else (source, output)
     if any(destination.resolve() == path.resolve() for path in protected):
         raise PublicationError(RejectionCode.OUTPUT_COLLISION, "report resolves to input or output")
-    if destination.exists():
-        if any(path.exists() and os.path.samefile(destination, path) for path in protected):
-            raise PublicationError(
-                RejectionCode.OUTPUT_COLLISION, "report is linked to input or output"
-            )
-        if not overwrite:
-            raise PublicationError(RejectionCode.OUTPUT_EXISTS, "report already exists")
+    if destination.exists() and any(
+        path.exists() and os.path.samefile(destination, path) for path in protected
+    ):
+        raise PublicationError(
+            RejectionCode.OUTPUT_COLLISION, "report is linked to input or output"
+        )
+    if not overwrite and os.path.lexists(destination):
+        raise PublicationError(RejectionCode.OUTPUT_EXISTS, "report already exists")
 
 
 def write_report(
@@ -326,46 +327,32 @@ def write_report(
     overwrite: bool = False,
 ) -> None:
     """Atomically publish one JSON report on the destination filesystem."""
+    _write_report(_PublicationEntry(destination), payload, source, output, overwrite=overwrite)
+
+
+def _write_report(
+    entry: _PublicationEntry,
+    payload: dict[str, Any],
+    source: Path,
+    output: Path | None,
+    *,
+    overwrite: bool,
+) -> None:
+    destination = entry.path
     check_report_destination(destination, source, output, overwrite=overwrite)
     encoded = (json.dumps(payload, indent=2, sort_keys=True, default=str) + "\n").encode()
 
-    def before_publish(_directory_fd: int) -> None:
-        check_report_destination(destination, source, output, overwrite=overwrite)
-
     try:
-        _publish_bytes(destination, encoded, overwrite, before_publish)
+        parent = destination.parent.stat()
+
+        def before_publish(directory: _PublicationDirectory) -> None:
+            directory.check(destination.parent, parent)
+            check_report_destination(destination, source, output, overwrite=overwrite)
+
+        _publish_bytes(entry, encoded, overwrite, before_publish)
     except OSError as error:
         raise PublicationError(
             RejectionCode.OUTPUT_IO, f"cannot publish report: {error}"
-        ) from error
-
-
-def _backup(path: Path) -> Path | None:
-    if not path.exists():
-        return None
-    for _ in range(10):
-        backup = path.with_name(f".nvert-{secrets.token_hex(16)}.bak")
-        try:
-            os.link(path, backup, follow_symlinks=False)
-        except FileExistsError:
-            continue
-        except OSError as error:
-            raise PublicationError(
-                RejectionCode.OUTPUT_IO, "cannot back up existing output"
-            ) from error
-        return backup
-    raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate output backup")
-
-
-def _restore(path: Path, backup: Path | None) -> None:
-    try:
-        if backup is not None:
-            os.replace(backup, path)
-        else:
-            path.unlink(missing_ok=True)
-    except OSError as error:
-        raise PublicationError(
-            RejectionCode.OUTPUT_IO, "cannot restore output after report failure"
         ) from error
 
 
@@ -378,38 +365,37 @@ def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths 
     *,
     options: PublicationOptions | None = None,
 ) -> TransformResult:
-    """Publish a verified PDF and report, restoring prior files if reporting fails."""
+    """Publish a verified PDF and report with identity-checked rollback."""
     selected = options or PublicationOptions()
     check_report_destination(report_path, source, destination, overwrite=selected.overwrite)
-    output_backup: Path | None = None
-    report_backup: Path | None = None
-    published = False
-    try:
-        if selected.overwrite:
-            output_backup = _backup(destination)
-            report_backup = _backup(report_path)
-        result = apply_transform(source, plan, destination, options=selected)
-        published = True
-        output_inventory = inspect_document(destination, selected.policy)
+    pdf_entry = _PublicationEntry(destination, track_rollback=True)
+    report_entry = _PublicationEntry(report_path, track_rollback=True)
+    with ExitStack() as cleanup:
+        cleanup.callback(pdf_entry.close)
+        cleanup.callback(report_entry.close)
         try:
-            write_report(
-                report_path,
-                transform_report(inventory, plan, result, output_inventory),
-                source,
-                destination,
-                overwrite=selected.overwrite,
-            )
-        except PublicationError as error:
-            raise ReportPublicationError(error.code, str(error)) from error
+            result, output_inventory = _apply_transform(source, plan, pdf_entry, selected)
+            try:
+                _write_report(
+                    report_entry,
+                    transform_report(inventory, plan, result, output_inventory),
+                    source,
+                    destination,
+                    overwrite=selected.overwrite,
+                )
+            except PublicationError as error:
+                raise ReportPublicationError(error.code, str(error)) from error
+        # Roll back published entries on failure or cancellation.
+        except BaseException as error:
+            # A PDF sync failure reports the visible output and its unconfirmed durability.
+            if isinstance(error, PublicationError) and error.published_path is not None:
+                raise
+            failures = [
+                failure for entry in (report_entry, pdf_entry) if (failure := entry.rollback())
+            ]
+            if failures:
+                raise ReportPublicationError(
+                    RejectionCode.OUTPUT_IO, f"{error}. {'; '.join(failures)}"
+                ) from error
+            raise
         return result
-    # Restore both files on ordinary failures and cancellation.
-    except BaseException:
-        if published:
-            _restore(destination, output_backup)
-            _restore(report_path, report_backup)
-        raise
-    finally:
-        for backup in (output_backup, report_backup):
-            if backup is not None:
-                with suppress(FileNotFoundError):
-                    backup.unlink()

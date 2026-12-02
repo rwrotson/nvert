@@ -17,7 +17,7 @@ from nvert.services.pdf.operations import (
     TransformPolicy,
 )
 from nvert.services.pdf.plan_types import PlanBlocker, PlanCounts, TransformPlan
-from nvert.services.pdf.planner import plan_bytes, plan_transform
+from nvert.services.pdf.planner import plan_bytes, plan_transform, plan_transform_with_inventory
 from nvert.services.pdf.publish import (
     PublicationOptions,
     PublicationResult,
@@ -89,6 +89,7 @@ __all__ = [
     "inspect_document",
     "plan_bytes",
     "plan_transform",
+    "plan_transform_with_inventory",
     "validate_decoded_page_spans",
     "validate_page_spans",
     "verify_transform",

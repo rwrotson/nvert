@@ -19,7 +19,9 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 3. An explicit command calls the inspector, planner, and publisher.
    `cli/credentials.py` reads an optional password file or terminal prompt and passes the value
    only through `InspectionPolicy`.
-4. The planner returns an edit plan or blockers. The publisher checks the output independently before atomic publication.
+4. Transform commands read and inventory one bounded source snapshot for page selection, planning,
+   and input metadata in the report. The publisher checks the current input against the planned
+   hash and verifies the output independently before atomic publication.
    With `--pages`, the planner keeps every page in shared-resource routing and edits only selected
    pages; the verifier checks unselected pages against their original colors. With
    `--allow-partial`, page-local blockers remove entire pages before replanning with the same
@@ -29,7 +31,8 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 
 ## Errors and exit codes
 
-`PdfErrorGroup` (`cli/errors.py`) catches `PdfError` and writes a stable diagnostic to stderr. With `--output-format json`, stdout stays empty on error:
+`PdfErrorGroup` (`cli/errors.py`) catches `PdfError` and writes a stable diagnostic to stderr.
+For these errors, `--output-format json` leaves stdout empty and writes the diagnostic as JSON.
 
 ```json
 {"error": {"code": "MALFORMED_INPUT", "message": "..."}}
@@ -40,8 +43,13 @@ import-linter checks these boundaries with `uv run poe lint-imports`; the contra
 | 0 | Complete transformation or verified no-op |
 | 2 | Invalid invocation or destination |
 | 3 | Unsupported or malformed input; no output |
+| 4 | Verified partial output and its report were published |
 | 5 | Verification failure; no output |
 | 6 | I/O or worker failure; no output |
+
+Exit code 4 follows normal result rendering. With `--output-format json`, stdout carries a
+result with `status` set to `partial`. A partial dry run exits with code 0 and reports
+`planned_partial`.
 
 Unexpected exceptions are not caught and keep their traceback.
 
@@ -51,8 +59,8 @@ The engine in `services/pdf/` makes verifiable incremental edits. The CLI comman
 engine.
 
 1. `inspect_bytes` builds an inventory with independent readers (pyHanko and pypdf) and rejects
-   malformed or oversized input. It records embedded signatures, which a published revision no
-   longer covers, and tolerates only byte-checked benign xref quirks (`readers.py`).
+   malformed or oversized input. It records embedded signatures, which cover only their signed
+   revision, and tolerates only byte-checked benign xref quirks (`readers.py`).
 2. `native.interpret_document` runs the C++ interpreter of `nvert-native` in bounded worker
    processes. It returns each page's lexical spans, color instructions, paint uses, and blockers;
    it is the only module that imports `nvert_native`.
@@ -64,9 +72,9 @@ engine.
    applies `Invert`, `Replace`, `SetColor`, or `Background` to the paint uses a `PaintSelector`
    chooses and plans byte patches:
    changed numeric operands, explicit setters for implicit colors, or local set and restore pairs.
-   Any blocker rejects the whole plan with stable codes. Form XObjects, soft-mask groups, Type 3
-   glyphs, and tiling-pattern cells run as invocations of their page; `routing.py` edits a shared
-   stream in place when its uses agree and otherwise routes a use to a clone through a
+   By default, any blocker rejects the whole plan with stable codes. Form XObjects, soft-mask
+   groups, Type 3 glyphs, and tiling-pattern cells run as invocations of their page. `routing.py`
+   edits a shared stream in place when its uses agree and otherwise routes a use to a clone through a
    copy-on-write `/Resources` dictionary.
    `background.py` classifies each page from the interpreter's geometry facts: an explicit
    background is a provable opaque rectangle fill as the first mark, an implicit one is the
@@ -107,10 +115,17 @@ engine.
    `verify_background.py` repeats the background classification independently, so a canvas is
    accepted only on pages that need one and only as an isolated MediaBox fill.
 5. `report.py` serializes inspection, dry-run, rejection, and verified publication records. The
-   publisher returns the verifier's changed-object inventory for the result report. PDF and report
-   files are published individually with temporary files; if reporting fails after PDF publication,
-   the previous output and report are restored. An inspection error before planning produces a
-   rejection report with unverified input facts set to `null` and no parser payload. Span-local
-   planner blockers carry invocation frames from validated native page records. A failed planned
-   publication writes a redacted rejection report only when it cannot replace a previous report;
-   a report-write failure keeps the original transform error and rolls back published files.
+   result report uses the verifier's changed-object list and the candidate inventory checked under
+   `max_output_bytes`. PDF and report files are published individually from synced temporary files
+   in their destination directories. POSIX uses descriptor-relative links or replacements and syncs
+   the directory where supported. Windows uses a same-directory rename for a new file and a
+   replacement for overwrite.
+   If reporting fails, rollback only touches entries the operation published whose identity and
+   parent directory still match. If an overwrite backup cannot be restored, the failure diagnostic
+   identifies the retained backup. A PDF directory sync failure leaves the published PDF visible
+   and reports its path with durability unconfirmed.
+   An inspection error before planning produces a rejection report with unverified input facts set
+   to `null` and no parser payload. Span-local planner blockers carry invocation frames from
+   validated native page records. A failed planned publication can write a redacted rejection report
+   when the report path is unused. If that report write fails, the original transform error remains
+   the diagnostic.

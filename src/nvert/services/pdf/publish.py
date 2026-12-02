@@ -2,23 +2,25 @@ import errno
 import hashlib
 import os
 import secrets
+import stat
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import BinaryIO, Final, Literal
+from typing import BinaryIO, Final, Literal, final
 
 from nvert.services.pdf.errors import InspectionError, PublicationError, RejectionCode
 from nvert.services.pdf.inspect import inspect_bytes, open_regular_input
 from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.types import (
     ContentRevision,
+    DocumentInventory,
     InspectionPolicy,
     ObjectRef,
     VerificationReport,
 )
 from nvert.services.pdf.verify import verify_comment_candidate, verify_content_batch_candidate
-from nvert.services.pdf.verify_transform import verify_transform
+from nvert.services.pdf.verify_transform import _verify_transform_with_inventory
 from nvert.services.pdf.writer import append_comment_revision, append_content_batch_revision
 
 
@@ -52,6 +54,8 @@ def _check_destination(source: Path, destination: Path, overwrite: bool) -> None
 
 # The process umask applies, as for any newly created file.
 _OUTPUT_MODE: Final[int] = 0o666
+_WINDOWS: Final[bool] = os.name == "nt"
+_SNAPSHOT_BLOCK_SIZE: Final[int] = 1024**2
 # Filesystems that cannot sync a directory report one of these after the link already exists.
 _UNSUPPORTED_DIRECTORY_SYNC: Final[frozenset[int]] = frozenset(
     {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
@@ -71,82 +75,227 @@ def _sync_directory(directory_fd: int, destination: Path) -> None:
             ) from error
 
 
-def _publish_bytes(
-    destination: Path,
-    candidate: bytes,
-    overwrite: bool,
-    before_publish: Callable[[int], None],
-) -> None:
-    directory_fd = os.open(destination.parent, os.O_RDONLY | os.O_DIRECTORY)
-    temporary: str | None = None
-    expected_sha256 = hashlib.sha256(candidate).digest()
-    try:
-        for _ in range(10):
-            name = f".nvert-{secrets.token_hex(16)}.tmp"
+def _published_identity(state: os.stat_result) -> tuple[int, int, int, int]:
+    # Linking and unlinking the staging name change ctime.
+    return state.st_dev, state.st_ino, state.st_size, state.st_mtime_ns
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class _PublicationDirectory:
+    path: Path
+    initial: os.stat_result
+    fd: int | None
+
+    @classmethod
+    def open(cls, parent: Path) -> _PublicationDirectory:
+        if _WINDOWS:
+            path = parent.resolve(strict=True)
+            return cls(path, path.stat(), None)
+        fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            return cls(parent, os.fstat(fd), fd)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def name(self, name: str) -> str | Path:
+        return self.path / name if self.fd is None else name
+
+    def check(self, parent: Path, initial: os.stat_result) -> None:
+        try:
+            original = self.path.stat() if self.fd is None else os.fstat(self.fd)
+            current = parent.stat()
+        except OSError as error:
+            raise PublicationError(
+                RejectionCode.OUTPUT_CHANGED, "output directory changed"
+            ) from error
+        identities = {(state.st_dev, state.st_ino) for state in (initial, original, current)}
+        if len(identities) != 1:
+            raise PublicationError(RejectionCode.OUTPUT_CHANGED, "output directory changed")
+
+    def replace(self, source: str, destination: str) -> None:
+        os.replace(
+            self.name(source), self.name(destination), src_dir_fd=self.fd, dst_dir_fd=self.fd
+        )
+
+    def publish_new(self, source: str, destination: str) -> None:
+        try:
+            if self.fd is None:
+                os.rename(self.name(source), self.name(destination))
+            else:
+                os.link(source, destination, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+        except FileExistsError as error:
+            # Another process created the destination after the final check.
+            raise PublicationError(RejectionCode.OUTPUT_EXISTS, "output already exists") from error
+
+    def discard(self, name: str) -> None:
+        if self.fd is None:
             try:
-                descriptor = os.open(
-                    name, os.O_RDWR | os.O_CREAT | os.O_EXCL, _OUTPUT_MODE, dir_fd=directory_fd
-                )
+                self.check(self.path, self.initial)
+            except PublicationError:
+                return
+        with suppress(FileNotFoundError):
+            os.unlink(self.name(name), dir_fd=self.fd)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+
+
+@final
+@dataclass(slots=True)
+class _PublicationEntry:
+    path: Path
+    track_rollback: bool = False
+    directory: _PublicationDirectory | None = None
+    backup: str | None = None
+    published: tuple[int, int, int, int] | None = None
+
+    def prepare(self, directory: _PublicationDirectory, *, overwrite: bool) -> None:
+        self.directory = (
+            directory if directory.fd is None else replace(directory, fd=os.dup(directory.fd))
+        )
+        if not overwrite:
+            return
+        for _ in range(10):
+            backup = f".nvert-{secrets.token_hex(16)}.bak"
+            try:
+                source = directory.name(self.path.name)
+                target = directory.name(backup)
+                if directory.fd is None:
+                    state = os.lstat(source)
+                    if stat.S_ISLNK(state.st_mode):
+                        os.symlink(
+                            os.readlink(source),
+                            target,
+                            target_is_directory=bool(
+                                getattr(state, "st_file_attributes", 0)
+                                & stat.FILE_ATTRIBUTE_DIRECTORY
+                            ),
+                        )
+                    else:
+                        os.link(source, target)
+                else:
+                    os.link(
+                        source,
+                        target,
+                        src_dir_fd=directory.fd,
+                        dst_dir_fd=directory.fd,
+                        follow_symlinks=False,
+                    )
+            except FileNotFoundError:
+                return
             except FileExistsError:
                 continue
-            temporary = name
-            break
-        else:
-            raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate temporary output")
-        with os.fdopen(descriptor, "w+b") as stream:
-            stream.write(candidate)
-            stream.flush()
-            os.fsync(stream.fileno())
-            stream.seek(0)
-            if hashlib.file_digest(stream, "sha256").digest() != expected_sha256:
+            except OSError as error:
                 raise PublicationError(
-                    RejectionCode.PRESERVATION_CHECK_FAILED,
-                    "temporary output differs from verified candidate",
-                )
-        before_publish(directory_fd)
-        if overwrite:
-            os.replace(
-                temporary,
-                destination.name,
-                src_dir_fd=directory_fd,
-                dst_dir_fd=directory_fd,
-            )
-        else:
-            try:
-                os.link(
-                    temporary,
-                    destination.name,
-                    src_dir_fd=directory_fd,
-                    dst_dir_fd=directory_fd,
-                )
-            except FileExistsError as error:
-                # Another process created the destination after the final check.
-                raise PublicationError(
-                    RejectionCode.OUTPUT_EXISTS, "output already exists"
+                    RejectionCode.OUTPUT_IO, f"cannot back up existing output at {self.path}"
                 ) from error
-            os.unlink(temporary, dir_fd=directory_fd)
+            self.backup = backup
+            return
+        raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate output backup")
+
+    def rollback(self) -> str | None:
+        if self.published is None or self.directory is None:
+            return None
+        directory = self.directory
+        published_name = directory.name(self.path.name)
+        try:
+            current = os.stat(published_name, dir_fd=directory.fd, follow_symlinks=False)
+            if _published_identity(current) != self.published:
+                raise PublicationError(RejectionCode.OUTPUT_CHANGED, "published entry changed")
+            directory.check(self.path.parent, directory.initial)
+            if self.backup is None:
+                os.unlink(published_name, dir_fd=directory.fd)
+            else:
+                directory.replace(self.backup, self.path.name)
+                self.backup = None
+        except (OSError, PublicationError) as error:
+            message = f"cannot roll back {self.path}: {error}"
+            if self.backup is not None:
+                backup_path = directory.path / self.backup
+                message += f". Backup retained in the original directory at {backup_path}"
+                self.backup = None
+            return message
+        return None
+
+    def close(self) -> None:
+        if self.directory is None:
+            return
+        try:
+            if self.backup is not None:
+                self.directory.discard(self.backup)
+        finally:
+            self.directory.close()
+
+
+def _allocate_temporary(directory: _PublicationDirectory) -> tuple[str, int]:
+    flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+    for _ in range(10):
+        name = f".nvert-{secrets.token_hex(16)}.tmp"
+        try:
+            descriptor = os.open(directory.name(name), flags, _OUTPUT_MODE, dir_fd=directory.fd)
+        except FileExistsError:
+            continue
+        return name, descriptor
+    raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate temporary output")
+
+
+def _stage_bytes(descriptor: int, candidate: bytes) -> os.stat_result:
+    with os.fdopen(descriptor, "w+b") as stream:
+        expected_sha256 = hashlib.sha256(candidate).digest()
+        stream.write(candidate)
+        stream.flush()
+        os.fsync(stream.fileno())
+        stream.seek(0)
+        if hashlib.file_digest(stream, "sha256").digest() != expected_sha256:
+            raise PublicationError(
+                RejectionCode.PRESERVATION_CHECK_FAILED,
+                "temporary output differs from verified candidate",
+            )
+        return os.fstat(stream.fileno())
+
+
+def _publish_bytes(
+    entry: _PublicationEntry,
+    candidate: bytes,
+    overwrite: bool,
+    before_publish: Callable[[_PublicationDirectory], None],
+) -> None:
+    destination = entry.path
+    directory = _PublicationDirectory.open(destination.parent)
+    temporary: str | None = None
+    try:
+        temporary, descriptor = _allocate_temporary(directory)
+        staged_state = _stage_bytes(descriptor, candidate)
+        before_publish(directory)
+        if entry.track_rollback:
+            entry.prepare(directory, overwrite=overwrite)
+        if directory.fd is None:
+            # Windows can update the staging file's modification time when the writer closes.
+            closed_state = os.lstat(directory.name(temporary))
+            if not os.path.samestat(staged_state, closed_state):
+                temporary = None
+                raise PublicationError(RejectionCode.OUTPUT_CHANGED, "temporary output changed")
+            staged_state = closed_state
+        staged = _published_identity(staged_state) if entry.track_rollback else None
+        if overwrite:
+            directory.replace(temporary, destination.name)
+        else:
+            directory.publish_new(temporary, destination.name)
+        entry.published = staged
+        if not overwrite and directory.fd is not None:
+            os.unlink(temporary, dir_fd=directory.fd)
         temporary = None
-        _sync_directory(directory_fd, destination)
+        if directory.fd is not None:
+            _sync_directory(directory.fd, destination)
     finally:
         try:
             if temporary is not None:
-                with suppress(FileNotFoundError):
-                    os.unlink(temporary, dir_fd=directory_fd)
+                directory.discard(temporary)
         finally:
-            os.close(directory_fd)
-
-
-def _check_destination_parent(
-    destination: Path, directory_fd: int, initial: os.stat_result
-) -> None:
-    try:
-        original = os.fstat(directory_fd)
-        current = destination.parent.stat()
-    except OSError as error:
-        raise PublicationError(RejectionCode.OUTPUT_CHANGED, "output directory changed") from error
-    identities = {(state.st_dev, state.st_ino) for state in (initial, original, current)}
-    if len(identities) != 1:
-        raise PublicationError(RejectionCode.OUTPUT_CHANGED, "output directory changed")
+            directory.close()
 
 
 def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -175,14 +324,18 @@ def _check_snapshot(
 ) -> None:
     _check_identity(source, stream, initial)
     stream.seek(0)
-    current = stream.read(initial.st_size + 1)
-    if len(current) != initial.st_size:
+    digest = hashlib.sha256()
+    # Read at most one extra byte to detect growth.
+    remaining = initial.st_size + 1
+    while remaining and (block := stream.read(min(_SNAPSHOT_BLOCK_SIZE, remaining))):
+        digest.update(block)
+        remaining -= len(block)
+    if remaining != 1:
         raise PublicationError(
             RejectionCode.SOURCE_CHANGED, "input size changed during verification"
         )
-    current_sha256 = hashlib.sha256(current).hexdigest()
     _check_identity(source, stream, initial)
-    if current_sha256 != expected_sha256:
+    if digest.hexdigest() != expected_sha256:
         raise PublicationError(
             RejectionCode.SOURCE_CHANGED, "input bytes changed during verification"
         )
@@ -190,11 +343,12 @@ def _check_snapshot(
 
 def _publish_verified(
     source: Path,
-    destination: Path,
+    entry: _PublicationEntry,
     expected_sha256: str,
     produce: Callable[[bytes, str], bytes],
     options: PublicationOptions,
 ) -> PublicationResult:
+    destination = entry.path
     overwrite = options.overwrite
     policy = options.policy
     _check_destination(source, destination, overwrite)
@@ -220,12 +374,12 @@ def _publish_verified(
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)
 
-            def before_publish(directory_fd: int) -> None:
+            def before_publish(directory: _PublicationDirectory) -> None:
                 _check_snapshot(source, stream, initial, digest)
-                _check_destination_parent(destination, directory_fd, initial_destination_parent)
+                directory.check(destination.parent, initial_destination_parent)
                 _check_destination(source, destination, overwrite)
 
-            _publish_bytes(destination, candidate, overwrite, before_publish)
+            _publish_bytes(entry, candidate, overwrite, before_publish)
     except InspectionError as error:
         if error.code != RejectionCode.INPUT_IO:
             raise
@@ -261,7 +415,9 @@ def publish_comment_probe(
         verify_comment_candidate(original, candidate, edited, policy=limits)
         return candidate
 
-    return _publish_verified(source, destination, expected_sha256, produce, selected)
+    return _publish_verified(
+        source, _PublicationEntry(destination), expected_sha256, produce, selected
+    )
 
 
 def publish_content_revision(
@@ -299,7 +455,9 @@ def publish_content_batch_revision(
         verify_content_batch_candidate(original, candidate, planned, policy=limits)
         return candidate
 
-    return _publish_verified(source, destination, expected_sha256, produce, selected)
+    return _publish_verified(
+        source, _PublicationEntry(destination), expected_sha256, produce, selected
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -320,33 +478,47 @@ def apply_transform(
     options: PublicationOptions | None = None,
 ) -> TransformResult:
     """Write, verify, and atomically publish a planned transformation."""
+    result, _ = _apply_transform(
+        source, plan, _PublicationEntry(destination), options or PublicationOptions()
+    )
+    return result
+
+
+def _apply_transform(
+    source: Path,
+    plan: TransformPlan,
+    entry: _PublicationEntry,
+    options: PublicationOptions,
+) -> tuple[TransformResult, DocumentInventory | None]:
     if plan.rejected:
-        return TransformResult("rejected", plan, None)
-    selected = options or PublicationOptions()
-    limits = selected.policy
+        return TransformResult("rejected", plan, None), None
+    limits = options.policy
     verification: VerificationReport | None = None
+    output_inventory: DocumentInventory | None = None
 
     def produce(original: bytes, digest: str) -> bytes:
-        nonlocal verification
-        if plan.unchanged:
-            verification = verify_transform(original, original, plan, policy=limits)
-            return original
-        candidate = append_content_batch_revision(
-            original,
-            digest,
-            plan.revisions,
-            policy=limits,
-            isolation=plan.isolation,
-            canvases=plan.canvases,
-            object_revisions=plan.object_revisions,
+        nonlocal verification, output_inventory
+        candidate = original
+        if not plan.unchanged:
+            candidate = append_content_batch_revision(
+                original,
+                digest,
+                plan.revisions,
+                policy=limits,
+                isolation=plan.isolation,
+                canvases=plan.canvases,
+                object_revisions=plan.object_revisions,
+            )
+        verification, output_inventory = _verify_transform_with_inventory(
+            original, candidate, plan, limits
         )
-        verification = verify_transform(original, candidate, plan, policy=limits)
         return candidate
 
-    publication = _publish_verified(source, destination, plan.input_sha256, produce, selected)
-    return TransformResult(
+    publication = _publish_verified(source, entry, plan.input_sha256, produce, options)
+    result = TransformResult(
         "partial" if plan.partial else "unchanged" if publication.unchanged else "complete",
         plan,
         publication,
         verification,
     )
+    return result, output_inventory

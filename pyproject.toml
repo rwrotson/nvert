@@ -123,6 +123,7 @@ concurrency = ["multiprocessing"]
 show_missing = true
 skip_covered = false
 fail_under = 95
+precision = 2
 
 
 # MYPY -------------------------------------------------------------------------

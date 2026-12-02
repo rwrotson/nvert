@@ -35,6 +35,8 @@ uv run nvert inspect locked.pdf --password-file ./pdf-password.txt
 uv run nvert inspect locked.pdf --password-prompt
 uv run nvert invert input.pdf
 uv run nvert invert input.pdf -o dark.pdf --images recolor
+uv run nvert invert input.pdf -o selected.pdf --pages 1,3-5
+uv run nvert invert input.pdf -o partial.pdf --allow-partial --report partial.json
 uv run nvert background input.pdf --color '#202020'
 uv run nvert replace input.pdf --from '#FF0000' --to '#E32636'
 uv run nvert set input.pdf --target text --color '#474A51'
@@ -53,8 +55,14 @@ uv run nvert --show-completion
 Images use `--images skip|recolor`; recoloring is verified and unsupported requested edits are rejected.
 The current CLI also supports `--dry-run`, `--report`, `--overwrite`, `--cmyk-profile`, and
 `--cmyk-conversion formula` on relevant color commands. The formula converts DeviceCMYK without a
-source profile approximately and marks the result as approximate. Reports are versioned JSON and cannot overwrite an existing file without
-`--overwrite`. Page selection and partial output remain in development.
+source profile approximately and marks the result as approximate. Reports are versioned JSON.
+Replacing an existing report requires `--overwrite`.
+
+`--pages` takes a comma-separated list of one-based page numbers and inclusive ranges.
+The example selects pages 1, 3, 4, and 5 and keeps every other page in the output unchanged.
+`--allow-partial` requires `--report`. If page-local blockers prevent edits on selected pages,
+nvert leaves those pages unchanged, publishes the verified PDF, and records the skipped pages
+and reasons in the report. The command exits with code 4 when it publishes a partial result.
 
 `--password-file` reads a UTF-8 password, removing one trailing newline;
 `--password-prompt` reads from an interactive terminal. These options are mutually exclusive.
@@ -74,7 +82,7 @@ uv run poe lint         # ruff check .
 uv run poe lint-imports # import-linter layer contracts
 uv run poe typecheck    # mypy (strict: src, tests, docs, native package)
 uv run poe cpp-check    # native format, lint, coverage, sanitizer checks
-uv run poe test         # pytest (parallel, 95% branch coverage enforced)
+uv run poe test         # pytest (parallel, with coverage)
 uv run poe native-test  # rebuild nvert-native and run its binding and worker tests
 uv run poe test-fast    # pytest without coverage, parallel, random order
 uv run poe docs         # properdocs serve
@@ -82,7 +90,13 @@ uv run poe audit        # pip-audit over locked dependencies
 uv run --group qa poe qa-check  # local QA harness checks, not run in CI
 ```
 
-Tests run in parallel and in random order. pytest-randomly prints the seed at the top of the run; reproduce an order-dependent failure with `uv run pytest -p randomly --randomly-seed=<seed>`. `poe test-fast` skips coverage. The local QA corpus run is separate from `qa-check`; use `uv run --group qa poe corpus-run --tier smoke --checks structure,render` after fetching and selecting a corpus.
+Tests run in parallel and in random order. `poe test` enforces 95% combined statement and branch
+coverage with two decimal places. pytest-randomly prints the seed at the top of the run. Reproduce
+an order-dependent failure with `uv run pytest -p randomly --randomly-seed=<seed>`.
+`poe test-fast` skips coverage.
+
+After fetching and selecting a corpus, use `uv run --group qa poe corpus-run --tier smoke --checks structure,render`
+for the local QA corpus run. `qa-check` runs separately.
 
 Or run the tools directly:
 

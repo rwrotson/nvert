@@ -81,6 +81,9 @@ of the linked libraries, licenses, extension, and archives. The Linux wheel uses
 libraries from the build environment. A Windows Server 2022 lane is also configured with
 checksum-verified qpdf and Little CMS source builds and external DLLs. Neither the Linux nor
 Windows lane has yet been observed passing in CI.
+Application archive qualification exercises installed CLI inspection and transformation with
+reports, checks that collisions preserve existing files, and verifies explicit overwrite of both
+the PDF and report.
 The Windows native worker uses a parent wall-clock deadline, sampled process working-set bytes,
 and a job object with a process memory limit. That path has not yet been qualified on Windows.
 On macOS the hard allocation budget is an accounted malloc zone, tested by GoogleTest for every zone

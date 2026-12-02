@@ -1,6 +1,6 @@
 import errno
 import hashlib
-import io
+import json
 import os
 import secrets
 import stat
@@ -8,13 +8,13 @@ from collections.abc import Callable, Iterator
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
-from typing import override
+from typing import BinaryIO, final, override
 
 import pikepdf
 import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 
-from nvert.services.pdf import publish, writer
+from nvert.services.pdf import Invert, plan_bytes, publish, writer
 from nvert.services.pdf.errors import (
     PatchError,
     PublicationError,
@@ -29,6 +29,7 @@ from nvert.services.pdf.publish import (
     publish_content_batch_revision,
     publish_content_revision,
 )
+from nvert.services.pdf.report import publish_reported_transform
 from nvert.services.pdf.types import (
     ContentPatch,
     ContentRevision,
@@ -182,6 +183,47 @@ def test_revision_output_limit_rejects_before_publication(
     assert not result.unchanged
     assert len(destination.read_bytes()) == len(candidate)
     assert destination.read_bytes().startswith(source.read_bytes())
+
+
+def test_reported_transform_uses_output_byte_limit(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"0.25 g 0 0 100 100 re f")
+    original = source.read_bytes()
+    inventory = inspect_bytes(original)
+    plan = plan_bytes(original, Invert())
+    candidate = append_content_batch_revision(
+        original,
+        plan.input_sha256,
+        plan.revisions,
+        isolation=plan.isolation,
+        canvases=plan.canvases,
+        object_revisions=plan.object_revisions,
+    )
+    assert len(candidate) > len(original)
+    destination = tmp_path / "bounded.pdf"
+    report_path = tmp_path / "bounded.json"
+    limits = InspectionPolicy(max_input_bytes=len(original), max_output_bytes=len(candidate))
+    below = PublicationOptions(policy=replace(limits, max_output_bytes=len(candidate) - 1))
+
+    with pytest.raises(WriterError, match="revision output") as caught:
+        publish_reported_transform(source, destination, report_path, inventory, plan, options=below)
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
+    assert not destination.exists()
+    assert not report_path.exists()
+
+    result = publish_reported_transform(
+        source, destination, report_path, inventory, plan, options=PublicationOptions(policy=limits)
+    )
+
+    assert result.status == "complete"
+    assert len(destination.read_bytes()) == len(candidate)
+    output = inspect_bytes(destination.read_bytes())
+    payload = json.loads(report_path.read_text())
+    assert payload["output_sha256"] == output.input_sha256
+    assert payload["effective_versions"]["output"] == output.effective_version
+    assert payload["document_id"]["output"] == list(output.document_id or ())
+    assert payload["linearization"]["output"] == output.linearized
 
 
 def test_identity_patch_publishes_byte_identical_copy(
@@ -441,23 +483,28 @@ def test_publication_accepts_symlink_to_regular_input(
     assert destination.read_bytes() == source.read_bytes()
 
 
+@pytest.mark.parametrize("grow_on_fstat", [1, 2], ids=["on-open", "before-read"])
 def test_publication_rejects_source_growth_during_initial_read(
-    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    grow_on_fstat: int,
 ) -> None:
     source = make_pdf()
     destination = tmp_path / "output.pdf"
     original = source.read_bytes()
     inode = source.stat().st_ino
     real_fstat = os.fstat
-    grown = False
+    source_stats = 0
 
     def grow_after_fstat(descriptor: int) -> os.stat_result:
-        nonlocal grown
+        nonlocal source_stats
         state = real_fstat(descriptor)
-        if state.st_ino == inode and not grown:
-            grown = True
-            with source.open("ab") as stream:
-                stream.write(b"xx")
+        if state.st_ino == inode:
+            source_stats += 1
+            if source_stats == grow_on_fstat:
+                with source.open("ab") as stream:
+                    stream.write(b"xx")
         return state
 
     options = PublicationOptions(policy=InspectionPolicy(max_input_bytes=len(original) + 1))
@@ -467,7 +514,7 @@ def test_publication_rejects_source_growth_during_initial_read(
             source, destination, hashlib.sha256(original).hexdigest(), None, options=options
         )
 
-    assert grown
+    assert source.read_bytes() == original + b"xx"
     assert error.value.code == "RESOURCE_LIMIT"
     assert not destination.exists()
     assert not list(tmp_path.glob(".nvert-*.tmp"))
@@ -748,6 +795,140 @@ def test_output_created_before_link_is_reported_as_existing(
     assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
+@pytest.mark.parametrize("operation", ["rename", "replace", "collision"])
+def test_windows_publication_commits_synced_staged_bytes(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operation: str
+) -> None:
+    monkeypatch.setattr(publish, "_WINDOWS", True)
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    data = source.read_bytes()
+    overwrite = operation == "replace"
+    if overwrite:
+        destination.write_bytes(b"previous output")
+    real_fsync, real_replace = os.fsync, os.replace
+    synced: list[os.stat_result] = []
+    commits: list[str] = []
+
+    def sync(fd: int) -> None:
+        synced.append(os.fstat(fd))
+        real_fsync(fd)
+
+    def commit(staged: Path, target: Path, *, replace_existing: bool) -> None:
+        assert staged.parent == target.parent == tmp_path.resolve()
+        assert os.path.samestat(synced[0], staged.stat())
+        assert staged.read_bytes() == data
+        commits.append("replace" if replace_existing else "rename")
+        if operation == "collision":
+            target.write_bytes(b"other writer")
+            raise FileExistsError
+        assert target.exists() == replace_existing
+        real_replace(staged, target)
+
+    def rename_without_overwrite(staged: Path, target: Path) -> None:
+        commit(staged, target, replace_existing=False)
+
+    def replace_output(
+        staged: Path, target: Path, *, src_dir_fd: int | None, dst_dir_fd: int | None
+    ) -> None:
+        assert src_dir_fd is dst_dir_fd is None
+        commit(staged, target, replace_existing=True)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    monkeypatch.setattr(os, "rename", rename_without_overwrite)
+    monkeypatch.setattr(os, "replace", replace_output)
+    options = PublicationOptions(overwrite=overwrite)
+    if operation == "collision":
+        with pytest.raises(PublicationError) as error:
+            publish_comment_probe(source, destination, _hash(source), None, options=options)
+        assert error.value.code == RejectionCode.OUTPUT_EXISTS
+        assert destination.read_bytes() == b"other writer"
+    else:
+        publish_comment_probe(source, destination, _hash(source), None, options=options)
+        assert destination.read_bytes() == data
+    assert commits == ["replace" if overwrite else "rename"]
+    assert len(synced) == 1
+    assert not list(tmp_path.glob(".nvert-*"))
+
+
+def test_windows_publication_leaves_replaced_staging_entry_untouched(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    destination = tmp_path / "output.pdf"
+    other = tmp_path / "other.pdf"
+    other.write_bytes(b"other writer")
+    stage_bytes = publish._stage_bytes
+
+    def replace_staging_entry(descriptor: int, candidate: bytes) -> os.stat_result:
+        state = stage_bytes(descriptor, candidate)
+        (staged,) = tmp_path.glob(".nvert-*.tmp")
+        other.replace(staged)
+        return state
+
+    monkeypatch.setattr(publish, "_WINDOWS", True)
+    monkeypatch.setattr(publish, "_stage_bytes", replace_staging_entry)
+
+    with pytest.raises(PublicationError, match="temporary output changed") as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == RejectionCode.OUTPUT_CHANGED
+    (staged,) = tmp_path.glob(".nvert-*.tmp")
+    assert staged.read_bytes() == b"other writer"
+    assert not destination.exists()
+
+
+def test_windows_cleanup_leaves_replacement_directory_untouched(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf()
+    parent = tmp_path / "out"
+    moved = tmp_path / "moved"
+    parent.mkdir()
+    destination = parent / "output.pdf"
+    stage_bytes = publish._stage_bytes
+
+    def replace_parent(descriptor: int, candidate: bytes) -> os.stat_result:
+        state = stage_bytes(descriptor, candidate)
+        (staged,) = parent.glob(".nvert-*.tmp")
+        parent.rename(moved)
+        parent.mkdir()
+        staged.write_bytes(b"other writer")
+        return state
+
+    monkeypatch.setattr(publish, "_WINDOWS", True)
+    monkeypatch.setattr(publish, "_stage_bytes", replace_parent)
+
+    with pytest.raises(PublicationError, match="output directory changed") as error:
+        publish_comment_probe(source, destination, _hash(source), None)
+
+    assert error.value.code == RejectionCode.OUTPUT_CHANGED
+    (staged,) = parent.iterdir()
+    assert staged.read_bytes() == b"other writer"
+    assert (moved / staged.name).read_bytes() == source.read_bytes()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX opens a directory descriptor")
+def test_directory_descriptor_is_closed_if_initial_stat_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_fstat = os.fstat
+    descriptors: list[int] = []
+
+    def fail_stat(descriptor: int) -> os.stat_result:
+        descriptors.append(descriptor)
+        raise OSError(errno.EIO, "cannot stat directory")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", fail_stat)
+        with pytest.raises(OSError, match="cannot stat directory"):
+            publish._PublicationDirectory.open(tmp_path)
+
+    (descriptor,) = descriptors
+    with pytest.raises(OSError, match=rf"\[Errno {errno.EBADF}\]"):
+        real_fstat(descriptor)
+
+
 def test_write_failure_cleans_temporary_output(
     make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -958,31 +1139,51 @@ def test_removed_output_directory_during_write_is_rejected(
     assert not list(moved_directory.iterdir())
 
 
-class _AlteredRead(io.BufferedReader):
-    """Return altered bytes while keeping the real descriptor and its stat identity."""
+@final
+class _SnapshotRead(BytesIO):
+    """Supply test bytes with the real input descriptor and enforce bounded reads."""
 
-    def __init__(self, path: Path, data: bytes) -> None:
-        super().__init__(io.FileIO(path, "rb"))
-        self._data = data
+    def __init__(self, stream: BinaryIO, data: bytes) -> None:
+        super().__init__(data)
+        self._stream = stream
+
+    @override
+    def fileno(self) -> int:
+        return self._stream.fileno()
 
     @override
     def read(self, size: int | None = -1, /) -> bytes:
-        return self._data
+        assert size is not None
+        assert 0 < size <= 1024**2
+        return super().read(size)
+
+
+def test_snapshot_hash_accepts_unchanged_multiblock_input(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    data = b"A" * (1024**2) + b"\n"
+    source.write_bytes(data)
+    with source.open("rb") as original, _SnapshotRead(original, data) as stream:
+        initial = os.fstat(stream.fileno())
+        stream.seek(1)
+
+        publish._check_snapshot(source, stream, initial, hashlib.sha256(data).hexdigest())
 
 
 @pytest.mark.parametrize(
     ("alter", "message"),
     [
         (lambda data: data[:-1], "input size changed"),
+        (lambda data: data + b"X", "input size changed"),
         (lambda data: data[:-1] + b"X", "input bytes changed"),
     ],
 )
 def test_snapshot_rejects_bytes_changed_without_stat_change(
-    make_pdf: Callable[..., Path], alter: Callable[[bytes], bytes], message: str
+    tmp_path: Path, alter: Callable[[bytes], bytes], message: str
 ) -> None:
-    source = make_pdf()
-    data = source.read_bytes()
-    with _AlteredRead(source, alter(data)) as stream:
+    source = tmp_path / "source.pdf"
+    data = b"A" * (1024**2) + b"\n"
+    source.write_bytes(data)
+    with source.open("rb") as original, _SnapshotRead(original, alter(data)) as stream:
         initial = os.fstat(stream.fileno())
 
         with pytest.raises(PublicationError, match=message) as error:

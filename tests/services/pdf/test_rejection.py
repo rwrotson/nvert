@@ -2,20 +2,11 @@ import hashlib
 import re
 from collections.abc import Callable
 from dataclasses import asdict
-from datetime import UTC, datetime, timedelta
 from io import BytesIO
 from pathlib import Path
-from typing import cast
 
 import pikepdf
 import pytest
-from cryptography import x509
-from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import pkcs12
-from cryptography.x509.oid import NameOID
-from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
-from pyhanko.sign import fields, signers
 
 from nvert.services.pdf import Invert, apply_transform, inspect_document, plan_transform
 from nvert.services.pdf.annotations import _unlocked
@@ -30,45 +21,6 @@ from nvert.services.pdf.types import ObjectRef, ObjectRevision, SignatureInvento
 from nvert.services.pdf.writer import append_comment_revision
 
 
-def _signed_pdf(source: bytes, *, certify: bool = False, lock: bool = False) -> bytes:
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test signer")])
-    now = datetime.now(UTC)
-    certificate = (
-        x509.CertificateBuilder()
-        .subject_name(name)
-        .issuer_name(name)
-        .public_key(key.public_key())
-        .serial_number(x509.random_serial_number())
-        .not_valid_before(now - timedelta(days=1))
-        .not_valid_after(now + timedelta(days=1))
-        .sign(key, hashes.SHA256())
-    )
-    pkcs12_data = pkcs12.serialize_key_and_certificates(
-        b"test", key, certificate, None, serialization.NoEncryption()
-    )
-    signer = signers.SimpleSigner.load_pkcs12_data(pkcs12_data, other_certs=[])
-    writer = IncrementalPdfFileWriter(BytesIO(source))
-    if lock:
-        fields.append_signature_field(
-            writer,
-            fields.SigFieldSpec(
-                "Signature1",
-                field_mdp_spec=fields.FieldMDPSpec(action=fields.FieldMDPAction.ALL),
-            ),
-        )
-    output = signers.sign_pdf(
-        writer,
-        signers.PdfSignatureMetadata(
-            field_name="Signature1",
-            certify=certify,
-            docmdp_permissions=fields.MDPPerm.NO_CHANGES if certify else fields.MDPPerm.FILL_FORMS,
-        ),
-        signer,
-    )
-    return cast(BytesIO, output).getvalue()
-
-
 @pytest.mark.parametrize(
     ("certify", "lock", "expected"),
     [
@@ -79,15 +31,15 @@ def _signed_pdf(source: bytes, *, certify: bool = False, lock: bool = False) -> 
 )
 def test_signed_input_is_published_after_its_signed_revision(
     make_pdf: Callable[..., Path],
-    tmp_path: Path,
     certify: bool,
     lock: bool,
     expected: SignatureInventory,
+    sign_pdf: Callable[..., bytes],
 ) -> None:
     source = make_pdf(b"1 0 0 rg 0 0 20 20 re f\n")
-    source.write_bytes(_signed_pdf(source.read_bytes(), certify=certify, lock=lock))
+    source.write_bytes(sign_pdf(source.read_bytes(), certify=certify, lock=lock))
     original = source.read_bytes()
-    destination = tmp_path / "signed-output.pdf"
+    destination = source.with_name("signed-output.pdf")
 
     inventory = inspect_document(source)
     plan = plan_transform(source, Invert(canvas="preserve"))

@@ -154,12 +154,24 @@ def _site_packages(environment: Path) -> Path:
 
 def _qualify_inspection(console: Path, root: Path, variables: dict[str, str]) -> Path:
     sample = root / "sample.pdf"
+    report = root / "inspection.json"
     _sample_pdf(sample)
     inspection = json.loads(
-        _run([str(console), "-f", "json", "inspect", str(sample)], root, variables).stdout
+        _run(
+            [str(console), "-f", "json", "inspect", str(sample), "--report", str(report)],
+            root,
+            variables,
+        ).stdout
     )
     if inspection["page_count"] != 1 or inspection["input_sha256"] != _sha256(sample):
         raise RuntimeError("installed CLI failed PDF inspection")
+    inspection_report = json.loads(report.read_text())
+    if (
+        inspection_report["kind"] != "inspection"
+        or inspection_report["input_sha256"] != inspection["input_sha256"]
+        or inspection_report["inventory"]["page_count"] != inspection["page_count"]
+    ):
+        raise RuntimeError("installed CLI failed inspection reporting")
     return sample
 
 
@@ -195,6 +207,50 @@ def _qualify_commands(
             raise RuntimeError(f"installed {name} command did not complete")
         _verify_publication(sample, output, report)
     return [name for name, _ in commands]
+
+
+def _qualify_destination_handling(
+    console: Path, root: Path, variables: dict[str, str], sample: Path
+) -> None:
+    output = root / "collision.pdf"
+    report = root / "collision.json"
+    command = [
+        str(console),
+        "-f",
+        "json",
+        "invert",
+        str(sample),
+        "--canvas",
+        "preserve",
+        "-o",
+        str(output),
+        "--report",
+        str(report),
+    ]
+    previous_pdf = b"previous PDF bytes\r\n\x1a"
+    previous_report = b"previous report bytes\r\n\x1a"
+    for existing, content, other in (
+        (output, previous_pdf, report),
+        (report, previous_report, output),
+    ):
+        existing.write_bytes(content)
+        refused = _run(command, root, variables, expected_code=2)
+        if (
+            json.loads(refused.stderr)["error"]["code"] != "OUTPUT_EXISTS"
+            or existing.read_bytes() != content
+            or (other == output and other.exists())
+        ):
+            raise RuntimeError(f"installed CLI failed collision handling at {existing.name}")
+        existing.unlink()
+
+    output.write_bytes(previous_pdf)
+    report.write_bytes(previous_report)
+    response = _run([*command, "--overwrite"], root, variables)
+    if json.loads(response.stdout)["status"] != "complete":
+        raise RuntimeError("installed CLI failed to overwrite the previous PDF and report")
+    _verify_publication(sample, output, report)
+    if list(root.glob(".nvert-*")):
+        raise RuntimeError("installed CLI left staging files or overwrite backups")
 
 
 def _qualify_dry_run(console: Path, root: Path, variables: dict[str, str], sample: Path) -> None:
@@ -324,6 +380,7 @@ def _qualify(
 
     sample = _qualify_inspection(console, root, variables)
     verified_commands = _qualify_commands(console, root, variables, sample)
+    _qualify_destination_handling(console, root, variables, sample)
     _qualify_dry_run(console, root, variables, sample)
     partial = _qualify_partial(console, root, variables)
     _qualify_rejection(console, root, variables, partial)
@@ -336,6 +393,8 @@ def _qualify(
         "native_version": locations["native_version"],
         "inspect": "passed",
         "verified_commands": verified_commands,
+        "collision": "passed",
+        "overwrite": "passed",
         "dry_run": "passed",
         "partial_publication": "passed",
         "strict_rejection": "passed",

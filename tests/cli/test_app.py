@@ -1,6 +1,10 @@
+import errno
 import hashlib
 import json
 import os
+import stat
+import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -9,8 +13,19 @@ import pytest
 from typer.testing import CliRunner
 
 import nvert.cli.commands.pdf as pdf_commands
+import nvert.services.pdf.planner as planner_module
+import nvert.services.pdf.publish as publish_module
 import nvert.services.pdf.report as report_module
 from nvert.cli.app import app
+from nvert.services.pdf import (
+    ColorOperation,
+    DocumentInventory,
+    InspectionPolicy,
+    TransformPlan,
+    TransformPolicy,
+    inspect_bytes,
+    plan_transform_with_inventory,
+)
 from nvert.services.pdf.errors import (
     InspectionError,
     PdfError,
@@ -19,6 +34,7 @@ from nvert.services.pdf.errors import (
     VerificationError,
     WriterError,
 )
+from nvert.services.pdf.inspect import read_input_snapshot
 
 runner = CliRunner()
 type PdfFactory = Callable[..., Path]
@@ -74,6 +90,94 @@ def test_dry_run_does_not_publish_pdf(sample_pdf: Path) -> None:
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["status"] == "planned"
     assert not sample_pdf.with_name("sample_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+@pytest.mark.parametrize("with_report", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    [
+        pytest.param((["invert", "--canvas", "preserve"], "complete"), id="changed"),
+        pytest.param(
+            (["replace", "--from", "#FF0000", "--to", "#00FF00"], "unchanged"),
+            id="no-op",
+        ),
+        pytest.param((["invert", "--canvas", "preserve", "--dry-run"], "planned"), id="dry-run"),
+    ],
+)
+def test_transform_reports_signature_status(
+    sample_pdf: Path,
+    sign_pdf: Callable[[bytes], bytes],
+    case: tuple[list[str], str],
+    output_format: str,
+    *,
+    with_report: bool,
+) -> None:
+    original = sign_pdf(sample_pdf.read_bytes())
+    sample_pdf.write_bytes(original)
+    destination = sample_pdf.with_name("out.pdf")
+    report = sample_pdf.with_name("report.json")
+    operation, status = case
+    command, *options = operation
+    result = runner.invoke(
+        app,
+        [
+            "--output-format",
+            output_format,
+            command,
+            str(sample_pdf),
+            "--output",
+            str(destination),
+            *options,
+            *(["--report", str(report)] if with_report else []),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    if status == "planned":
+        assert not destination.exists()
+    else:
+        published = destination.read_bytes()
+        assert published.startswith(original)
+        assert (published == original) == (status == "unchanged")
+    if output_format == "json":
+        payload = json.loads(result.stdout)
+        assert payload["status"] == status
+        assert payload["signatures_invalidated"] is (status == "complete")
+    else:
+        message = " ".join(result.stdout.split())
+        assert ("signatures no longer cover the output" in message) == (status == "complete")
+    if with_report:
+        report_payload = json.loads(report.read_text())
+        assert report_payload["status"] == status
+        assert report_payload["signatures"]["count"] == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
+def test_transform_rejects_fifo_without_writer(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    os.mkfifo(source)
+
+    result = subprocess.run(  # noqa: S603 - runs the current interpreter with fixed code
+        [
+            sys.executable,
+            "-c",
+            "from nvert.main import main; main()",
+            "--output-format",
+            "json",
+            "invert",
+            str(source),
+        ],
+        capture_output=True,
+        check=False,
+        env={**os.environ, "NVERT_LOG__DIR": str(tmp_path)},
+        text=True,
+        timeout=5,
+    )
+
+    assert result.returncode == 6, result.stderr
+    assert json.loads(result.stderr)["error"]["code"] == "INPUT_IO"
+    assert not (tmp_path / "input_inverted.pdf").exists()
 
 
 def test_page_range_publishes_only_selected_page_with_report(tmp_path: Path) -> None:
@@ -516,16 +620,32 @@ def test_existing_output_requires_overwrite(sample_pdf: Path, tmp_path: Path) ->
     assert destination.read_bytes().startswith(sample_pdf.read_bytes())
 
 
-def test_invalid_color_is_usage_error(sample_pdf: Path) -> None:
-    result = runner.invoke(app, ["set", str(sample_pdf), "--color", "red"])
+@pytest.mark.parametrize(
+    "color",
+    [
+        "red",
+        "123456",
+        "#abc",
+        "#1234567",
+        "#12 34 ",
+        "#12\t34\t",
+        "#123456\n",
+        "#ZZZZZZ",
+        pytest.param("#\uff1112345", id="fullwidth-digit"),
+    ],
+)
+def test_invalid_color_is_usage_error(sample_pdf: Path, color: str) -> None:
+    result = runner.invoke(app, ["set", str(sample_pdf), "--color", color])
     assert result.exit_code == 2
     assert "#RRGGBB" in result.output
+    assert not sample_pdf.with_name("sample_set.pdf").exists()
 
 
-def test_invalid_hex_digits_are_usage_error(sample_pdf: Path) -> None:
-    result = runner.invoke(app, ["set", str(sample_pdf), "--color", "#ZZZZZZ"])
-    assert result.exit_code == 2
-    assert "#RRGGBB" in result.output
+@pytest.mark.parametrize("color", ["#a1b2c3", "#A1B2C3"])
+def test_hex_color_accepts_either_letter_case(sample_pdf: Path, color: str) -> None:
+    result = runner.invoke(app, ["set", str(sample_pdf), "--color", color])
+    assert result.exit_code == 0, result.output
+    assert sample_pdf.with_name("sample_set.pdf").is_file()
 
 
 def test_old_implicit_invocation_is_not_accepted(sample_pdf: Path) -> None:
@@ -705,7 +825,7 @@ def test_early_worker_failure_report_omits_error_payload(
     def reject(*_args: object, **_kwargs: object) -> None:
         raise InspectionError(RejectionCode.NATIVE_WORKER_FAILED, "private parser payload")
 
-    monkeypatch.setattr(pdf_commands, "plan_transform", reject)
+    monkeypatch.setattr(planner_module, "interpret_document", reject)
     report = tmp_path / "failure.json"
     result = runner.invoke(app, ["invert", str(sample_pdf), *options, "--report", str(report)])
 
@@ -725,7 +845,7 @@ def test_early_failure_report_hashes_supplied_profile(
     def reject(*_args: object, **_kwargs: object) -> None:
         raise InspectionError(RejectionCode.NATIVE_WORKER_FAILED, "worker failed")
 
-    monkeypatch.setattr(pdf_commands, "plan_transform", reject)
+    monkeypatch.setattr(planner_module, "interpret_document", reject)
     profile = tmp_path / "profile.icc"
     profile.write_bytes(b"private profile bytes")
     report = tmp_path / "failure.json"
@@ -771,7 +891,7 @@ def test_publication_failure_writes_redacted_report(
     def fail(*_args: object, **_kwargs: object) -> None:
         raise error
 
-    monkeypatch.setattr(report_module, "apply_transform", fail)
+    monkeypatch.setattr(report_module, "_apply_transform", fail)
     result = runner.invoke(
         app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
     )
@@ -796,15 +916,14 @@ def test_published_output_sync_failure_is_explicit_in_cli_and_report(
     destination = tmp_path / "dark.pdf"
     report = tmp_path / "failure.json"
 
-    def fail(*_args: object, **_kwargs: object) -> None:
-        destination.write_bytes(sample_pdf.read_bytes())
-        raise PublicationError(
-            RejectionCode.OUTPUT_IO,
-            f"output published at {destination}; durability is unconfirmed",
-            published_path=destination,
-        )
+    fsync = os.fsync
 
-    monkeypatch.setattr(report_module, "apply_transform", fail)
+    def fail_pdf_sync(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode) and not report.exists():
+            raise OSError(errno.EIO, "PDF directory sync failed")
+        fsync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", fail_pdf_sync)
     result = runner.invoke(
         app,
         [
@@ -820,7 +939,7 @@ def test_published_output_sync_failure_is_explicit_in_cli_and_report(
     )
 
     assert result.exit_code == 6
-    assert destination.exists()
+    assert destination.read_bytes().startswith(sample_pdf.read_bytes())
     assert json.loads(result.stderr)["error"]["published_path"] == str(destination)
     assert json.loads(result.stderr)["error"]["durability_unconfirmed"] is True
     assert (
@@ -839,7 +958,7 @@ def test_publication_failure_preserves_previous_report(
     def fail(*_args: object, **_kwargs: object) -> None:
         raise VerificationError("candidate rejected", check="paint_contract")
 
-    monkeypatch.setattr(report_module, "apply_transform", fail)
+    monkeypatch.setattr(report_module, "_apply_transform", fail)
     result = runner.invoke(
         app,
         [
@@ -869,7 +988,7 @@ def test_failed_rejection_report_does_not_mask_verifier_error(
     def fail_report(*_args: object, **_kwargs: object) -> None:
         raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
 
-    monkeypatch.setattr(report_module, "apply_transform", fail_transform)
+    monkeypatch.setattr(report_module, "_apply_transform", fail_transform)
     monkeypatch.setattr(pdf_commands, "write_report", fail_report)
     result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
 
@@ -878,22 +997,64 @@ def test_failed_rejection_report_does_not_mask_verifier_error(
     assert not report.exists()
 
 
-def test_inventory_failure_after_planning_writes_early_report(
-    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_transform_uses_planned_snapshot_after_input_replacement(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, dry_run: bool
 ) -> None:
-    report = tmp_path / "failure.json"
+    original = sample_pdf.read_bytes()
+    replacement = tmp_path / "replacement.pdf"
+    with pikepdf.new() as pdf:
+        pdf.add_blank_page()
+        pdf.add_blank_page()
+        pdf.save(replacement, force_version="1.7")
+    replacement_bytes = replacement.read_bytes()
 
-    def fail_inspection(*_args: object, **_kwargs: object) -> None:
-        raise InspectionError(RejectionCode.SOURCE_CHANGED, "private input detail")
+    reads = 0
+    inspections = 0
 
-    monkeypatch.setattr(pdf_commands, "inspect_document", fail_inspection)
-    result = runner.invoke(app, ["invert", str(sample_pdf), "--report", str(report)])
+    def count_read(source: Path, policy: InspectionPolicy) -> bytes:
+        nonlocal reads
+        reads += 1
+        return read_input_snapshot(source, policy)
 
-    assert result.exit_code == 6
+    def count_inspection(source: bytes, policy: InspectionPolicy) -> DocumentInventory:
+        nonlocal inspections
+        inspections += 1
+        return inspect_bytes(source, policy)
+
+    def replace_after_planning(
+        source: Path,
+        operation: ColorOperation,
+        inspection: InspectionPolicy,
+        *,
+        policy_for_pages: Callable[[int], TransformPolicy],
+    ) -> tuple[TransformPlan, DocumentInventory]:
+        planned = plan_transform_with_inventory(
+            source, operation, inspection, policy_for_pages=policy_for_pages
+        )
+        replacement.replace(source)
+        return planned
+
+    monkeypatch.setattr(planner_module, "read_input_snapshot", count_read)
+    monkeypatch.setattr(planner_module, "inspect_bytes", count_inspection)
+    monkeypatch.setattr(pdf_commands, "plan_transform_with_inventory", replace_after_planning)
+    report = tmp_path / "result.json"
+    options = ["--dry-run"] if dry_run else []
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "--pages", "1", "--report", str(report), *options]
+    )
+
+    assert result.exit_code == (0 if dry_run else 6), result.output
+    assert reads == inspections == 1
     payload = json.loads(report.read_text())
-    assert payload["status"] == "rejected"
-    assert payload["diagnostics"][0]["code"] == "SOURCE_CHANGED"
-    assert "private input detail" not in report.read_text()
+    assert payload["input_sha256"] == hashlib.sha256(original).hexdigest()
+    assert payload["effective_versions"]["input"] != "1.7"
+    assert payload["policy"]["pages"] == [1]
+    assert payload["status"] == ("planned" if dry_run else "rejected")
+    if not dry_run:
+        assert payload["diagnostics"][0]["code"] == "SOURCE_CHANGED"
+        assert "SOURCE_CHANGED" in result.stderr
+    assert sample_pdf.read_bytes() == replacement_bytes
     assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
 
@@ -906,7 +1067,7 @@ def test_report_failure_removes_new_pdf(
     def fail(*_args: object, **_kwargs: object) -> None:
         raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
 
-    monkeypatch.setattr(report_module, "write_report", fail)
+    monkeypatch.setattr(report_module, "_write_report", fail)
     result = runner.invoke(
         app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
     )
@@ -915,9 +1076,11 @@ def test_report_failure_removes_new_pdf(
     assert not report.exists()
 
 
+@pytest.mark.parametrize("windows", [False, True])
 def test_report_failure_restores_overwritten_files(
-    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, windows: bool
 ) -> None:
+    monkeypatch.setattr(publish_module, "_WINDOWS", windows or os.name == "nt")
     destination = tmp_path / "dark.pdf"
     report = tmp_path / "result.json"
     destination.write_bytes(b"old PDF")
@@ -926,7 +1089,7 @@ def test_report_failure_restores_overwritten_files(
     def fail(*_args: object, **_kwargs: object) -> None:
         raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
 
-    monkeypatch.setattr(report_module, "write_report", fail)
+    monkeypatch.setattr(report_module, "_write_report", fail)
     result = runner.invoke(
         app,
         [
@@ -943,6 +1106,120 @@ def test_report_failure_restores_overwritten_files(
     assert destination.read_bytes() == b"old PDF"
     assert report.read_text() == "old report"
     assert list(tmp_path.glob(".nvert-*.bak")) == []
+
+
+def test_report_link_collision_keeps_concurrent_report(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    link = os.link
+
+    def race_link(source_name: str, target_name: str, *, src_dir_fd: int, dst_dir_fd: int) -> None:
+        if target_name == report.name:
+            report.write_text("concurrent report")
+        link(source_name, target_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "link", race_link)
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
+    )
+
+    assert "OUTPUT_EXISTS" in result.stderr
+    assert not destination.exists()
+    assert report.read_text() == "concurrent report"
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+
+
+@pytest.mark.parametrize("swap", ["entry", "parent"])
+@pytest.mark.parametrize("windows", [False, True])
+def test_report_failure_skips_rollback_if_pdf_destination_changed(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap: str, *, windows: bool
+) -> None:
+    monkeypatch.setattr(publish_module, "_WINDOWS", windows or os.name == "nt")
+    output_dir = tmp_path / "output"
+    output_dir.mkdir()
+    destination = output_dir / "dark.pdf"
+    moved_dir = tmp_path / "original-output"
+    report = tmp_path / "result.json"
+
+    def race_report(*_args: object, **_kwargs: object) -> None:
+        if swap == "parent":
+            output_dir.rename(moved_dir)
+            output_dir.mkdir()
+            destination.write_bytes(b"concurrent PDF")
+        else:
+            replacement = tmp_path / "concurrent.pdf"
+            replacement.write_bytes(b"concurrent PDF")
+            replacement.replace(destination)
+        raise PublicationError(RejectionCode.OUTPUT_IO, "report write failed")
+
+    monkeypatch.setattr(report_module, "_write_report", race_report)
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "-o", str(destination), "--report", str(report)]
+    )
+
+    assert result.exit_code == 6
+    assert "cannot roll back" in result.stderr
+    assert destination.read_bytes() == b"concurrent PDF"
+    if swap == "parent":
+        assert (moved_dir / destination.name).read_bytes().startswith(sample_pdf.read_bytes())
+    assert not report.exists()
+
+
+@pytest.mark.parametrize("fail_restore", [False, True])
+def test_report_sync_failure_restores_published_entries(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, fail_restore: bool
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.symlink_to("missing.pdf")
+    report.symlink_to("missing.json")
+    fsync = os.fsync
+    replace = os.replace
+
+    def fail_report_sync(descriptor: int) -> None:
+        if stat.S_ISDIR(os.fstat(descriptor).st_mode) and report.is_file():
+            raise OSError(errno.EIO, "report directory sync failed")
+        fsync(descriptor)
+
+    def replace_unless_restoring_report(
+        source_name: str, target_name: str, *, src_dir_fd: int, dst_dir_fd: int
+    ) -> None:
+        if fail_restore and target_name == report.name and source_name.endswith(".bak"):
+            raise OSError(errno.EACCES, "cannot restore report")
+        replace(source_name, target_name, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    monkeypatch.setattr(os, "fsync", fail_report_sync)
+    monkeypatch.setattr(os, "replace", replace_unless_restoring_report)
+    result = runner.invoke(
+        app,
+        [
+            "--output-format",
+            "json",
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+    )
+
+    assert result.exit_code == 6
+    assert destination.readlink() == Path("missing.pdf")
+    diagnostic = json.loads(result.stderr)["error"]
+    assert "directory sync failed" in diagnostic["message"]
+    backups = list(tmp_path.glob(".nvert-*.bak"))
+    if fail_restore:
+        (backup,) = backups
+        assert backup.readlink() == Path("missing.json")
+        assert str(backup) in diagnostic["message"]
+        assert json.loads(report.read_text())["status"] == "complete"
+    else:
+        assert not backups
+        assert report.readlink() == Path("missing.json")
 
 
 def test_report_directory_failure_removes_published_pdf(sample_pdf: Path, tmp_path: Path) -> None:

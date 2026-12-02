@@ -808,10 +808,10 @@ runs structural checks only.
 | Local render qualification | Synthetic render suite and harness self-tests (Section 9.7); smoke external corpus (Section 9.8); five-engine rendering on macOS; bounded fuzzing; repeated-update and resource-limit tests. Run before each stage boundary that changes output. |
 | Release | Full supported-feature matrix; macOS/Linux/Windows wheels; Python 3.14; lowest supported dependencies; PDFKit and Acrobat/manual viewer checks. Before tagging, run local render qualification on the full external corpus and the local books; record only counts and engine identities in this document. |
 
-Keep the existing 95% Python branch-coverage gate. Track native coverage separately; Python
-coverage must not be represented as coverage of the C++ engine. Do not reduce existing checks or
-import boundaries to accommodate the new engine. Expensive renderer/fuzz suites need dedicated
-jobs with explicit time limits, separate from the ordinary 30-second unit-test limit.
+Keep the existing 95% combined Python statement and branch coverage gate. Track C++ coverage
+separately. Do not reduce existing checks or import boundaries to accommodate the new engine.
+Expensive renderer/fuzz suites need dedicated jobs with explicit time limits, separate from the
+ordinary 30-second unit-test limit.
 
 For code stages run `uv run poe check`. For documentation and public docstring changes also run
 `uv run --group docs properdocs build --strict`. Validate dependency changes using

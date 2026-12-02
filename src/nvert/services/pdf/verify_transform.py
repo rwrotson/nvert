@@ -2227,7 +2227,7 @@ def _check_stream_blend_revisions(
 
 def _check_contract(
     source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
-) -> None:
+) -> DocumentInventory:
     source_inventory = inspect_bytes(source, policy)
     candidate_policy = replace(policy, max_input_bytes=policy.max_output_bytes)
     # An unchanged plan verifies the source against itself; its frozen inventory is reused.
@@ -2348,6 +2348,7 @@ def _check_contract(
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):
         raise fail("affected page metadata differs from revised streams")
+    return inventories[1]
 
 
 def verify_transform(
@@ -2358,7 +2359,15 @@ def verify_transform(
     policy: InspectionPolicy | None = None,
 ) -> VerificationReport:
     """Check a candidate against the plan's byte edits and the operation's color contract."""
-    policy = policy or InspectionPolicy()
+    report, _ = _verify_transform_with_inventory(
+        source, candidate, plan, policy or InspectionPolicy()
+    )
+    return report
+
+
+def _verify_transform_with_inventory(
+    source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
+) -> tuple[VerificationReport, DocumentInventory]:
     if len(candidate) > policy.max_output_bytes:
         raise VerificationError(
             "candidate exceeds output byte limit",
@@ -2392,7 +2401,7 @@ def verify_transform(
         )
     try:
         with parser_errors_as(fail):
-            _check_contract(source, candidate, plan, policy)
+            inventory = _check_contract(source, candidate, plan, policy)
     except InspectionError as error:
         raise VerificationError(str(error), check="paint_contract", code=error.code) from error
-    return report
+    return report, inventory

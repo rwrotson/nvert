@@ -592,7 +592,8 @@ def open_regular_input(source: Path) -> Iterator[BinaryIO]:
     try:
         if not stat.S_ISREG(source.stat().st_mode):
             raise InspectionError(RejectionCode.INPUT_IO, "input is not a regular file")
-        descriptor = os.open(source, os.O_RDONLY | os.O_NONBLOCK)
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+        descriptor = os.open(source, flags)
     except OSError as error:
         raise InspectionError(RejectionCode.INPUT_IO, f"cannot open input: {error}") from error
     with os.fdopen(descriptor, "rb") as stream:
@@ -756,10 +757,16 @@ def inspect_bytes(source: bytes, policy: InspectionPolicy | None = None) -> Docu
 def inspect_document(source: Path, policy: InspectionPolicy | None = None) -> DocumentInventory:
     """Inventory a bounded byte snapshot read from a PDF path."""
     policy = policy or InspectionPolicy()
+    return inspect_bytes(read_input_snapshot(source, policy), policy)
+
+
+def read_input_snapshot(source: Path, policy: InspectionPolicy) -> bytes:
+    """Read a bounded byte snapshot from a regular input file."""
     _check_input(source, policy)
     try:
         with open_regular_input(source) as stream:
             snapshot = stream.read(policy.max_input_bytes + 1)
     except OSError as error:
         raise InspectionError(RejectionCode.INPUT_IO, f"cannot read input: {error}") from error
-    return inspect_bytes(snapshot, policy)
+    _check_size(len(snapshot), policy)
+    return snapshot

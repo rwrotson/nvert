@@ -1,3 +1,4 @@
+import re
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from enum import StrEnum
@@ -24,7 +25,7 @@ from nvert.services.pdf import (
     TransformPolicy,
     apply_transform,
     inspect_document,
-    plan_transform,
+    plan_transform_with_inventory,
 )
 from nvert.services.pdf.errors import PublicationError
 from nvert.services.pdf.publish import PublicationOptions, PublicationResult, TransformResult
@@ -70,7 +71,7 @@ class Canvas(StrEnum):
     preserve = "preserve"
 
 
-_HEX_COLOR_LENGTH: Final[int] = 7
+_HEX_COLOR: Final[re.Pattern[str]] = re.compile(r"#[0-9A-Fa-f]{6}")
 
 
 _SIGNATURE_NOTE: Final[str] = " (signatures no longer cover the output)"
@@ -85,13 +86,10 @@ def _opaque_image_note(pages: list[int]) -> str:
 
 
 def _color(value: str) -> tuple[int, int, int]:
-    if len(value) != _HEX_COLOR_LENGTH or not value.startswith("#"):
+    if _HEX_COLOR.fullmatch(value) is None:
         raise BadParameter("color must be #RRGGBB")
-    try:
-        components = bytes.fromhex(value[1:])
-        return components[0], components[1], components[2]
-    except ValueError as error:
-        raise BadParameter("color must be #RRGGBB") from error
+    red, green, blue = bytes.fromhex(value[1:])
+    return red, green, blue
 
 
 def _profile(path: Path | None) -> bytes | None:
@@ -125,13 +123,6 @@ def _pages(value: str | None, page_count: int) -> tuple[int, ...] | None:
     except ValueError as error:
         raise BadParameter("pages must be one-based numbers or inclusive ranges") from error
     return tuple(sorted(selected))
-
-
-def _selected_pages(
-    source: Path, inspection: InspectionPolicy, value: str | None
-) -> tuple[int, ...] | None:
-    """Validate page ranges against the document before planning."""
-    return None if value is None else _pages(value, inspect_document(source, inspection).page_count)
 
 
 def _default_output(source: Path, suffix: str) -> Path:
@@ -171,7 +162,7 @@ def _record_early_failure(context: _FailureContext, error: PdfError) -> None:
 
 def _record_publication_failure(
     context: _FailureContext,
-    inventory: DocumentInventory | None,
+    inventory: DocumentInventory,
     plan: TransformPlan,
     error: PdfError,
     *,
@@ -182,7 +173,6 @@ def _record_publication_failure(
     if (
         report is None
         or destination is None
-        or inventory is None
         or report_existed
         or report.exists()
         or isinstance(error, ReportPublicationError)
@@ -200,7 +190,7 @@ def _record_publication_failure(
 
 def _publish_or_report(
     context: _FailureContext,
-    inventory: DocumentInventory | None,
+    inventory: DocumentInventory,
     plan: TransformPlan,
     inspection: InspectionPolicy,
     *,
@@ -211,7 +201,7 @@ def _publish_or_report(
         raise AssertionError("transformation requires an output destination")
     options = PublicationOptions(overwrite=context.overwrite, policy=inspection)
     try:
-        if context.report is not None and inventory is not None:
+        if context.report is not None:
             return publish_reported_transform(
                 context.source, destination, context.report, inventory, plan, options=options
             )
@@ -221,24 +211,28 @@ def _publish_or_report(
         raise
 
 
-def _inventory_for_report(
-    context: _FailureContext, policy: TransformPolicy
-) -> DocumentInventory | None:
-    if context.report is None:
-        return None
-    try:
-        return inspect_document(context.source, policy.inspection)
-    except PdfError as error:
-        _record_early_failure(context, error)
-        raise
-
-
 def _require_one_cmyk_source(profile: Path | None, conversion: CmykConversion) -> None:
     if profile is not None and conversion == CmykConversion.formula:
         raise BadParameter(
             "--cmyk-profile and --cmyk-conversion formula are mutually exclusive",
             param_hint="--cmyk-conversion",
         )
+
+
+def _report_plan(
+    context: _FailureContext, inventory: DocumentInventory, plan: TransformPlan, *, dry_run: bool
+) -> None:
+    if context.report is not None and (dry_run or plan.rejected):
+        write_report(
+            context.report,
+            transform_report(inventory, plan, None),
+            context.source,
+            context.destination,
+            overwrite=context.overwrite,
+        )
+    if plan.rejected:
+        first = plan.blockers[0]
+        raise PdfError(first.code, first.message)
 
 
 def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication choice
@@ -268,39 +262,37 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     if report is not None:
         check_report_destination(report, source, destination, overwrite=overwrite)
     policy = None
+
+    def policy_for_pages(page_count: int = 0) -> TransformPolicy:
+        nonlocal policy
+        if policy is None:
+            policy = TransformPolicy(
+                inspection=inspection,
+                selector=selector or PaintSelector(),
+                images=images.value,
+                pages=_pages(pages, page_count),
+                allow_partial=allow_partial,
+                cmyk_profile=_profile(cmyk_profile),
+                cmyk_conversion=cmyk_conversion.value,
+            )
+        return policy
+
     try:
         inspection = InspectionPolicy(
             password=load_pdf_password(password_file, prompt=password_prompt)
         )
-        selected_pages = _selected_pages(source, inspection, pages)
-        policy = TransformPolicy(
-            inspection=inspection,
-            selector=selector or PaintSelector(),
-            images=images.value,
-            pages=selected_pages,
-            allow_partial=allow_partial,
-            cmyk_profile=_profile(cmyk_profile),
-            cmyk_conversion=cmyk_conversion.value,
+        if pages is None:
+            policy_for_pages()
+        plan, inventory = plan_transform_with_inventory(
+            source, operation, inspection, policy_for_pages=policy_for_pages
         )
-        plan = plan_transform(source, operation, policy)
     except PdfError as error:
         _record_early_failure(
             _FailureContext(report, source, destination, operation, policy, overwrite), error
         )
         raise
     context = _FailureContext(report, source, destination, operation, policy, overwrite)
-    inventory = _inventory_for_report(context, policy)
-    if plan.rejected:
-        if report is not None and inventory is not None:
-            write_report(
-                report,
-                transform_report(inventory, plan, None),
-                source,
-                destination,
-                overwrite=overwrite,
-            )
-        first = plan.blockers[0]
-        raise PdfError(first.code, first.message)
+    _report_plan(context, inventory, plan, dry_run=dry_run)
     result: dict[str, object] = {
         "source": str(source),
         "output": str(destination),
@@ -313,8 +305,7 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
         # Pages whose opaque images are preserved over any canvas, 1-based.
         "opaque_image_pages": [page + 1 for page in plan.opaque_image_pages],
         "approximate": plan.approximate,
-        # Embedded signatures cover only their own revision, so they no longer cover the output.
-        "signatures_invalidated": inventory is not None and inventory.signed and not dry_run,
+        "signatures_invalidated": False,
     }
     published = None
     if not dry_run:
@@ -322,22 +313,15 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
             context,
             inventory,
             plan,
-            policy.inspection,
+            inspection,
             report_existed=report_existed,
         )
         result["status"] = published.status
         result["input_sha256"] = plan.input_sha256
         publication = cast(PublicationResult, published.publication)
         result["output_sha256"] = publication.output_sha256
-    if report is not None and inventory is not None:
-        if dry_run:
-            write_report(
-                report,
-                transform_report(inventory, plan, None),
-                source,
-                destination,
-                overwrite=overwrite,
-            )
+        result["signatures_invalidated"] = inventory.signed and not publication.unchanged
+    if report is not None:
         result["report"] = str(report)
     render_output(
         result,

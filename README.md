@@ -109,12 +109,12 @@ transforming a PDF that requires a nonempty password currently returns
 AESV2, or AESV3 that open with an empty user password are transformed, and the appended revision
 is encrypted with the document's own key.
 
-Signed PDFs are transformed by appending a revision after the signed bytes, which stay unchanged.
-The signatures then cover only the revision they signed, not the output, and a certification
-(DocMDP) signature becomes invalid in viewers. Text output notes this, JSON output sets
-`"signatures_invalidated": true`, and the report records the signature count, the DocMDP
-permission, and whether a signature locks form fields; widget colors of locked fields are not
-changed.
+Changes to signed PDFs append a revision after the signed bytes. The signatures then cover only
+the revision they signed, and a certification (DocMDP) signature becomes invalid in viewers.
+For changed signed output, the CLI shows a text warning or sets `"signatures_invalidated": true`
+in JSON. Dry runs and byte-identical copies leave the flag false and omit the warning. A requested
+report records the signature count, the DocMDP permission, and whether a signature locks form
+fields. The transform preserves widget colors in locked fields.
 
 Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or destination,
 `3` unsupported or malformed input, `4` verified partial output published with a report,
@@ -216,7 +216,10 @@ uv run cz changelog --dry-run
 
 ## CI/CD
 
-`.github/workflows/ci.yml` runs on every push/PR to `main` and `dev`: format and lint checks, import contracts, strict mypy, tests with a 95% branch coverage gate, a lowest-dependency test job, package and docs builds, pip-audit, and trivy. `.github/workflows/release.yml` deploys the docs to GitHub Pages on `v*` tags.
+`.github/workflows/ci.yml` runs on every push or pull request to `main` and `dev`. It runs format and
+lint checks, import contracts, strict mypy, tests with a 95% combined statement and branch coverage
+gate, a lowest-dependency test job, package and docs builds, pip-audit, and trivy.
+`.github/workflows/release.yml` deploys the docs to GitHub Pages on `v*` tags.
 
 ## Author
 

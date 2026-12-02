@@ -1,11 +1,21 @@
 import logging
 import os
 from collections.abc import Callable, Generator, Iterator
+from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from pathlib import Path
+from typing import cast
 
 import pikepdf
 import pytest
 import structlog
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography.x509.oid import NameOID
+from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.sign import fields, signers
 
 from nvert.utils.console import get_console
 
@@ -79,6 +89,53 @@ def make_pdf(tmp_path: Path) -> PdfFactory:
         return path
 
     return factory
+
+
+@pytest.fixture
+def sign_pdf() -> Callable[..., bytes]:
+    """Sign PDF bytes with a test certificate."""
+
+    def sign(source: bytes, *, certify: bool = False, lock: bool = False) -> bytes:
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test signer")])
+        now = datetime.now(UTC)
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1))
+            .sign(key, hashes.SHA256())
+        )
+        pkcs12_data = pkcs12.serialize_key_and_certificates(
+            b"test", key, certificate, None, serialization.NoEncryption()
+        )
+        signer = signers.SimpleSigner.load_pkcs12_data(pkcs12_data, other_certs=[])
+        writer = IncrementalPdfFileWriter(BytesIO(source))
+        if lock:
+            fields.append_signature_field(
+                writer,
+                fields.SigFieldSpec(
+                    "Signature1",
+                    field_mdp_spec=fields.FieldMDPSpec(action=fields.FieldMDPAction.ALL),
+                ),
+            )
+        output = signers.sign_pdf(
+            writer,
+            signers.PdfSignatureMetadata(
+                field_name="Signature1",
+                certify=certify,
+                docmdp_permissions=(
+                    fields.MDPPerm.NO_CHANGES if certify else fields.MDPPerm.FILL_FORMS
+                ),
+            ),
+            signer,
+        )
+        return cast(BytesIO, output).getvalue()
+
+    return sign
 
 
 def _build_image(  # noqa: PLR0913 - one parameter per image dictionary key
