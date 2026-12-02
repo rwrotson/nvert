@@ -1,0 +1,36 @@
+# Project review follow-up
+
+Implement all seven approved findings in sequence. Use a fresh Codex session and one English Conventional Commit per stage. The user authorized automatic continuation and commit creation. Use the same checkout and verify each commit before starting the next session. Include this plan and its index entry in the first commit.
+
+Check Git status and read the applicable guides before editing. Run targeted regressions, `uv run poe check` after code changes, and `uv run --group docs properdocs build --strict` after documentation or public docstring changes. Record the session ID, verification, any skips with reasons, and the next stage here before committing. Keep unrelated changes and secrets out of the commits.
+
+## Stages
+
+1. **Linux audit.** Lock pip-audit in the dev group, export requirements with `--no-emit-workspace --no-hashes`, and run the auditor without sync using `--no-deps --disable-pip`. Confirm that the export retains registry dependencies and that the audit can run in a clean environment with no native package or libraries. Commit `fix(ci): run dependency audit without native builds`.
+2. **Publication cleanup.** Record a successful POSIX link before temporary-name removal. If cleanup fails in standalone publication before directory sync, report `OUTPUT_IO` with `published_path` and unconfirmed durability. Preserve rollback for paired publication on cleanup failure and the existing PDF sync-failure behavior. Test both outcomes with injected EIO and correct the exit code 6 documentation. Commit `fix(pdf): report published output after cleanup failure`.
+3. **Early report errors.** Preserve the original PDF error if writing the early rejection report raises PublicationError. Keep existing-report protection. Test both inspect and invert with a missing report directory and successful rejection reporting. Commit `fix(cli): preserve the original error when reporting fails`.
+4. **Bounded auxiliary files.** Reuse the nonblocking regular-file opener. Read at most 4097 bytes for a password and 4 MiB plus one byte for an ICC profile. Preserve password UTF-8 and size diagnostics. Return RESOURCE_LIMIT for an oversized profile and INPUT_IO for FIFO or read errors. Test FIFO without a writer and the size boundaries. Commit `fix(cli): bound password and profile file reads`.
+5. **Logging fallback.** On OSError while creating the log directory or opening the file handler, configure stderr logging and emit one warning. Preserve normal file rotation and formatting. Test help and JSON stdout with an unavailable log path. Commit `fix(cli): keep running when file logging is unavailable`.
+6. **Corpus run lock.** Use a separate SQLite lock database per run ID. Hold a BEGIN IMMEDIATE transaction with zero busy timeout from JSONL/index recovery to the last write. Return RUN_BUSY if the lock is held. Test contention across processes, intact data, and successful resume after release. Also run `qa-check`. Commit `fix(qa): serialize writers for each corpus run`.
+7. **Linear paint grouping.** Partition uses in one pass in `_PagePlanner.plan` while preserving the order within each group. Check plan equivalence for annotation appearances and pattern cells and repeat the 12,000-paint benchmark. Verify that grouping no longer searches the cells list inside the loop. Commit `perf(pdf): group initial-color paint uses in one pass`.
+
+## Progress
+
+### Stage 1 — Linux audit
+
+- Session `01a237d9-d3eb-7102-b98d-9c88138c48e0` (2026-12-02).
+- Locked `pip-audit` 2.10.1 in the dev group. The task disables sync in Poe's
+  uv executor and in the auditor invocation, and runs only after a successful export.
+- The Linux marker check found 133 pinned registry requirements, including all
+  direct runtime, dev, and docs registry dependencies. The export excludes the
+  workspace packages and the QA group.
+- Docker Desktop could not start. The live audit ran on macOS with a fresh
+  environment and blocked access to Homebrew qpdf and Little CMS. `nvert-native`
+  was absent before and after the audit. The scanner exited 1 after reporting
+  86 findings across five existing pins (`certifi`, `filelock`, `pillow`, `pypdf`,
+  and `virtualenv`). The audit gate still fails on those findings.
+- `uv lock --check`, `uv run poe check`, the strict documentation build, and
+  whitespace checks passed. The application suite passed 2,877 tests at 95.05%
+  coverage. All 301 native Python tests passed. The C++ sanitizer suite skipped
+  three budget tests because the sanitizer build has no accounted allocator.
+- Next stage is publication cleanup.

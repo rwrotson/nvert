@@ -5,6 +5,7 @@
 | [PDF V2](pdf-v2-plan.md) | PDF engine design, preservation contract, and staged release qualification |
 | [Developer workflow and typing](developer-workflow-typing.md) | Local checks, explicit overrides, constants, and leaf classes |
 | [Project review](project-review.md) | Publication, Windows, CLI correctness, memory, coverage, and documentation |
+| [Project review follow-up](project-review-follow-up.md) | Linux audit, publication diagnostics, CLI I/O, corpus locking, and planner performance |
 
 For work with multiple independently verifiable stages, save the agreed plan in this directory before implementation and link it here. Reuse an existing plan when it covers the work. Include the goal, accepted decisions, stage boundaries, and acceptance checks.
 
