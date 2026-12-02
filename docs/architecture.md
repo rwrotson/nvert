@@ -127,8 +127,8 @@ engine.
    name after linking an output triggers rollback for a PDF and report published together. For
    standalone publication, the destination stays visible and the diagnostic reports its path with
    durability unconfirmed. JSON diagnostics use `published_path` and `durability_unconfirmed`.
-   An inspection error before planning produces a rejection report with unverified input facts set
-   to `null` and no parser payload. Span-local planner blockers carry invocation frames from
+   An inspection error before planning can produce a rejection report with unverified input facts
+   set to `null` and no parser payload. Span-local planner blockers carry invocation frames from
    validated native page records. A failed planned publication can write a redacted rejection report
-   when the report path is unused. If that report write fails, the original transform error remains
-   the diagnostic.
+   when the report path is unused. If publishing either rejection report fails, the CLI reports the
+   original PDF error.

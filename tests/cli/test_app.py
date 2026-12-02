@@ -764,6 +764,7 @@ def test_parser_failure_writes_redacted_report(
 
     assert result.exit_code == 3, result.output
     assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "MALFORMED_INPUT"
     payload = json.loads(report.read_text())
     assert payload["schema_version"] == 10
     assert payload["kind"] == ("inspection" if command == "inspect" else "transform")
@@ -773,6 +774,21 @@ def test_parser_failure_writes_redacted_report(
     assert payload["pages"]["selected"] is None
     assert payload["diagnostics"][0]["code"] == "MALFORMED_INPUT"
     assert "private-content-not-a-pdf" not in report.read_text()
+    assert not source.with_name("broken_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize("command", ["inspect", "invert"])
+def test_missing_report_directory_preserves_early_error(tmp_path: Path, command: str) -> None:
+    source = tmp_path / "broken.pdf"
+    source.write_bytes(b"%PDF-1.7\nbroken")
+    report = tmp_path / "missing" / "failure.json"
+
+    result = runner.invoke(app, ["-f", "json", command, str(source), "--report", str(report)])
+
+    assert result.exit_code == 3, result.output
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "MALFORMED_INPUT"
+    assert not report.exists()
     assert not source.with_name("broken_inverted.pdf").exists()
 
 

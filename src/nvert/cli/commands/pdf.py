@@ -152,12 +152,14 @@ class _FailureContext:
 
 def _record_early_failure(context: _FailureContext, error: PdfError) -> None:
     if context.report is not None and not context.report.exists():
-        write_report(
-            context.report,
-            failure_report(error, operation=context.operation, policy=context.policy),
-            context.source,
-            context.destination,
-        )
+        # Reporting is secondary to the original PDF error.
+        with suppress(PublicationError):
+            write_report(
+                context.report,
+                failure_report(error, operation=context.operation, policy=context.policy),
+                context.source,
+                context.destination,
+            )
 
 
 def _record_publication_failure(

@@ -48,3 +48,17 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   build has no accounted allocator. The strict documentation build and whitespace
   checks passed.
 - Next stage is early report errors.
+
+### Stage 3 — Early report errors
+
+- Session `01a237eb-d3a2-7002-aa9e-7fa030a58d9c` (2026-12-02).
+- Preserve the original PDF diagnostic when publishing an early rejection report
+  raises `PublicationError`. Existing reports remain protected during early rejection.
+- The two missing-directory regressions reproduced `OUTPUT_IO` before the fix.
+  All nine focused CLI tests passed after the fix, including successful rejection
+  reporting for inspect and invert and protection for existing reports.
+- `uv run poe check` passed with 2,882 application tests at 95.04% coverage, 301
+  native Python tests, and C++ checks. The C++ sanitizer suite skipped three budget
+  tests because the sanitizer build has no accounted allocator. The strict
+  documentation build and whitespace checks passed.
+- Next stage is bounded auxiliary files.
