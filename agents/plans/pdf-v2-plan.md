@@ -609,8 +609,9 @@ change. Test this independently of stream token preservation.
 
 Use a temporary output on the destination filesystem. Verify it before atomic publication. Refuse
 an output path that resolves to the input, including aliases/hardlinks; do not overwrite an existing
-output without an explicit overwrite option. Failed transformations must not leave a plausible
-success file. Clean up temporary data on failure and cancellation.
+output without an explicit overwrite option. A verified output can remain visible after a
+directory sync failure or a standalone temporary-name cleanup failure after linking. Report its
+path and unconfirmed durability. Attempt to clean up temporary data on failure and cancellation.
 
 Partial mode is page-atomic: if a required transformation on a selected page is unsupported, skip
 that whole page, including its new canvas fill and appearance changes. Isolate shared resources
@@ -627,7 +628,7 @@ Suggested stable process outcomes:
 | 3 | Input or required feature unsupported; no output. |
 | 4 | Explicit partial output published with report. |
 | 5 | Verification failure; no output. |
-| 6 | I/O or execution failure; no output. |
+| 6 | I/O or execution failure. A verified output can already be visible. |
 
 Write a versioned JSON report with input/output hashes, requested operation, assumptions, effective
 versions, profile hashes, dependencies, changed objects and reasons, preserved-invariant results,

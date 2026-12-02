@@ -119,7 +119,10 @@ fields. The transform preserves widget colors in locked fields.
 Diagnostics go to stderr. Exit codes: `0` success, `2` invalid invocation or destination,
 `3` unsupported or malformed input, `4` verified partial output published with a report,
 `5` verification failure, and `6` I/O or worker failure. With `-f json`, errors carry a stable
-`code` and `message` on stderr.
+`code` and `message` on stderr. A PDF directory sync failure or a standalone temporary-name
+cleanup failure after linking leaves the verified output visible. The diagnostic reports its path
+and unconfirmed durability. JSON uses `published_path` and `durability_unconfirmed` for these
+details.
 
 Native PDF work runs in bounded child processes with a hard 512 MiB allocation budget. On macOS an
 accounted malloc zone refuses allocations beyond it, including those of libqpdf, Little CMS, and

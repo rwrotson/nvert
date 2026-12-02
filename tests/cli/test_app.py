@@ -947,6 +947,61 @@ def test_published_output_sync_failure_is_explicit_in_cli_and_report(
     )
 
 
+@pytest.mark.skipif(os.name == "nt", reason="POSIX publication removes a staging hardlink")
+@pytest.mark.parametrize("failure", ["standalone", "pdf", "report"])
+def test_temporary_unlink_failure_after_link(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    linked_path = report if failure == "report" else destination
+    unlink = os.unlink
+    failed_name: str | None = None
+
+    def fail_unlink(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None
+    ) -> None:
+        nonlocal failed_name
+        if (
+            failed_name is None
+            and dir_fd is not None
+            and isinstance(path, str)
+            and path.endswith(".tmp")
+            and linked_path.exists()
+        ):
+            failed_name = path
+            raise OSError(errno.EIO, "temporary unlink failed")
+        if failure == "standalone" and path == failed_name and dir_fd is not None:
+            raise OSError(errno.EIO, "temporary unlink retry failed")
+        unlink(path, dir_fd=dir_fd)
+
+    args = ["--output-format", "json", "invert", str(sample_pdf), "-o", str(destination)]
+    if failure != "standalone":
+        args.extend(["--report", str(report)])
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "unlink", fail_unlink)
+        result = runner.invoke(app, args)
+
+    assert failed_name is not None
+    assert result.exit_code == 6
+    diagnostic = json.loads(result.stderr)["error"]
+    assert diagnostic["code"] == "OUTPUT_IO"
+    assert "temporary unlink failed" in diagnostic["message"]
+    if failure == "standalone":
+        assert diagnostic["published_path"] == str(destination)
+        assert diagnostic["durability_unconfirmed"] is True
+        assert destination.read_bytes().startswith(sample_pdf.read_bytes())
+        assert os.path.samefile(destination, tmp_path / failed_name)
+    else:
+        assert "published_path" not in diagnostic
+        assert not destination.exists()
+        assert not list(tmp_path.glob(".nvert-*.tmp"))
+        if failure == "pdf":
+            assert json.loads(report.read_text())["status"] == "rejected"
+        else:
+            assert not report.exists()
+
+
 def test_publication_failure_preserves_previous_report(
     sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

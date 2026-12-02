@@ -34,3 +34,17 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   coverage. All 301 native Python tests passed. The C++ sanitizer suite skipped
   three budget tests because the sanitizer build has no accounted allocator.
 - Next stage is publication cleanup.
+
+### Stage 2 — Publication cleanup
+
+- Session `01a237e3-d712-7460-bd09-7a7dcce2dcd4` (2026-12-02).
+- Record the published entry before removing its temporary name. A standalone cleanup
+  failure reports `OUTPUT_IO`, the published path, and unconfirmed durability. A
+  failed retry can leave the temporary hardlink in place. Paired cleanup failures
+  trigger rollback, and a PDF directory sync failure still leaves the PDF visible.
+- Six focused EIO and directory sync regressions passed. `uv run poe check` passed
+  with 2,880 application tests at 95.04% coverage, 301 native Python tests, and
+  C++ checks. The C++ sanitizer suite skipped three budget tests because the sanitizer
+  build has no accounted allocator. The strict documentation build and whitespace
+  checks passed.
+- Next stage is early report errors.

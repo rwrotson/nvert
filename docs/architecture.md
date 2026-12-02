@@ -45,7 +45,7 @@ For these errors, `--output-format json` leaves stdout empty and writes the diag
 | 3 | Unsupported or malformed input; no output |
 | 4 | Verified partial output and its report were published |
 | 5 | Verification failure; no output |
-| 6 | I/O or worker failure; no output |
+| 6 | I/O or worker failure. A verified output can already be visible. |
 
 Exit code 4 follows normal result rendering. With `--output-format json`, stdout carries a
 result with `status` set to `partial`. A partial dry run exits with code 0 and reports
@@ -123,7 +123,10 @@ engine.
    If reporting fails, rollback only touches entries the operation published whose identity and
    parent directory still match. If an overwrite backup cannot be restored, the failure diagnostic
    identifies the retained backup. A PDF directory sync failure leaves the published PDF visible
-   and reports its path with durability unconfirmed.
+   and reports its path with durability unconfirmed. On POSIX, a failure to remove the temporary
+   name after linking an output triggers rollback for a PDF and report published together. For
+   standalone publication, the destination stays visible and the diagnostic reports its path with
+   durability unconfirmed. JSON diagnostics use `published_path` and `durability_unconfirmed`.
    An inspection error before planning produces a rejection report with unverified input facts set
    to `null` and no parser payload. Span-local planner blockers carry invocation frames from
    validated native page records. A failed planned publication can write a redacted rejection report

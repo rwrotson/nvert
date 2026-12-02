@@ -196,6 +196,19 @@ class _PublicationEntry:
             return
         raise PublicationError(RejectionCode.OUTPUT_IO, "cannot allocate output backup")
 
+    def remove_linked_temporary(self, temporary: str, directory_fd: int) -> None:
+        try:
+            os.unlink(temporary, dir_fd=directory_fd)
+        except OSError as error:
+            if self.track_rollback:
+                raise
+            raise PublicationError(
+                RejectionCode.OUTPUT_IO,
+                f"output published at {self.path}; temporary name cleanup failed "
+                f"and durability is unconfirmed: {error}",
+                published_path=self.path,
+            ) from error
+
     def rollback(self) -> str | None:
         if self.published is None or self.directory is None:
             return None
@@ -279,21 +292,22 @@ def _publish_bytes(
                 temporary = None
                 raise PublicationError(RejectionCode.OUTPUT_CHANGED, "temporary output changed")
             staged_state = closed_state
-        staged = _published_identity(staged_state) if entry.track_rollback else None
         if overwrite:
             directory.replace(temporary, destination.name)
         else:
             directory.publish_new(temporary, destination.name)
-        entry.published = staged
+        entry.published = _published_identity(staged_state)
         if not overwrite and directory.fd is not None:
-            os.unlink(temporary, dir_fd=directory.fd)
+            entry.remove_linked_temporary(temporary, directory.fd)
         temporary = None
         if directory.fd is not None:
             _sync_directory(directory.fd, destination)
     finally:
         try:
             if temporary is not None:
-                directory.discard(temporary)
+                # Preserve the original failure if cleanup also fails.
+                with suppress(OSError):
+                    directory.discard(temporary)
         finally:
             directory.close()
 
