@@ -136,6 +136,8 @@ the affected pairs. Engine selection and binary hashes are part of the run ident
 the selection starts a separate resumable JSONL run. The four-engine path has a local synthetic
 end-to-end test, and a five-engine fixture passes all ten pairwise T3 checks. `--sha-file FILE`
 reruns only the lock files it names, one SHA-256 per line; the subset is part of the run identity.
+Only one process can write to a run at a time. If `corpus-run` reports `RUN_BUSY`, retry after the
+active process finishes to resume the same run.
 `corpus-minimize` applies the same T2 rule as the corpus run: only pages that the independent
 classifier marks simple must match, so a skipped image never reproduces a T2 failure.
 

@@ -95,3 +95,21 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   budget tests because the sanitizer build has no accounted allocator. The strict
   documentation build and whitespace checks passed.
 - Next stage is the corpus run lock.
+
+### Stage 6 — Corpus run lock
+
+- Session `01a23803-1714-7270-9fe1-536bc2199de4` (2026-12-02).
+- Each run holds a zero-timeout `BEGIN IMMEDIATE` transaction in a separate
+  SQLite database from before JSONL and index recovery through the final write.
+  A competing process for the same run receives `RUN_BUSY`.
+- The new regression reproduced the race before the fix. Both focused tests
+  passed after the fix. They cover contention before recovery and at the final
+  write, byte-for-byte preservation of JSONL and index data during contention,
+  independent run IDs, and recovery after release.
+- `uv run --group qa poe qa-check` passed with 303 QA tests. `uv run poe check`
+  passed with 2,892 application tests at 95.04% coverage, 301 native Python
+  tests, and C++ checks. All 301 native Python tests also passed against a freshly
+  rebuilt offline wheel. The C++ sanitizer suite skipped three budget tests
+  because its build has no accounted allocator. The strict documentation build
+  and whitespace checks passed.
+- Next stage is linear paint grouping.

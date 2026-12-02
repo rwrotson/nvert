@@ -2,6 +2,7 @@ import hashlib
 import json
 import shutil
 import sqlite3
+import subprocess
 import sys
 from collections.abc import Callable
 from contextlib import closing
@@ -112,6 +113,78 @@ def test_corpus_run_resumes_and_reports(tmp_path: Path, make_pdf: Callable[..., 
     assert isinstance(identities, list)
     assert {item["name"] for item in identities} == {"pdfium", "mupdf"}
     assert path.with_suffix(".html").is_file()
+
+
+def test_corpus_run_rejects_another_process_until_last_write(
+    tmp_path: Path, make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "corpus"
+    candidate = _lock_fixture(root, make_pdf(b"0 0 10 10 re f\n"))
+    recover = run._existing_records
+    append = run._append_records
+    contention_points = []
+
+    def run_contender(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 - run the corpus CLI with the test interpreter
+            [
+                sys.executable,
+                "-m",
+                "nvert_qa.corpus.run",
+                "--corpus-dir",
+                str(root),
+                "--checks",
+                "structure",
+                "--jobs",
+                "1",
+                *args,
+            ],
+            cwd=Path(__file__).resolve().parents[2] / "qa",
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+
+    def assert_busy() -> None:
+        contender = run_contender()
+        assert contender.returncode == 1, contender.stdout + contender.stderr
+        assert contender.stderr.startswith("RUN_BUSY:"), contender.stderr
+        assert contender.stdout == ""
+
+    def recover_with_contender(path: Path, run_sha256: str) -> set[str]:
+        assert_busy()
+        assert not path.exists()
+        assert not path.with_suffix(".sqlite3").exists()
+        independent = run_contender("--max-pages-per-file", "1")
+        assert independent.returncode == 0, independent.stderr
+        assert Path(independent.stdout.strip()) != path
+        contention_points.append("recovery")
+        return recover(path, run_sha256)
+
+    def append_with_contender(path: Path, records: list[dict[str, object]]) -> None:
+        append(path, records)
+        index = path.with_suffix(".sqlite3")
+        before = (path.read_bytes(), index.read_bytes())
+        assert_busy()
+        assert (path.read_bytes(), index.read_bytes()) == before
+        contention_points.append("write")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run, "_existing_records", recover_with_contender)
+        patch.setattr(run, "_append_records", append_with_contender)
+        path = run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+
+    assert contention_points == ["recovery", "write"]
+    before = path.read_bytes()
+    records = [json.loads(line) for line in before.splitlines()]
+    assert [item["file_sha256"] for item in records if item["kind"] == "file_end"] == [
+        candidate.sha256
+    ]
+    path.write_bytes(before + b'{"partial":')
+    resumed = run_contender()
+    assert resumed.returncode == 0, resumed.stderr
+    assert Path(resumed.stdout.strip()) == path
+    assert path.read_bytes() == before
 
 
 def test_run_identity_tracks_native_binary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

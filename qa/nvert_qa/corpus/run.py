@@ -9,10 +9,10 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from io import BytesIO
 from itertools import combinations
@@ -793,6 +793,20 @@ def _run_pool(
     return sorted(broken, key=lambda item: item.sha256)
 
 
+@contextmanager
+def _run_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the lock database separate from the replaceable resume index.
+    with closing(sqlite3.connect(path.with_suffix(".lock.sqlite3"), timeout=0)) as connection:
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            if error.sqlite_errorcode == sqlite3.SQLITE_BUSY:
+                raise CorpusError("RUN_BUSY", f"run {path.stem} is already active") from error
+            raise
+        yield
+
+
 def run_corpus(  # noqa: PLR0913 - one argument per run identity field
     root: Path,
     *,
@@ -835,19 +849,20 @@ def run_corpus(  # noqa: PLR0913 - one argument per run identity field
         engines,
         cmyk_conversion,
     )
-    completed = _existing_records(path, run_sha256)
-    # Largest files first, so a huge file does not start last and form the tail of the run.
-    pending = sorted(
-        (item for item in entries if item.sha256 not in completed),
-        key=lambda item: (-item.size, item.sha256),
-    )
-    if not pending:
-        return path
-    suspects = _run_pool(pending, root, options, path, jobs)
-    for candidate in suspects:
-        # Rerun each file from a broken pool alone, so only the file that kills a worker crashes.
-        for retried in _run_pool([candidate], root, options, path, 1):
-            _append_records(path, _crash_records(retried, options, "BrokenProcessPool"))
+    with _run_lock(path):
+        completed = _existing_records(path, run_sha256)
+        # Largest files first, so a huge file does not start last and form the tail of the run.
+        pending = sorted(
+            (item for item in entries if item.sha256 not in completed),
+            key=lambda item: (-item.size, item.sha256),
+        )
+        if not pending:
+            return path
+        suspects = _run_pool(pending, root, options, path, jobs)
+        for candidate in suspects:
+            # Retry files alone to identify which file killed a worker.
+            for retried in _run_pool([candidate], root, options, path, 1):
+                _append_records(path, _crash_records(retried, options, "BrokenProcessPool"))
     return path
 
 
@@ -950,7 +965,7 @@ def main() -> None:
             cmyk_conversion=args.cmyk_conversion,
             subset=subset,
         )
-    except (CorpusError, ValueError, OSError) as error:
+    except (CorpusError, ValueError, OSError, sqlite3.Error) as error:
         code = error.code if isinstance(error, CorpusError) else "RUN_INVALID"
         print(f"{code}: {error}", file=sys.stderr)  # noqa: T201 - local CLI diagnostic
         raise SystemExit(1) from error
