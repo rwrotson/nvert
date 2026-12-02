@@ -539,10 +539,9 @@ class _PagePlanner:
         local: dict[int, list[tuple[Channel, int, ColorValue]]] = defaultdict(list)
         for (channel, source), (_, target) in changes.items():
             uses = groups[(channel, source)]
-            # A pattern cell or annotation appearance starts with its own initial color, which
-            # only a local pair sets.
-            cells = [use for use in uses if source == _INITIAL and self._own_initial(use[0])]
-            uses = [use for use in uses if use not in cells]
+            local_initial_uses: list[tuple[int, bool]] = []
+            if source == _INITIAL:
+                uses, local_initial_uses = self._partition_initial_uses(uses)
             # A source that only local edits can change keeps its uses for them.
             if (
                 uses
@@ -550,11 +549,25 @@ class _PagePlanner:
                 and self._edit_source(channel, source, target)
             ):
                 uses = []
-            for index, selected in (*uses, *cells):
+            for index, selected in (*uses, *local_initial_uses):
                 if selected:
                     local[index].append((channel, source, target))
         for index in sorted(local):
             self._local_edit(self._page.paints[index], local[index])
+
+    def _partition_initial_uses(
+        self, uses: list[tuple[int, bool]]
+    ) -> tuple[list[tuple[int, bool]], list[tuple[int, bool]]]:
+        # A pattern cell or annotation appearance starts with its own initial color, which
+        # only a local pair sets.
+        page_uses: list[tuple[int, bool]] = []
+        local_uses: list[tuple[int, bool]] = []
+        for use in uses:
+            if self._own_initial(use[0]):
+                local_uses.append(use)
+            else:
+                page_uses.append(use)
+        return page_uses, local_uses
 
     def _own_initial(self, paint: int) -> bool:
         index = self._page.paints[paint].invocation

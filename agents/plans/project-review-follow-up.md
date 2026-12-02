@@ -113,3 +113,22 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   because its build has no accounted allocator. The strict documentation build
   and whitespace checks passed.
 - Next stage is linear paint grouping.
+
+### Stage 7 — Linear paint grouping
+
+- Session `01a2380f-d0e1-79b1-a857-e2dbd44c64cd` (2026-12-02).
+- Initial-color uses are partitioned once into page and local uses, preserving
+  their order within each group. The grouping loop appends each use to one
+  list without a membership search.
+- Complete plans matched the baseline for annotation appearances with mixed
+  page selections and for a colored pattern cell containing a Form. The
+  12,000-paint annotation benchmark produced identical plans with 24,000
+  patches in all five runs. Median `_PagePlanner.plan` time fell from 1.182 s
+  to 0.139 s.
+- All 108 focused tests passed. `uv run poe check` passed with 2,892
+  application tests at 95.04% coverage, 301 native Python tests, and C++
+  checks. All 301 native Python tests also passed against a freshly rebuilt
+  offline wheel. The C++ sanitizer suite skipped three budget tests because
+  its build has no accounted allocator. The strict documentation build and
+  whitespace checks passed.
+- All seven stages are complete.
