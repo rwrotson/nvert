@@ -28,7 +28,7 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   environment and blocked access to Homebrew qpdf and Little CMS. `nvert-native`
   was absent before and after the audit. The scanner exited 1 after reporting
   86 findings across five existing pins (`certifi`, `filelock`, `pillow`, `pypdf`,
-  and `virtualenv`). The audit gate still fails on those findings.
+  and `virtualenv`). Those findings blocked the audit at this stage.
 - `uv lock --check`, `uv run poe check`, the strict documentation build, and
   whitespace checks passed. The application suite passed 2,877 tests at 95.05%
   coverage. All 301 native Python tests passed. The C++ sanitizer suite skipped
@@ -132,3 +132,19 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   its build has no accounted allocator. The strict documentation build and
   whitespace checks passed.
 - All seven stages are complete.
+
+### Audit follow-up
+
+- Raised the security floors and updated only the five affected lock entries:
+  certifi 2026.10.18, filelock 4.2.1, Pillow 13.0.0, pypdf 6.21.4, and
+  virtualenv 21.14.13.
+- The same `poe audit` task passed with zero findings in a fresh macOS environment
+  with `nvert-native` absent before and after the run. The separate audit of all
+  133 Linux x86_64 registry requirements also passed with zero findings. The
+  Linux-targeted locked sync dry run succeeded.
+- Docker's engine returned HTTP 503 and Docker Desktop timed out during restart.
+  The Linux workflow still needs a live runner for end-to-end verification.
+- `uv lock --check`, `uv run poe check`, the application archive build, and the
+  strict documentation build passed. The application suite passed 2,892 tests
+  at 95.04% coverage, and 301 native Python tests passed. The C++ sanitizer
+  build skipped three tests because it has no accounted allocator.
