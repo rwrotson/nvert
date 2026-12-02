@@ -4,7 +4,7 @@ from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
 from typing import cast
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pikepdf
 import pytest
@@ -30,6 +30,7 @@ from nvert.services.pdf.inspect import (
     _resolve_allocated,
     _resource_streams,
     open_regular_input,
+    read_regular_input,
 )
 from nvert.services.pdf.types import (
     AnnotationInventory,
@@ -65,6 +66,16 @@ def test_regular_input_uses_binary_flag_without_nonblocking_support(
     monkeypatch.setattr(os, "open", open_binary)
     with open_regular_input(source) as stream:
         assert stream.read() == data
+
+
+def test_regular_input_bounds_short_reads(tmp_path: Path) -> None:
+    with patch("nvert.services.pdf.inspect.open_regular_input") as open_input:
+        read = open_input.return_value.__enter__.return_value.read1
+        read.side_effect = [b"a", b"bc", b"def"]
+
+        assert read_regular_input(tmp_path / "input", 6) == b"abcdef"
+
+    assert read.call_args_list == [call(6), call(5), call(3)]
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:

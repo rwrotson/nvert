@@ -101,9 +101,23 @@ def test_password_sources_are_mutually_exclusive(encrypted_pdf: Path, tmp_path: 
     assert _PASSWORD not in result.output
 
 
-@pytest.mark.parametrize("data", [b"x" * 4097, b"\xff\xfe"])
+def test_password_file_accepts_exact_byte_limit(tmp_path: Path) -> None:
+    password_file = tmp_path / "password.txt"
+    password = "é" * 2047
+    password_file.write_bytes(password.encode("utf-8") + b"\r\n")
+
+    assert credentials.load_pdf_password(password_file, prompt=False) == password
+
+
+@pytest.mark.parametrize(
+    ("data", "diagnostic"),
+    [
+        (b"x" * 4097, "password file exceeds 4096 bytes"),
+        (b"\xff\xfe", "password file must contain UTF-8 text"),
+    ],
+)
 def test_invalid_password_file_is_rejected(
-    encrypted_pdf: Path, tmp_path: Path, data: bytes
+    encrypted_pdf: Path, tmp_path: Path, data: bytes, diagnostic: str
 ) -> None:
     password_file = tmp_path / "password.txt"
     password_file.write_bytes(data)
@@ -111,6 +125,7 @@ def test_invalid_password_file_is_rejected(
         app, ["inspect", str(encrypted_pdf), "--password-file", str(password_file)]
     )
     assert result.exit_code == 2
+    assert diagnostic in result.stderr
     assert not encrypted_pdf.with_name("locked_inverted.pdf").exists()
 
 

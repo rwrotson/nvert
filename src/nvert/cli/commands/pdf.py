@@ -27,7 +27,8 @@ from nvert.services.pdf import (
     inspect_document,
     plan_transform_with_inventory,
 )
-from nvert.services.pdf.errors import PublicationError
+from nvert.services.pdf.errors import InspectionError, PublicationError
+from nvert.services.pdf.inspect import read_regular_input
 from nvert.services.pdf.publish import PublicationOptions, PublicationResult, TransformResult
 from nvert.services.pdf.report import (
     ReportPublicationError,
@@ -72,6 +73,7 @@ class Canvas(StrEnum):
 
 
 _HEX_COLOR: Final[re.Pattern[str]] = re.compile(r"#[0-9A-Fa-f]{6}")
+_MAX_CMYK_PROFILE_BYTES: Final[int] = 4 * 1024 * 1024
 
 
 _SIGNATURE_NOTE: Final[str] = " (signatures no longer cover the output)"
@@ -96,9 +98,12 @@ def _profile(path: Path | None) -> bytes | None:
     if path is None:
         return None
     try:
-        return path.read_bytes()
-    except OSError as error:
+        data = read_regular_input(path, _MAX_CMYK_PROFILE_BYTES + 1)
+    except (InspectionError, OSError) as error:
         raise PdfError(RejectionCode.INPUT_IO, f"cannot read CMYK profile: {path}") from error
+    if len(data) > _MAX_CMYK_PROFILE_BYTES:
+        raise PdfError(RejectionCode.RESOURCE_LIMIT, "CMYK profile exceeds 4 MiB")
+    return data
 
 
 def _pages(value: str | None, page_count: int) -> tuple[int, ...] | None:

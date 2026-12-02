@@ -50,9 +50,9 @@ nvert invert input.pdf --allow-partial --report partial.json
 | `--dry-run` | — | off | Plan and check support without writing a PDF |
 | `--report` | — | unset | Write a versioned JSON inventory, plan, or result report |
 | `--overwrite` | — | off | Replace an existing output after verification |
-| `--cmyk-profile` | — | unset | Supply a CMYK ICC profile when required |
+| `--cmyk-profile` | — | unset | Supply a CMYK ICC profile from a regular file up to 4 MiB |
 | `--cmyk-conversion` | — | `profile` | `formula` converts unprofiled DeviceCMYK approximately |
-| `--password-file` | — | unset | Read a UTF-8 PDF password from a file |
+| `--password-file` | — | unset | Read a UTF-8 PDF password from a regular file up to 4096 bytes |
 | `--password-prompt` | — | off | Read a PDF password from an interactive terminal |
 | `--output-format` | `-f` | `text` | `text` (Rich) or `json` (stdout) |
 | `--verbose` | `-V` | off | Sets log level to DEBUG |

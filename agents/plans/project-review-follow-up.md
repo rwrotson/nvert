@@ -62,3 +62,19 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   tests because the sanitizer build has no accounted allocator. The strict
   documentation build and whitespace checks passed.
 - Next stage is bounded auxiliary files.
+
+### Stage 4 — Bounded auxiliary files
+
+- Session `01a237f2-dbb6-75f2-bd81-bc8117a8354a` (2026-12-02).
+- Password and supplied CMYK profile files use the nonblocking regular-file
+  opener and read at most 4097 bytes and 4 MiB plus one byte, respectively.
+  Oversized profiles return `RESOURCE_LIMIT`. Non-regular inputs and read
+  errors return `INPUT_IO`. Password size and UTF-8 diagnostics are preserved.
+- All 25 focused tests passed, including writerless FIFOs, injected read errors,
+  short reads, and both file size boundaries.
+- `uv run poe check` passed with 2,890 application tests at 95.05% coverage,
+  301 native Python tests, and C++ checks. All 301 native Python tests also
+  passed after an offline rebuild of the extension. The C++ sanitizer suite
+  skipped three budget tests because the sanitizer build has no accounted
+  allocator. The strict documentation build and whitespace checks passed.
+- Next stage is logging fallback.

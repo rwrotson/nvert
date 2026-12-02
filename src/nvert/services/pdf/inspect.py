@@ -4,7 +4,7 @@ import re
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from io import BytesIO
+from io import BufferedReader, BytesIO
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, final
 
@@ -587,7 +587,7 @@ def _check_input(source: Path, policy: InspectionPolicy) -> None:
 
 
 @contextmanager
-def open_regular_input(source: Path) -> Iterator[BinaryIO]:
+def open_regular_input(source: Path) -> Iterator[BufferedReader]:
     """Open a regular input without blocking if its path changes to a FIFO."""
     try:
         if not stat.S_ISREG(source.stat().st_mode):
@@ -600,6 +600,16 @@ def open_regular_input(source: Path) -> Iterator[BinaryIO]:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise InspectionError(RejectionCode.INPUT_IO, "input is not a regular file")
         yield stream
+
+
+def read_regular_input(source: Path, size: int) -> bytes:
+    """Read up to size bytes from a regular input without read-ahead."""
+    chunks: list[bytes] = []
+    with open_regular_input(source) as stream:
+        while size > 0 and (chunk := stream.read1(size)):
+            chunks.append(chunk)
+            size -= len(chunk)
+    return b"".join(chunks)
 
 
 def _header_version(stream: BinaryIO) -> str:

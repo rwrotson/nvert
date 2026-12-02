@@ -5,7 +5,8 @@ from typing import Final
 
 from typer import BadParameter
 
-from nvert.services.pdf.errors import PdfError, RejectionCode
+from nvert.services.pdf.errors import InspectionError, PdfError, RejectionCode
+from nvert.services.pdf.inspect import read_regular_input
 
 _MAX_PASSWORD_BYTES: Final[int] = 4096
 
@@ -28,9 +29,8 @@ def load_pdf_password(source_file: Path | None, *, prompt: bool) -> str:
     if source_file is None:
         return ""
     try:
-        with source_file.open("rb") as stream:
-            encoded = stream.read(_MAX_PASSWORD_BYTES + 1)
-    except OSError as error:
+        encoded = read_regular_input(source_file, _MAX_PASSWORD_BYTES + 1)
+    except (InspectionError, OSError) as error:
         raise PdfError(RejectionCode.INPUT_IO, "cannot read password file") from error
     if len(encoded) > _MAX_PASSWORD_BYTES:
         raise BadParameter("password file exceeds 4096 bytes")

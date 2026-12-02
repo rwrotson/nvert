@@ -7,6 +7,7 @@ import subprocess
 import sys
 from collections.abc import Callable
 from pathlib import Path
+from unittest.mock import patch
 
 import pikepdf
 import pytest
@@ -154,9 +155,13 @@ def test_transform_reports_signature_status(
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="requires POSIX FIFOs")
-def test_transform_rejects_fifo_without_writer(tmp_path: Path) -> None:
-    source = tmp_path / "input.pdf"
-    os.mkfifo(source)
+@pytest.mark.parametrize("option", [None, "--password-file", "--cmyk-profile"])
+def test_transform_rejects_fifo_without_writer(
+    sample_pdf: Path, tmp_path: Path, option: str | None
+) -> None:
+    fifo = tmp_path / "input.fifo"
+    os.mkfifo(fifo)
+    args = [str(fifo)] if option is None else [str(sample_pdf), option, str(fifo)]
 
     result = subprocess.run(  # noqa: S603 - runs the current interpreter with fixed code
         [
@@ -166,7 +171,7 @@ def test_transform_rejects_fifo_without_writer(tmp_path: Path) -> None:
             "--output-format",
             "json",
             "invert",
-            str(source),
+            *args,
         ],
         capture_output=True,
         check=False,
@@ -177,7 +182,20 @@ def test_transform_rejects_fifo_without_writer(tmp_path: Path) -> None:
 
     assert result.returncode == 6, result.stderr
     assert json.loads(result.stderr)["error"]["code"] == "INPUT_IO"
-    assert not (tmp_path / "input_inverted.pdf").exists()
+    assert not list(tmp_path.glob("*_inverted.*"))
+
+
+@pytest.mark.parametrize("option", ["--password-file", "--cmyk-profile"])
+def test_auxiliary_read_failure_is_io_error(sample_pdf: Path, tmp_path: Path, option: str) -> None:
+    with patch("nvert.services.pdf.inspect.open_regular_input") as open_input:
+        stream = open_input.return_value.__enter__.return_value
+        stream.read1.side_effect = OSError(errno.EIO, "read")
+        result = runner.invoke(
+            app, ["-f", "json", "invert", str(sample_pdf), option, str(tmp_path / "aux")]
+        )
+
+    assert result.exit_code == 6, result.output
+    assert json.loads(result.stderr)["error"]["code"] == "INPUT_IO"
 
 
 def test_page_range_publishes_only_selected_page_with_report(tmp_path: Path) -> None:
@@ -500,6 +518,23 @@ def test_supplied_profile_is_read_for_planning(sample_pdf: Path, tmp_path: Path)
     profile.write_bytes(b"unused on a gray page")
     result = runner.invoke(app, ["invert", str(sample_pdf), "--cmyk-profile", str(profile)])
     assert result.exit_code == 0, result.output
+
+
+@pytest.mark.parametrize(("extra_bytes", "exit_code"), [(0, 0), (1, 3)])
+def test_profile_file_size_limit(
+    sample_pdf: Path, tmp_path: Path, extra_bytes: int, exit_code: int
+) -> None:
+    profile = tmp_path / "profile.icc"
+    with profile.open("wb") as stream:
+        stream.truncate(4 * 1024 * 1024 + extra_bytes)
+
+    result = runner.invoke(
+        app, ["-f", "json", "invert", str(sample_pdf), "--cmyk-profile", str(profile), "--dry-run"]
+    )
+
+    assert result.exit_code == exit_code, result.output
+    if extra_bytes:
+        assert json.loads(result.stderr)["error"]["code"] == "RESOURCE_LIMIT"
 
 
 def test_verbose_inspection_succeeds(sample_pdf: Path) -> None:
