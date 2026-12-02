@@ -78,3 +78,20 @@ Check Git status and read the applicable guides before editing. Run targeted reg
   skipped three budget tests because the sanitizer build has no accounted
   allocator. The strict documentation build and whitespace checks passed.
 - Next stage is logging fallback.
+
+### Stage 5 — Logging fallback
+
+- Session `01a237fb-bab6-7333-a901-90b9cf9dd831` (2026-12-02).
+- An `OSError` while setting up file logging leaves stderr logging active. The
+  startup warning uses the configured format and appears once even when the log
+  thresholds are set above `WARNING`. Normal file logging still writes JSON and
+  rotates at the configured size.
+- Both startup regressions reproduced the crash before the fix. All 14 focused
+  tests passed, including help and JSON inspection with an unavailable log path.
+  The default text warning and JSON file rotation also passed smoke checks.
+- `uv run poe check` passed with 2,892 application tests at 95.04% coverage, 301
+  native Python tests, and C++ checks. All 301 native Python tests also passed
+  against a freshly rebuilt offline wheel. The C++ sanitizer suite skipped three
+  budget tests because the sanitizer build has no accounted allocator. The strict
+  documentation build and whitespace checks passed.
+- Next stage is the corpus run lock.
