@@ -10,7 +10,8 @@ import tempfile
 from dataclasses import dataclass
 from importlib.metadata import version
 from pathlib import Path
-from typing import cast
+from typing import Final, cast
+from unittest.mock import patch
 
 import pikepdf
 from pypdf import PdfReader
@@ -33,6 +34,17 @@ print(json.dumps({
     'native_version': version('nvert-native'),
 }))
 """
+
+_ROLLBACK_PROBE: Final[str] = """
+import runpy
+import sys
+from pathlib import Path
+
+probe = runpy.run_path(sys.argv.pop(1))["_run_windows_rollback_probe"]
+probe(*map(Path, sys.argv[1:]))
+"""
+_REPLACE_DENIED: Final[str] = "Windows denied replacement of the final report"
+_WINDOWS_REPLACE_ERRORS: Final[frozenset[int]] = frozenset({5, 32})
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,8 +261,112 @@ def _qualify_destination_handling(
     if json.loads(response.stdout)["status"] != "complete":
         raise RuntimeError("installed CLI failed to overwrite the previous PDF and report")
     _verify_publication(sample, output, report)
+    _check_publication_cleanup(root)
+
+
+def _check_publication_cleanup(root: Path) -> None:
     if any(path.suffix in {".tmp", ".bak"} for path in root.glob(".nvert-*")):
         raise RuntimeError("installed CLI left staging files or overwrite backups")
+
+
+def _run_windows_rollback_probe(sample: Path, output: Path, report: Path) -> None:
+    from nvert.main import (  # noqa: PLC0415 - load the installed CLI in the probe
+        main as installed_main,
+    )
+
+    replace = os.replace
+    report = report.resolve()
+
+    def replace_path(
+        source: str | os.PathLike[str],
+        destination: str | os.PathLike[str],
+        *,
+        src_dir_fd: int | None = None,
+        dst_dir_fd: int | None = None,
+    ) -> None:
+        if Path(destination) != report:
+            replace(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            return
+
+        original = sample.read_bytes()
+        published = output.read_bytes()
+        if published == original or not published.startswith(original):
+            raise RuntimeError("installed CLI did not publish the PDF before report replacement")
+
+        # A Windows file opened this way denies delete sharing. Close it before backup cleanup.
+        with report.open("rb"):
+            try:
+                replace(source, destination, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+            except PermissionError as error:
+                if getattr(error, "winerror", None) not in _WINDOWS_REPLACE_ERRORS:
+                    raise RuntimeError("unexpected Windows report replacement error") from error
+                sys.stdout.write(_REPLACE_DENIED + "\n")
+                raise
+        raise RuntimeError("Windows replaced the open report")
+
+    sys.argv = [
+        "nvert",
+        "-f",
+        "json",
+        "invert",
+        str(sample),
+        "--canvas",
+        "preserve",
+        "-o",
+        str(output),
+        "--report",
+        str(report),
+        "--overwrite",
+    ]
+    with patch("os.replace", replace_path):
+        installed_main()
+
+
+def _qualify_windows_rollback(
+    python: Path, root: Path, variables: dict[str, str], sample: Path
+) -> str:
+    if os.name != "nt":
+        return "skipped (requires Windows)"
+
+    report = root / "rollback.json"
+    previous_report = b'{"previous": true}\r\n'
+    report.write_bytes(previous_report)
+    previous_pdf = b"previous PDF bytes\r\n\x1a"
+    for existing_pdf in (None, previous_pdf):
+        scenario = "new" if existing_pdf is None else "overwritten"
+        output = root / f"rollback-{scenario}.pdf"
+        if existing_pdf is not None:
+            output.write_bytes(existing_pdf)
+        response = _run(
+            [
+                str(python),
+                "-I",
+                "-c",
+                _ROLLBACK_PROBE,
+                str(Path(__file__).resolve()),
+                str(sample),
+                str(output),
+                str(report),
+            ],
+            root,
+            variables,
+            expected_code=6,
+        )
+        error = json.loads(response.stderr)["error"]
+        if (
+            response.stdout.strip() != _REPLACE_DENIED
+            or error["code"] != "OUTPUT_IO"
+            or not error["message"].startswith("cannot publish report: [WinError ")
+        ):
+            raise RuntimeError(
+                f"installed CLI missed final report replacement failure for {scenario} PDF"
+            )
+        if (output.read_bytes() if output.exists() else None) != existing_pdf:
+            raise RuntimeError(f"installed CLI failed to roll back the {scenario} PDF")
+        if report.read_bytes() != previous_report:
+            raise RuntimeError("installed CLI changed the previous report during rollback")
+        _check_publication_cleanup(root)
+    return "passed"
 
 
 def _qualify_dry_run(console: Path, root: Path, variables: dict[str, str], sample: Path) -> None:
@@ -381,6 +497,7 @@ def _qualify(
     sample = _qualify_inspection(console, root, variables)
     verified_commands = _qualify_commands(console, root, variables, sample)
     _qualify_destination_handling(console, root, variables, sample)
+    windows_rollback = _qualify_windows_rollback(python, root, variables, sample)
     _qualify_dry_run(console, root, variables, sample)
     partial = _qualify_partial(console, root, variables)
     _qualify_rejection(console, root, variables, partial)
@@ -395,6 +512,7 @@ def _qualify(
         "verified_commands": verified_commands,
         "collision": "passed",
         "overwrite": "passed",
+        "windows_rollback": windows_rollback,
         "dry_run": "passed",
         "partial_publication": "passed",
         "strict_rejection": "passed",

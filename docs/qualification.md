@@ -83,7 +83,9 @@ checksum-verified qpdf and Little CMS source builds and external DLLs. Neither t
 Windows lane has yet been observed passing in CI.
 Application archive qualification exercises installed CLI inspection and transformation with
 reports, checks that collisions preserve existing files, and verifies explicit overwrite of both
-the PDF and report.
+the PDF and report. On Windows, it also holds the final report open during replacement after
+the PDF has been published. It checks that rollback removes a new PDF or restores a previous
+PDF, preserves the previous report, and removes staging files and backups.
 The Windows native worker uses a parent wall-clock deadline, sampled process working-set bytes,
 and a job object with a process memory limit. That path has not yet been qualified on Windows.
 On macOS the hard allocation budget is an accounted malloc zone, tested by GoogleTest for every zone

@@ -167,3 +167,23 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   tests because it has no accounted allocator. All three passed in the coverage build.
 - `git diff --check` and `uv run --group docs properdocs build --strict` passed.
 - Next stage is Windows rollback qualification.
+
+### Stage 9. Windows rollback qualification
+
+- Session `01a23c90-f244-7e71-87f1-f7003d2d089b`.
+- Both installed application archives run the Windows rollback scenarios through the existing
+  CI qualification job. The probe verifies the new PDF is visible before holding the report
+  open for the final replacement. It checks `OUTPUT_IO` and exit 6, removal of a new PDF or
+  byte-for-byte restoration of the overwritten PDF, preservation of the prior report, and
+  cleanup of staging files and backups.
+- Nine targeted CLI rollback tests passed on macOS. Both probe scenarios passed on macOS
+  with simulated Windows replacement denial. Installed archive qualification passed for
+  the rebuilt wheel and sdist on macOS and reported the Windows scenarios as skipped.
+- `UV_OFFLINE=1 uv run poe check` passed format, lint, import, and type checks, all 2,914
+  application tests at 95.05% coverage, and 304 native Python tests. C++ lint, coverage,
+  and sanitizer checks passed. The sanitizer build skipped three allocator tests because
+  it has no accounted allocator. All three passed in the coverage build.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- No Windows runner was available in this session. Both scenarios still need to pass with
+  a real replacement failure in the Windows Server 2022 CI job.
+- Next stage is native limits documentation.
