@@ -388,6 +388,7 @@ def test_probe_publication_is_verified(make_pdf: Callable[..., Path], tmp_path: 
 @pytest.mark.parametrize("alias", ["same", "symlink", "hardlink"])
 def test_rejects_input_alias(make_pdf: Callable[..., Path], tmp_path: Path, alias: str) -> None:
     source = make_pdf()
+    original = source.read_bytes()
     destination = source if alias == "same" else tmp_path / "alias.pdf"
     if alias == "symlink":
         destination.symlink_to(source)
@@ -400,7 +401,7 @@ def test_rejects_input_alias(make_pdf: Callable[..., Path], tmp_path: Path, alia
         )
 
     assert error.value.code == "OUTPUT_COLLISION"
-    assert source.is_file()
+    assert source.read_bytes() == destination.read_bytes() == original
 
 
 def test_rejects_existing_output(make_pdf: Callable[..., Path], tmp_path: Path) -> None:
@@ -412,6 +413,23 @@ def test_rejects_existing_output(make_pdf: Callable[..., Path], tmp_path: Path) 
         publish_comment_probe(source, destination, _hash(source), None)
 
     assert error.value.code == "OUTPUT_EXISTS"
+    assert destination.read_bytes() == b"existing"
+
+
+@pytest.mark.parametrize("overwrite", [False, True])
+def test_missing_source_takes_precedence_over_existing_output(
+    tmp_path: Path, *, overwrite: bool
+) -> None:
+    source = tmp_path / "missing.pdf"
+    destination = tmp_path / "existing.pdf"
+    destination.write_bytes(b"existing")
+
+    with pytest.raises(PublicationError, match="cannot open input") as error:
+        publish_comment_probe(
+            source, destination, "0" * 64, None, options=PublicationOptions(overwrite=overwrite)
+        )
+
+    assert error.value.code == RejectionCode.INPUT_IO
     assert destination.read_bytes() == b"existing"
 
 
@@ -606,16 +624,23 @@ def test_removed_source_during_verification_is_rejected(
 ) -> None:
     source = make_pdf(b"0 0 10 10 re f\n")
     destination = tmp_path / "output.pdf"
+    destination.write_bytes(b"existing")
 
     def remove_source(*_args: object, **_options: object) -> None:
         source.unlink()
 
     monkeypatch.setattr(publish, "verify_comment_candidate", remove_source)
     with pytest.raises(PublicationError) as error:
-        publish_comment_probe(source, destination, _hash(source), _content_ref(source))
+        publish_comment_probe(
+            source,
+            destination,
+            _hash(source),
+            _content_ref(source),
+            options=PublicationOptions(overwrite=True),
+        )
 
     assert error.value.code == "SOURCE_CHANGED"
-    assert not destination.exists()
+    assert destination.read_bytes() == b"existing"
 
 
 def test_source_metadata_change_during_verification_is_rejected(

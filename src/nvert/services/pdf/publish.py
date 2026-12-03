@@ -45,11 +45,14 @@ class PublicationResult:
     unchanged: bool
 
 
-def _check_destination(source: Path, destination: Path, overwrite: bool) -> None:
+def _check_destination(
+    source: Path, destination: Path, overwrite: bool, source_state: os.stat_result
+) -> None:
     if source.resolve() == destination.resolve():
         raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output resolves to input")
-    if destination.exists() and os.path.samefile(source, destination):
-        raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output is a hardlink to input")
+    with suppress(FileNotFoundError, NotADirectoryError):
+        if os.path.samestat(source_state, destination.stat()):
+            raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output is a hardlink to input")
     # lexists also reports a dangling symlink, which os.link would refuse to replace.
     if os.path.lexists(destination) and not overwrite:
         raise PublicationError(RejectionCode.OUTPUT_EXISTS, "output already exists")
@@ -427,10 +430,9 @@ def _publish_verified(
     destination = entry.path
     overwrite = options.overwrite
     policy = options.policy
-    _check_destination(source, destination, overwrite)
     try:
-        initial_destination_parent = destination.parent.stat()
         with open_regular_input(source) as stream:
+            initial_destination_parent = destination.parent.stat()
             initial = os.fstat(stream.fileno())
             if initial.st_size > policy.max_input_bytes:
                 raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
@@ -443,16 +445,17 @@ def _publish_verified(
                     RejectionCode.SOURCE_CHANGED, "input differs from the planned hash"
                 )
             _check_snapshot(source, stream, initial, digest)
+            _check_destination(source, destination, overwrite, initial)
             # Re-inspecting the snapshot rejects an input that stopped qualifying since planning.
             inspect_bytes(original, policy)
             _check_snapshot(source, stream, initial, digest)
             candidate = produce(original, digest)
             _check_snapshot(source, stream, initial, digest)
-            _check_destination(source, destination, overwrite)
+            _check_destination(source, destination, overwrite, initial)
 
             def before_publish() -> None:
                 _check_snapshot(source, stream, initial, digest)
-                _check_destination(source, destination, overwrite)
+                _check_destination(source, destination, overwrite, initial)
 
             _publish_bytes(entry, candidate, overwrite, initial_destination_parent, before_publish)
     except InspectionError as error:

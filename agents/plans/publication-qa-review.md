@@ -71,3 +71,21 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   allocator. All three passed in the coverage build.
 - `git diff --check` and `uv run --group docs properdocs build --strict` passed.
 - Next stage is path errors.
+
+### Stage 4. Path errors
+
+- Session `01a23c58-b582-7b13-b5f7-60f121c23880`.
+- PDF publication opens and validates the input snapshot before checking for an existing
+  destination. A missing input returns `INPUT_IO`, including after CLI planning. Disappearance
+  during verification returns `SOURCE_CHANGED`. Hardlink checks use the opened file's identity.
+- Publication and CLI regressions passed on macOS, covering both error codes, preservation of
+  existing destination bytes, and same-path, symlink, and hardlink collisions.
+- The native package reinstall in `uv run poe check` could not fetch `scikit-build-core==1.1.1`
+  because the sandbox could not resolve PyPI. All 301 native Python tests passed separately
+  against a freshly compiled CMake binding in an isolated environment.
+- The offline `UV_NO_SYNC=1 uv run poe check` passed with 2,910 application tests at 95.03%
+  coverage and 301 native Python tests using the installed package. C++ lint, coverage, and
+  sanitizer checks passed. Three allocator tests skipped in the sanitizer build because it has
+  no accounted allocator. All three passed in the coverage build.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- Next stage is native path scans.

@@ -1214,6 +1214,37 @@ def test_transform_uses_planned_snapshot_after_input_replacement(
     assert not sample_pdf.with_name("sample_inverted.pdf").exists()
 
 
+def test_transform_reports_input_io_when_planned_input_disappears(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    destination.write_bytes(b"existing")
+    report = tmp_path / "result.json"
+
+    def remove_after_planning(
+        source: Path,
+        operation: ColorOperation,
+        inspection: InspectionPolicy,
+        *,
+        policy_for_pages: Callable[[int], TransformPolicy],
+    ) -> tuple[TransformPlan, DocumentInventory]:
+        planned = plan_transform_with_inventory(
+            source, operation, inspection, policy_for_pages=policy_for_pages
+        )
+        source.unlink()
+        return planned
+
+    monkeypatch.setattr(pdf_commands, "plan_transform_with_inventory", remove_after_planning)
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "--output", str(destination), "--report", str(report)]
+    )
+
+    assert result.exit_code == 6, result.output
+    assert "INPUT_IO" in result.stderr
+    assert json.loads(report.read_text())["diagnostics"][0]["code"] == "INPUT_IO"
+    assert destination.read_bytes() == b"existing"
+
+
 def test_report_failure_removes_new_pdf(
     sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
