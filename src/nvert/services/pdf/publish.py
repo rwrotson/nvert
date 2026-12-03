@@ -420,6 +420,15 @@ def _check_snapshot(
         )
 
 
+def _read_snapshot(stream: BinaryIO, initial: os.stat_result, max_input_bytes: int) -> bytes:
+    if initial.st_size > max_input_bytes:
+        raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
+    original = stream.read(max_input_bytes + 1)
+    if len(original) > max_input_bytes:
+        raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
+    return original
+
+
 def _publish_verified(
     source: Path,
     entry: _PublicationEntry,
@@ -434,11 +443,7 @@ def _publish_verified(
         with open_regular_input(source) as stream:
             initial_destination_parent = destination.parent.stat()
             initial = os.fstat(stream.fileno())
-            if initial.st_size > policy.max_input_bytes:
-                raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
-            original = stream.read(policy.max_input_bytes + 1)
-            if len(original) > policy.max_input_bytes:
-                raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
+            original = _read_snapshot(stream, initial, policy.max_input_bytes)
             digest = hashlib.sha256(original).hexdigest()
             if digest != expected_sha256:
                 raise PublicationError(
@@ -452,6 +457,10 @@ def _publish_verified(
             candidate = produce(original, digest)
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite, initial)
+            if len(candidate) > policy.max_output_bytes:
+                raise PublicationError(
+                    RejectionCode.RESOURCE_LIMIT, "candidate exceeds output byte limit"
+                )
 
             def before_publish() -> None:
                 _check_snapshot(source, stream, initial, digest)

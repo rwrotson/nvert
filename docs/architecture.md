@@ -103,6 +103,8 @@ engine.
    every planning stage.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
    Verification applies `max_input_bytes` to the source and `max_output_bytes` to the candidate.
+   PDF publication checks `max_output_bytes` before staging any candidate, including
+   byte-identical copies from the comment and content publication APIs.
    `verify_transform` checks that only the planned bytes changed and, independently with pypdf,
    that every paint has the color the operation requires while all other instructions are equal.
    `verify_images.py`, `verify_inline.py`, and `verify_annotations.py` check image pixels, inline

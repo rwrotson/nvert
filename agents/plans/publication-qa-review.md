@@ -129,3 +129,21 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   build, which reached 98.74% lines, 95.15% branches, and 100% functions.
 - `git diff --check` and `uv run --group docs properdocs build --strict` passed.
 - Next stage is output byte limits.
+
+### Stage 7. Output byte limits
+
+- Session `01a23c7c-40df-7f32-84a5-4db7206f64e2`.
+- The shared PDF publication path applies `max_output_bytes` before staging any candidate.
+  The comment, single-stream content, and batch content APIs accept byte-identical copies at
+  the limit and return `RESOURCE_LIMIT` one byte above it, preserving the existing destination.
+- All 118 publication and transform verification tests passed on macOS. Before the fix,
+  all three new no-op cases reached staging with an oversized candidate.
+- `uv run poe check` passed format, lint, import, and type checks and all 2,912 application
+  tests at 95.03% coverage. Its native reinstall could not reach PyPI. The offline
+  `UV_OFFLINE=1 uv run poe native-test` rebuilt the native package using cached build
+  dependencies and passed all 304 native Python tests.
+- `UV_NO_SYNC=1 uv run poe cpp-check` passed. The sanitizer build skipped three allocator tests
+  because it has no accounted allocator. All three passed in the coverage build, which reached
+  98.74% lines, 95.15% branches, and 100% functions.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- Next stage is publication inventory reuse.

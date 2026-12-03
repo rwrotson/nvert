@@ -25,6 +25,7 @@ from nvert.services.pdf.errors import (
 from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.publish import (
     PublicationOptions,
+    PublicationResult,
     publish_comment_probe,
     publish_content_batch_revision,
     publish_content_revision,
@@ -83,17 +84,44 @@ def test_content_revision_publication_is_verified(
         assert pdf.pages[0].Contents.read_bytes() == b"0 0 0 rg\n"
 
 
-def test_content_revision_noop_is_byte_identical(
-    make_pdf: Callable[..., Path], tmp_path: Path
+@pytest.mark.parametrize(
+    "publish_noop",
+    [publish_comment_probe, publish_content_revision, publish_content_batch_revision],
+)
+def test_noop_publication_enforces_output_byte_limit(
+    make_pdf: Callable[..., Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    publish_noop: Callable[..., PublicationResult],
 ) -> None:
     source = make_pdf(b"1 0 0 rg\n")
+    original = source.read_bytes()
+    digest = _hash(source)
     destination = tmp_path / "copy.pdf"
+    limits = InspectionPolicy(max_input_bytes=len(original), max_output_bytes=len(original))
 
-    result = publish_content_revision(source, destination, _hash(source), None)
+    result = publish_noop(
+        source, destination, digest, None, options=PublicationOptions(policy=limits)
+    )
 
     assert result.unchanged
-    assert result.input_sha256 == result.output_sha256
-    assert destination.read_bytes() == source.read_bytes()
+    assert result.input_sha256 == result.output_sha256 == digest
+    assert destination.read_bytes() == original
+
+    def reject_staging(*_args: object) -> None:
+        pytest.fail("oversized candidate reached staging")
+
+    previous = b"previous output"
+    destination.write_bytes(previous)
+    monkeypatch.setattr(publish, "_allocate_temporary", reject_staging)
+    below = PublicationOptions(
+        policy=replace(limits, max_output_bytes=len(original) - 1), overwrite=True
+    )
+    with pytest.raises(PublicationError, match="candidate exceeds output byte limit") as caught:
+        publish_noop(source, destination, digest, None, options=below)
+
+    assert caught.value.code == RejectionCode.RESOURCE_LIMIT
+    assert destination.read_bytes() == previous
 
 
 def test_excessive_lzw_resets_leave_no_published_output(tmp_path: Path) -> None:
