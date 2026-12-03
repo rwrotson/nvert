@@ -303,15 +303,74 @@ def test_isolated_path_scan_uses_snapshot_after_source_changes(
 def test_isolated_scan_bounds_input_snapshot(tmp_path: Path) -> None:
     source = tmp_path / "large.pdf"
     _make_pdf(source, b"1 0 0 rg\n")
-    limits = WorkerPolicy(max_input_bytes=len(source.read_bytes()) - 1)
+    data = source.read_bytes()
+    exact_limit = WorkerPolicy(max_input_bytes=len(data))
+    low_limit = WorkerPolicy(max_input_bytes=len(data) - 1)
+
+    spans = scan_page_isolated(source, 0, exact_limit)
+    assert b"".join(span.raw for span in spans) == b"1 0 0 rg\n"
 
     with pytest.raises(NativeWorkerError) as byte_error:
-        scan_bytes_isolated(source.read_bytes(), 0, limits)
+        scan_bytes_isolated(data, 0, low_limit)
     with pytest.raises(NativeWorkerError) as path_error:
-        scan_page_isolated(source, 0, limits)
+        scan_page_isolated(source, 0, low_limit)
 
     assert byte_error.value.code == "RESOURCE_LIMIT"
     assert path_error.value.code == "RESOURCE_LIMIT"
+
+
+def test_isolated_path_scan_rejects_growth_after_stat(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "growing.pdf"
+    _make_pdf(source)
+    limits = WorkerPolicy(max_input_bytes=source.stat().st_size)
+    original_fstat = os.fstat
+
+    def grow_source(descriptor: int) -> os.stat_result:
+        before = original_fstat(descriptor)
+        with source.open("ab") as stream:
+            stream.write(b"\n")
+        return before
+
+    monkeypatch.setattr(os, "fstat", grow_source)
+
+    with pytest.raises(NativeWorkerError) as error:
+        scan_page_isolated(source, 0, limits)
+
+    assert error.value.code == "RESOURCE_LIMIT"
+
+
+def test_isolated_path_scan_accepts_symlink_to_regular_file(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    _make_pdf(source, b"1 0 0 rg\n")
+    alias = tmp_path / "alias.pdf"
+    alias.symlink_to(source)
+
+    spans = scan_page_isolated(alias, 0)
+
+    assert b"".join(span.raw for span in spans) == b"1 0 0 rg\n"
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="named FIFOs require POSIX")
+def test_isolated_path_scan_rejects_fifo_without_writer(tmp_path: Path) -> None:
+    fifo = tmp_path / "input.pdf"
+    os.mkfifo(fifo)
+    script = (
+        "import sys\n"
+        "from pathlib import Path\n"
+        "from nvert_native.isolated import NativeWorkerError, scan_page_isolated\n"
+        "try:\n"
+        "    scan_page_isolated(Path(sys.argv[1]), 0)\n"
+        "except NativeWorkerError as error:\n"
+        "    assert error.code == 'INPUT_IO', error.code\n"
+        "else:\n"
+        "    raise AssertionError('FIFO was accepted')\n"
+    )
+
+    subprocess.run(  # noqa: S603 - fixed interpreter and script
+        [sys.executable, "-c", script, str(fifo)], check=True, timeout=5
+    )
 
 
 def test_isolated_path_scan_reports_input_error(tmp_path: Path) -> None:

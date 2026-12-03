@@ -89,3 +89,22 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   no accounted allocator. All three passed in the coverage build.
 - `git diff --check` and `uv run --group docs properdocs build --strict` passed.
 - Next stage is native path scans.
+
+### Stage 5. Native path scans
+
+- Session `01a23c61-9c34-76b2-b329-ce2c5ead6987`.
+- The isolated scan opens paths with nonblocking flags where available and checks that the
+  opened file is regular before reading. Nonregular inputs return `INPUT_IO`. The snapshot
+  reads at most `max_input_bytes + 1` bytes even if the file grows after the size check.
+- Six targeted regressions passed on macOS, covering a writerless FIFO, symlinks to regular
+  files, the exact limit and one byte over, growth after the size check, missing input, and
+  snapshot isolation. Before the fix, the FIFO regression hit its five-second deadline.
+- `uv run poe check` passed format, lint, import, and type checks and all 2,910 application
+  tests at 95.03% coverage. Its native reinstall stopped because the sandbox could not
+  resolve PyPI to fetch `scikit-build-core==1.1.1`. All 304 native Python tests passed
+  separately against a freshly compiled CMake binding in an isolated environment.
+- `UV_NO_SYNC=1 uv run poe cpp-check` passed separately. The sanitizer build skipped three
+  allocator tests because it has no accounted allocator. All three passed in the coverage
+  build, which reached 98.74% lines, 95.15% branches, and 100% functions.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- Next stage is QA render workers.

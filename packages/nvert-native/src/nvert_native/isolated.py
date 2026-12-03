@@ -6,6 +6,7 @@ import json
 import math
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1625,17 +1626,27 @@ def scan_bytes_isolated(
 def scan_page_isolated(
     path: Path, page_index: int, policy: WorkerPolicy | None = None
 ) -> tuple[IsolatedSpan, ...]:
-    """Snapshot a PDF path before scanning its page in a bounded worker."""
+    """Snapshot a regular PDF file before scanning its page in a bounded worker."""
     limits = policy or WorkerPolicy()
+
+    def open_nonblocking(filename: str, flags: int) -> int:
+        return os.open(filename, flags | getattr(os, "O_NONBLOCK", 0))
+
+    chunks: list[bytes] = []
     try:
-        with path.open("rb") as stream:
-            if stream.seek(0, 2) > limits.max_input_bytes:
+        with open(path, "rb", opener=open_nonblocking) as stream:
+            opened = os.fstat(stream.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise NativeWorkerError("INPUT_IO", "input is not a regular file")
+            if opened.st_size > limits.max_input_bytes:
                 raise NativeWorkerError("RESOURCE_LIMIT", "input exceeds byte limit")
-            stream.seek(0)
-            source = stream.read(limits.max_input_bytes + 1)
+            remaining = limits.max_input_bytes + 1
+            while remaining > 0 and (chunk := stream.read1(remaining)):
+                chunks.append(chunk)
+                remaining -= len(chunk)
     except OSError as error:
         raise NativeWorkerError("INPUT_IO", "cannot read input") from error
-    return scan_bytes_isolated(source, page_index, limits)
+    return scan_bytes_isolated(b"".join(chunks), page_index, limits)
 
 
 # Per-request color rejections; any other failure rejects the whole batch.
