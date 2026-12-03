@@ -187,3 +187,20 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
 - No Windows runner was available in this session. Both scenarios still need to pass with
   a real replacement failure in the Windows Server 2022 CI job.
 - Next stage is native limits documentation.
+
+### Stage 10. Native limits documentation
+
+- Session `01a23c9f-decd-7a30-b9c0-4cbd256f8ab2`.
+- Documented the parent wall-clock deadline, the POSIX CPU limit, and memory enforcement on
+  macOS, Linux, and Windows. Explained that the hard budget uses `max_memory_bytes` when set
+  and falls back to `max_rss_bytes` (512 MiB by default).
+- Checked the policy, worker implementations, and archive probe. Twenty targeted native
+  worker tests passed on macOS, including simulated Linux and Windows branches. The rebuilt
+  native wheel and sdist passed installed archive qualification on macOS. Both rejected the
+  child that exceeded 32 MiB RSS and completed PDF inspection with a 512 MiB budget.
+  The offline build and archive installs used cached build requirements with build isolation
+  disabled.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed. This stage
+  changed documentation only, so the full code check was skipped. Linux and Windows runners
+  were unavailable in this session. The stage 9 Windows CI verification remains pending.
+- All ten implementation stages are complete.

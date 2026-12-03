@@ -126,12 +126,12 @@ cleanup failure after linking leaves the verified output visible. The diagnostic
 and unconfirmed durability. JSON uses `published_path` and `durability_unconfirmed` for these
 details.
 
-Native PDF work runs in bounded child processes with a hard 512 MiB allocation budget. On macOS an
-accounted malloc zone refuses allocations beyond it, including those of libqpdf, Little CMS, and
-large Python objects; Linux adds 1 GiB of address-space headroom for the interpreter and shared
-libraries in `RLIMIT_AS`; Windows puts each worker in a job object with a process memory limit. A
-sampled RSS check remains as a backstop for memory that the budget does not count, such as Python's
-small-object arenas.
+Native PDF workers have a 30-second wall-clock deadline on all platforms and a separate
+30-second CPU limit on POSIX. Windows uses the wall-clock deadline. By default, the 512 MiB
+resident memory limit also sets the worker's memory budget. macOS enforces that budget with an
+accounted malloc zone, Linux caps address space with `RLIMIT_AS` at the budget plus 1 GiB of
+headroom, and Windows caps per-process committed memory with a job object. The parent checks
+resident memory separately.
 
 Shell completion: `nvert --install-completion` or `nvert --show-completion`.
 

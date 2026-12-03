@@ -86,10 +86,11 @@ reports, checks that collisions preserve existing files, and verifies explicit o
 the PDF and report. On Windows, it also holds the final report open during replacement after
 the PDF has been published. It checks that rollback removes a new PDF or restores a previous
 PDF, preserves the previous report, and removes staging files and backups.
-The Windows native worker uses a parent wall-clock deadline, sampled process working-set bytes,
-and a job object with a process memory limit. That path has not yet been qualified on Windows.
-On macOS the hard allocation budget is an accounted malloc zone, tested by GoogleTest for every zone
-function and by a worker that a 64 MiB budget stops from allocating 512 MiB.
+
+Native archive qualification checks that both installed archives reject a child exceeding a 32 MiB
+resident memory limit and records whether isolated PDF inspection can run with a 512 MiB worker
+memory budget. On macOS, GoogleTest also exercises the accounted malloc zone, and a native worker
+test checks that a 64 MiB allocation budget blocks a 512 MiB allocation.
 
 Run the matrix locally with the optional QA dependencies:
 

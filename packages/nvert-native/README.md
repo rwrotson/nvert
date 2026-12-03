@@ -30,28 +30,38 @@ runs interpretation in workers of at most 32 pages each and validates every retu
 bytes in a separate process and returns validated immutable span records. The path variant,
 `scan_page_isolated(path, page_index, policy)`, first reads a bounded snapshot; the worker opens
 only a private copy, so changes to the original path after that read cannot affect the scan.
-`WorkerPolicy` adds a 128 MiB input limit, 30-second wall-time limit, 30-second POSIX CPU limit,
-and 64 MiB serialized-result limit to `ScanPolicy`. The worker checks the snapshot SHA-256 before
-scanning, and the parent checks the hash returned with the spans. Worker crashes, CPU or wall-time
-limits, native rejections, and malformed responses raise `NativeWorkerError` with a code. A platform
-that cannot apply the CPU limit rejects the scan. The V2 service uses the isolated worker for
+`WorkerPolicy` adds a 128 MiB input limit and a 64 MiB serialized-result limit to `ScanPolicy`.
+The parent enforces a wall-clock deadline of 30 seconds by default (`timeout_seconds`).
+POSIX workers also set `RLIMIT_CPU` with a soft limit of `max_cpu_seconds` (30 seconds by
+default) and a hard limit one second higher. If setting it fails, the worker returns
+`WORKER_LIMIT_UNAVAILABLE`. Windows uses the parent's wall-clock deadline for timeouts.
+The worker checks the snapshot SHA-256 before scanning, and the parent checks the hash returned
+with the spans. Worker crashes, CPU or wall-time limits, native rejections, and malformed
+responses raise `NativeWorkerError` with a code. The V2 service uses the isolated worker for
 scanning and interpretation. The parent also rejects unknown token kinds, empty spans,
 noncontiguous per-stream offsets,
 and results exceeding the stream-count limit. Repeated references to one content stream remain
 valid and restart that stream's offsets at zero.
 
-Set `WorkerPolicy(max_memory_bytes=...)` to request a hard address-space limit in the worker.
-The default is `None` because macOS rejects finite `RLIMIT_AS` values on the tested host. A worker
-that cannot apply a requested limit returns `WORKER_LIMIT_UNAVAILABLE`; a caught allocation
-failure returns `WORKER_MEMORY_LIMIT`. The limit must be qualified separately on each supported
-platform before production use.
-On macOS and Linux, the parent also checks each completed worker's peak RSS from `wait4`, catching
-short-lived peaks missed by live RSS sampling. This is a post-exit rejection, not a hard allocation
-limit. Live RSS sampling uses `proc_pidinfo` on macOS and `/proc/<pid>/status` on Linux; it does not
-require the `ps` executable.
-The installed-archive qualification runs a child that exceeds a 32 MiB RSS limit and requires
-`WORKER_RSS_LIMIT`; it also records whether a 512 MiB address-space limit can be applied. On the
-tested macOS host, RSS rejection works and the hard address-space limit is unavailable.
+An explicit `max_memory_bytes` sets the worker's memory budget. Its default of `None` falls
+back to `max_rss_bytes` (512 MiB by default). Setting both to `None` disables both memory
+checks. The worker applies the budget with a platform-specific mechanism.
+
+- macOS uses an accounted malloc zone for allocations by libqpdf, Little CMS, and large Python
+  objects.
+- Linux sets `RLIMIT_AS` to the budget plus 1 GiB of address-space headroom for the interpreter,
+  shared libraries, and allocator reservations.
+- Windows sets a per-process committed memory limit in a job object.
+
+A worker that cannot apply its budget returns `WORKER_LIMIT_UNAVAILABLE`. A caught allocation
+failure returns `WORKER_MEMORY_LIMIT`. Independently, the parent uses `max_rss_bytes` to check
+live resident memory via `proc_pidinfo` on macOS, `/proc/<pid>/status` on Linux, and the working
+set on Windows. On macOS and Linux it also checks peak RSS at worker exit when `wait4` is
+available. The parent reports an exceeded RSS limit as `WORKER_RSS_LIMIT`.
+
+The installed-archive qualification requires `WORKER_RSS_LIMIT` from a child that exceeds a
+32 MiB RSS limit. It separately records whether an isolated PDF inspection succeeds with a
+512 MiB worker memory budget or reports `WORKER_LIMIT_UNAVAILABLE`.
 
 `open_isolated_document(source, policy)` keeps one private snapshot for sequential scans of many
 pages. Its `inspect()` method obtains structural counts in a bounded worker, and `scan_page()`
