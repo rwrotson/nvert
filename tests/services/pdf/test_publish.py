@@ -14,7 +14,7 @@ import pikepdf
 import pytest
 from pyhanko.pdf_utils.reader import PdfFileReader
 
-from nvert.services.pdf import Invert, plan_bytes, publish, writer
+from nvert.services.pdf import Invert, inspect, plan_bytes, publish, writer
 from nvert.services.pdf.errors import (
     PatchError,
     PublicationError,
@@ -252,6 +252,39 @@ def test_reported_transform_uses_output_byte_limit(
     assert payload["effective_versions"]["output"] == output.effective_version
     assert payload["document_id"]["output"] == list(output.document_id or ())
     assert payload["linearization"]["output"] == output.linearized
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_reported_transform_inspects_each_distinct_snapshot_once(
+    make_pdf: Callable[..., Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, changed: bool
+) -> None:
+    source = make_pdf(b".25 g 0 0 100 100 re f" if changed else b"")
+    original = source.read_bytes()
+    limits = InspectionPolicy(max_input_bytes=len(original))
+    inventory = inspect_bytes(original, limits)
+    plan = plan_bytes(original, Invert(canvas="preserve"))
+    assert plan.unchanged is not changed
+    inspect_stream = inspect._inspect_stream
+    calls: list[tuple[bytes, InspectionPolicy]] = []
+
+    def record(stream: BytesIO, size: int, policy: InspectionPolicy) -> DocumentInventory:
+        calls.append((stream.getvalue(), policy))
+        return inspect_stream(stream, size, policy)
+
+    monkeypatch.setattr(inspect, "_inspect_stream", record)
+    destination = tmp_path / "output.pdf"
+    report_path = tmp_path / "output.json"
+    result = publish_reported_transform(
+        source, destination, report_path, inventory, plan, options=PublicationOptions(policy=limits)
+    )
+
+    candidate = destination.read_bytes()
+    assert result.status == ("complete" if changed else "unchanged")
+    assert (candidate != original) is changed
+    assert calls == [(original, limits)] + (
+        [(candidate, replace(limits, max_input_bytes=limits.max_output_bytes))] if changed else []
+    )
+    assert json.loads(report_path.read_text())["output_sha256"] == _hash(destination)
 
 
 def test_identity_patch_publishes_byte_identical_copy(

@@ -24,7 +24,11 @@ from nvert.services.pdf.types import (
 )
 from nvert.services.pdf.verify import verify_comment_candidate, verify_content_batch_candidate
 from nvert.services.pdf.verify_transform import _verify_transform_with_inventory
-from nvert.services.pdf.writer import append_comment_revision, append_content_batch_revision
+from nvert.services.pdf.writer import (
+    _append_content_batch_revision,
+    append_comment_revision,
+    append_content_batch_revision,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,7 +437,7 @@ def _publish_verified(
     source: Path,
     entry: _PublicationEntry,
     expected_sha256: str,
-    produce: Callable[[bytes, str], bytes],
+    produce: Callable[[bytes, DocumentInventory], bytes],
     options: PublicationOptions,
 ) -> PublicationResult:
     destination = entry.path
@@ -452,9 +456,9 @@ def _publish_verified(
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite, initial)
             # Re-inspecting the snapshot rejects an input that stopped qualifying since planning.
-            inspect_bytes(original, policy)
+            inventory = inspect_bytes(original, policy)
             _check_snapshot(source, stream, initial, digest)
-            candidate = produce(original, digest)
+            candidate = produce(original, inventory)
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite, initial)
             if len(candidate) > policy.max_output_bytes:
@@ -495,10 +499,10 @@ def publish_comment_probe(
     selected = options or PublicationOptions()
     limits = selected.policy
 
-    def produce(original: bytes, digest: str) -> bytes:
+    def produce(original: bytes, inventory: DocumentInventory) -> bytes:
         if edited is None:
             return original
-        candidate = append_comment_revision(original, edited, digest, policy=limits)
+        candidate = append_comment_revision(original, edited, inventory.input_sha256, policy=limits)
         verify_comment_candidate(original, candidate, edited, policy=limits)
         return candidate
 
@@ -535,10 +539,12 @@ def publish_content_batch_revision(
     selected = options or PublicationOptions()
     limits = selected.policy
 
-    def produce(original: bytes, digest: str) -> bytes:
+    def produce(original: bytes, inventory: DocumentInventory) -> bytes:
         if planned is None:
             return original
-        candidate = append_content_batch_revision(original, digest, planned, policy=limits)
+        candidate = append_content_batch_revision(
+            original, inventory.input_sha256, planned, policy=limits
+        )
         verify_content_batch_candidate(original, candidate, planned, policy=limits)
         return candidate
 
@@ -583,21 +589,22 @@ def _apply_transform(
     verification: VerificationReport | None = None
     output_inventory: DocumentInventory | None = None
 
-    def produce(original: bytes, digest: str) -> bytes:
+    def produce(original: bytes, inventory: DocumentInventory) -> bytes:
         nonlocal verification, output_inventory
         candidate = original
         if not plan.unchanged:
-            candidate = append_content_batch_revision(
+            candidate = _append_content_batch_revision(
                 original,
-                digest,
+                plan.input_sha256,
                 plan.revisions,
                 policy=limits,
                 isolation=plan.isolation,
                 canvases=plan.canvases,
                 object_revisions=plan.object_revisions,
+                source_inventory=inventory,
             )
         verification, output_inventory = _verify_transform_with_inventory(
-            original, candidate, plan, limits
+            original, candidate, plan, limits, source_inventory=inventory
         )
         return candidate
 

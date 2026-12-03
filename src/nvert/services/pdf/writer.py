@@ -357,7 +357,13 @@ def _require_qpdf_source(source: bytes, password: str) -> None:
         pass
 
 
-def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) -> _SourceSnapshot:
+def _open_source(
+    source: bytes,
+    expected_sha256: str,
+    policy: InspectionPolicy,
+    *,
+    source_inventory: DocumentInventory | None = None,
+) -> _SourceSnapshot:
     if hashlib.sha256(source).hexdigest() != expected_sha256:
         raise WriterError(RejectionCode.SOURCE_CHANGED, "source hash changed")
     input_stream = BytesIO(source)
@@ -371,7 +377,9 @@ def _open_source(source: bytes, expected_sha256: str, policy: InspectionPolicy) 
     _require_qpdf_source(source, policy.password)
     next_number = _validate_source_layout(source, int(reader.trailer["/Size"]), policy)
     try:
-        inventory = inspect_bytes(source, policy)
+        inventory = (
+            source_inventory if source_inventory is not None else inspect_bytes(source, policy)
+        )
         decoder = IndependentContentDecoder(source, inventory, policy=policy)
     except InspectionError as error:
         raise WriterError(error.code, str(error)) from error
@@ -886,6 +894,29 @@ def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-onl
     object_revisions: Sequence[ObjectRevision] = (),
 ) -> bytes:
     """Replace changed content streams and add planned clones and canvases in one revision."""
+    return _append_content_batch_revision(
+        source,
+        expected_sha256,
+        revisions,
+        policy=policy or InspectionPolicy(),
+        isolation=isolation,
+        canvases=canvases,
+        object_revisions=object_revisions,
+    )
+
+
+def _append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-only
+    source: bytes,
+    expected_sha256: str,
+    revisions: Sequence[ContentRevision],
+    *,
+    policy: InspectionPolicy,
+    isolation: ResourceIsolation | None,
+    canvases: Sequence[PageCanvas],
+    object_revisions: Sequence[ObjectRevision],
+    source_inventory: DocumentInventory | None = None,
+) -> bytes:
+    """Write a revision, optionally reusing inspection of these exact source bytes and policy."""
     isolation = isolation or ResourceIsolation()
     with parser_errors_as(_malformed):
         if not revisions and isolation.empty and not canvases and not object_revisions:
@@ -899,7 +930,7 @@ def append_content_batch_revision(  # noqa: PLR0913 - plan parts are keyword-onl
             raise WriterError(
                 RejectionCode.INVALID_PLAN, "content revision requires at least one patch"
             )
-        snapshot = _open_source(source, expected_sha256, policy or InspectionPolicy())
+        snapshot = _open_source(source, expected_sha256, policy, source_inventory=source_inventory)
         object_refs = [item.ref for item in object_revisions]
         if len(object_refs) != len(set(object_refs)):
             raise WriterError(RejectionCode.INVALID_PLAN, "object revisions overlap")

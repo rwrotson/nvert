@@ -78,7 +78,7 @@ from nvert.services.pdf.types import (
     PageGeometry,
     VerificationReport,
 )
-from nvert.services.pdf.verify import verify_content_batch_candidate
+from nvert.services.pdf.verify import _verify_content_batch_candidate
 from nvert.services.pdf.verify_annotations import check_annotation_revisions
 from nvert.services.pdf.verify_background import (
     IDENTITY,
@@ -2226,19 +2226,36 @@ def _check_stream_blend_revisions(
 
 
 def _check_contract(
-    source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
+    source: bytes,
+    candidate: bytes,
+    plan: TransformPlan,
+    policy: InspectionPolicy,
+    *,
+    inventories: tuple[DocumentInventory | None, DocumentInventory | None] = (None, None),
 ) -> DocumentInventory:
-    source_inventory = inspect_bytes(source, policy)
+    source_inventory, candidate_inventory = inventories
+    if source_inventory is None:
+        source_inventory = inspect_bytes(source, policy)
     candidate_policy = replace(policy, max_input_bytes=policy.max_output_bytes)
     # An unchanged plan verifies the source against itself; its frozen inventory is reused.
-    inventories = (
-        source_inventory,
-        source_inventory if candidate == source else inspect_bytes(candidate, candidate_policy),
-    )
+    if candidate_inventory is None:
+        candidate_inventory = (
+            source_inventory if candidate == source else inspect_bytes(candidate, candidate_policy)
+        )
     decoders = (
-        IndependentContentDecoder(source, inventories[0], policy=policy),
-        IndependentContentDecoder(candidate, inventories[1], policy=candidate_policy),
+        IndependentContentDecoder(source, source_inventory, policy=policy),
+        IndependentContentDecoder(candidate, candidate_inventory, policy=candidate_policy),
     )
+    _check_paint_contract(plan, policy, (source_inventory, candidate_inventory), decoders)
+    return candidate_inventory
+
+
+def _check_paint_contract(
+    plan: TransformPlan,
+    policy: InspectionPolicy,
+    inventories: tuple[DocumentInventory, DocumentInventory],
+    decoders: tuple[IndependentContentDecoder, IndependentContentDecoder],
+) -> None:
     builders = (
         SpaceBuilder(decoders[0], plan.cmyk_profile, plan.cmyk_conversion),
         SpaceBuilder(decoders[1], plan.cmyk_profile, plan.cmyk_conversion),
@@ -2348,7 +2365,6 @@ def _check_contract(
     _check_calculator_revisions(plan, decoders)
     if plan.affected_pages != tuple(affected):
         raise fail("affected page metadata differs from revised streams")
-    return inventories[1]
 
 
 def verify_transform(
@@ -2365,15 +2381,7 @@ def verify_transform(
     return report
 
 
-def _verify_transform_with_inventory(
-    source: bytes, candidate: bytes, plan: TransformPlan, policy: InspectionPolicy
-) -> tuple[VerificationReport, DocumentInventory]:
-    if len(candidate) > policy.max_output_bytes:
-        raise VerificationError(
-            "candidate exceeds output byte limit",
-            check="document",
-            code=RejectionCode.RESOURCE_LIMIT,
-        )
+def _check_plan(source: bytes, plan: TransformPlan) -> str:
     if plan.rejected:
         raise VerificationError("a rejected plan cannot be verified", check="plan")
     digest = hashlib.sha256(source).hexdigest()
@@ -2385,12 +2393,39 @@ def _verify_transform_with_inventory(
         or {item.page_index for item in plan.skipped_blockers} != set(plan.skipped_pages)
     ):
         raise VerificationError("plan page selection metadata is inconsistent", check="plan")
+    return digest
+
+
+def _verify_transform_with_inventory(
+    source: bytes,
+    candidate: bytes,
+    plan: TransformPlan,
+    policy: InspectionPolicy,
+    *,
+    source_inventory: DocumentInventory | None = None,
+) -> tuple[VerificationReport, DocumentInventory]:
+    """Verify using the optional inventory of these exact source bytes and policy."""
+    if len(candidate) > policy.max_output_bytes:
+        raise VerificationError(
+            "candidate exceeds output byte limit",
+            check="document",
+            code=RejectionCode.RESOURCE_LIMIT,
+        )
+    digest = _check_plan(source, plan)
+    candidate_inventory: DocumentInventory | None = None
+
+    def inspect_candidate() -> DocumentInventory:
+        nonlocal candidate_inventory
+        candidate_policy = replace(policy, max_input_bytes=policy.max_output_bytes)
+        candidate_inventory = inspect_bytes(candidate, candidate_policy)
+        return candidate_inventory
+
     if plan.unchanged:
         if candidate != source:
             raise VerificationError("an unchanged plan requires identical bytes", check="plan")
         report = VerificationReport(digest, digest, (), original_prefix=True)
     else:
-        report = verify_content_batch_candidate(
+        report = _verify_content_batch_candidate(
             source,
             candidate,
             plan.revisions,
@@ -2398,10 +2433,17 @@ def _verify_transform_with_inventory(
             isolation=plan.isolation,
             canvases=plan.canvases,
             object_revisions=plan.object_revisions,
+            inspect_candidate=inspect_candidate,
         )
     try:
         with parser_errors_as(fail):
-            inventory = _check_contract(source, candidate, plan, policy)
+            inventory = _check_contract(
+                source,
+                candidate,
+                plan,
+                policy,
+                inventories=(source_inventory, candidate_inventory),
+            )
     except InspectionError as error:
         raise VerificationError(str(error), check="paint_contract", code=error.code) from error
     return report, inventory

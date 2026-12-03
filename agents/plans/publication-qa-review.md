@@ -147,3 +147,23 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   98.74% lines, 95.15% branches, and 100% functions.
 - `git diff --check` and `uv run --group docs properdocs build --strict` passed.
 - Next stage is publication inventory reuse.
+
+### Stage 8. Publication inventory reuse
+
+- Session `01a23c85-37bc-7450-a990-68f7fbfd2fbc`.
+- Transform publication passes its fresh source inventory to the writer and the semantic
+  verifier. The decoded page limit check shares the changed candidate inventory with the
+  semantic verifier and report. A byte-identical candidate reuses the source inventory.
+- On the original 500-page synthetic fixture, inspections per publication went from three
+  for the source and two for the candidate to one each. The median of five runs went from
+  1.296 s to 0.822 s for PDF publication and from 1.267 s to 0.771 s for PDF and report
+  publication. All PDF and JSON output bytes matched the baseline with the generated revision
+  ID fixed in the benchmark.
+- All 181 targeted publication, report, transform verification, and isolation tests passed on
+  macOS. Both new inspection-count regressions failed against the stage 7 baseline.
+- `UV_OFFLINE=1 uv run poe check` passed format, lint, import, and type checks, all 2,914
+  application tests at 95.04% coverage, and all 304 native Python tests following a rebuild.
+  C++ lint, coverage, and sanitizer checks passed. The sanitizer build skipped three allocator
+  tests because it has no accounted allocator. All three passed in the coverage build.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- Next stage is Windows rollback qualification.

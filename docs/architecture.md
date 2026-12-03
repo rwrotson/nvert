@@ -102,6 +102,8 @@ engine.
    state, so the page planner edits appearances like Forms. One `IndependentContentDecoder` serves
    every planning stage.
 4. `apply_transform` appends one incremental revision, verifies it, and publishes it atomically.
+   Publication reuses the frozen source inventory for writing and verification. It inventories
+   a changed candidate once and uses the source inventory for a byte-identical candidate.
    Verification applies `max_input_bytes` to the source and `max_output_bytes` to the candidate.
    PDF publication checks `max_output_bytes` before staging any candidate, including
    byte-identical copies from the comment and content publication APIs.

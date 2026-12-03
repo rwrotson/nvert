@@ -1,7 +1,7 @@
 import hashlib
 import re
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from io import BytesIO
 from typing import Final, final
@@ -20,6 +20,8 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf.decode import (
+    IndependentContentDecoder,
+    check_decoded_page_output,
     check_page_content_output,
     decode_with_reader,
     open_decoding_reader,
@@ -31,6 +33,7 @@ from nvert.services.pdf.errors import (
     VerificationError,
     parser_errors_as,
 )
+from nvert.services.pdf.inspect import inspect_bytes
 from nvert.services.pdf.layout import (
     OBJECT_HEADER,
     PDF_WHITESPACE,
@@ -43,6 +46,7 @@ from nvert.services.pdf.types import (
     DIAGNOSTIC_COMMENT,
     ContentPatch,
     ContentRevision,
+    DocumentInventory,
     InspectionPolicy,
     ObjectRef,
     ObjectRevision,
@@ -1312,7 +1316,29 @@ def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-on
     object_revisions: Sequence[ObjectRevision] = (),
 ) -> VerificationReport:
     """Check changed streams, planned clones and canvases, untouched objects, and no-ops."""
-    policy = policy or InspectionPolicy()
+    return _verify_content_batch_candidate(
+        source,
+        candidate,
+        revisions,
+        policy=policy or InspectionPolicy(),
+        isolation=isolation,
+        canvases=canvases,
+        object_revisions=object_revisions,
+    )
+
+
+def _verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-only
+    source: bytes,
+    candidate: bytes,
+    revisions: Sequence[ContentRevision],
+    *,
+    policy: InspectionPolicy,
+    isolation: ResourceIsolation | None,
+    canvases: Sequence[PageCanvas],
+    object_revisions: Sequence[ObjectRevision],
+    inspect_candidate: Callable[[], DocumentInventory] | None = None,
+) -> VerificationReport:
+    """Verify a revision, optionally sharing its candidate inspection with semantic checks."""
     isolation = isolation or ResourceIsolation()
     if not revisions and isolation.empty and not canvases and not object_revisions:
         raise VerificationError("content revision requires at least one stream", check="plan")
@@ -1337,11 +1363,14 @@ def verify_content_batch_candidate(  # noqa: PLR0913 - plan parts are keyword-on
         report = _verify_candidate(source, candidate, planned, policy)
     if expected:
         try:
-            check_page_content_output(
-                candidate,
-                set(expected),
-                policy=replace(policy, max_input_bytes=policy.max_output_bytes),
+            candidate_policy = replace(policy, max_input_bytes=policy.max_output_bytes)
+            inventory = (
+                inspect_candidate()
+                if inspect_candidate is not None
+                else inspect_bytes(candidate, candidate_policy)
             )
+            decoder = IndependentContentDecoder(candidate, inventory, policy=candidate_policy)
+            check_decoded_page_output(inventory, decoder, set(expected), {}, candidate_policy)
         except InspectionError as error:
             raise VerificationError(str(error), check="content_limit", code=error.code) from error
     return report
