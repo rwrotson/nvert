@@ -37,7 +37,7 @@ _DEPENDENCIES: Final[tuple[str, ...]] = ("nvert", "nvert-native", "pikepdf", "py
 
 
 class ReportPublicationError(PublicationError):
-    """Identify a failed report write after the PDF publication attempt."""
+    """Identify a failure publishing or cleaning up a PDF and report pair."""
 
 
 def _reference(ref: ObjectRef | None) -> dict[str, int] | None:
@@ -401,4 +401,17 @@ def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths 
                     RejectionCode.OUTPUT_IO, f"{error}. {'; '.join(failures)}"
                 ) from error
             raise
+        finally:
+            retained = tuple(
+                path for entry in (report_entry, pdf_entry) if (path := entry.discard_backup())
+            )
+        if retained:
+            backups = ", ".join(str(path) for path in retained)
+            raise ReportPublicationError(
+                RejectionCode.OUTPUT_IO,
+                f"PDF published at {destination} and report published at {report_path}. "
+                f"Backup cleanup failed. Retained backups: {backups}",
+                published_paths=(destination, report_path),
+                retained_backup_paths=retained,
+            )
         return result

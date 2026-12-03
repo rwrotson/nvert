@@ -1361,6 +1361,116 @@ def test_overwrite_replaces_pdf_and_report(sample_pdf: Path, tmp_path: Path) -> 
     assert list(tmp_path.glob(".nvert-*.bak")) == []
 
 
+@pytest.mark.parametrize(
+    "retained_contents", [{b"old report"}, {b"old PDF"}, {b"old report", b"old PDF"}]
+)
+def test_backup_cleanup_failure_reports_published_files(
+    sample_pdf: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    retained_contents: set[bytes],
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.write_bytes(b"old PDF")
+    report.write_bytes(b"old report")
+    unlink = os.unlink
+    attempted: set[bytes] = set()
+
+    def unlink_backup(name: str | Path, *, dir_fd: int | None = None) -> None:
+        if Path(name).suffix == ".bak":
+            contents = (tmp_path / name).read_bytes()
+            attempted.add(contents)
+            if contents in retained_contents:
+                raise OSError(errno.EIO, "cannot unlink backup")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", unlink_backup)
+    result = runner.invoke(
+        app,
+        [
+            "-f",
+            "json",
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 6
+    diagnostic = json.loads(result.stderr)["error"]
+    assert diagnostic["code"] == "OUTPUT_IO"
+    assert "durability_unconfirmed" not in diagnostic
+    assert diagnostic["published_paths"] == [str(destination), str(report)]
+    backups = set(tmp_path.glob(".nvert-*.bak"))
+    assert set(diagnostic["retained_backup_paths"]) == {str(path) for path in backups}
+    for path in (destination, report, *backups):
+        assert str(path) in diagnostic["message"]
+    assert attempted == {b"old report", b"old PDF"}
+    assert {path.read_bytes() for path in backups} == retained_contents
+    published_pdf = destination.read_bytes()
+    assert published_pdf.startswith(sample_pdf.read_bytes())
+    payload = json.loads(report.read_bytes())
+    assert payload["status"] == "complete"
+    assert payload["output_sha256"] == hashlib.sha256(published_pdf).hexdigest()
+
+
+def test_backup_cleanup_failure_preserves_primary_diagnostic(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    destination.write_bytes(b"old PDF")
+    report.write_bytes(b"old report")
+    replace = publish_module._PublicationDirectory.replace
+    unlink = os.unlink
+
+    def replace_output(
+        directory: publish_module._PublicationDirectory, source: str, target: str
+    ) -> None:
+        if target == report.name:
+            raise PublicationError(RejectionCode.OUTPUT_CHANGED, "report destination changed")
+        replace(directory, source, target)
+
+    def unlink_backup(name: str | Path, *, dir_fd: int | None = None) -> None:
+        if Path(name).suffix == ".bak":
+            raise OSError(errno.EIO, "cannot unlink backup")
+        unlink(name, dir_fd=dir_fd)
+
+    monkeypatch.setattr(publish_module._PublicationDirectory, "replace", replace_output)
+    monkeypatch.setattr(os, "unlink", unlink_backup)
+    result = runner.invoke(
+        app,
+        [
+            "-f",
+            "json",
+            "invert",
+            str(sample_pdf),
+            "-o",
+            str(destination),
+            "--report",
+            str(report),
+            "--overwrite",
+        ],
+        catch_exceptions=False,
+    )
+
+    assert result.exit_code == 6
+    assert json.loads(result.stderr)["error"] == {
+        "code": "OUTPUT_CHANGED",
+        "message": "report destination changed",
+    }
+    assert destination.read_bytes() == b"old PDF"
+    assert report.read_bytes() == b"old report"
+    (backup,) = tmp_path.glob(".nvert-*.bak")
+    assert backup.read_bytes() == b"old report"
+
+
 def test_publication_locks_contend_across_processes(
     sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

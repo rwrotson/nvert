@@ -34,3 +34,23 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   tests at 95.05% coverage, 301 native Python tests, and the C++ lint, coverage, and sanitizer
   checks. No required checks were skipped.
 - Next stage is backup cleanup failures.
+
+### Stage 2. Backup cleanup failures
+
+- Session `01a23c44-f126-7590-a135-b7d7871ff2d4`.
+- Paired publication attempts cleanup for both backups while holding both destination locks.
+  If either backup remains after successful publication, the CLI returns `OUTPUT_IO` (exit 6)
+  with both published paths and the retained backup paths. An earlier publication failure
+  keeps its primary diagnostic.
+- Nine targeted CLI tests passed on macOS, covering injected `EIO` for one or both backups,
+  the published PDF and its report hash, the retained backup contents, the primary diagnostic,
+  and the absence of a durability warning for cleanup failures.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed. The sandbox
+  blocked the build dependency download during the native package reinstall. All 301 native
+  Python tests passed separately against a freshly compiled CMake binding in an isolated
+  environment.
+- `UV_NO_SYNC=1 uv run poe check` passed using the installed native package. All 2,900
+  application tests passed at 95.04% coverage, and the C++ lint, coverage, and sanitizer
+  checks passed. Three allocator tests skipped in the sanitizer build because it has no
+  accounted allocator. They passed in the C++ coverage build.
+- Next stage is rejected plans.

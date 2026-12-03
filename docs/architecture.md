@@ -133,6 +133,10 @@ engine.
    name after linking an output triggers rollback for a PDF and report published together. For
    standalone publication, the destination stays visible and the diagnostic reports its path with
    durability unconfirmed. JSON diagnostics use `published_path` and `durability_unconfirmed`.
+   If backup cleanup fails after both files are published, both files remain in place and the
+   command returns `OUTPUT_IO` (exit 6). The diagnostic lists the two outputs and the remaining
+   backups. JSON diagnostics use `published_paths` and `retained_backup_paths`. Backup cleanup
+   after a publication failure preserves the primary diagnostic.
    An inspection error before planning can produce a rejection report with unverified input facts
    set to `null` and no parser payload. Span-local planner blockers carry invocation frames from
    validated native page records. A failed planned publication can write a redacted rejection report

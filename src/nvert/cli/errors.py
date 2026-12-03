@@ -18,9 +18,13 @@ _HINTS: Final[Mapping[RejectionCode, str]] = {
 
 def _json_error(error: PdfError, hint: str | None) -> dict[str, object]:
     payload: dict[str, object] = {"code": error.code.value, "message": str(error)}
-    if isinstance(error, PublicationError) and error.published_path is not None:
-        payload["published_path"] = str(error.published_path)
-        payload["durability_unconfirmed"] = True
+    if isinstance(error, PublicationError):
+        if error.published_path is not None:
+            payload["published_path"] = str(error.published_path)
+            payload["durability_unconfirmed"] = True
+        if error.published_paths:
+            payload["published_paths"] = [str(path) for path in error.published_paths]
+            payload["retained_backup_paths"] = [str(path) for path in error.retained_backup_paths]
     if hint is not None:
         payload["hint"] = hint
     return {"error": payload}

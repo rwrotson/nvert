@@ -101,10 +101,18 @@ class PublicationError(PdfError):
     """Describe a rejected or failed atomic publication."""
 
     def __init__(
-        self, code: RejectionCode, message: str, *, published_path: Path | None = None
+        self,
+        code: RejectionCode,
+        message: str,
+        *,
+        published_path: Path | None = None,
+        published_paths: tuple[Path, ...] = (),
+        retained_backup_paths: tuple[Path, ...] = (),
     ) -> None:
         super().__init__(code, message)
         self.published_path = published_path
+        self.published_paths = published_paths
+        self.retained_backup_paths = retained_backup_paths
 
 
 # Third-party parsers signal malformed input through these types as well as their own bases.

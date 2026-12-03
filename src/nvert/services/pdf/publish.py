@@ -133,14 +133,15 @@ class _PublicationDirectory:
             # Another process created the destination after the final check.
             raise PublicationError(RejectionCode.OUTPUT_EXISTS, "output already exists") from error
 
-    def discard(self, name: str) -> None:
+    def discard(self, name: str) -> bool:
         if self.fd is None:
             try:
                 self.check(self.path, self.initial)
             except PublicationError:
-                return
+                return False
         with suppress(FileNotFoundError):
             os.unlink(self.name(name), dir_fd=self.fd)
+        return True
 
     def close(self) -> None:
         if self.fd is not None:
@@ -260,13 +261,21 @@ class _PublicationEntry:
             return message
         return None
 
-    def close(self) -> None:
-        if self.directory is None:
-            return
+    def discard_backup(self) -> Path | None:
+        directory = self.directory
+        backup = self.backup
+        if directory is None or backup is None:
+            return None
         try:
-            if self.backup is not None:
-                self.directory.discard(self.backup)
-        finally:
+            if directory.discard(backup):
+                self.backup = None
+                return None
+        except OSError:
+            pass
+        return directory.path / backup
+
+    def close(self) -> None:
+        if self.directory is not None:
             self.directory.close()
 
 
