@@ -54,3 +54,20 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   checks passed. Three allocator tests skipped in the sanitizer build because it has no
   accounted allocator. They passed in the C++ coverage build.
 - Next stage is rejected plans.
+
+### Stage 3. Rejected plans
+
+- Session `01a23c4e-de74-78c3-8d25-952162490d68`.
+- Rejected plans use create-only report publication and return the first blocker and its exit
+  code if report publication fails. Successful dry runs still honor `--overwrite`.
+- All 149 CLI tests passed on macOS, covering rejected reports at unused paths, missing report
+  directories, existing reports with and without overwrite, and successful dry-run overwrite.
+- The package reinstall requires `scikit-build-core==1.1.1`, which was unavailable in the
+  offline cache. All 301 native Python tests passed separately against a freshly compiled
+  CMake binding in an isolated environment.
+- `UV_NO_SYNC=1 uv run poe check` passed using the installed native package. All 2,907
+  application tests passed at 95.03% coverage. C++ lint, coverage, and sanitizer checks
+  passed. The sanitizer build skipped three allocator tests because it has no accounted
+  allocator. All three passed in the coverage build.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- Next stage is path errors.

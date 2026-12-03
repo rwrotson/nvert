@@ -230,13 +230,17 @@ def _report_plan(
     context: _FailureContext, inventory: DocumentInventory, plan: TransformPlan, *, dry_run: bool
 ) -> None:
     if context.report is not None and (dry_run or plan.rejected):
-        write_report(
-            context.report,
-            transform_report(inventory, plan, None),
-            context.source,
-            context.destination,
-            overwrite=context.overwrite,
-        )
+        try:
+            write_report(
+                context.report,
+                transform_report(inventory, plan, None),
+                context.source,
+                context.destination,
+                overwrite=context.overwrite and not plan.rejected,
+            )
+        except OSError, PublicationError:
+            if not plan.rejected:
+                raise
     if plan.rejected:
         first = plan.blockers[0]
         raise PdfError(first.code, first.message)
@@ -266,8 +270,6 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
     destination = output or _default_output(source, suffix)
     _require_partial_report(allow_partial, report)
     report_existed = report is not None and report.exists()
-    if report is not None:
-        check_report_destination(report, source, destination, overwrite=overwrite)
     policy = None
 
     def policy_for_pages(page_count: int = 0) -> TransformPolicy:
@@ -294,6 +296,8 @@ def _run(  # noqa: PLR0913, PLR0917 - one adapter receives each CLI publication 
             source, operation, inspection, policy_for_pages=policy_for_pages
         )
     except PdfError as error:
+        if report is not None:
+            check_report_destination(report, source, destination, overwrite=overwrite)
         _record_early_failure(
             _FailureContext(report, source, destination, operation, policy, overwrite), error
         )

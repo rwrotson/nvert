@@ -139,6 +139,7 @@ engine.
    after a publication failure preserves the primary diagnostic.
    An inspection error before planning can produce a rejection report with unverified input facts
    set to `null` and no parser payload. Span-local planner blockers carry invocation frames from
-   validated native page records. A failed planned publication can write a redacted rejection report
-   when the report path is unused. If publishing either rejection report fails, the CLI reports the
-   original PDF error.
+   validated native page records. A rejected plan can write its report only to an unused path.
+   If that write fails, the CLI returns the first planner blocker and its exit code. A failed
+   planned publication can write a redacted rejection report to an unused path. If writing that
+   report or an inspection failure report fails, the CLI returns the original PDF error.

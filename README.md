@@ -95,8 +95,10 @@ Reports include hashes, operation and color policy, profile hashes, changed obje
 verification status, and diagnostic codes. They also record the input and output trailer `/ID`
 pairs (the first entry is preserved) and whether each file is effectively linearized; an
 incremental update leaves a linearized input nonoptimized and never relinearizes it. Span-local diagnostics include nested invocation paths
-with object references and caller offsets. `--report` refuses an existing file unless
-`--overwrite` is set. If inspection fails before a plan exists, the rejection report contains a
+with object references and caller offsets. A successful dry run or publication requires
+`--overwrite` to replace an existing report. A rejected plan writes its report only to an unused
+path. If that write fails, the command returns the first planner blocker and its exit code.
+If inspection fails before a plan exists, the rejection report contains a
 stable diagnostic code and leaves unverified hashes and page counts as `null`. Report files
 contain no document text, image samples, or credentials; early rejection reports also omit parser
 error payloads. A writer or verifier failure after planning writes a redacted rejection report

@@ -721,9 +721,16 @@ def test_inspect_report_requires_explicit_overwrite(sample_pdf: Path, tmp_path: 
     assert json.loads(report.read_text())["kind"] == "inspection"
 
 
-def test_dry_run_writes_plan_report_without_output(sample_pdf: Path, tmp_path: Path) -> None:
+@pytest.mark.parametrize("options", [[], ["--overwrite"]])
+def test_dry_run_writes_plan_report_without_output(
+    sample_pdf: Path, tmp_path: Path, options: list[str]
+) -> None:
     report = tmp_path / "plan.json"
-    result = runner.invoke(app, ["invert", str(sample_pdf), "--dry-run", "--report", str(report)])
+    if options:
+        report.write_text("old report")
+    result = runner.invoke(
+        app, ["invert", str(sample_pdf), "--dry-run", "--report", str(report), *options]
+    )
     assert result.exit_code == 0, result.output
     payload = json.loads(report.read_text())
     assert payload["status"] == "planned"
@@ -769,15 +776,58 @@ def test_report_cannot_alias_pdf(sample_pdf: Path, alias: str) -> None:
     assert "OUTPUT_COLLISION" in result.stderr
 
 
-def test_rejected_plan_reports_blocker(make_pdf: PdfFactory, tmp_path: Path) -> None:
+@pytest.mark.parametrize("options", [[], ["--dry-run", "--overwrite"]])
+def test_rejected_plan_reports_blocker(
+    make_pdf: PdfFactory, tmp_path: Path, options: list[str]
+) -> None:
     source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
     report = tmp_path / "reject.json"
-    result = runner.invoke(app, ["invert", str(source), "--report", str(report)])
-    assert result.exit_code == 3
+    result = runner.invoke(
+        app, ["-f", "json", "invert", str(source), "--report", str(report), *options]
+    )
+    assert result.exit_code == 3, result.output
     payload = json.loads(report.read_text())
     assert payload["status"] == "rejected"
     assert payload["diagnostics"][0]["code"] == "MISSING_SOURCE_PROFILE"
+    assert json.loads(result.stderr)["error"]["code"] == payload["diagnostics"][0]["code"]
     assert payload["output_sha256"] is None
+    assert not source.with_name("cmyk_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize("options", [[], ["--dry-run", "--overwrite"]])
+def test_missing_report_directory_preserves_rejected_plan_blocker(
+    make_pdf: PdfFactory, tmp_path: Path, options: list[str]
+) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
+    report = tmp_path / "missing" / "reject.json"
+
+    result = runner.invoke(
+        app, ["-f", "json", "invert", str(source), "--report", str(report), *options]
+    )
+
+    assert result.exit_code == 3, result.output
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "MISSING_SOURCE_PROFILE"
+    assert not report.exists()
+    assert not source.with_name("cmyk_inverted.pdf").exists()
+
+
+@pytest.mark.parametrize("options", [[], ["--overwrite"], ["--dry-run", "--overwrite"]])
+def test_rejected_plan_preserves_previous_report(
+    make_pdf: PdfFactory, tmp_path: Path, options: list[str]
+) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f", name="cmyk.pdf")
+    report = tmp_path / "reject.json"
+    report.write_bytes(b'{"previous": true}\n')
+
+    result = runner.invoke(
+        app, ["-f", "json", "invert", str(source), "--report", str(report), *options]
+    )
+
+    assert result.exit_code == 3, result.output
+    assert not result.stdout
+    assert json.loads(result.stderr)["error"]["code"] == "MISSING_SOURCE_PROFILE"
+    assert report.read_bytes() == b'{"previous": true}\n'
     assert not source.with_name("cmyk_inverted.pdf").exists()
 
 
