@@ -1,7 +1,9 @@
+import json
 import signal
+import subprocess
 import sys
 import zlib
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
@@ -24,7 +26,6 @@ from nvert_qa.oracle import (
 from nvert_qa.render import (
     RenderError,
     RenderPolicy,
-    RenderResult,
     _exit_error,
     _load_result,
     _save_page,
@@ -340,33 +341,98 @@ def test_batch_reports_a_failing_page_and_continues(make_pdf: Callable[..., Path
     assert "raised" in str(missing)
 
 
+@pytest.mark.parametrize(
+    ("failure_code", "message"),
+    [("RESOURCE_LIMIT", "exceeded memory limit"), ("CRASH", "exited with 1")],
+)
+def test_batch_reports_final_worker_failure_with_complete_archives(
+    make_pdf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    failure_code: str,
+    message: str,
+) -> None:
+    source = make_pdf(b"")
+
+    def fail_after_rendering(
+        process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy
+    ) -> int:
+        assert process.wait(timeout=10) == 0
+        assert sorted(path.name for path in folder.glob("*.npz")) == ["0.npz", "1.npz"]
+        if failure_code == "RESOURCE_LIMIT":
+            raise RenderError(failure_code, "render worker exceeded memory limit")
+        return 1
+
+    monkeypatch.setattr(render, "_wait", fail_after_rendering)
+
+    with pytest.raises(RenderError, match=message) as error:
+        render_batch(source, "pdfium", [(0, 72), (0, 144)])
+    assert error.value.code == failure_code
+
+
 def test_batch_restarts_after_the_failed_request(
     make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = make_pdf(b"")
-    page = _page((0, 0, 0, 0))
-    calls: list[int] = []
+    requests = [(0, 72), (0, 90), (0, 108), (0, 144)]
+    calls: list[list[list[int]]] = []
 
-    def worker(
-        path: Path, engine: str, requests: Sequence[tuple[int, int]], policy: RenderPolicy
-    ) -> list[RenderResult | None]:
-        calls.append(len(requests))
+    def wait_with_partial_results(
+        process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy
+    ) -> int:
+        calls.append(json.loads((folder / "requests.json").read_text()))
+        assert process.wait(timeout=10) == 0
         if len(calls) == 1:
-            # The worker died on the second request; later requests have no result.
-            return [page, RenderError("CRASH", "render worker exited with -9: "), None, None]
-        return [page] * len(requests)
+            for index in range(1, len(requests)):
+                (folder / f"{index}.npz").unlink()
+            return -signal.SIGKILL
+        return 0
 
-    monkeypatch.setattr(render, "_run_worker", worker)
+    monkeypatch.setattr(render, "_wait", wait_with_partial_results)
 
-    results = render_batch(source, "pdfium", [(0, 72)] * 4)
+    results = render_batch(source, "pdfium", requests)
 
-    assert calls == [4, 2]
-    assert [type(item) for item in results] == [
-        RenderedPage,
-        RenderError,
-        RenderedPage,
-        RenderedPage,
-    ]
+    assert calls == [[[0, 72], [0, 90], [0, 108], [0, 144]], [[0, 108], [0, 144]]]
+    first, failed, third, fourth = results
+    assert isinstance(failed, RenderError)
+    assert failed.code == "CRASH"
+    assert f"exited with {-signal.SIGKILL}" in str(failed)
+    for result, dpi in ((first, 72), (third, 108), (fourth, 144)):
+        assert isinstance(result, RenderedPage)
+        assert result.identity.dpi == dpi
+
+
+def test_cancelled_batch_reaps_child_before_removing_directory(
+    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = make_pdf(b"")
+    children: list[tuple[subprocess.Popen[bytes], Path]] = []
+
+    def cancel(process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy) -> int:
+        children.append((process, folder))
+        wait = process.wait
+
+        def wait_before_cleanup() -> int:
+            assert folder.is_dir()
+            return wait(timeout=10)
+
+        monkeypatch.setattr(process, "wait", wait_before_cleanup)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(render, "_wait", cancel)
+
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            render_batch(source, "pdfium", [(0, 72)])
+
+        ((process, folder),) = children
+        assert process.returncode is not None
+        assert not folder.exists()
+    finally:
+        for process, _ in children:
+            if process.returncode is None:
+                # Use the original method if the worker directory is already gone.
+                process.kill()
+                subprocess.Popen.wait(process, timeout=10)
 
 
 def test_inversion_without_canvas_keeps_uncovered_pixels_white() -> None:

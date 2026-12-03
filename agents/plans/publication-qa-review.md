@@ -108,3 +108,24 @@ Run targeted regressions and `git diff --check` for every stage, `uv run poe che
   build, which reached 98.74% lines, 95.15% branches, and 100% functions.
 - `git diff --check` and `uv run --group docs properdocs build --strict` passed.
 - Next stage is QA render workers.
+
+### Stage 6. QA render workers
+
+- Session `01a23c6a-7621-73c0-b642-15e5e8a9dd56`.
+- A final worker failure raises a batch error when all results are present. A partial batch
+  keeps the completed prefix, reports the first missing request as failed, and retries the
+  later requests in a new worker. Cancellation kills and reaps the child before removing its
+  temporary directory.
+- Four targeted regressions passed on macOS, covering final memory and exit failures with
+  complete archives, partial results and retry, and cancellation. The two final-check cases
+  and the cancellation case failed against the stage 5 code.
+- `uv run --group qa poe qa-check` passed strict typing and all 306 QA tests.
+- `uv run poe check` passed format, lint, import, and type checks and all 2,910 application
+  tests at 95.04% coverage. Its native reinstall could not resolve PyPI to fetch build
+  dependencies. All 304 native Python tests passed separately against the CMake binding
+  built for stage 5 from the same native sources.
+- `UV_NO_SYNC=1 uv run poe cpp-check` passed separately. The sanitizer build skipped three
+  allocator tests because it has no accounted allocator. All three passed in the coverage
+  build, which reached 98.74% lines, 95.15% branches, and 100% functions.
+- `git diff --check` and `uv run --group docs properdocs build --strict` passed.
+- Next stage is output byte limits.

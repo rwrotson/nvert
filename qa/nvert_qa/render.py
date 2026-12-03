@@ -169,26 +169,20 @@ def _wait(process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy) 
     """Wait for the worker; raise for the request that stalled or exceeded memory."""
     last_progress = (_progress(folder), time.monotonic())
     next_sample = last_progress[1]
-    try:
-        while True:
-            code = _reap(process, policy.max_memory_bytes)
-            if code is not None:
-                return code
-            now = time.monotonic()
-            done = _progress(folder)
-            if done != last_progress[0]:
-                last_progress = (done, now)
-            elif now - last_progress[1] > policy.timeout_seconds:
-                raise RenderError("TIMEOUT", "render worker timed out")
-            if now >= next_sample:
-                _check_memory(process.pid, policy)
-                next_sample = now + _RSS_SAMPLE_SECONDS
-            time.sleep(_POLL_SECONDS)
-    except RenderError:
-        if process.returncode is None:
-            process.kill()
-            process.wait()
-        raise
+    while True:
+        code = _reap(process, policy.max_memory_bytes)
+        if code is not None:
+            return code
+        now = time.monotonic()
+        done = _progress(folder)
+        if done != last_progress[0]:
+            last_progress = (done, now)
+        elif now - last_progress[1] > policy.timeout_seconds:
+            raise RenderError("TIMEOUT", "render worker timed out")
+        if now >= next_sample:
+            _check_memory(process.pid, policy)
+            next_sample = now + _RSS_SAMPLE_SECONDS
+        time.sleep(_POLL_SECONDS)
 
 
 def _exit_error(code: int, stderr: str) -> RenderError:
@@ -236,8 +230,8 @@ def _read_result(folder: Path, index: int, policy: RenderPolicy) -> RenderResult
 
 def _run_worker(
     source: Path, engine: str, requests: Sequence[RenderRequest], policy: RenderPolicy
-) -> list[RenderResult | None]:
-    """Run one worker over the requests; unfinished requests stay None except the failed one."""
+) -> list[RenderResult]:
+    """Return results through the first missing request or raise for a final worker failure."""
     with tempfile.TemporaryDirectory(prefix="nvert-render-") as directory:
         folder = Path(directory)
         (folder / "requests.json").write_text(json.dumps(list(requests)))
@@ -273,15 +267,24 @@ def _run_worker(
                 code = _wait(process, folder, policy)
             except RenderError as error:
                 failure, code = error, 0
+            finally:
+                if process.returncode is None:
+                    process.kill()
+                    process.wait()
         if code:
             failure = _exit_error(code, errors.read_text(errors="replace"))
-        results = [_read_result(folder, index, policy) for index in range(len(requests))]
-    missing = next((index for index, item in enumerate(results) if item is None), None)
-    if missing is not None:
-        results[missing] = failure or RenderError(
-            "WORKER_PROTOCOL", "render worker produced no result"
-        )
-    return results
+        results: list[RenderResult] = []
+        for index in range(len(requests)):
+            result = _read_result(folder, index, policy)
+            if result is None:
+                results.append(
+                    failure or RenderError("WORKER_PROTOCOL", "render worker produced no result")
+                )
+                return results
+            results.append(result)
+        if failure is not None:
+            raise failure
+        return results
 
 
 def render_batch(
@@ -291,7 +294,7 @@ def render_batch(
     *,
     policy: RenderPolicy | None = None,
 ) -> list[RenderResult]:
-    """Render `(page, dpi)` requests in bounded workers that open the document once."""
+    """Render `(page, dpi)` requests in bounded workers, raising if final worker checks fail."""
     policy = policy or RenderPolicy()
     if source.stat().st_size > policy.max_input_bytes:
         raise RenderError("RESOURCE_LIMIT", "PDF exceeds QA input limit")
@@ -300,10 +303,7 @@ def render_batch(
     results: list[RenderResult] = []
     while len(results) < len(requests):
         # A worker that fails on one request is replaced, starting after that request.
-        for item in _run_worker(source, engine, requests[len(results) :], policy):
-            if item is None:
-                break
-            results.append(item)
+        results.extend(_run_worker(source, engine, requests[len(results) :], policy))
     return results
 
 
