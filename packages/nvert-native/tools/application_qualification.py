@@ -249,7 +249,7 @@ def _qualify_destination_handling(
     if json.loads(response.stdout)["status"] != "complete":
         raise RuntimeError("installed CLI failed to overwrite the previous PDF and report")
     _verify_publication(sample, output, report)
-    if list(root.glob(".nvert-*")):
+    if any(path.suffix in {".tmp", ".bak"} for path in root.glob(".nvert-*")):
         raise RuntimeError("installed CLI left staging files or overwrite backups")
 
 

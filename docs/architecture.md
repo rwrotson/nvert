@@ -120,6 +120,12 @@ engine.
    in their destination directories. POSIX uses descriptor-relative links or replacements and syncs
    the directory where supported. Windows uses a same-directory rename for a new file and a
    replacement for overwrite.
+   Each destination name has a persistent `.nvert-lock-<hash>.sqlite3` lock file in its resolved
+   parent directory. The `.nvert-lock-` prefix is reserved for these files. Leave them in place
+   so concurrent nvert processes use the same lock.
+   Standalone publications take one lock. A PDF and report publication takes both locks before
+   replacing either entry and holds them through cleanup or rollback. Lock contention returns
+   `OUTPUT_CHANGED` (exit 6) immediately.
    If reporting fails, rollback only touches entries the operation published whose identity and
    parent directory still match. If an overwrite backup cannot be restored, the failure diagnostic
    identifies the retained backup. A PDF directory sync failure leaves the published PDF visible

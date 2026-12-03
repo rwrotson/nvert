@@ -26,7 +26,7 @@ from nvert.services.pdf.publish import (
     PublicationOptions,
     TransformResult,
     _apply_transform,
-    _PublicationDirectory,
+    _lock_publications,
     _PublicationEntry,
     _publish_bytes,
 )
@@ -345,11 +345,10 @@ def _write_report(
     try:
         parent = destination.parent.stat()
 
-        def before_publish(directory: _PublicationDirectory) -> None:
-            directory.check(destination.parent, parent)
+        def before_publish() -> None:
             check_report_destination(destination, source, output, overwrite=overwrite)
 
-        _publish_bytes(entry, encoded, overwrite, before_publish)
+        _publish_bytes(entry, encoded, overwrite, parent, before_publish)
     except OSError as error:
         raise PublicationError(
             RejectionCode.OUTPUT_IO, f"cannot publish report: {error}"
@@ -371,6 +370,10 @@ def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths 
     pdf_entry = _PublicationEntry(destination, track_rollback=True)
     report_entry = _PublicationEntry(report_path, track_rollback=True)
     with ExitStack() as cleanup:
+        try:
+            _lock_publications(cleanup, pdf_entry, report_entry)
+        except PublicationError as error:
+            raise ReportPublicationError(error.code, str(error)) from error
         cleanup.callback(pdf_entry.close)
         cleanup.callback(report_entry.close)
         try:

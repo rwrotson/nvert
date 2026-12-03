@@ -2,9 +2,12 @@ import errno
 import hashlib
 import os
 import secrets
+import sqlite3
 import stat
+import sys
+import unicodedata
 from collections.abc import Callable, Sequence
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, final
@@ -56,6 +59,7 @@ def _check_destination(source: Path, destination: Path, overwrite: bool) -> None
 _OUTPUT_MODE: Final[int] = 0o666
 _WINDOWS: Final[bool] = os.name == "nt"
 _SNAPSHOT_BLOCK_SIZE: Final[int] = 1024**2
+_LOCK_PREFIX: Final[str] = ".nvert-lock-"
 # Filesystems that cannot sync a directory report one of these after the link already exists.
 _UNSUPPORTED_DIRECTORY_SYNC: Final[frozenset[int]] = frozenset(
     {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP}
@@ -151,6 +155,29 @@ class _PublicationEntry:
     directory: _PublicationDirectory | None = None
     backup: str | None = None
     published: tuple[int, int, int, int] | None = None
+    locked_parent: os.stat_result | None = None
+
+    def lock_path(self) -> Path:
+        # Normalize the entry name without following a symlink at the destination.
+        name = os.path.normcase(self.path.name)
+        if os.name == "nt":
+            name = name.rstrip(" .")
+        elif sys.platform == "darwin":
+            name = unicodedata.normalize("NFD", name).casefold()
+        if name.startswith(_LOCK_PREFIX):
+            raise PublicationError(RejectionCode.OUTPUT_COLLISION, "output name reserved for locks")
+        key = hashlib.sha256(os.fsencode(name)).hexdigest()
+        try:
+            return self.path.parent.resolve(strict=True) / f"{_LOCK_PREFIX}{key}.sqlite3"
+        except OSError as error:
+            raise PublicationError(
+                RejectionCode.OUTPUT_IO, f"cannot resolve publication lock directory: {error}"
+            ) from error
+
+    def ensure_lock(self, cleanup: ExitStack) -> os.stat_result:
+        if self.locked_parent is None:
+            self.locked_parent = _acquire_publication_lock(cleanup, self.lock_path(), self.path)
+        return self.locked_parent
 
     def prepare(self, directory: _PublicationDirectory, *, overwrite: bool) -> None:
         self.directory = (
@@ -243,6 +270,29 @@ class _PublicationEntry:
             self.directory.close()
 
 
+def _lock_publications(cleanup: ExitStack, *entries: _PublicationEntry) -> None:
+    locks = sorted(((entry.lock_path(), entry) for entry in entries), key=lambda lock: lock[0])
+    for path, entry in locks:
+        entry.locked_parent = _acquire_publication_lock(cleanup, path, entry.path)
+
+
+def _acquire_publication_lock(cleanup: ExitStack, path: Path, destination: Path) -> os.stat_result:
+    try:
+        parent = path.parent.stat()
+        connection = sqlite3.connect(path, timeout=0)
+        cleanup.callback(connection.close)
+        connection.execute("BEGIN IMMEDIATE")
+    except (OSError, sqlite3.Error) as error:
+        if getattr(error, "sqlite_errorcode", None) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise PublicationError(
+                RejectionCode.OUTPUT_CHANGED, f"publication in progress at {destination}"
+            ) from error
+        raise PublicationError(
+            RejectionCode.OUTPUT_IO, f"cannot acquire publication lock for {destination}: {error}"
+        ) from error
+    return parent
+
+
 def _allocate_temporary(directory: _PublicationDirectory) -> tuple[str, int]:
     flags = os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     for _ in range(10):
@@ -274,42 +324,45 @@ def _publish_bytes(
     entry: _PublicationEntry,
     candidate: bytes,
     overwrite: bool,
-    before_publish: Callable[[_PublicationDirectory], None],
+    initial_parent: os.stat_result,
+    before_publish: Callable[[], None],
 ) -> None:
     destination = entry.path
     directory = _PublicationDirectory.open(destination.parent)
     temporary: str | None = None
-    try:
-        temporary, descriptor = _allocate_temporary(directory)
-        staged_state = _stage_bytes(descriptor, candidate)
-        before_publish(directory)
-        if entry.track_rollback:
-            entry.prepare(directory, overwrite=overwrite)
-        if directory.fd is None:
-            # Windows can update the staging file's modification time when the writer closes.
-            closed_state = os.lstat(directory.name(temporary))
-            if not os.path.samestat(staged_state, closed_state):
-                temporary = None
-                raise PublicationError(RejectionCode.OUTPUT_CHANGED, "temporary output changed")
-            staged_state = closed_state
-        if overwrite:
-            directory.replace(temporary, destination.name)
-        else:
-            directory.publish_new(temporary, destination.name)
-        entry.published = _published_identity(staged_state)
-        if not overwrite and directory.fd is not None:
-            entry.remove_linked_temporary(temporary, directory.fd)
-        temporary = None
-        if directory.fd is not None:
-            _sync_directory(directory.fd, destination)
-    finally:
+    with ExitStack() as cleanup:
+        cleanup.callback(directory.close)
         try:
+            temporary, descriptor = _allocate_temporary(directory)
+            staged_state = _stage_bytes(descriptor, candidate)
+            directory.check(destination.parent, initial_parent)
+            locked_parent = entry.ensure_lock(cleanup)
+            before_publish()
+            directory.check(destination.parent, locked_parent)
+            if entry.track_rollback:
+                entry.prepare(directory, overwrite=overwrite)
+            if directory.fd is None:
+                # Windows can update the staging file's modification time when the writer closes.
+                closed_state = os.lstat(directory.name(temporary))
+                if not os.path.samestat(staged_state, closed_state):
+                    temporary = None
+                    raise PublicationError(RejectionCode.OUTPUT_CHANGED, "temporary output changed")
+                staged_state = closed_state
+            if overwrite:
+                directory.replace(temporary, destination.name)
+            else:
+                directory.publish_new(temporary, destination.name)
+            entry.published = _published_identity(staged_state)
+            if not overwrite and directory.fd is not None:
+                entry.remove_linked_temporary(temporary, directory.fd)
+            temporary = None
+            if directory.fd is not None:
+                _sync_directory(directory.fd, destination)
+        finally:
             if temporary is not None:
                 # Preserve the original failure if cleanup also fails.
                 with suppress(OSError):
                     directory.discard(temporary)
-        finally:
-            directory.close()
 
 
 def _file_identity(state: os.stat_result) -> tuple[int, int, int, int, int]:
@@ -388,12 +441,11 @@ def _publish_verified(
             _check_snapshot(source, stream, initial, digest)
             _check_destination(source, destination, overwrite)
 
-            def before_publish(directory: _PublicationDirectory) -> None:
+            def before_publish() -> None:
                 _check_snapshot(source, stream, initial, digest)
-                directory.check(destination.parent, initial_destination_parent)
                 _check_destination(source, destination, overwrite)
 
-            _publish_bytes(entry, candidate, overwrite, before_publish)
+            _publish_bytes(entry, candidate, overwrite, initial_destination_parent, before_publish)
     except InspectionError as error:
         if error.code != RejectionCode.INPUT_IO:
             raise

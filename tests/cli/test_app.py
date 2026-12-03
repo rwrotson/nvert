@@ -1328,7 +1328,7 @@ def test_report_sync_failure_restores_published_entries(
         assert report.readlink() == Path("missing.json")
 
 
-def test_report_directory_failure_removes_published_pdf(sample_pdf: Path, tmp_path: Path) -> None:
+def test_missing_report_directory_leaves_pdf_unpublished(sample_pdf: Path, tmp_path: Path) -> None:
     destination = tmp_path / "dark.pdf"
     report = tmp_path / "missing" / "result.json"
     result = runner.invoke(
@@ -1359,6 +1359,76 @@ def test_overwrite_replaces_pdf_and_report(sample_pdf: Path, tmp_path: Path) -> 
     assert destination.read_bytes().startswith(sample_pdf.read_bytes())
     assert json.loads(report.read_text())["status"] == "complete"
     assert list(tmp_path.glob(".nvert-*.bak")) == []
+
+
+def test_publication_locks_contend_across_processes(
+    sample_pdf: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "dark.pdf"
+    report = tmp_path / "result.json"
+    other_pdf = tmp_path / "other.pdf"
+    other_report = tmp_path / "other.json"
+    original_write = report_module._write_report
+
+    def run_cli(command: str, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 - runs the current interpreter and local CLI
+            [
+                sys.executable,
+                "-c",
+                "from nvert.main import main; main()",
+                "-f",
+                "json",
+                command,
+                str(sample_pdf),
+                "--overwrite",
+                *args,
+            ],
+            capture_output=True,
+            env={**os.environ, "NVERT_LOG__DIR": str(tmp_path)},
+            text=True,
+            timeout=10,
+            check=False,
+        )
+
+    def contend_before_report(
+        entry: publish_module._PublicationEntry,
+        payload: dict[str, object],
+        source: Path,
+        output: Path | None,
+        *,
+        overwrite: bool,
+    ) -> None:
+        assert destination.is_file()
+        assert not report.exists()
+        for result in (
+            run_cli("invert", "-o", str(destination), "--report", str(other_report)),
+            run_cli("invert", "-o", str(other_pdf), "--report", str(report)),
+            run_cli("invert", "-o", str(destination)),
+            run_cli("inspect", "--report", str(report)),
+        ):
+            assert result.returncode == 6, result.stderr
+            assert json.loads(result.stderr)["error"]["code"] == "OUTPUT_CHANGED"
+        assert not other_pdf.exists()
+        assert not other_report.exists()
+        result = run_cli("invert", "-o", str(other_pdf), "--report", str(other_report))
+        assert result.returncode == 0, result.stderr
+        original_write(entry, payload, source, output, overwrite=overwrite)
+
+    monkeypatch.setattr(report_module, "_write_report", contend_before_report)
+    paths = ["-o", str(destination), "--report", str(report)]
+    winner = runner.invoke(app, ["invert", str(sample_pdf), *paths], catch_exceptions=False)
+    assert winner.exit_code == 0, winner.output
+    expected_hash = json.loads(report.read_text())["output_sha256"]
+    assert expected_hash == hashlib.sha256(destination.read_bytes()).hexdigest()
+
+    lock_files = set(tmp_path.glob(".nvert-lock-*.sqlite3"))
+    assert len(lock_files) == 4
+    retry = run_cli("set", "--target", "paths", "--color", "#202020", *paths)
+    assert retry.returncode == 0, retry.stderr
+    actual_hash = hashlib.sha256(destination.read_bytes()).hexdigest()
+    assert actual_hash != expected_hash
+    assert json.loads(report.read_text())["output_sha256"] == actual_hash
+    assert set(tmp_path.glob(".nvert-lock-*.sqlite3")) == lock_files
 
 
 @pytest.mark.parametrize(

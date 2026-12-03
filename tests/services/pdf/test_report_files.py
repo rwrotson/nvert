@@ -1,5 +1,7 @@
 import os
+import sqlite3
 from collections.abc import Iterator
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -7,6 +9,7 @@ import pytest
 from nvert.services.pdf import publish
 from nvert.services.pdf.errors import PublicationError, RejectionCode
 from nvert.services.pdf.publish import _PublicationDirectory, _PublicationEntry, _published_identity
+from nvert.services.pdf.report import write_report
 
 
 @pytest.fixture
@@ -24,6 +27,51 @@ def _prepare(entry: _PublicationEntry) -> None:
         entry.prepare(directory, overwrite=True)
     finally:
         directory.close()
+
+
+def test_publication_lock_resolves_only_the_parent(tmp_path: Path) -> None:
+    original = tmp_path / "original"
+    original.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(original, target_is_directory=True)
+    target = tmp_path / "target.pdf"
+    destination = alias / "output.pdf"
+    destination.symlink_to(target)
+    lock_path = _PublicationEntry(destination).lock_path()
+
+    assert lock_path.parent == original.resolve()
+    assert lock_path != _PublicationEntry(target).lock_path()
+    destination.unlink()
+    assert lock_path == _PublicationEntry(original / destination.name).lock_path()
+
+
+def test_standalone_report_respects_publication_lock(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    destination = tmp_path / "report.json"
+    lock_path = _PublicationEntry(destination).lock_path()
+    with closing(sqlite3.connect(lock_path, timeout=0)) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        with pytest.raises(PublicationError, match="publication in progress") as error:
+            write_report(destination, {}, source)
+        assert error.value.code == RejectionCode.OUTPUT_CHANGED
+        assert not destination.exists()
+
+    with pytest.raises(PublicationError, match="output name reserved") as error:
+        write_report(lock_path, {}, source, overwrite=True)
+    assert error.value.code == RejectionCode.OUTPUT_COLLISION
+    assert lock_path.read_bytes() == b""
+
+
+def test_publication_lock_open_failure(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    destination = tmp_path / "report.json"
+    _PublicationEntry(destination).lock_path().mkdir()
+
+    with pytest.raises(PublicationError, match="cannot acquire publication lock") as error:
+        write_report(destination, {}, source)
+    assert error.value.code == RejectionCode.OUTPUT_IO
+    assert not destination.exists()
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
 
 
 def test_backup_skips_a_missing_destination(entry: _PublicationEntry) -> None:

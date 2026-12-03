@@ -1,0 +1,36 @@
+# Publication and QA review
+
+Implement all ten approved findings sequentially in the same checkout. Use a fresh Codex session and one local English Conventional Commit per stage. The user authorized commit creation and automatic continuation. Include this plan and its index entry in the first commit. Keep unrelated work out of commits. Check Git status and read applicable guides at each stage. Record the session ID, outcome, verification, any skips with reasons, and the next stage before committing. Verify each commit before the next session. Push and deployment are outside scope.
+
+Run targeted regressions and `git diff --check` for every stage, `uv run poe check` after code changes, and `uv run --group docs properdocs build --strict` after documentation or public docstring changes, including this plan. Also run `uv run --group qa poe qa-check` for stage 6.
+
+## Stages
+
+1. **Publication locks.** Use a persistent SQLite lock file per destination name in the resolved parent directory. Derive the key from the normalized entry name without resolving the final entry. Use a zero-timeout `BEGIN IMMEDIATE`. Before either replacement, acquire both locks for a PDF and report in stable order, and hold them through cleanup or rollback. Use the same mechanism for standalone PDF and report publications. Contention returns `OUTPUT_CHANGED` and exit 6. Test two processes, independent names, retry after release, and agreement between the published PDF and its report hash. Document persistent lock files and adjust qualification checks for staging files.
+2. **Backup cleanup failures.** Attempt cleanup for both entries. If both files were published, return `OUTPUT_IO` and exit 6 with published and retained backup paths in the message and JSON `published_paths` and `retained_backup_paths`. Preserve the primary diagnostic when cleanup fails during another failure. Test injected EIO, both output contents, diagnostics, and the absence of an inaccurate durability flag.
+3. **Rejected plans.** Write their reports only to unused paths. A report failure preserves the first blocker and its exit code. Test successful publication, unavailable report directories, and preservation of previous reports with overwrite. Keep overwrite for successful dry runs.
+4. **Path errors.** An input missing before the snapshot opens returns `INPUT_IO` even with an existing destination. Changes or disappearance after opening remain `SOURCE_CHANGED`. Test both cases, preservation of existing destination bytes, and collision checks.
+5. **Native path scans.** Open without blocking where supported, require a regular opened file, and keep the read bounded to `max_input_bytes + 1`. Return `INPUT_IO` for nonregular files. Test a writerless FIFO with an external deadline, regular files, symlinks to them, and the input-size boundary.
+6. **QA render workers.** Return a batch failure when final worker checks fail with every archive present. Keep the successful prefix and retry later requests after a failure in a partially completed batch. On cancellation terminate and reap the child before removing its directory. Test a failed final check with complete archives, partial results, and cancellation.
+7. **Output byte limits.** Check every produced candidate before staging, including byte-identical copies from the comment and content publication APIs. Test exact and one-byte-over limits and preservation of existing output on rejection.
+8. **Publication inventory reuse.** In `apply_transform`, reuse the frozen inventory of the same bytes and policy within a single call, with one full inventory per input and candidate. Keep independent structural and semantic checks and existing standalone writer and verifier contracts. Repeat the 500-page benchmark, count inspections, and compare publication and report with baseline behavior.
+9. **Windows rollback qualification.** In the installed-application qualification, exercise a real Windows replacement failure at the final report after PDF publication. Check removal of a new output and restoration of an overwritten PDF, previous report contents, and absence of staging and backup files. Verify on a Windows runner or record the unavailable runner and remaining verification.
+10. **Native limits documentation.** Describe POSIX CPU limits, Windows wall-clock timeouts, platform-specific memory enforcement on macOS, Linux and Windows, and selection of the default budget from `max_memory_bytes` and `max_rss_bytes`. Verify against code and archive qualification and build the documentation.
+
+## Progress
+
+### Stage 1. Publication locks
+
+- Session `01a23c37-6d58-7bc3-8735-426aac96a583`.
+- Added persistent per-name SQLite locks for standalone and paired publication. Paired
+  publication acquires both locks in path order and holds them through cleanup or rollback.
+  Contention returns `OUTPUT_CHANGED` (exit 6). Reserved the `.nvert-lock-` prefix and updated
+  installed-application qualification to check for temporary files and backups.
+- Targeted tests passed on macOS, including two-process contention on either destination,
+  concurrent publication to separate names, retry, and PDF/report hash agreement. Installed
+  application qualification passed for the wheel and sdist using a rebuilt native wheel.
+- `git diff --check`, `uv run --no-sync poe check`, and
+  `uv run --group docs properdocs build --strict` passed. The full check ran 2,896 application
+  tests at 95.05% coverage, 301 native Python tests, and the C++ lint, coverage, and sanitizer
+  checks. No required checks were skipped.
+- Next stage is backup cleanup failures.

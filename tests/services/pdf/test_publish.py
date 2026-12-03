@@ -848,7 +848,8 @@ def test_windows_publication_commits_synced_staged_bytes(
         assert destination.read_bytes() == data
     assert commits == ["replace" if overwrite else "rename"]
     assert len(synced) == 1
-    assert not list(tmp_path.glob(".nvert-*"))
+    assert not list(tmp_path.glob(".nvert-*.tmp"))
+    assert not list(tmp_path.glob(".nvert-*.bak"))
 
 
 def test_windows_publication_leaves_replaced_staging_entry_untouched(
