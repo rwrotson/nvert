@@ -287,6 +287,66 @@ def test_reported_transform_inspects_each_distinct_snapshot_once(
     assert json.loads(report_path.read_text())["output_sha256"] == _hash(destination)
 
 
+def test_reported_transform_uses_publication_source_inventory(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b".25 g 0 0 100 100 re f")
+    other = tmp_path / "other.pdf"
+    with pikepdf.open(make_pdf(b"", name="blank.pdf")) as pdf:
+        pdf.save(other, min_version="1.7", linearize=True, static_id=True)
+    inventory = inspect_bytes(source.read_bytes())
+    other_inventory = inspect_bytes(other.read_bytes())
+    assert other_inventory.effective_version != inventory.effective_version
+    assert other_inventory.document_id != inventory.document_id
+    assert other_inventory.linearized != inventory.linearized
+    assert inventory.document_id is not None
+    plan = plan_bytes(source.read_bytes(), Invert(canvas="preserve"))
+    destination = tmp_path / "output.pdf"
+    report_path = tmp_path / "output.json"
+
+    result = publish_reported_transform(source, destination, report_path, other_inventory, plan)
+
+    assert result.status == "complete"
+    assert result.publication is not None
+    payload = json.loads(report_path.read_text())
+    assert payload["input_sha256"] == result.publication.input_sha256 == inventory.input_sha256
+    assert payload["effective_versions"]["input"] == inventory.effective_version
+    assert payload["document_id"]["input"] == list(inventory.document_id)
+    assert payload["linearization"]["input"] == inventory.linearized
+
+
+def test_rejected_reported_transform_preserves_existing_outputs(
+    make_pdf: Callable[..., Path], tmp_path: Path
+) -> None:
+    source = make_pdf(b"0 0 0 1 k 0 0 100 100 re f")
+    original = source.read_bytes()
+    plan = plan_bytes(original, Invert())
+    assert plan.rejected
+    destination = make_pdf(b"", name="output.pdf")
+    previous_pdf = destination.read_bytes()
+    report_path = tmp_path / "output.json"
+    previous_report = b'{"previous": true}\n'
+    report_path.write_bytes(previous_report)
+    entries = set(tmp_path.iterdir())
+
+    result = publish_reported_transform(
+        source,
+        destination,
+        report_path,
+        inspect_bytes(original),
+        plan,
+        options=PublicationOptions(overwrite=True),
+    )
+
+    assert result.status == "rejected"
+    assert result.plan is plan
+    assert result.publication is None
+    assert result.verification is None
+    assert destination.read_bytes() == previous_pdf
+    assert report_path.read_bytes() == previous_report
+    assert set(tmp_path.iterdir()) == entries
+
+
 def test_identity_patch_publishes_byte_identical_copy(
     make_pdf: Callable[..., Path], tmp_path: Path
 ) -> None:

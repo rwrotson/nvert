@@ -359,12 +359,14 @@ def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths 
     source: Path,
     destination: Path,
     report_path: Path,
-    inventory: DocumentInventory,
+    inventory: DocumentInventory,  # noqa: ARG001 - retained for compatibility with callers
     plan: TransformPlan,
     *,
     options: PublicationOptions | None = None,
 ) -> TransformResult:
     """Publish a verified PDF and report with identity-checked rollback."""
+    if plan.rejected:
+        return TransformResult("rejected", plan, None)
     selected = options or PublicationOptions()
     check_report_destination(report_path, source, destination, overwrite=selected.overwrite)
     pdf_entry = _PublicationEntry(destination, track_rollback=True)
@@ -377,11 +379,13 @@ def publish_reported_transform(  # noqa: PLR0913 - needs both destination paths 
         cleanup.callback(pdf_entry.close)
         cleanup.callback(report_entry.close)
         try:
-            result, output_inventory = _apply_transform(source, plan, pdf_entry, selected)
+            result, source_inventory, output_inventory = _apply_transform(
+                source, plan, pdf_entry, selected
+            )
             try:
                 _write_report(
                     report_entry,
-                    transform_report(inventory, plan, result, output_inventory),
+                    transform_report(source_inventory, plan, result, output_inventory),
                     source,
                     destination,
                     overwrite=selected.overwrite,

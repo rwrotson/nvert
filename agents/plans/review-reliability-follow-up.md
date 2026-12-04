@@ -1,0 +1,34 @@
+# Reliability review follow-up
+
+Implement the five approved findings in order, with a separate Codex session and one local Conventional Commit per stage. The user authorized automatic continuation and local commit creation. Use the same checkout and verify each commit and Git status before the next stage.
+
+Read the applicable repository guides and check Git status before editing. For each stage run focused regressions, `uv run poe check`, `git diff --check`, and the strict docs build because this plan changes. For stages 2, 3, and 5 also run `uv run --group qa poe qa-check`. Record the outcome, checks, any skips with reasons, and the next stage in this plan before committing.
+
+## Stages
+
+1. **Publication reports.** Build the paired result report from the actual source inventory used by publication. Preserve the service signature and report schema. Return a rejected result before opening locks or writing files for a rejected plan. Test a supplied inventory from another PDF and preservation of both existing files on a rejected overwrite. Commit `fix(pdf): bind publication reports to the verified input`.
+2. **Renderer cleanup.** Launch a separate POSIX process group and terminate remaining helpers on timeout, cancellation, or failed worker exit. Reap the direct worker before cleaning its scratch directory. Keep helper temporary directories under that scratch directory. Test timeout and cancellation with a live helper and preserve partial batch handling. Commit `fix(qa): terminate renderer subprocesses on worker failure`.
+3. **Corpus recovery.** Keep the SQLite fast path when its validated offset equals JSONL size. On a longer JSONL, scan the authoritative records under the existing lock, keep every complete file through its final `file_end`, remove the unfinished suffix, and rebuild the index. Test failure after JSONL sync but before index update, followed by resume without reprocessing, and incomplete trailing records. Commit `fix(qa): recover completed corpus records from the run log`.
+4. **Encrypted input.** Validate explicitly supplied credentials as before. For a qualified encrypted snapshot opened with nonempty credentials, use the existing strict reader and authentication to check the empty password once before partial planning. Plan and publish normally if the empty password opens the snapshot. Test a verified output with a correct owner password and empty user password, and rejection for a required nonempty password or incorrect supplied credentials. Commit `fix(pdf): allow owner credentials for empty-password transforms`.
+5. **Corpus checkpoint performance.** Within one fetch reuse successful SHA-256 verification when file identity, size, and timestamps match. Rehash on changed metadata. Retain initial verification of an existing pool and checkpoints after each source. Check digest invocation counts, corruption detection, and the saved pool. Commit `perf(qa): reuse verified corpus objects during fetch`.
+
+## Progress
+
+### Stage 1 implementation session, 2026-12-04
+
+- The paired report uses the source inventory that publication passed to the writer and verifier.
+  The service keeps its public signature and report schema. Rejected plans return before destination
+  checks, lock creation, or file writes.
+- Both regressions reproduced before the fix. The publication and report-file suites passed all
+  84 tests after the fix, including the foreign inventory, rejected overwrite, and single
+  inspection per distinct snapshot checks.
+- `uv run poe check` passed Ruff, import contracts, mypy, and all 2,916 application tests at
+  95.04% coverage. All 304 native package tests passed after a separate offline rebuild using
+  cached build dependencies. The 84 focused tests passed again against the rebuilt extension.
+- After a session restart interrupted `poe check`, `uv run --no-sync poe cpp-check` passed
+  formatting, lint, coverage, and sanitizer checks. C++ coverage reached 98.74% lines, 95.15%
+  branches, and 100% functions. Three allocator tests skipped because the sanitizer build has no
+  accounted allocator.
+- `uv run --group docs properdocs build --strict` and `git diff --check` passed.
+
+Stage 2, renderer cleanup, is next in a separate session.

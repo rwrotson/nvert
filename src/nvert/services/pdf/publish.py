@@ -439,7 +439,7 @@ def _publish_verified(
     expected_sha256: str,
     produce: Callable[[bytes, DocumentInventory], bytes],
     options: PublicationOptions,
-) -> PublicationResult:
+) -> tuple[PublicationResult, DocumentInventory]:
     destination = entry.path
     overwrite = options.overwrite
     policy = options.policy
@@ -479,12 +479,13 @@ def _publish_verified(
         raise PublicationError(
             RejectionCode.OUTPUT_IO, f"cannot publish output: {error}"
         ) from error
-    return PublicationResult(
+    publication = PublicationResult(
         destination=destination,
         input_sha256=digest,
         output_sha256=hashlib.sha256(candidate).hexdigest(),
         unchanged=candidate == original,
     )
+    return publication, inventory
 
 
 def publish_comment_probe(
@@ -506,9 +507,10 @@ def publish_comment_probe(
         verify_comment_candidate(original, candidate, edited, policy=limits)
         return candidate
 
-    return _publish_verified(
+    publication, _ = _publish_verified(
         source, _PublicationEntry(destination), expected_sha256, produce, selected
     )
+    return publication
 
 
 def publish_content_revision(
@@ -548,9 +550,10 @@ def publish_content_batch_revision(
         verify_content_batch_candidate(original, candidate, planned, policy=limits)
         return candidate
 
-    return _publish_verified(
+    publication, _ = _publish_verified(
         source, _PublicationEntry(destination), expected_sha256, produce, selected
     )
+    return publication
 
 
 @dataclass(frozen=True, slots=True)
@@ -571,7 +574,9 @@ def apply_transform(
     options: PublicationOptions | None = None,
 ) -> TransformResult:
     """Write, verify, and atomically publish a planned transformation."""
-    result, _ = _apply_transform(
+    if plan.rejected:
+        return TransformResult("rejected", plan, None)
+    result, _, _ = _apply_transform(
         source, plan, _PublicationEntry(destination), options or PublicationOptions()
     )
     return result
@@ -582,12 +587,10 @@ def _apply_transform(
     plan: TransformPlan,
     entry: _PublicationEntry,
     options: PublicationOptions,
-) -> tuple[TransformResult, DocumentInventory | None]:
-    if plan.rejected:
-        return TransformResult("rejected", plan, None), None
+) -> tuple[TransformResult, DocumentInventory, DocumentInventory]:
     limits = options.policy
-    verification: VerificationReport | None = None
-    output_inventory: DocumentInventory | None = None
+    verification: VerificationReport
+    output_inventory: DocumentInventory
 
     def produce(original: bytes, inventory: DocumentInventory) -> bytes:
         nonlocal verification, output_inventory
@@ -608,11 +611,13 @@ def _apply_transform(
         )
         return candidate
 
-    publication = _publish_verified(source, entry, plan.input_sha256, produce, options)
+    publication, source_inventory = _publish_verified(
+        source, entry, plan.input_sha256, produce, options
+    )
     result = TransformResult(
         "partial" if plan.partial else "unchanged" if publication.unchanged else "complete",
         plan,
         publication,
         verification,
     )
-    return result, output_inventory
+    return result, source_inventory, output_inventory
