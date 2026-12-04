@@ -261,6 +261,64 @@ def test_corrupt_resume_index_falls_back_to_jsonl(
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("unfinished_suffix", [False, True])
+def test_corpus_run_recovers_synced_records_after_index_failure(
+    tmp_path: Path,
+    make_pdf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    unfinished_suffix: bool,
+) -> None:
+    root = tmp_path / "corpus"
+    candidate = _lock_fixture(root, make_pdf(b"0 0 10 10 re f\n"))
+    write_index = run._write_index
+
+    def write_failing_index(
+        path: Path, run_sha256: str, completed: set[str], offset: int, line: bytes
+    ) -> None:
+        write_index(path, run_sha256, completed, offset, line)
+        with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as connection, connection:
+            connection.execute(
+                "CREATE TRIGGER fail_update BEFORE UPDATE ON state "
+                "BEGIN SELECT RAISE(ABORT, 'index update failed'); END"
+            )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run, "_write_index", write_failing_index)
+        with pytest.raises(sqlite3.IntegrityError, match="index update failed"):
+            run_corpus(root, tier="smoke", checks=("structure",), jobs=1)
+
+    (path,) = (root / "runs").glob("*.jsonl")
+    before = path.read_bytes()
+    last_line = before.splitlines(keepends=True)[-1]
+    final = json.loads(last_line)
+    assert (final["kind"], final["file_sha256"]) == ("file_end", candidate.sha256)
+    if unfinished_suffix:
+        unfinished = {**final, "kind": "document", "file_sha256": "0" * 64}
+        path.write_bytes(before + canonical_json(unfinished) + b'{"partial":')
+
+    def unexpected_work(*args: object) -> None:
+        pytest.fail("completed files must not be reprocessed")
+
+    monkeypatch.setattr(run, "_run_pool", unexpected_work)
+    assert run_corpus(root, tier="smoke", checks=("structure",), jobs=1) == path
+    assert path.read_bytes() == before
+    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as connection:
+        assert connection.execute("SELECT offset, last_line FROM state").fetchone() == (
+            len(before),
+            last_line,
+        )
+        assert connection.execute("SELECT file_sha256 FROM completed").fetchall() == [
+            (candidate.sha256,),
+        ]
+
+    def unexpected_scan(*args: object) -> None:
+        pytest.fail("the current index must avoid scanning the log")
+
+    monkeypatch.setattr(run, "_scan_completed", unexpected_scan)
+    assert run_corpus(root, tier="smoke", checks=("structure",), jobs=1) == path
+
+
 def test_report_highlights_new_failure_and_writes_images(tmp_path: Path) -> None:
     identity = EngineIdentity(
         name="test",

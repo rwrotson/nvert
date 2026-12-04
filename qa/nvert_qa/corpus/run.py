@@ -677,13 +677,13 @@ def _indexed_completed(path: Path, run_sha256: str) -> set[str] | None:
     try:
         with closing(sqlite3.connect(index)) as connection:
             row = connection.execute("SELECT run_sha256, offset, last_line FROM state").fetchone()
-            if row is None or row[0] != run_sha256 or not 0 <= row[1] <= path.stat().st_size:
+            # A longer log can contain completed files synced before an index update failed.
+            if row is None or row[0] != run_sha256 or row[1] != path.stat().st_size:
                 return None
-            with path.open("r+b") as stream:
+            with path.open("rb") as stream:
                 stream.seek(row[1] - len(row[2]))
                 if stream.read(len(row[2])) != row[2]:
                     return None
-                stream.truncate(row[1])
             return {item[0] for item in connection.execute("SELECT file_sha256 FROM completed")}
     except OSError, sqlite3.DatabaseError, TypeError, ValueError:
         return None

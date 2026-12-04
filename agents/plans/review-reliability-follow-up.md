@@ -50,4 +50,22 @@ Read the applicable repository guides and check Git status before editing. For e
 - `uv run --group docs properdocs build --strict` passed using the existing environment with sync
   disabled. `git diff --check` passed.
 
-Stage 3, corpus recovery, is next in a separate session.
+### Stage 3 implementation session, 2026-12-04
+
+- The SQLite fast path checks that the saved offset matches the JSONL size. The locked recovery
+  scan preserves all records through the last `file_end`, trims unfinished records, and rebuilds
+  the index when the log is ahead.
+- Both new regressions reproduced reprocessing after a SQLite write failure that followed JSONL
+  sync. All 32 corpus runner tests passed after the fix. Resume preserved the synced completion
+  with and without trailing records, and a subsequent resume used the rebuilt index.
+- Offline `uv run --no-sync poe check` passed Ruff, import contracts, mypy, and all 2,916
+  application tests at 95.05% coverage. The native extension rebuilt using cached build
+  dependencies, and all 304 native package tests passed.
+- C++ formatting, lint, coverage, and sanitizer checks passed. Coverage reached 98.74% lines,
+  95.15% branches, and 100% functions. The sanitizer build skipped three allocator tests because
+  it has no accounted allocator.
+- `uv run --no-sync --group qa poe qa-check` passed mypy and all 310 QA tests against the rebuilt
+  extension. `uv run --no-sync --group docs properdocs build --strict` and `git diff --check`
+  passed.
+
+Stage 4, encrypted input, is next in a separate session.
