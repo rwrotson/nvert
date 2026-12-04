@@ -1,12 +1,17 @@
 import json
+import os
+import select
 import signal
 import subprocess
 import sys
 import zlib
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import suppress
 from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
+from typing import IO
 
 import numpy as np
 import pikepdf
@@ -401,14 +406,76 @@ def test_batch_restarts_after_the_failed_request(
         assert result.identity.dpi == dpi
 
 
-def test_cancelled_batch_reaps_child_before_removing_directory(
-    make_pdf: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+@pytest.fixture
+def renderer_helper(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[Path]]:
+    process: subprocess.Popen[bytes] | None = None
+    helper_pid: int | None = None
+    helper_dirs: list[Path] = []
+    helper_script = (
+        "import os, tempfile, time\n"
+        "print(os.getpid(), tempfile.gettempdir(), flush=True)\n"
+        "time.sleep(60)\n"
+    )
+    worker_script = (
+        "import subprocess, sys\nsubprocess.Popen([sys.executable, '-c', sys.argv[1]]).wait()\n"
+    )
+
+    def launch(
+        command: list[str],
+        *,
+        stderr: IO[bytes],
+        env: dict[str, str],
+        start_new_session: bool = False,
+        **streams: int,
+    ) -> subprocess.Popen[bytes]:
+        nonlocal process, helper_pid
+        process = subprocess.Popen(  # noqa: S603 - fixed interpreter and test scripts
+            [command[0], "-c", worker_script, helper_script],
+            stdin=streams["stdin"],
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            env=env,
+            start_new_session=start_new_session,
+        )
+        assert process.stdout is not None
+        assert select.select([process.stdout], [], [], 5)[0]
+        pid, directory = process.stdout.readline().decode().rstrip("\n").split(" ", 1)
+        helper_pid = int(pid)
+        helper_dirs.append(Path(directory))
+        return process
+
+    monkeypatch.setattr(
+        render, "subprocess", SimpleNamespace(Popen=launch, DEVNULL=subprocess.DEVNULL)
+    )
+    try:
+        yield helper_dirs
+    finally:
+        if process is not None:
+            assert process.stdout is not None
+            with process.stdout:
+                if helper_pid is not None and not select.select([process.stdout], [], [], 0)[0]:
+                    with suppress(ProcessLookupError):
+                        os.kill(helper_pid, signal.SIGKILL)
+            if process.returncode is None:
+                process.kill()
+                subprocess.Popen.wait(process, timeout=10)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "exit"])
+def test_failed_batch_terminates_helper_and_reaps_worker(
+    make_pdf: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    renderer_helper: list[Path],
+    failure: str,
 ) -> None:
     source = make_pdf(b"")
-    children: list[tuple[subprocess.Popen[bytes], Path]] = []
+    workers: list[tuple[subprocess.Popen[bytes], Path]] = []
+    worker_wait = render._wait
 
-    def cancel(process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy) -> int:
-        children.append((process, folder))
+    def wait_with_helper(
+        process: subprocess.Popen[bytes], folder: Path, policy: RenderPolicy
+    ) -> int:
+        workers.append((process, folder))
         wait = process.wait
 
         def wait_before_cleanup() -> int:
@@ -416,23 +483,31 @@ def test_cancelled_batch_reaps_child_before_removing_directory(
             return wait(timeout=10)
 
         monkeypatch.setattr(process, "wait", wait_before_cleanup)
-        raise KeyboardInterrupt
+        if failure == "cancel":
+            raise KeyboardInterrupt
+        if failure == "exit":
+            process.kill()
+        return worker_wait(process, folder, policy)
 
-    monkeypatch.setattr(render, "_wait", cancel)
+    monkeypatch.setattr(render, "_wait", wait_with_helper)
 
-    try:
+    policy = RenderPolicy(timeout_seconds=0 if failure == "timeout" else 10)
+    if failure == "cancel":
         with pytest.raises(KeyboardInterrupt):
-            render_batch(source, "pdfium", [(0, 72)])
+            render_batch(source, "pdfium", [(0, 72)], policy=policy)
+    else:
+        (result,) = render_batch(source, "pdfium", [(0, 72)], policy=policy)
+        assert isinstance(result, RenderError)
+        assert result.code == ("TIMEOUT" if failure == "timeout" else "CRASH")
 
-        ((process, folder),) = children
-        assert process.returncode is not None
-        assert not folder.exists()
-    finally:
-        for process, _ in children:
-            if process.returncode is None:
-                # Use the original method if the worker directory is already gone.
-                process.kill()
-                subprocess.Popen.wait(process, timeout=10)
+    ((process, folder),) = workers
+    # EOF proves the helper closed its inherited write end after the worker was reaped.
+    assert process.returncode is not None
+    assert process.stdout is not None
+    assert select.select([process.stdout], [], [], 2)[0]
+    assert process.stdout.read(1) == b""
+    assert renderer_helper == [folder]
+    assert not folder.exists()
 
 
 def test_inversion_without_canvas_keeps_uncovered_pixels_white() -> None:

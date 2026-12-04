@@ -10,6 +10,7 @@ import tempfile
 import time
 import zipfile
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -237,6 +238,7 @@ def _run_worker(
         (folder / "requests.json").write_text(json.dumps(list(requests)))
         errors = folder / "stderr.txt"
         environment = os.environ.copy()
+        environment.update(TMPDIR=directory, TEMP=directory, TMP=directory)
         qa_root = str(Path(__file__).resolve().parents[1])
         environment["PYTHONPATH"] = os.pathsep.join(
             part for part in (qa_root, environment.get("PYTHONPATH", "")) if part
@@ -254,6 +256,7 @@ def _run_worker(
             str(policy.max_memory_bytes),
         ]
         failure: RenderError | None = None
+        code = None
         # A file avoids a blocked worker on a full stderr pipe while the parent polls wait4.
         with errors.open("wb") as stderr:
             process = subprocess.Popen(  # noqa: S603 - fixed interpreter and module
@@ -262,15 +265,19 @@ def _run_worker(
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,
                 env=environment,
+                start_new_session=True,
             )
             try:
                 code = _wait(process, folder, policy)
             except RenderError as error:
-                failure, code = error, 0
+                failure = error
             finally:
-                if process.returncode is None:
-                    process.kill()
-                    process.wait()
+                if code != 0:
+                    # Helpers can outlive the worker, even after wait4 has reaped it.
+                    with suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    if process.returncode is None:
+                        process.wait()
         if code:
             failure = _exit_error(code, errors.read_text(errors="replace"))
         results: list[RenderResult] = []

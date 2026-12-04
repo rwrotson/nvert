@@ -31,4 +31,23 @@ Read the applicable repository guides and check Git status before editing. For e
   accounted allocator.
 - `uv run --group docs properdocs build --strict` and `git diff --check` passed.
 
-Stage 2, renderer cleanup, is next in a separate session.
+### Stage 2 implementation session, 2026-12-04
+
+- Renderer workers start in a dedicated POSIX session. Timeout, cancellation, and failed exit
+  terminate the process group. The direct worker is reaped before its scratch directory is removed,
+  and helpers inherit that directory for temporary files.
+- The live-helper regressions reproduced the leak before the fix. All 43 renderer and oracle tests
+  passed after the fix, including partial batch recovery. `uv run --group qa poe qa-check` passed
+  mypy and all 308 QA tests using the existing environment with sync disabled.
+- Four application tests timed out while checks ran concurrently. With six pytest workers and no
+  concurrent QA run, the offline `uv run --no-sync poe check` passed the Python checks and all
+  2,916 application tests at 95.04% coverage. It rebuilt the native extension with cached build
+  dependencies, and all 304 native tests passed. Six focused renderer regressions passed again
+  against the rebuilt extension.
+- C++ formatting, lint, coverage, and sanitizer checks passed in the same run. Coverage reached
+  98.74% lines, 95.15% branches, and 100% functions. The sanitizer build skipped three allocator
+  tests because it has no accounted allocator.
+- `uv run --group docs properdocs build --strict` passed using the existing environment with sync
+  disabled. `git diff --check` passed.
+
+Stage 3, corpus recovery, is next in a separate session.
