@@ -3,6 +3,7 @@ import logging
 from collections import defaultdict
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from io import BytesIO
 from pathlib import Path
 from typing import Final, Literal, final
 
@@ -15,6 +16,7 @@ from nvert.services.pdf.background import (
 )
 from nvert.services.pdf.blends import plan_blends
 from nvert.services.pdf.colors import RGB8, ColorFamily, ColorValue, format_number, parse_number
+from nvert.services.pdf.crypt import authenticate
 from nvert.services.pdf.decode import IndependentContentDecoder
 from nvert.services.pdf.errors import InspectionError, RejectionCode
 from nvert.services.pdf.images import ImageEdits, ImageFailure, plan_images
@@ -46,6 +48,7 @@ from nvert.services.pdf.operations import (
 )
 from nvert.services.pdf.plan_types import InvocationFrame, PlanBlocker, PlanCounts, TransformPlan
 from nvert.services.pdf.profiles import ColorProfile, profile_of
+from nvert.services.pdf.readers import strict_pyhanko_reader
 from nvert.services.pdf.resolve import ColorResolver, numeric_spans, paint_target
 from nvert.services.pdf.routing import PatchKey, RoutedPage, route_streams
 from nvert.services.pdf.shadings import DirectShadingEdit, plan_shadings
@@ -676,7 +679,22 @@ def _page_blockers(page: NativePage) -> list[PlanBlocker]:
     return blockers
 
 
-def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> list[PlanBlocker]:
+def _requires_password(source: bytes, password: str) -> bool:
+    # The strict reader may need the supplied password to check higher-generation objects.
+    with BytesIO(source) as stream:
+        reader, _ = strict_pyhanko_reader(stream, password)
+        try:
+            authenticate(reader, "")
+        except InspectionError as error:
+            if error.code == RejectionCode.UNSUPPORTED_ENCRYPTION:
+                return True
+            raise
+    return False
+
+
+def _input_blockers(
+    source: bytes, inventory: DocumentInventory, policy: TransformPolicy
+) -> list[PlanBlocker]:
     blockers = []
     seen: set[ObjectRef] = set()
     for page in inventory.page_refs:
@@ -692,7 +710,8 @@ def _input_blockers(inventory: DocumentInventory, policy: TransformPolicy) -> li
                 )
             )
         seen.add(page)
-    if inventory.encrypted and policy.inspection.password:
+    password = policy.inspection.password
+    if inventory.encrypted and password and _requires_password(source, password):
         blockers.append(
             PlanBlocker(
                 RejectionCode.UNSUPPORTED_ENCRYPTION,
@@ -1231,12 +1250,13 @@ def _plan_strict_bytes(
     operation: ColorOperation,
     policy: TransformPolicy,
     prepared: _PreparedSource,
+    input_blockers: list[PlanBlocker],
 ) -> TransformPlan:
     """Plan a color transformation of an immutable PDF snapshot."""
     inventory = prepared.inventory
     selected_pages, selected = _selected_pages(inventory, policy)
     tally = _Tally()
-    blockers = _input_blockers(inventory, policy)
+    blockers = input_blockers.copy()
     qpdf_version, lcms_version = "", 0
     revisions: tuple[ContentRevision, ...] = ()
     object_revisions: tuple[ObjectRevision, ...] = ()
@@ -1415,7 +1435,8 @@ def _plan_prepared(
     prepared: _PreparedSource,
 ) -> TransformPlan:
     strict_policy = replace(selected, allow_partial=False)
-    plan = _plan_strict_bytes(source, operation, strict_policy, prepared)
+    input_blockers = _input_blockers(source, prepared.inventory, selected)
+    plan = _plan_strict_bytes(source, operation, strict_policy, prepared, input_blockers)
     if not selected.allow_partial:
         return plan
     if not plan.rejected:
@@ -1467,7 +1488,7 @@ def _plan_prepared(
                 blockers=(),
             )
         plan = _plan_strict_bytes(
-            source, operation, replace(strict_policy, pages=remaining), prepared
+            source, operation, replace(strict_policy, pages=remaining), prepared, input_blockers
         )
     return replace(
         plan,

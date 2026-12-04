@@ -7,7 +7,13 @@ from typing import Literal
 import pikepdf
 import pytest
 
-from nvert.services.pdf import Invert, apply_transform, inspect_document, plan_transform
+from nvert.services.pdf import (
+    Invert,
+    TransformPolicy,
+    apply_transform,
+    inspect_document,
+    plan_transform,
+)
 from nvert.services.pdf.errors import InspectionError, RejectionCode, WriterError
 from nvert.services.pdf.publish import PublicationOptions, publish_comment_probe
 from nvert.services.pdf.readers import strict_pypdf_reader
@@ -63,6 +69,59 @@ def test_empty_user_password_is_edited_like_unencrypted_input(
         content = after.pages[0].Contents.read_bytes()
         assert content.startswith(_CONTENT)
         assert content.endswith(DIAGNOSTIC_COMMENT)
+
+
+@pytest.mark.parametrize("revision", [4, 6])
+def test_owner_password_allows_verified_transform_with_empty_user_password(
+    tmp_path: Path, revision: Literal[4, 6]
+) -> None:
+    source, ref = _encrypted(tmp_path, pikepdf.Encryption(owner="owner", user="", R=revision))
+    original = source.read_bytes()
+    destination = tmp_path / "output.pdf"
+    inspection = InspectionPolicy(password="owner")
+    policy = TransformPolicy(inspection=inspection)
+
+    plan = plan_transform(source, Invert(canvas="preserve"), policy)
+    assert not plan.rejected, plan.blockers
+    result = apply_transform(
+        source, plan, destination, options=PublicationOptions(policy=inspection)
+    )
+
+    assert result.status == "complete"
+    assert result.verification is not None
+    assert result.verification.original_prefix
+    assert result.verification.changed_objects == (ref,)
+    assert destination.read_bytes().startswith(original)
+    with pikepdf.open(destination) as pdf:
+        assert pdf.is_encrypted
+        assert pdf.pages[0].Contents.read_bytes() == _CONTENT.replace(b"1 0 0 rg", b"0 1 1 rg")
+
+
+@pytest.mark.parametrize("password", ["reader", "owner"])
+def test_transform_rejects_input_requiring_nonempty_password(tmp_path: Path, password: str) -> None:
+    source, _ = _encrypted(tmp_path, pikepdf.Encryption(owner="owner", user="reader", R=6))
+    destination = tmp_path / "output.pdf"
+    inspection = InspectionPolicy(password=password)
+    policy = TransformPolicy(inspection=inspection, allow_partial=True)
+
+    plan = plan_transform(source, Invert(canvas="preserve"), policy)
+    result = apply_transform(
+        source, plan, destination, options=PublicationOptions(policy=inspection)
+    )
+
+    assert [blocker.code for blocker in plan.blockers] == [RejectionCode.UNSUPPORTED_ENCRYPTION]
+    assert result.status == "rejected"
+    assert not destination.exists()
+
+
+def test_wrong_password_is_rejected_even_with_empty_user_password(tmp_path: Path) -> None:
+    source, _ = _encrypted(tmp_path, pikepdf.Encryption(owner="owner", user="", R=6))
+    policy = TransformPolicy(inspection=InspectionPolicy(password="wrong"))
+
+    with pytest.raises(InspectionError, match="requires credentials") as error:
+        plan_transform(source, Invert(canvas="preserve"), policy)
+
+    assert error.value.code == RejectionCode.UNSUPPORTED_ENCRYPTION
 
 
 def test_encryption_inherited_from_an_earlier_trailer_is_rejected(

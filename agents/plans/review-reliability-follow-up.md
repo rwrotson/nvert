@@ -68,4 +68,22 @@ Read the applicable repository guides and check Git status before editing. For e
   extension. `uv run --no-sync --group docs properdocs build --strict` and `git diff --check`
   passed.
 
-Stage 4, encrypted input, is next in a separate session.
+### Stage 4 implementation session, 2026-12-04
+
+- Session `01a24142-dd78-7d51-9aad-c858240d6531`. Planning validates supplied credentials during
+  normal inspection. For qualified encrypted inputs with a supplied nonempty password, a strict
+  reader checks empty-password access once before strict or partial planning. Publication uses the
+  supplied credentials when requested.
+- The AESV2 and AESV3 owner-password regressions reproduced the rejection before the fix. All
+  86 encryption, planner, and CLI credential tests passed after the fix. The new cases cover
+  verified encrypted output, required nonempty passwords, and incorrect supplied credentials. All
+  five new cases passed again after rebuilding the native extension.
+- Offline `uv run --no-sync poe check` passed Ruff, import contracts, mypy, and all 2,921
+  application tests at 95.04% coverage. The native extension rebuilt using cached build
+  dependencies, and all 304 native package tests passed.
+- C++ formatting, lint, coverage, and sanitizer checks passed. Coverage reached 98.74% lines,
+  95.15% branches, and 100% functions. The sanitizer build skipped three allocator tests because
+  it has no accounted allocator.
+- `uv run --no-sync --group docs properdocs build --strict` and `git diff --check` passed.
+
+Stage 5, corpus checkpoint performance, is next in a separate session.
