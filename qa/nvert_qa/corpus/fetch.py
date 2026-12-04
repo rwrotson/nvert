@@ -28,8 +28,6 @@ from nvert_qa.corpus.store import (
     CorpusError,
     ObjectStore,
     canonical_json,
-    load_pool,
-    save_pool,
     write_atomic,
 )
 
@@ -347,8 +345,8 @@ def _import_local(
     return used
 
 
-def _existing_pool(root: Path, budget: int) -> tuple[dict[str, Candidate], int]:
-    existing = load_pool(root) if (root / "pool.json").exists() else ()
+def _existing_pool(store: ObjectStore, budget: int) -> tuple[dict[str, Candidate], int]:
+    existing = store.load_pool() if (store.root / "pool.json").exists() else ()
     used = sum(item.size for item in existing)
     if used > budget:
         raise CorpusError("BUDGET", "existing corpus exceeds the requested byte limit")
@@ -369,12 +367,12 @@ def fetch_corpus(  # noqa: PLR0913 - each source and limit is an explicit keywor
         raise ValueError("invalid tier, seed, or byte limit")
     budget = min(_MAX_RUN_BYTES[tier], max_bytes or _MAX_RUN_BYTES[tier])
     root.mkdir(parents=True, exist_ok=True)
-    store = ObjectStore(root)
-    by_hash, used = _existing_pool(root, budget)
+    store = ObjectStore(root, reuse_verified=True)
+    by_hash, used = _existing_pool(store, budget)
     outcomes: Counter[str] = Counter()
     if local_dir is not None:
         used += _import_local(store, local_dir, by_hash, budget - used, outcomes)
-        _checkpoint(root, by_hash, outcomes)
+        _checkpoint(store, by_hash, outcomes)
     for source in sources:
         if used >= budget:
             break
@@ -393,17 +391,17 @@ def fetch_corpus(  # noqa: PLR0913 - each source and limit is an explicit keywor
                 by_hash[item.sha256] = item
                 used += item.size
         # A long fetch keeps every completed source if a later source is interrupted.
-        _checkpoint(root, by_hash, outcomes)
-    return _checkpoint(root, by_hash, outcomes)
+        _checkpoint(store, by_hash, outcomes)
+    return _checkpoint(store, by_hash, outcomes)
 
 
 def _checkpoint(
-    root: Path, by_hash: dict[str, Candidate], outcomes: Counter[str]
+    store: ObjectStore, by_hash: dict[str, Candidate], outcomes: Counter[str]
 ) -> tuple[Candidate, ...]:
     pool = tuple(by_hash.values())
-    save_pool(root, pool)
+    store.save_pool(pool)
     write_atomic(
-        root / "fetch-report.json",
+        store.root / "fetch-report.json",
         canonical_json(
             {
                 "schema_version": 1,

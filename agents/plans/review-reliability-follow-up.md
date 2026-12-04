@@ -86,4 +86,22 @@ Read the applicable repository guides and check Git status before editing. For e
   it has no accounted allocator.
 - `uv run --no-sync --group docs properdocs build --strict` and `git diff --check` passed.
 
-Stage 5, corpus checkpoint performance, is next in a separate session.
+### Stage 5 implementation session, 2026-12-04
+
+- Session `01a2414c-2b8c-7e20-99cd-02855881fb11`. Each fetch starts by verifying the existing pool.
+  Imports and checkpoints reuse successful SHA-256 verification while device, inode, size,
+  modification time, and change time match. Each completed source still saves a checkpoint.
+- The digest-count regression reproduced repeated hashing before the fix. All 16 focused corpus
+  tests passed after the fix. The new cases check one stored-file digest per unchanged PDF across
+  checkpoints, the saved pool and report, and detection of a same-size rewrite or replacement.
+- Offline `uv run --no-sync poe check` passed Ruff, import contracts, mypy, and all 2,921
+  application tests at 95.04% coverage. The native extension rebuilt using cached build
+  dependencies, and all 304 native package tests passed.
+- C++ formatting, lint, coverage, and sanitizer checks passed. Coverage reached 98.74% lines,
+  95.15% branches, and 100% functions. The sanitizer build skipped three allocator tests because
+  it has no accounted allocator.
+- Offline `uv run --no-sync --group qa poe qa-check` passed mypy and all 313 QA tests against the
+  rebuilt extension. `uv run --no-sync --group docs properdocs build --strict` and
+  `git diff --check` passed.
+
+Stage 5 implementation and verification are complete.

@@ -2,6 +2,7 @@ import hashlib
 import io
 import itertools
 import json
+import os
 import zipfile
 from collections import Counter
 from http.client import HTTPMessage
@@ -387,3 +388,83 @@ def test_interrupted_fetch_keeps_completed_sources(
             tmp_path, tier="smoke", seed=0, sources=(sources["qpdf"], sources["arxiv"])
         )
     assert [item.source for item in load_pool(tmp_path)] == ["qpdf"]
+
+
+def test_fetch_reuses_verified_objects_across_checkpoints(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sources = {item.id: item for item in load_sources(_SOURCES)}
+    root = tmp_path / "cache"
+    local = tmp_path / "input"
+    local.mkdir()
+    (local / "existing.pdf").write_bytes(b"%PDF-1.4\nexisting")
+    monkeypatch.setattr(fetch, "inspect_candidate", lambda path: ("fixture", ()))
+    (existing,) = fetch.fetch_corpus(root, tier="smoke", seed=0, local_dir=local)
+    (local / "new.pdf").write_bytes(b"%PDF-1.4\nnew")
+
+    hashed: Counter[Path] = Counter()
+    file_digest = hashlib.file_digest
+
+    def record_digest(stream: io.BufferedReader, algorithm: str) -> object:
+        hashed[Path(stream.name)] += 1
+        return file_digest(stream, algorithm)
+
+    def fake_source(
+        store: ObjectStore, source: Source, outcomes: Counter[str], limits: object
+    ) -> tuple[Candidate, ...]:
+        data = b"%PDF-1.4\n" + source.id.encode()
+        return (
+            fetch._candidate_from_data(
+                store, data, source=source.id, license_name="fixture", origin="fixture"
+            ),
+        )
+
+    monkeypatch.setattr(hashlib, "file_digest", record_digest)
+    monkeypatch.setattr(fetch, "_source_candidates", fake_source)
+    pool = fetch.fetch_corpus(
+        root, tier="smoke", seed=0, local_dir=local, sources=(sources["qpdf"], sources["arxiv"])
+    )
+
+    assert len(pool) == 4
+    assert existing in pool
+    store = ObjectStore(root)
+    assert hashed == {store.path(item.sha256): 1 for item in pool}
+    assert load_pool(root) == tuple(sorted(pool, key=lambda item: (item.source, item.id)))
+    assert json.loads((root / "fetch-report.json").read_bytes())["candidates"] == 4
+
+
+@pytest.mark.parametrize("replace", [False, True], ids=["rewrite", "replace"])
+def test_fetch_rechecks_changed_objects_before_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, replace: bool
+) -> None:
+    sources = {item.id: item for item in load_sources(_SOURCES)}
+    root = tmp_path / "cache"
+    data = b"%PDF-1.4\nsource"
+    corrupt = b"%PDF-1.4\nbroken"
+
+    def fake_source(
+        store: ObjectStore, source: Source, outcomes: Counter[str], limits: object
+    ) -> tuple[Candidate, ...]:
+        if source.id == "qpdf":
+            digest, size = store.import_bytes(data)
+            return (Candidate("first", "qpdf", digest, size, "x", "p", (), "o"),)
+
+        path = store.path(hashlib.sha256(data).hexdigest())
+        original = path.stat()
+        destination = path.with_suffix(".tmp") if replace else path
+        destination.write_bytes(corrupt)
+        if replace:
+            os.utime(destination, ns=(original.st_atime_ns, original.st_mtime_ns))
+            destination.replace(path)
+        else:
+            os.utime(destination, ns=(original.st_atime_ns, original.st_mtime_ns - 1_000_000_000))
+        return ()
+
+    monkeypatch.setattr(fetch, "_source_candidates", fake_source)
+    with pytest.raises(CorpusError, match="stored PDF hash changed"):
+        fetch.fetch_corpus(root, tier="smoke", seed=0, sources=(sources["qpdf"], sources["arxiv"]))
+    saved_pool = (root / "pool.json").read_bytes()
+    assert [item["id"] for item in json.loads(saved_pool)["candidates"]] == ["first"]
+
+    with pytest.raises(CorpusError, match="stored PDF hash changed"):
+        fetch.fetch_corpus(root, tier="smoke", seed=0)

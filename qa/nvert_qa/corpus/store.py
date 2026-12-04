@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+import stat
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -13,6 +14,8 @@ _SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 MAX_PDF_BYTES = InspectionPolicy().max_input_bytes
 DEFAULT_CORPUS_DIR = Path.home() / ".cache/nvert-corpus"
 CORPUS_TIERS = ("smoke", "full")
+
+type _ObjectMetadata = tuple[int, int, int, int, int]
 
 
 class CorpusError(Exception):
@@ -66,11 +69,27 @@ def write_atomic(path: Path, data: bytes) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def _object_stat(path: Path, size: int) -> os.stat_result:
+    try:
+        info = path.stat()
+    except OSError as error:
+        raise CorpusError("HASH_MISMATCH", "stored PDF size changed") from error
+    if not stat.S_ISREG(info.st_mode) or info.st_size != size:
+        raise CorpusError("HASH_MISMATCH", "stored PDF size changed")
+    return info
+
+
+def _object_metadata(info: os.stat_result) -> _ObjectMetadata:
+    # Access time can change when reading an otherwise unchanged object.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 class ObjectStore:
     """Keep immutable PDFs by SHA-256 outside the repository."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, reuse_verified: bool = False) -> None:
         self.root = root
+        self._verified: dict[str, _ObjectMetadata] | None = {} if reuse_verified else None
 
     def path(self, sha256: str) -> Path:
         """Locate a previously validated object hash."""
@@ -98,54 +117,68 @@ class ObjectStore:
             raise CorpusError("MALFORMED_INPUT", "source has no PDF header")
         digest = hashlib.sha256(data).hexdigest()
         target = self.path(digest)
-        if target.exists():
-            self.verify(digest, len(data))
-        else:
+        if not target.exists():
             write_atomic(target, data)
-            self.verify(digest, len(data))
+        self.verify(digest, len(data))
         return digest, len(data)
 
     def verify(self, sha256: str, size: int) -> Path:
-        """Rehash an object before it is used by another corpus command."""
+        """Check the stored hash, optionally reusing verification within this store."""
         path = self.path(sha256)
-        if not path.is_file() or path.stat().st_size != size:
-            raise CorpusError("HASH_MISMATCH", "stored PDF size changed")
+        metadata = _object_metadata(_object_stat(path, size))
+        verified = self._verified
+        if verified is not None and verified.get(sha256) == metadata:
+            return path
         with path.open("rb") as stream:
+            if _object_metadata(os.fstat(stream.fileno())) != metadata:
+                raise CorpusError("HASH_MISMATCH", "stored PDF changed during verification")
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            if _object_metadata(os.fstat(stream.fileno())) != metadata:
+                raise CorpusError("HASH_MISMATCH", "stored PDF changed during verification")
         if digest != sha256:
             raise CorpusError("HASH_MISMATCH", "stored PDF hash changed")
+        if _object_metadata(_object_stat(path, size)) != metadata:
+            raise CorpusError("HASH_MISMATCH", "stored PDF changed during verification")
+        if verified is not None:
+            verified[sha256] = metadata
         return path
+
+    def load_pool(self) -> tuple[Candidate, ...]:
+        """Read and validate the local candidate pool."""
+        try:
+            payload = json.loads((self.root / "pool.json").read_bytes())
+            if payload["schema_version"] != 1 or not isinstance(payload["candidates"], list):
+                raise ValueError("invalid pool schema")
+            entries = tuple(
+                Candidate(**{**item, "features": tuple(item["features"])})
+                for item in payload["candidates"]
+            )
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise CorpusError("POOL_INVALID", "cannot read candidate pool") from error
+        if len({item.sha256 for item in entries}) != len(entries):
+            raise CorpusError("POOL_INVALID", "duplicate PDF hash in candidate pool")
+        for item in entries:
+            self.verify(item.sha256, item.size)
+        return entries
+
+    def save_pool(self, entries: tuple[Candidate, ...]) -> None:
+        """Write candidates in a stable order after verifying every object."""
+        ordered = sorted(entries, key=lambda item: (item.source, item.id, item.sha256))
+        if len({item.sha256 for item in ordered}) != len(ordered):
+            raise CorpusError("POOL_INVALID", "duplicate PDF hash in candidate pool")
+        for item in ordered:
+            self.verify(item.sha256, item.size)
+        write_atomic(
+            self.root / "pool.json",
+            canonical_json({"schema_version": 1, "candidates": [asdict(item) for item in ordered]}),
+        )
 
 
 def load_pool(root: Path) -> tuple[Candidate, ...]:
     """Read and validate the local candidate pool."""
-    try:
-        payload = json.loads((root / "pool.json").read_bytes())
-        if payload["schema_version"] != 1 or not isinstance(payload["candidates"], list):
-            raise ValueError("invalid pool schema")
-        entries = tuple(
-            Candidate(**{**item, "features": tuple(item["features"])})
-            for item in payload["candidates"]
-        )
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise CorpusError("POOL_INVALID", "cannot read candidate pool") from error
-    if len({item.sha256 for item in entries}) != len(entries):
-        raise CorpusError("POOL_INVALID", "duplicate PDF hash in candidate pool")
-    store = ObjectStore(root)
-    for item in entries:
-        store.verify(item.sha256, item.size)
-    return entries
+    return ObjectStore(root).load_pool()
 
 
 def save_pool(root: Path, entries: tuple[Candidate, ...]) -> None:
     """Write candidates in a stable order after verifying every object."""
-    store = ObjectStore(root)
-    ordered = sorted(entries, key=lambda item: (item.source, item.id, item.sha256))
-    if len({item.sha256 for item in ordered}) != len(ordered):
-        raise CorpusError("POOL_INVALID", "duplicate PDF hash in candidate pool")
-    for item in ordered:
-        store.verify(item.sha256, item.size)
-    write_atomic(
-        root / "pool.json",
-        canonical_json({"schema_version": 1, "candidates": [asdict(item) for item in ordered]}),
-    )
+    ObjectStore(root).save_pool(entries)
