@@ -30,6 +30,7 @@ from nvert.services.pdf.inspect import (
     _resolve_allocated,
     _resource_streams,
     open_regular_input,
+    read_input_snapshot,
     read_regular_input,
 )
 from nvert.services.pdf.types import (
@@ -76,6 +77,19 @@ def test_regular_input_bounds_short_reads(tmp_path: Path) -> None:
         assert read_regular_input(tmp_path / "input", 6) == b"abcdef"
 
     assert read.call_args_list == [call(6), call(5), call(3)]
+
+
+def test_input_snapshot_bounds_each_read(tmp_path: Path) -> None:
+    source = tmp_path / "input.pdf"
+    source.write_bytes(b"tiny")
+    with patch("nvert.services.pdf.inspect.open_regular_input") as open_input:
+        stream = open_input.return_value.__enter__.return_value
+        stream.read.return_value = b"tiny"
+        stream.read1.side_effect = [b"tiny", b""]
+
+        assert read_input_snapshot(source, InspectionPolicy()) == b"tiny"
+
+    assert stream.method_calls == [call.read1(1024**2), call.read1(1024**2)]
 
 
 def test_inventory_agrees_on_basic_structure(make_pdf: Callable[..., Path]) -> None:

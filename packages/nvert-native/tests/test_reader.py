@@ -10,6 +10,7 @@ from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
+from unittest.mock import call, patch
 
 import pytest
 from nvert_native import (
@@ -988,6 +989,31 @@ def test_isolated_scan_rejects_oversized_result_file(tmp_path: Path) -> None:
         isolated._read_result(
             result, WorkerPolicy(max_result_bytes=256), hashlib.sha256(b"").hexdigest()
         )
+
+    assert error.value.code == "RESULT_LIMIT"
+
+
+def test_worker_response_bounds_each_read(tmp_path: Path) -> None:
+    result = tmp_path / "result.json"
+    with patch.object(Path, "open") as open_result:
+        stream = open_result.return_value.__enter__.return_value
+        stream.read.return_value = b"{}"
+        stream.read1.side_effect = [b"{}", b""]
+
+        assert isolated._load_payload(result, WorkerPolicy()) == {}
+
+    assert stream.method_calls == [call.read1(1024**2), call.read1(1024**2)]
+
+
+def test_worker_response_accepts_exact_byte_limit(tmp_path: Path) -> None:
+    result = tmp_path / "result.json"
+    payload = b" " * (1024**2) + b"{}"
+    result.write_bytes(payload)
+
+    assert isolated._load_payload(result, WorkerPolicy(max_result_bytes=len(payload))) == {}
+
+    with pytest.raises(NativeWorkerError) as error:
+        isolated._load_payload(result, WorkerPolicy(max_result_bytes=len(payload) - 1))
 
     assert error.value.code == "RESULT_LIMIT"
 

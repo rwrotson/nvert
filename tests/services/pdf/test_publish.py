@@ -1304,6 +1304,20 @@ class _SnapshotRead(BytesIO):
         assert 0 < size <= 1024**2
         return super().read(size)
 
+    @override
+    def read1(self, size: int | None = -1, /) -> bytes:
+        return self.read(size)
+
+
+def test_publication_bounds_each_snapshot_read(tmp_path: Path) -> None:
+    source = tmp_path / "source.pdf"
+    data = b"A" * (1024**2) + b"\n"
+    source.write_bytes(data)
+    with source.open("rb") as original, _SnapshotRead(original, data) as stream:
+        initial = os.fstat(stream.fileno())
+
+        assert publish._read_snapshot(stream, initial, len(data)) == data
+
 
 def test_snapshot_hash_accepts_unchanged_multiblock_input(tmp_path: Path) -> None:
     source = tmp_path / "source.pdf"

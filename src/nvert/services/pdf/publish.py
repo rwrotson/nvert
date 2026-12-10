@@ -9,11 +9,12 @@ import unicodedata
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field, replace
+from io import BufferedIOBase
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, final
 
 from nvert.services.pdf.errors import InspectionError, PublicationError, RejectionCode
-from nvert.services.pdf.inspect import inspect_bytes, open_regular_input
+from nvert.services.pdf.inspect import inspect_bytes, open_regular_input, read_bounded_input
 from nvert.services.pdf.plan_types import TransformPlan
 from nvert.services.pdf.types import (
     ContentRevision,
@@ -424,10 +425,10 @@ def _check_snapshot(
         )
 
 
-def _read_snapshot(stream: BinaryIO, initial: os.stat_result, max_input_bytes: int) -> bytes:
+def _read_snapshot(stream: BufferedIOBase, initial: os.stat_result, max_input_bytes: int) -> bytes:
     if initial.st_size > max_input_bytes:
         raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
-    original = stream.read(max_input_bytes + 1)
+    original = read_bounded_input(stream, max_input_bytes + 1)
     if len(original) > max_input_bytes:
         raise PublicationError(RejectionCode.RESOURCE_LIMIT, "input exceeds byte limit")
     return original

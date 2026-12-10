@@ -14,12 +14,14 @@ import time
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from io import BufferedIOBase, BytesIO
 from pathlib import Path
 from typing import Final, final
 
 from nvert_native import InterpretPolicy, ScanPolicy
 
 _MIN_RESULT_BYTES: Final[int] = 256
+_READ_BLOCK_SIZE: Final[int] = 1024**2
 _INLINE_PREFIX_LENGTH: Final[int] = 2
 _SPAN_KINDS: Final[frozenset[str]] = frozenset(
     {
@@ -178,10 +180,18 @@ def _parse_span(value: object, remaining: int) -> IsolatedSpan:
     return span
 
 
+def _read_bounded(stream: BufferedIOBase, size: int) -> bytes:
+    with BytesIO() as data:
+        while size > 0 and (chunk := stream.read1(min(size, _READ_BLOCK_SIZE))):
+            data.write(chunk)
+            size -= len(chunk)
+        return data.getvalue()
+
+
 def _load_payload(path: Path, policy: WorkerPolicy) -> object:
     try:
         with path.open("rb") as stream:
-            payload = stream.read(policy.max_result_bytes + 1)
+            payload = _read_bounded(stream, policy.max_result_bytes + 1)
         if len(payload) > policy.max_result_bytes:
             raise NativeWorkerError("RESULT_LIMIT", "worker result exceeds byte limit")
         return json.loads(payload)
@@ -1638,7 +1648,6 @@ def scan_page_isolated(
     def open_nonblocking(filename: str, flags: int) -> int:
         return os.open(filename, flags | getattr(os, "O_NONBLOCK", 0))
 
-    chunks: list[bytes] = []
     try:
         with open(path, "rb", opener=open_nonblocking) as stream:
             opened = os.fstat(stream.fileno())
@@ -1646,13 +1655,10 @@ def scan_page_isolated(
                 raise NativeWorkerError("INPUT_IO", "input is not a regular file")
             if opened.st_size > limits.max_input_bytes:
                 raise NativeWorkerError("RESOURCE_LIMIT", "input exceeds byte limit")
-            remaining = limits.max_input_bytes + 1
-            while remaining > 0 and (chunk := stream.read1(remaining)):
-                chunks.append(chunk)
-                remaining -= len(chunk)
+            source = _read_bounded(stream, limits.max_input_bytes + 1)
     except OSError as error:
         raise NativeWorkerError("INPUT_IO", "cannot read input") from error
-    return scan_bytes_isolated(b"".join(chunks), page_index, limits)
+    return scan_bytes_isolated(source, page_index, limits)
 
 
 # Per-request color rejections; any other failure rejects the whole batch.

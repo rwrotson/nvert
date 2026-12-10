@@ -4,7 +4,7 @@ import re
 import stat
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from io import BufferedReader, BytesIO
+from io import BufferedIOBase, BufferedReader, BytesIO
 from pathlib import Path
 from typing import BinaryIO, Final, Literal, final
 
@@ -602,14 +602,22 @@ def open_regular_input(source: Path) -> Iterator[BufferedReader]:
         yield stream
 
 
+_INPUT_READ_BLOCK_SIZE: Final[int] = 1024**2
+
+
+def read_bounded_input(stream: BufferedIOBase, size: int) -> bytes:
+    """Read up to size bytes from an open input in bounded blocks."""
+    with BytesIO() as data:
+        while size > 0 and (chunk := stream.read1(min(size, _INPUT_READ_BLOCK_SIZE))):
+            data.write(chunk)
+            size -= len(chunk)
+        return data.getvalue()
+
+
 def read_regular_input(source: Path, size: int) -> bytes:
     """Read up to size bytes from a regular input without read-ahead."""
-    chunks: list[bytes] = []
     with open_regular_input(source) as stream:
-        while size > 0 and (chunk := stream.read1(size)):
-            chunks.append(chunk)
-            size -= len(chunk)
-    return b"".join(chunks)
+        return read_bounded_input(stream, size)
 
 
 def _header_version(stream: BinaryIO) -> str:
@@ -774,8 +782,7 @@ def read_input_snapshot(source: Path, policy: InspectionPolicy) -> bytes:
     """Read a bounded byte snapshot from a regular input file."""
     _check_input(source, policy)
     try:
-        with open_regular_input(source) as stream:
-            snapshot = stream.read(policy.max_input_bytes + 1)
+        snapshot = read_regular_input(source, policy.max_input_bytes + 1)
     except OSError as error:
         raise InspectionError(RejectionCode.INPUT_IO, f"cannot read input: {error}") from error
     _check_size(len(snapshot), policy)

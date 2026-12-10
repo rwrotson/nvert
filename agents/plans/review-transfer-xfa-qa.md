@@ -47,3 +47,15 @@ Run focused regressions, `uv run poe check`, `git diff --check`, and `uv run --g
 - The full check passed with 2,943 application tests at 95.06% coverage and 304 native package
   tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
   The strict documentation build and `git diff --check` passed. The next stage is bounded reads.
+
+### Stage 4. Bounded reads
+
+- Stage 3 was committed as `372b3af`.
+- Three regressions reproduced oversized individual reads before the fix. Snapshot and worker
+  response reads now request at most 1 MiB per block. All 371 focused tests passed.
+- On a two-byte fixture, peak allocations measured by `tracemalloc` fell from 256.13 to
+  1.13 MiB for inspection, from 256.00 to 1.00 MiB for publication, and from 64.13 to
+  1.13 MiB for a worker response.
+- The full check passed with 2,945 application tests at 95.06% coverage and 306 native package
+  tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
+  The strict documentation build and `git diff --check` passed. The next stage is QA replay.
