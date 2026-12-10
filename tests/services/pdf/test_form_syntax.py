@@ -14,7 +14,14 @@ from pypdf.generic import (
     TextStringObject,
 )
 
-from nvert.services.pdf import Invert, RejectionCode, plan_bytes, verify_transform
+from nvert.services.pdf import (
+    Invert,
+    PaintSelector,
+    RejectionCode,
+    TransformPolicy,
+    plan_bytes,
+    verify_transform,
+)
 from nvert.services.pdf.action_syntax import (
     actions_failure,
     document_failure,
@@ -217,8 +224,14 @@ def test_document_scripts_block_widget_recoloring(content_pdf: Build) -> None:
     ]
 
 
-def _xfa_widget(content_pdf: Build, *, direct: bool, fields: bool) -> bytes:
-    pdf = pikepdf.open(BytesIO(content_pdf(b"")))
+def _xfa_widget(
+    content_pdf: Build,
+    *,
+    direct: bool,
+    fields: bool,
+    pages: tuple[tuple[bytes, ...], ...] = ((b"",),),
+) -> bytes:
+    pdf = pikepdf.open(BytesIO(content_pdf(pages=pages)))
     widget = pdf.make_indirect(
         pikepdf.Dictionary(
             Type=pikepdf.Name.Annot,
@@ -229,7 +242,7 @@ def _xfa_widget(content_pdf: Build, *, direct: bool, fields: bool) -> bytes:
             DA=pikepdf.String("/Helv 12 Tf 0.2 g"),
         )
     )
-    pdf.pages[0].obj.Annots = pikepdf.Array([widget])
+    pdf.pages[-1].obj.Annots = pikepdf.Array([widget])
     form = pikepdf.Dictionary(
         Fields=pikepdf.Array([widget] if fields else []), XFA=pikepdf.String("<xdp/>")
     )
@@ -243,11 +256,12 @@ def _xfa_widget(content_pdf: Build, *, direct: bool, fields: bool) -> bytes:
     return output.getvalue()
 
 
-def test_direct_acroforms_drop_xfa_through_the_catalog(content_pdf: Build) -> None:
-    source = _xfa_widget(content_pdf, direct=True, fields=True)
+@pytest.mark.parametrize("direct", [True, False])
+def test_full_document_transform_removes_static_xfa(content_pdf: Build, direct: bool) -> None:
+    source = _xfa_widget(content_pdf, direct=direct, fields=True, pages=((b"",), (b"",)))
     plan = plan_bytes(source, Invert(canvas="preserve"))
     assert not plan.rejected, plan.blockers
-    assert plan.object_revisions[-1].entries[0][0] == "/AcroForm"
+    assert plan.object_revisions[-1].entries[0][0] == ("/AcroForm" if direct else "/XFA")
     candidate = append_content_batch_revision(
         source, plan.input_sha256, plan.revisions, object_revisions=plan.object_revisions
     )
@@ -255,6 +269,64 @@ def test_direct_acroforms_drop_xfa_through_the_catalog(content_pdf: Build) -> No
     with pikepdf.open(BytesIO(candidate)) as pdf:
         assert "/XFA" not in pdf.Root.AcroForm
         assert len(pdf.Root.AcroForm.Fields) == 1
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_xfa_removal_blocks_selected_page_transform(content_pdf: Build, direct: bool) -> None:
+    source = _xfa_widget(
+        content_pdf, direct=direct, fields=True, pages=((b"0.25 g 0 0 40 40 re f",), (b"",))
+    )
+    operation = Invert(canvas="preserve")
+
+    plan = plan_bytes(source, operation, TransformPolicy(pages=(0,)))
+
+    assert [(blocker.code, blocker.page_index) for blocker in plan.blockers] == [
+        (RejectionCode.UNSAFE_RESOURCE_ISOLATION, None)
+    ]
+    assert not plan.revisions
+    assert not plan.object_revisions
+
+    noop = plan_bytes(
+        source, operation, TransformPolicy(pages=(1,), selector=PaintSelector(text=False))
+    )
+    assert not noop.rejected
+    assert noop.unchanged
+    verify_transform(source, source, noop)
+
+
+def test_xfa_removal_blocks_partial_replan(content_pdf: Build) -> None:
+    source = _xfa_widget(
+        content_pdf,
+        direct=False,
+        fields=True,
+        pages=((b"0.25 g 0 0 40 40 re f",), (b"0 0 0 1 k 2 2 1 1 re f",)),
+    )
+
+    plan = plan_bytes(source, Invert(canvas="preserve"), TransformPolicy(allow_partial=True))
+
+    assert plan.selected_pages == (0,)
+    assert plan.skipped_pages == (1,)
+    assert [blocker.code for blocker in plan.skipped_blockers] == [
+        RejectionCode.MISSING_SOURCE_PROFILE
+    ]
+    assert [(blocker.code, blocker.page_index) for blocker in plan.blockers] == [
+        (RejectionCode.UNSAFE_RESOURCE_ISOLATION, None)
+    ]
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_verifier_rejects_selected_page_xfa_removal(content_pdf: Build, direct: bool) -> None:
+    source = _xfa_widget(
+        content_pdf, direct=direct, fields=True, pages=((b"0.25 g 0 0 40 40 re f",), (b"",))
+    )
+    full = plan_bytes(
+        source, Invert(canvas="preserve"), TransformPolicy(selector=PaintSelector(text=False))
+    )
+    assert full.affected_pages == (0,)
+    forged = replace(full, selected_pages=(0,), requested_pages=(0,))
+
+    with pytest.raises(VerificationError, match="XFA removal requires all pages"):
+        verify_transform(source, _forged_candidate(source, forged), forged)
 
 
 def test_dynamic_xfa_forms_are_blocked(content_pdf: Build) -> None:

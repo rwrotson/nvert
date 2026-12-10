@@ -26,3 +26,14 @@ Run focused regressions, `uv run poe check`, `git diff --check`, and `uv run --g
 - Format and sanitizer checks passed. The sanitizer build skipped three allocator tests because
   it has no accounted allocator. Those tests passed in the coverage build.
 - The strict documentation build passed. The next stage is XFA selection.
+
+### Stage 2. XFA selection
+
+- Stage 1 was committed as `954b65e`.
+- The five regressions reproduced before the fix. The planner and verifier now require all pages
+  for a transform that removes XFA. All 106 focused tests passed.
+- The CLI returned exit 3 and `UNSAFE_RESOURCE_ISOLATION` for `--pages 1` on a two-page
+  XFA fixture. The command wrote a rejection report and left the PDF destination unused.
+- The full check passed with 2,938 application tests at 95.06% coverage and 304 native package
+  tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
+  The strict documentation build and `git diff --check` passed. The next stage is XFA background.

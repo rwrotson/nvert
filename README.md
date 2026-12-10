@@ -83,6 +83,7 @@ checks the entire document for shared resources, then transforms only the reques
 If a direct color object is shared with an unselected page, the request is rejected.
 Unselected pages remain unchanged.
 Shading object edits currently require selecting every page.
+Edits that require removing a document-wide XFA form also require selecting every page.
 
 `--allow-partial` requires `--report`. An unsupported requested edit skips its entire page,
 including content, canvas, image, and annotation edits. The planner then replans the remaining

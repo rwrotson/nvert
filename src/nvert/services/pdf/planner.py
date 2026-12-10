@@ -1273,6 +1273,24 @@ def _deduplicate_transfer_blockers(blockers: list[PlanBlocker]) -> tuple[PlanBlo
     return tuple(result)
 
 
+def _xfa_revisions(
+    revision: ObjectRevision, blockers: list[PlanBlocker], *, all_pages: bool
+) -> tuple[ObjectRevision, ...]:
+    """Qualify the document-wide XFA removal against page selection."""
+    if all_pages:
+        return (revision,)
+    blockers.append(
+        PlanBlocker(
+            RejectionCode.UNSAFE_RESOURCE_ISOLATION,
+            None,
+            revision.ref,
+            None,
+            "XFA removal requires all pages",
+        )
+    )
+    return ()
+
+
 def _plan_strict_bytes(
     source: bytes,
     operation: ColorOperation,
@@ -1371,7 +1389,11 @@ def _plan_strict_bytes(
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             # XFA-aware viewers would show the original form over a recolored document.
             if annotation_result.form is not None and (revisions or object_revisions or canvases):
-                object_revisions = (*object_revisions, annotation_result.form)
+                object_revisions += _xfa_revisions(
+                    annotation_result.form,
+                    blockers,
+                    all_pages=len(selected) == inventory.page_count,
+                )
             affected = tuple(
                 sorted(
                     {

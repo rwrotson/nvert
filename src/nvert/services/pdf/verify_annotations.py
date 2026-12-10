@@ -805,6 +805,7 @@ def _check_form_revision(
     readers: tuple[PdfReader, PdfReader],
     revised: dict[ObjectRef, ObjectRevision],
     plan: TransformPlan,
+    page_count: int,
 ) -> ObjectRef | None:
     """Check that a changed document drops a static XFA form and keeps its AcroForm."""
     found = _form_dictionaries(readers)
@@ -821,6 +822,8 @@ def _check_form_revision(
         raise fail("form revision removes no static XFA form")
     if _keeps_xfa(after):
         raise fail("revised AcroForm keeps its XFA form")
+    if plan.selected_pages != tuple(range(page_count)):
+        raise fail("XFA removal requires all pages")
     if set(before) - {"/XFA"} != set(after) - {"/XFA"} or any(
         not _same_raw(before.raw_get(key), after.raw_get(key)) for key in before if key != "/XFA"
     ):
@@ -870,7 +873,9 @@ def check_annotation_revisions(
             if _check_annotation(decoders, annotation, plan, revised):
                 changed.add(annotation.ref)
                 affected.add(page_index)
-    form = _check_form_revision((decoders[0].reader, decoders[1].reader), revised, plan)
+    form = _check_form_revision(
+        (decoders[0].reader, decoders[1].reader), revised, plan, inventory.page_count
+    )
     if form is not None:
         changed.add(form)
     return changed, affected
