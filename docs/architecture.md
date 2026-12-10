@@ -94,9 +94,11 @@ engine.
    and `inline_images.py` recolors qualified inline image data that `scan.cc` located. The default
    `images="skip"` keeps image bytes. `annotations.py` recolors typed annotation and Widget color
    entries (`/C`, `/IC`, `/MK`, `/DA`) and rich text (`/DS`, `/RC`, `/RV`). Under
-   `/NeedAppearances true` widgets also obey the rules for viewer-drawn colors; a static XFA form
-   is removed when a changed document keeps its AcroForm fields; a widget with an appearance that
-   no field tree registers is a static annotation. Actions and scripts are accepted unless a
+   `/NeedAppearances true` widgets also obey the rules for viewer-drawn colors. A transformation
+   that removes a static XFA form keeps its AcroForm fields and requires selecting all pages.
+   The planner rejects background changes on static XFA documents and accepts byte-identical
+   background operations. A widget with an appearance that no field tree registers is a static
+   annotation. Actions and scripts are accepted unless a
    script names colors, icons, or rich text, or builds code at run time. The native interpreter runs every annotation appearance
    stream after the page content as an `appearance` invocation with its own resources and default
    state, so the page planner edits appearances like Forms. One `IndependentContentDecoder` serves

@@ -7,7 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Final, Literal, final
 
-from nvert.services.pdf.annotations import AnnotationEdits, plan_annotations
+from nvert.services.pdf.annotations import AnnotationEdits, has_static_xfa, plan_annotations
 from nvert.services.pdf.background import (
     PageBackground,
     canvas_failure,
@@ -1274,9 +1274,28 @@ def _deduplicate_transfer_blockers(blockers: list[PlanBlocker]) -> tuple[PlanBlo
 
 
 def _xfa_revisions(
-    revision: ObjectRevision, blockers: list[PlanBlocker], *, all_pages: bool
+    revision: ObjectRevision | None,
+    decoder: IndependentContentDecoder,
+    operation: ColorOperation,
+    blockers: list[PlanBlocker],
+    *,
+    all_pages: bool,
 ) -> tuple[ObjectRevision, ...]:
-    """Qualify the document-wide XFA removal against page selection."""
+    """Qualify the document-wide XFA handling of a changed plan."""
+    if isinstance(operation, Background):
+        if has_static_xfa(decoder.reader):
+            blockers.append(
+                PlanBlocker(
+                    RejectionCode.UNSUPPORTED_ANNOTATION_COLOR,
+                    None,
+                    None,
+                    None,
+                    "background changes are unsupported for documents with static XFA",
+                )
+            )
+        return ()
+    if revision is None:
+        return ()
     if all_pages:
         return (revision,)
     blockers.append(
@@ -1388,9 +1407,11 @@ def _plan_strict_bytes(
             )
             canvases = _allocate_canvases(inventory, isolation, pages.canvases)
             # XFA-aware viewers would show the original form over a recolored document.
-            if annotation_result.form is not None and (revisions or object_revisions or canvases):
+            if revisions or object_revisions or canvases or not isolation.empty:
                 object_revisions += _xfa_revisions(
                     annotation_result.form,
+                    decoder,
+                    operation,
                     blockers,
                     all_pages=len(selected) == inventory.page_count,
                 )

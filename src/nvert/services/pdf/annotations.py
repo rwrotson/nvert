@@ -10,6 +10,7 @@ from pypdf.generic import (
     FloatObject,
     IndirectObject,
     NameObject,
+    NullObject,
     NumberObject,
 )
 
@@ -144,6 +145,15 @@ def _acroform(reader: PdfReader) -> DictionaryObject | None:
     if isinstance(form, IndirectObject):
         form = form.get_object()
     return form if isinstance(form, DictionaryObject) else None
+
+
+def has_static_xfa(reader: PdfReader) -> bool:
+    """Report a live XFA entry backed by AcroForm fields."""
+    form = _acroform(reader)
+    if form is None or "/XFA" not in form or isinstance(resolved_get(form, "/XFA"), NullObject):
+        return False
+    fields = resolved_get(form, "/Fields")
+    return isinstance(fields, ArrayObject) and bool(fields)
 
 
 def _field_parent(node: DictionaryObject, ref: ObjectRef) -> tuple[ObjectRef, DictionaryObject]:

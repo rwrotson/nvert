@@ -15,6 +15,7 @@ from pypdf.generic import (
 )
 
 from nvert.services.pdf import (
+    Background,
     Invert,
     PaintSelector,
     RejectionCode,
@@ -334,6 +335,32 @@ def test_dynamic_xfa_forms_are_blocked(content_pdf: Build) -> None:
         _xfa_widget(content_pdf, direct=False, fields=False), Invert(canvas="preserve")
     )
     assert "dynamic XFA form has no AcroForm fields" in {item.message for item in plan.blockers}
+
+
+@pytest.mark.parametrize(
+    ("content", "kind"), [(b"1 g 0 0 100 100 re f", "explicit"), (b"", "implicit")]
+)
+def test_static_xfa_blocks_background_edits(content_pdf: Build, content: bytes, kind: str) -> None:
+    source = _xfa_widget(content_pdf, direct=False, fields=True, pages=((content,),))
+
+    plan = plan_bytes(source, Background((0, 0, 0)))
+
+    assert plan.backgrounds[0].kind == kind
+    assert [(blocker.code, blocker.page_index) for blocker in plan.blockers] == [
+        (RejectionCode.UNSUPPORTED_ANNOTATION_COLOR, None)
+    ]
+    assert not plan.revisions
+    assert not plan.canvases
+
+
+def test_static_xfa_allows_byte_identical_background(content_pdf: Build) -> None:
+    source = _xfa_widget(content_pdf, direct=True, fields=True, pages=((b"0 g 0 0 100 100 re f",),))
+
+    plan = plan_bytes(source, Background((0, 0, 0)))
+
+    assert plan.backgrounds[0].kind == "explicit"
+    assert plan.unchanged
+    verify_transform(source, source, plan)
 
 
 def _free_text(content_pdf: Build, **entries: str) -> bytes:

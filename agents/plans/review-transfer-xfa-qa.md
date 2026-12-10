@@ -37,3 +37,13 @@ Run focused regressions, `uv run poe check`, `git diff --check`, and `uv run --g
 - The full check passed with 2,938 application tests at 95.06% coverage and 304 native package
   tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
   The strict documentation build and `git diff --check` passed. The next stage is XFA background.
+
+### Stage 3. XFA background
+
+- Stage 2 was committed as `c3a2e44`.
+- Four regressions reproduced before the fix. Changed backgrounds on static XFA now receive a
+  planning blocker, and byte-identical background requests still pass. All 19 focused tests
+  passed, including explicit background, added canvas, and CLI parity.
+- The full check passed with 2,943 application tests at 95.06% coverage and 304 native package
+  tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
+  The strict documentation build and `git diff --check` passed. The next stage is bounded reads.

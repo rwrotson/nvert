@@ -794,6 +794,40 @@ def test_rejected_plan_reports_blocker(
     assert not source.with_name("cmyk_inverted.pdf").exists()
 
 
+@pytest.mark.parametrize("options", [[], ["--dry-run"]])
+def test_static_xfa_background_reports_planning_blocker(
+    make_pdf: PdfFactory, tmp_path: Path, options: list[str]
+) -> None:
+    base = make_pdf(b"", name="base.pdf")
+    source, report = tmp_path / "xfa.pdf", tmp_path / "reject.json"
+    with pikepdf.open(base) as pdf:
+        field = pdf.make_indirect(pikepdf.Dictionary(FT=pikepdf.Name.Tx, T="Name"))
+        pdf.Root.AcroForm = pikepdf.Dictionary(Fields=pikepdf.Array([field]), XFA="<xdp/>")
+        pdf.save(source)
+
+    result = runner.invoke(
+        app,
+        [
+            "-f",
+            "json",
+            "background",
+            str(source),
+            "--color",
+            "#000000",
+            "--report",
+            str(report),
+            *options,
+        ],
+    )
+
+    assert result.exit_code == 3, result.output
+    payload = json.loads(report.read_text())
+    assert payload["status"] == "rejected"
+    assert json.loads(result.stderr)["error"]["code"] == "UNSUPPORTED_ANNOTATION_COLOR"
+    assert payload["diagnostics"][0]["code"] == "UNSUPPORTED_ANNOTATION_COLOR"
+    assert not source.with_name("xfa_background.pdf").exists()
+
+
 @pytest.mark.parametrize("options", [[], ["--dry-run", "--overwrite"]])
 def test_missing_report_directory_preserves_rejected_plan_blocker(
     make_pdf: PdfFactory, tmp_path: Path, options: list[str]
