@@ -158,6 +158,7 @@ class _Paint:
     kind: str
     fill: PaintColor | None
     stroke: PaintColor | None
+    transfer_function: bool = False
 
 
 @final
@@ -168,6 +169,7 @@ class _Shading:
     value: DictionaryObject
     protected: bool = False
     direct_binding: tuple[ObjectRef, str] | None = None
+    transfer_function: bool = False
 
 
 @final
@@ -195,6 +197,7 @@ class _State:
     soft_mask: bool = False
     # A non-normal blend mode is selected.
     blended: bool = False
+    transfer_function: bool = False
     optional: bool = False
     grouped: bool = False
 
@@ -209,6 +212,7 @@ class _GlyphUse:
 
     fill: bool = False
     stroke: bool = False
+    inherited_transfer_function: bool = False
     bounds_known: bool = True
     bounds: tuple[float, float, float, float] | None = None
 
@@ -715,6 +719,7 @@ class _PageModel:
         self.paints: list[_Paint] = []
         self.shadings: list[_Shading] = []
         self.images: set[ObjectRef] = set()
+        self.image_transfer_function = False
         self.protected_images: set[ObjectRef] = set()
         self.shading_patterns: set[ObjectRef] = set()
         self.streams: set[ObjectRef] = set()
@@ -724,13 +729,13 @@ class _PageModel:
         self.protected_blend_states: set[ObjectRef] = set()
         self.direct_blends: set[tuple[ObjectRef, str]] = set()
         self._active: list[ObjectRef] = []
-        self._glyphs: dict[tuple[ObjectRef, int, int, bool], _GlyphUse] = {}
+        self._glyphs: dict[tuple[ObjectRef, int, int, bool, bool], _GlyphUse] = {}
         self._masks: set[tuple[ObjectRef, int]] = set()
         self._fonts: list[DictionaryObject] = []
         self._next_invocation = 0
         self.marks = Marks()
         self._black = _BLACK
-        self._patterns: set[tuple[ObjectRef, int]] = set()
+        self._patterns: set[tuple[ObjectRef, int, bool]] = set()
         # Annotation appearances draw above the page, so they never classify its background.
         self._annotations = False
 
@@ -882,6 +887,7 @@ class _PageModel:
             if stencil:
                 self._add(scope, state, "stencil_mask", state.fill, None, bounds=square)
             else:
+                self.image_transfer_function |= state.transfer_function
                 self._mark(
                     scope,
                     state,
@@ -916,7 +922,11 @@ class _PageModel:
             if identity.number == 0 and self._active
             else None
         )
-        self.shadings.append(_Shading(identity, "shading", shading, scope.protected, binding))
+        self.shadings.append(
+            _Shading(
+                identity, "shading", shading, scope.protected, binding, state.transfer_function
+            )
+        )
         # Soft-mask shadings only define coverage: they end the first-mark search like the
         # native candidate but never hide the page.
         kind = "mask_shading" if scope.protected else "shading"
@@ -1037,10 +1047,18 @@ class _PageModel:
             shading = _dictionary(shading_ref)
             if shading is None:
                 raise fail("pattern shading is invalid")
-            self.shadings.append(_Shading(identity, kind, shading, scope.protected))
+            self.shadings.append(
+                _Shading(
+                    identity,
+                    kind,
+                    shading,
+                    scope.protected,
+                    transfer_function=state.transfer_function,
+                )
+            )
             self.shading_patterns.add(color.pattern)
             return
-        key = (color.pattern, scope.invocation)
+        key = (color.pattern, scope.invocation, state.transfer_function)
         if key in self._patterns or color.pattern in self._active:
             return
         self._patterns.add(key)
@@ -1048,7 +1066,13 @@ class _PageModel:
         cell_scope = _Scope(
             _own_resources(cell, scope.resources), protected=scope.protected or not colored
         )
-        initial = _State(self._black, self._black, known=False, optional=scope.optional(state))
+        initial = _State(
+            self._black,
+            self._black,
+            known=False,
+            optional=scope.optional(state),
+            transfer_function=state.transfer_function,
+        )
         self._enter(color.pattern, cell_scope, initial)
 
     def _record(  # noqa: PLR0913 - a paint, its colors, and its geometry
@@ -1067,13 +1091,17 @@ class _PageModel:
             scope.uses.include(bounds)
         if fill == _INHERITED:
             scope.uses.fill = True
+            scope.uses.inherited_transfer_function |= state.transfer_function
             fill = None
         if stroke == _INHERITED:
             scope.uses.stroke = True
+            scope.uses.inherited_transfer_function |= state.transfer_function
             stroke = None
         if scope.protected or (fill is None and stroke is None):
             return
-        self.paints.append(_Paint("text" if scope.glyph else kind, fill, stroke))
+        self.paints.append(
+            _Paint("text" if scope.glyph else kind, fill, stroke, state.transfer_function)
+        )
         # A pattern fill covers like a fill but is never a provable solid background.
         pattern = fill is not None and fill.family == "Pattern"
         self._mark(scope, state, len(self.paints) - 1, kind, bounds, single=single, pattern=pattern)
@@ -1085,6 +1113,13 @@ class _PageModel:
         self._blend_state(scope, graphics, name)
         _apply_transparency(state, graphics)
         _graphics_stroke_state(state, graphics)
+        newer = resolved_get(graphics, "/TR2")
+        if newer is not None and not isinstance(newer, NullObject):
+            state.transfer_function = newer not in ("/Identity", "/Default")
+        else:
+            legacy = resolved_get(graphics, "/TR")
+            if legacy is not None and not isinstance(legacy, NullObject):
+                state.transfer_function = legacy != "/Identity"
         font = resolved_get(graphics, "/Font")
         if isinstance(font, ArrayObject) and font:
             state.font_object = _dictionary(font[0])
@@ -1137,6 +1172,7 @@ class _PageModel:
             elif scope.uncolored:
                 raise fail("image in an uncolored glyph")
             elif not scope.protected:
+                self.image_transfer_function |= state.transfer_function
                 opaque = _opaque_image(xobject, state)
                 self._mark(scope, state, None, "image", square, opaque=opaque)
             return
@@ -1177,10 +1213,11 @@ class _PageModel:
         glyph_bounds_known = box is not None
         glyph_paints = False
         for code in dict.fromkeys(codes):
-            glyph = self._glyph(scope, font, code)
+            glyph = self._glyph(scope, font, code, transfer_function=state.transfer_function)
             glyph_paints = glyph_paints or glyph.bounds is not None or not glyph.bounds_known
             uses.fill = uses.fill or glyph.fill
             uses.stroke = uses.stroke or glyph.stroke
+            uses.inherited_transfer_function |= glyph.inherited_transfer_function
             glyph_bounds_known = glyph_bounds_known and glyph.contained_in(box)
         if glyph_paints and not scope.protected and not self._annotations:
             self.marks.text_coverage.append(
@@ -1188,22 +1225,32 @@ class _PageModel:
             )
         self._add(
             scope,
-            state,
+            replace(state, transfer_function=uses.inherited_transfer_function),
             "text",
             state.fill if uses.fill else None,
             state.stroke if uses.stroke else None,
         )
 
-    def _glyph(self, scope: _Scope, font: DictionaryObject, code: int) -> _GlyphUse:
+    def _glyph(
+        self, scope: _Scope, font: DictionaryObject, code: int, *, transfer_function: bool
+    ) -> _GlyphUse:
         name = _difference_names(font).get(code)
         if name is None:
             raise fail("Type 3 code has no glyph name")
         entry = _indirect_entry(_dictionary(resolved_get(font, "/CharProcs")), name)
-        key = (_ref(entry), scope.invocation, self._font_identity(font), scope.protected)
+        key = (
+            _ref(entry),
+            scope.invocation,
+            self._font_identity(font),
+            scope.protected,
+            transfer_function,
+        )
         if key not in self._glyphs:
             resources = _own_resources(font, scope.resources)
             glyph = _Scope(resources, glyph=True, protected=scope.protected)
-            self._enter(key[0], glyph, _State(_INHERITED, _INHERITED))
+            self._enter(
+                key[0], glyph, _State(_INHERITED, _INHERITED, transfer_function=transfer_function)
+            )
             self._glyphs[key] = glyph.uses
         return self._glyphs[key]
 
@@ -1354,6 +1401,11 @@ def _check_structure(original: _PageModel, candidate: _PageModel) -> None:
         raise fail("an edited color space name does not resolve")
 
 
+def _check_transfer_function(*, selected: bool, active: bool, paint: str) -> None:
+    if selected and active:
+        raise fail(f"a selected {paint} uses an unsupported transfer function")
+
+
 def _compare_page(
     models: tuple[_PageModel, _PageModel],
     plan: TransformPlan,
@@ -1375,6 +1427,11 @@ def _compare_page(
             not selected or index != background
             if isinstance(operation, Background)
             else not selected or not plan.selector.selects(before.kind)
+        )
+        _check_transfer_function(
+            selected=not kept,
+            active=before.transfer_function or after.transfer_function,
+            paint="paint",
         )
         for raw_source, raw_actual in ((before.fill, after.fill), (before.stroke, after.stroke)):
             if raw_source is not None and raw_source.pattern in original.shading_patterns:
@@ -1760,6 +1817,9 @@ def _compare_shading(
         return
     if isinstance(plan.operation, Background):
         return
+    _check_transfer_function(
+        selected=True, active=before.transfer_function or after.transfer_function, paint="shading"
+    )
     channels = 1 if resolved_get(first, "/ColorSpace") == "/DeviceGray" else 3
     target = (
         ColorValue.from_rgb8(
@@ -2296,6 +2356,15 @@ def _check_paint_contract(
         )
         updated = _PageModel(decoders[1], builders[1], parsed[1], exact=False)
         updated.run_page(inventories[1], page_index, skip_canvas=canvas is not None)
+        _check_transfer_function(
+            selected=(
+                page_index in plan.selected_pages
+                and plan.images == "recolor"
+                and not isinstance(plan.operation, Background)
+            ),
+            active=original.image_transfer_function or updated.image_transfer_function,
+            paint="image",
+        )
         _compare_protected(original, updated, decoders)
         screens.load_page(
             builders,

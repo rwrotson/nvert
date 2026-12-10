@@ -376,6 +376,7 @@ class IsolatedPaint:
     # Overprint is enabled for the channel when the paint runs.
     fill_overprint: bool = False
     stroke_overprint: bool = False
+    transfer_function: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +407,7 @@ class IsolatedShading:
     protected_role: bool
     # Default user space bounds of the clip that a direct shading fills.
     bbox: Box | None = None
+    transfer_function: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -462,6 +464,7 @@ class IsolatedImage:
     ctm: Matrix
     opaque: bool
     canvas_cover_eligible: bool
+    transfer_function: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -928,6 +931,7 @@ def _parse_paint(
         intent=_label(record, "intent", _INTENTS),
         fill_overprint=_boolean(record, "fill_overprint"),
         stroke_overprint=_boolean(record, "stroke_overprint"),
+        transfer_function=_boolean(record, "transfer_function"),
     )
     if paint.bbox is not None and paint.kind not in _BOUNDED_PAINT_KINDS:
         raise _protocol("worker text paint has bounds")
@@ -966,6 +970,7 @@ def _parse_image(record: dict[str, object], page: _PageRecords) -> IsolatedImage
         ctm=_matrix(record, "ctm"),
         opaque=_boolean(record, "opaque"),
         canvas_cover_eligible=_boolean(record, "canvas_cover_eligible"),
+        transfer_function=_boolean(record, "transfer_function"),
     )
     if image.bbox is None:
         if image.ctm != _IDENTITY:
@@ -1050,6 +1055,7 @@ def _parse_shading(record: dict[str, object], page: _PageRecords) -> IsolatedSha
         transparent=_boolean(record, "transparent"),
         protected_role=protected_role,
         bbox=bbox,
+        transfer_function=_boolean(record, "transfer_function"),
     )
 
 

@@ -18,7 +18,7 @@ from nvert.services.pdf.blends import plan_blends
 from nvert.services.pdf.colors import RGB8, ColorFamily, ColorValue, format_number, parse_number
 from nvert.services.pdf.crypt import authenticate
 from nvert.services.pdf.decode import IndependentContentDecoder
-from nvert.services.pdf.errors import InspectionError, RejectionCode
+from nvert.services.pdf.errors import TRANSFER_FUNCTION_MESSAGE, InspectionError, RejectionCode
 from nvert.services.pdf.images import ImageEdits, ImageFailure, plan_images
 from nvert.services.pdf.inline_images import (
     InlineEdit,
@@ -484,6 +484,7 @@ class _PagePlanner:
         groups: dict[_UseKey, list[tuple[int, bool]]] = defaultdict(list)
         changes: dict[_UseKey, tuple[ColorValue, ColorValue]] = {}
         changed_paints: set[int] = set()
+        transfer_reported = False
         for index, paint in enumerate(self._page.paints):
             # A stroke may still change where only the fill paints a shading pattern.
             channels = [
@@ -496,6 +497,13 @@ class _PagePlanner:
                 self._only is None or index in self._only
             )
             self._tally.paints_selected += selected
+            if selected and paint.transfer_function and not transfer_reported:
+                self._block(
+                    RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                    paint.operator_span,
+                    TRANSFER_FUNCTION_MESSAGE,
+                )
+                transfer_reported = True
             for key in channels:
                 groups[key].append((index, selected))
                 change = self._collect_channel(paint, key, selected)
@@ -883,6 +891,14 @@ class _Pages:
             page, background, self.operation, self.policy.selector, _Shared(tally, self.colors)
         )
         changed = tally.paints_changed
+        if self.policy.images == "recolor" and not isinstance(self.operation, Background):
+            image = next((item for item in page.images if item.transfer_function), None)
+            if image is not None:
+                planner._block(
+                    RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                    image.operator_span,
+                    TRANSFER_FUNCTION_MESSAGE,
+                )
         if not page_blockers:
             planner.plan()
             for edit in self.inline_edits.get(page.page_index, ()):
@@ -1245,6 +1261,18 @@ def _group_inline_edits(edits: tuple[InlineEdit, ...]) -> dict[int, tuple[Inline
     return {index: tuple(page_edits) for index, page_edits in grouped.items()}
 
 
+def _deduplicate_transfer_blockers(blockers: list[PlanBlocker]) -> tuple[PlanBlocker, ...]:
+    reported: set[int | None] = set()
+    result: list[PlanBlocker] = []
+    for blocker in blockers:
+        if blocker.message == TRANSFER_FUNCTION_MESSAGE:
+            if blocker.page_index in reported:
+                continue
+            reported.add(blocker.page_index)
+        result.append(blocker)
+    return tuple(result)
+
+
 def _plan_strict_bytes(
     source: bytes,
     operation: ColorOperation,
@@ -1415,7 +1443,7 @@ def _plan_strict_bytes(
                 else 0
             ),
         ),
-        blockers=tuple(blockers),
+        blockers=_deduplicate_transfer_blockers(blockers),
     )
 
 

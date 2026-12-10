@@ -35,6 +35,7 @@ class PaintUse:
     intent: str
     fill_overprint: bool
     stroke_overprint: bool
+    transfer_function: bool
     uses_fill: bool
     uses_stroke: bool
     fill_source: int
@@ -64,6 +65,7 @@ class ShadingUse:
     intent: str
     overprint: bool
     transparent: bool
+    transfer_function: bool
     protected_role: bool
     has_bbox: bool
     bbox: list[float]
@@ -107,6 +109,7 @@ class ImagePlacement:
     ctm: list[float]
     opaque: bool
     canvas_cover_eligible: bool
+    transfer_function: bool
 
 class Invocation:
     kind: str

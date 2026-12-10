@@ -16,7 +16,7 @@ from pypdf.generic import (
 
 from nvert.services.pdf.colors import ColorValue, format_number
 from nvert.services.pdf.entries import resolved_get, unresolved_get
-from nvert.services.pdf.errors import RejectionCode
+from nvert.services.pdf.errors import TRANSFER_FUNCTION_MESSAGE, RejectionCode
 from nvert.services.pdf.functions import FunctionError, parse_function, parse_program
 from nvert.services.pdf.native import NativePage, NativeShading
 from nvert.services.pdf.operations import (
@@ -806,6 +806,11 @@ class ShadingPlanner:
             if ref.number != 0:
                 collected.flags[ref].add(chosen)
             if chosen:
+                if use.transfer_function:
+                    raise ShadingError(
+                        RejectionCode.UNSUPPORTED_COLOR_CHANGE,
+                        TRANSFER_FUNCTION_MESSAGE,
+                    )
                 self._transform(page, use)
                 collected.affected.add(page.page_index)
         except ShadingError as error:

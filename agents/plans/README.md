@@ -8,6 +8,7 @@
 | [Project review follow-up](project-review-follow-up.md) | Linux audit, publication diagnostics, CLI I/O, corpus locking, and planner performance |
 | [Publication and QA review](publication-qa-review.md) | Concurrent publication, failure handling, worker limits, and Windows qualification |
 | [Reliability review follow-up](review-reliability-follow-up.md) | Publication reports, renderer cleanup, corpus recovery, and encrypted input |
+| [Transfer functions, XFA, and QA review](review-transfer-xfa-qa.md) | Transfer functions, XFA selection and background, read allocation, and QA replay |
 
 For work with multiple independently verifiable stages, save the agreed plan in this directory before implementation and link it here. Reuse an existing plan when it covers the work. Include the goal, accepted decisions, stage boundaries, and acceptance checks.
 

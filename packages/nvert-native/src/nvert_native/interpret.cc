@@ -84,6 +84,7 @@ struct GraphicsState {
   std::string intent = "RelativeColorimetric";
   bool fill_overprint = false;
   bool stroke_overprint = false;
+  bool transfer_function = false;
   // Inherited from the invoking content: optional content or a /OC Form.
   bool optional = false;
   bool grouped = false;
@@ -95,6 +96,7 @@ struct GraphicsState {
 struct GlyphUse {
   bool inherits_fill = false;
   bool inherits_stroke = false;
+  bool inherited_transfer_function = false;
   bool bounds_known = true;
   bool has_bounds = false;
   Box bounds{};
@@ -117,10 +119,11 @@ struct PageContext {
   std::vector<QPDFObjGen> active_forms;
   // Invocations with different callers or fonts can resolve the same name to
   // different resources.
-  std::map<std::tuple<QPDFObjGen, std::size_t, std::size_t, bool>, GlyphUse>
+  std::map<std::tuple<QPDFObjGen, std::size_t, std::size_t, bool, bool>,
+           GlyphUse>
       glyphs;
   std::set<std::pair<QPDFObjGen, std::size_t>> soft_masks;
-  std::set<std::pair<QPDFObjGen, std::size_t>> patterns;
+  std::set<std::tuple<QPDFObjGen, std::size_t, bool>> patterns;
   std::vector<QPDFObjectHandle> fonts;
   // Set once the page content has run and annotation appearances run.
   bool annotations = false;
@@ -907,6 +910,9 @@ class ContentInterpreter {
         uses_stroke && current_.stroke.color_source == kInheritedColor;
     glyph_use_.inherits_fill = glyph_use_.inherits_fill || inherited_fill;
     glyph_use_.inherits_stroke = glyph_use_.inherits_stroke || inherited_stroke;
+    glyph_use_.inherited_transfer_function =
+        glyph_use_.inherited_transfer_function ||
+        ((inherited_fill || inherited_stroke) && current_.transfer_function);
     // A glyph paint in the showing text's color is recorded with the text
     // paint, whose intent the services layer checks.
     if ((inherited_fill || inherited_stroke) &&
@@ -926,6 +932,7 @@ class ContentInterpreter {
          .intent = current_.intent,
          .fill_overprint = current_.fill_overprint,
          .stroke_overprint = current_.stroke_overprint,
+         .transfer_function = current_.transfer_function,
          .uses_fill = uses_fill,
          .uses_stroke = uses_stroke,
          .fill_source = current_.fill.color_source,
@@ -1398,12 +1405,15 @@ class ContentInterpreter {
     const QPDFObjGen id = color.pattern.getObjGen();
     if (std::ranges::find(context_->active_forms, id) !=
             context_->active_forms.end() ||
-        !context_->patterns.insert({id, invocation_}).second) {
+        !context_->patterns
+             .insert({id, invocation_, current_.transfer_function})
+             .second) {
       return;
     }
     GraphicsState initial;
     initial.geometry_known = false;
     initial.optional = Optional();
+    initial.transfer_function = current_.transfer_function;
     RunForm(color.pattern_colored ? "pattern" : "uncolored_pattern",
             color.pattern_name, color.pattern, operator_span, initial,
             protected_ || !color.pattern_colored);
@@ -1659,6 +1669,8 @@ class ContentInterpreter {
       glyph_paints = glyph_paints || glyph.has_bounds || !glyph.bounds_known;
       use.inherits_fill = use.inherits_fill || glyph.inherits_fill;
       use.inherits_stroke = use.inherits_stroke || glyph.inherits_stroke;
+      use.inherited_transfer_function =
+          use.inherited_transfer_function || glyph.inherited_transfer_function;
       glyph_bounds_known =
           glyph_bounds_known && glyph.bounds_known &&
           (!glyph.has_bounds ||
@@ -1669,23 +1681,29 @@ class ContentInterpreter {
       RecordTextCoverage(operator_span, glyph_bounds_known);
     }
     if (use.inherits_fill || use.inherits_stroke) {
+      const bool previous = current_.transfer_function;
+      current_.transfer_function = use.inherited_transfer_function;
       AddPaint("type3_text", use.inherits_fill, use.inherits_stroke,
                FirstSpan(operator_span), operator_span);
+      current_.transfer_function = previous;
     }
   }
 
   GlyphUse RunGlyph(const QPDFObjectHandle& proc, const std::string& name,
                     const QPDFObjectHandle& font, std::size_t operator_span) {
     const auto key = std::make_tuple(proc.getObjGen(), invocation_,
-                                     context_->FontIdentity(font), protected_);
+                                     context_->FontIdentity(font), protected_,
+                                     current_.transfer_function);
     const auto cached = context_->glyphs.find(key);
     if (cached != context_->glyphs.end()) return cached->second;
     QPDFObjectHandle resources = font.getKey("/Resources");
     if (!resources.isDictionary()) resources = resources_;
     const std::size_t invocation =
         BeginInvocation("type3_glyph", proc, name, operator_span);
+    GraphicsState initial = GlyphState();
+    initial.transfer_function = current_.transfer_function;
     ContentInterpreter glyph(context_, resources, invocation,
-                             ContentKind::kGlyph, GlyphState(), protected_);
+                             ContentKind::kGlyph, initial, protected_);
     glyph.Run();
     context_->glyphs.emplace(key, glyph.Glyph());
     return glyph.Glyph();
@@ -1788,17 +1806,19 @@ class ContentInterpreter {
     const Box bbox = UnitSquare(current_.ctm);
     const bool has_bbox = current_.geometry_known && AllFinite(bbox);
     TrackGlyphBounds(has_bbox, bbox);
-    result_->images.push_back({.instruction = instruction_,
-                               .operator_span = operator_span,
-                               .invocation = invocation_,
-                               .object_number = id.getObj(),
-                               .generation = id.getGen(),
-                               .resource = name,
-                               .has_bbox = has_bbox,
-                               .bbox = has_bbox ? bbox : Box{},
-                               .ctm = has_bbox ? current_.ctm : kIdentity,
-                               .opaque = opaque,
-                               .canvas_cover_eligible = CanvasCoverEligible()});
+    result_->images.push_back(
+        {.instruction = instruction_,
+         .operator_span = operator_span,
+         .invocation = invocation_,
+         .object_number = id.getObj(),
+         .generation = id.getGen(),
+         .resource = name,
+         .has_bbox = has_bbox,
+         .bbox = has_bbox ? bbox : Box{},
+         .ctm = has_bbox ? current_.ctm : kIdentity,
+         .opaque = opaque,
+         .canvas_cover_eligible = CanvasCoverEligible(),
+         .transfer_function = current_.transfer_function});
     RecordCandidate(false, -1);
   }
 
@@ -1826,19 +1846,20 @@ class ContentInterpreter {
                     operator_span, has_bbox, bbox);
       }
     }
-    result_->images.push_back({.instruction = instruction_,
-                               .operator_span = operator_span,
-                               .invocation = invocation_,
-                               .object_number = 0,
-                               .generation = 0,
-                               .resource = "",
-                               .has_bbox = has_bbox,
-                               .bbox = has_bbox ? bbox : Box{},
-                               .ctm = has_bbox ? current_.ctm : kIdentity,
-                               .opaque = !stencil &&
-                                         current_.fill_alpha >= 1.0 &&
-                                         !current_.soft_mask,
-                               .canvas_cover_eligible = CanvasCoverEligible()});
+    result_->images.push_back(
+        {.instruction = instruction_,
+         .operator_span = operator_span,
+         .invocation = invocation_,
+         .object_number = 0,
+         .generation = 0,
+         .resource = "",
+         .has_bbox = has_bbox,
+         .bbox = has_bbox ? bbox : Box{},
+         .ctm = has_bbox ? current_.ctm : kIdentity,
+         .opaque =
+             !stencil && current_.fill_alpha >= 1.0 && !current_.soft_mask,
+         .canvas_cover_eligible = CanvasCoverEligible(),
+         .transfer_function = !stencil && current_.transfer_function});
     RecordCandidate(false, -1);
   }
 
@@ -1968,6 +1989,7 @@ class ContentInterpreter {
     const QPDFObjectHandle intent = state.getKey("/RI");
     if (intent.isName()) current_.intent = IntentName(intent.getName());
     ApplyOverprint(state);
+    ApplyTransferFunction(state);
     RunSoftMask(state, operator_span);
     if (state.hasKey("/Font")) {
       const QPDFObjectHandle font = state.getKey("/Font");
@@ -2003,6 +2025,15 @@ class ContentInterpreter {
       if (!fill.isBool()) current_.fill_overprint = stroke.getBoolValue();
     }
     if (fill.isBool()) current_.fill_overprint = fill.getBoolValue();
+  }
+
+  void ApplyTransferFunction(const QPDFObjectHandle& state) {
+    const bool newer = state.hasKey("/TR2");
+    const QPDFObjectHandle function = state.getKey(newer ? "/TR2" : "/TR");
+    if (function.isNull()) return;
+    current_.transfer_function =
+        !function.isNameAndEquals("/Identity") &&
+        !(newer && function.isNameAndEquals("/Default"));
   }
 
   static bool IsNormalBlendName(const QPDFObjectHandle& name) {
@@ -2100,6 +2131,7 @@ class ContentInterpreter {
          .overprint = current_.fill_overprint,
          .transparent = current_.fill_alpha < 1.0 || current_.soft_mask ||
                         current_.grouped,
+         .transfer_function = current_.transfer_function,
          .protected_role = protected_,
          .has_bbox = direct && current_.clip_known,
          .bbox = direct && current_.clip_known ? current_.clip_box : Box{}});

@@ -8,6 +8,8 @@ import pikepdf
 from pyhanko.pdf_utils.misc import PdfError as PyHankoError
 from pypdf.errors import PyPdfError
 
+TRANSFER_FUNCTION_MESSAGE: Final[str] = "selected content uses an unsupported transfer function"
+
 
 class RejectionCode(StrEnum):
     """Stable diagnostic codes for rejected requests."""

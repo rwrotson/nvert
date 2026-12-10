@@ -219,6 +219,7 @@ NB_MODULE(_core, module) {
       .def_ro("intent", &PaintUse::intent)
       .def_ro("fill_overprint", &PaintUse::fill_overprint)
       .def_ro("stroke_overprint", &PaintUse::stroke_overprint)
+      .def_ro("transfer_function", &PaintUse::transfer_function)
       .def_ro("uses_fill", &PaintUse::uses_fill)
       .def_ro("uses_stroke", &PaintUse::uses_stroke)
       .def_ro("fill_source", &PaintUse::fill_source)
@@ -249,6 +250,7 @@ NB_MODULE(_core, module) {
       .def_ro("intent", &ShadingUse::intent)
       .def_ro("overprint", &ShadingUse::overprint)
       .def_ro("transparent", &ShadingUse::transparent)
+      .def_ro("transfer_function", &ShadingUse::transfer_function)
       .def_ro("protected_role", &ShadingUse::protected_role)
       .def_ro("has_bbox", &ShadingUse::has_bbox)
       .def_ro("bbox", &ShadingUse::bbox);
@@ -294,7 +296,8 @@ NB_MODULE(_core, module) {
       .def_ro("bbox", &ImagePlacement::bbox)
       .def_ro("ctm", &ImagePlacement::ctm)
       .def_ro("opaque", &ImagePlacement::opaque)
-      .def_ro("canvas_cover_eligible", &ImagePlacement::canvas_cover_eligible);
+      .def_ro("canvas_cover_eligible", &ImagePlacement::canvas_cover_eligible)
+      .def_ro("transfer_function", &ImagePlacement::transfer_function);
   nb::class_<Invocation>(module, "Invocation")
       .def_ro("kind", &Invocation::kind)
       .def_ro("parent", &Invocation::parent)

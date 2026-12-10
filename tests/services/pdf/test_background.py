@@ -11,6 +11,7 @@ from pyhanko.pdf_utils import generic
 
 from nvert.services.pdf import (
     Background,
+    DocumentInventory,
     Invert,
     PageCanvas,
     Replace,
@@ -21,9 +22,11 @@ from nvert.services.pdf import (
     plan_bytes,
     verify_transform,
 )
+from nvert.services.pdf import planner as planner_module
 from nvert.services.pdf import writer as writer_module
 from nvert.services.pdf.background import canvas_failure, covers
 from nvert.services.pdf.errors import RejectionCode, VerificationError, WriterError
+from nvert.services.pdf.native import NativeInterpretation, interpret_document
 from nvert.services.pdf.types import ObjectRef, PageGeometry, PageGroup, ResourceIsolation
 from nvert.services.pdf.verify import _original_streams, _page_changes
 from nvert.services.pdf.writer import append_content_batch_revision
@@ -134,6 +137,127 @@ def _kind(source: bytes) -> str:
 
 def _codes(plan: TransformPlan) -> list[RejectionCode]:
     return [blocker.code for blocker in plan.blockers]
+
+
+_TRANSFER = pikepdf.Dictionary(
+    FunctionType=2,
+    Domain=pikepdf.Array([0, 1]),
+    C0=pikepdf.Array([0]),
+    C1=pikepdf.Array([1]),
+    N=2,
+)
+
+
+@pytest.mark.parametrize("operation", [Invert(), Background(_GRAY)])
+def test_color_edits_reject_nonidentity_transfer(operation: Invert | Background) -> None:
+    source = _pdf(b"/S gs 0.25 g 0 0 100 100 re f", resources=_state(TR2=_TRANSFER))
+    plan = plan_bytes(source, operation)
+    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    assert plan.blockers[0].page_index == 0
+
+
+@pytest.mark.parametrize(
+    ("content", "entries"),
+    [
+        (b"/S gs 0.25 g 0 0 100 100 re f", {"TR": _TRANSFER, "TR2": pikepdf.Name.Default}),
+        (b"/S gs 0.25 g 0 0 100 100 re f", {"TR": pikepdf.Name.Identity}),
+        (b"q /S gs Q 0.25 g 0 0 100 100 re f", {"TR": _TRANSFER}),
+    ],
+)
+def test_color_edits_accept_identity_and_restored_transfer(
+    content: bytes, entries: dict[str, object]
+) -> None:
+    source = _pdf(content, resources=_state(**entries))
+    assert _verified(source, plan_bytes(source, Invert())) != source
+
+
+def test_transfer_function_is_inherited_by_a_form() -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        result = _form(b"0.25 g 0 0 100 100 re f")(pdf)
+        result.ExtGState = pikepdf.Dictionary(S=pikepdf.Dictionary(TR=_TRANSFER))
+        return result
+
+    source = _pdf(b"/S gs /Fm Do", resources=resources)
+    plan = plan_bytes(source, Invert())
+    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+
+
+def test_partial_transform_skips_transfer_function_page() -> None:
+    with pikepdf.open(
+        BytesIO(_pdf(b"0.25 g 0 0 100 100 re f", resources=_state(TR=_TRANSFER), pages=2))
+    ) as pdf:
+        pdf.pages[1].Contents = pdf.make_stream(b"/S gs 0.25 g 0 0 100 100 re f")
+        output = BytesIO()
+        pdf.save(output)
+    source = output.getvalue()
+    plan = plan_bytes(source, Invert(), TransformPolicy(allow_partial=True))
+    assert plan.skipped_pages == (1,)
+    assert [item.code for item in plan.skipped_blockers] == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    assert _verified(source, plan) != source
+
+
+def test_independent_verifier_rejects_a_transfer_function_edit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _pdf(b"/S gs 0.25 g 0 0 100 100 re f", resources=_state(TR2=_TRANSFER))
+
+    def omit_transfer(
+        data: bytes, inventory: DocumentInventory, policy: TransformPolicy
+    ) -> NativeInterpretation:
+        interpreted = interpret_document(data, inventory, policy)
+        return replace(
+            interpreted,
+            pages=tuple(
+                replace(
+                    page,
+                    paints=tuple(replace(paint, transfer_function=False) for paint in page.paints),
+                )
+                for page in interpreted.pages
+            ),
+        )
+
+    monkeypatch.setattr(planner_module, "interpret_document", omit_transfer)
+    plan = plan_bytes(source, Invert())
+    assert not plan.rejected
+    with pytest.raises(VerificationError, match="unsupported transfer function"):
+        verify_transform(source, _candidate(source, plan), plan)
+
+
+def test_transfer_function_on_unselected_foreground_keeps_background_edit() -> None:
+    source = _pdf(
+        b"0.25 g 0 0 100 100 re f /S gs 0.5 g 0 0 10 10 re f",
+        resources=_state(TR=_TRANSFER),
+    )
+    assert _verified(source, plan_bytes(source, Background(_GRAY))) != source
+
+
+def test_images_under_transfer_block_recolor_only() -> None:
+    def resources(pdf: pikepdf.Pdf) -> pikepdf.Dictionary:
+        result = _image()(pdf)
+        result.ExtGState = pikepdf.Dictionary(S=pikepdf.Dictionary(TR=_TRANSFER))
+        return result
+
+    source = _pdf(b"/S gs /Im Do BI /W 1 /H 1 /CS /G /BPC 8 ID \x40 EI", resources=resources)
+    plan = plan_bytes(source, Invert(), TransformPolicy(images="recolor"))
+    assert _codes(plan) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
+    assert _verified(source, plan_bytes(source, Invert())) != source
+
+
+def test_shadings_under_transfer_block_selected_edits_once() -> None:
+    def resources(_: pikepdf.Pdf) -> pikepdf.Dictionary:
+        shade = pikepdf.Dictionary(
+            ShadingType=2,
+            ColorSpace=pikepdf.Name.DeviceGray,
+            Coords=pikepdf.Array([0, 0, 100, 100]),
+            Function=pikepdf.Dictionary(FunctionType=2, Domain=pikepdf.Array([0, 1]), N=1),
+        )
+        return pikepdf.Dictionary(
+            ExtGState=pikepdf.Dictionary(S=pikepdf.Dictionary(TR=_TRANSFER)),
+            Shading=pikepdf.Dictionary(Gradient=shade),
+        )
+
+    source = _pdf(b"/S gs /Gradient sh /Gradient sh 0.25 g 0 0 50 50 re f", resources=resources)
+    assert _codes(plan_bytes(source, Invert())) == [RejectionCode.UNSUPPORTED_COLOR_CHANGE]
 
 
 def _page_contents(candidate: bytes) -> list[bytes]:

@@ -20,6 +20,9 @@ when their dependencies can be isolated.
 This table describes the qualified subset; it does not promise that every document using a listed
 feature can be changed. The planner checks the actual object graph and reports a stable blocker
 when it cannot prove the requested edit safe.
+Selected paints, shadings, and recolored images with active nonidentity `/TR` or `/TR2`
+transfer functions block the edit. The planner tracks transfer functions through graphics state
+and resource scope.
 
 Shading verification independently checks object structure and the requested affine rewrite.
 The planner and verifier share the PDF function evaluator; separate expected-value and raw-object

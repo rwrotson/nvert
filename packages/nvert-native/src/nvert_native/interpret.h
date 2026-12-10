@@ -87,6 +87,7 @@ struct ImagePlacement {
   bool opaque;
   // The image has no clip, optional content, group, or non-normal blend.
   bool canvas_cover_eligible;
+  bool transfer_function;
 };
 
 // One executed content stream: the page Contents (invocation 0), a Form
@@ -141,6 +142,7 @@ struct PaintUse {
   // Overprint is enabled for the fill or stroke channel, by /op or /OP.
   bool fill_overprint;
   bool stroke_overprint;
+  bool transfer_function;
   bool uses_fill;
   bool uses_stroke;
   // Index of the defining color op, -1 for the initial black, or -2 inside a
@@ -181,6 +183,7 @@ struct ShadingUse {
   std::string intent;
   bool overprint;
   bool transparent;
+  bool transfer_function;
   bool protected_role;
   // Default user space bounds of the clip that a direct shading fills, valid
   // when has_bbox is set; an unbounded clip leaves the page fully covered.

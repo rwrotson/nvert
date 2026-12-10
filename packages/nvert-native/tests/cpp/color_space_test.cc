@@ -104,6 +104,25 @@ TEST(ColorSpaceTest, PaintsRecordTheRenderingIntent) {
                             "RelativeColorimetric"}));
 }
 
+TEST(ColorSpaceTest, TransferFunctionsFollowTheGraphicsState) {
+  TestPdf pdf;
+  pdf.AddPage(
+      {"/L gs 0 0 1 1 re f q /D gs 0 0 1 1 re f Q "
+       "/N gs 0 0 1 1 re f /I gs 0 0 1 1 re f /T gs 0 0 1 1 re f"},
+      pdf.Parse("<< /ExtGState << /L << /TR << /FunctionType 2 >> >> "
+                "/D << /TR << /FunctionType 2 >> /TR2 /Default >> "
+                "/N << /TR2 null >> /I << /TR /Identity >> "
+                "/T << /TR /Identity /TR2 << /FunctionType 2 >> >> >> >>"));
+  const PageInterpretation page = pdf.Interpret();
+  EXPECT_TRUE(page.blockers.empty());
+  std::vector<bool> transfers;
+  transfers.reserve(page.paints.size());
+  for (const PaintUse& paint : page.paints) {
+    transfers.push_back(paint.transfer_function);
+  }
+  EXPECT_EQ(transfers, (std::vector<bool>{true, false, true, false, true}));
+}
+
 // Interprets "/Cs cs" plus content under /Cs set to the given space.
 PageInterpretation InterpretSpace(const std::string& space,
                                   const std::string& content = "") {

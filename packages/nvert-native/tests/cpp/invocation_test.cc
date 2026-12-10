@@ -495,6 +495,24 @@ TEST(InvocationTest, UncoloredGlyphsPaintWithTheTextColors) {
       "'");
 }
 
+TEST(InvocationTest, UncoloredGlyphsUseTheActiveTransferFunction) {
+  InvocationPdf pdf;
+  pdf.Category("/ExtGState")
+      .replaceKey("/T0", pdf.Pdf().Parse("<< /TR << /FunctionType 2 >> >>"));
+  pdf.Type3("/T", {{"/a", "1 0 0 0 1 1 d1 0 0 1 1 re f 0 0 1 1 re f"},
+                   {"/b", "1 0 0 0 1 1 d1 0 0 1 1 re f"}});
+
+  const PageInterpretation page =
+      pdf.Interpret("q /T0 gs BT /T 12 Tf (ab) Tj ET Q BT /T 12 Tf (ab) Tj ET");
+
+  EXPECT_TRUE(page.blockers.empty());
+  ASSERT_EQ(page.paints.size(), 2);
+  EXPECT_EQ(page.paints[0].kind, "type3_text");
+  EXPECT_TRUE(page.paints[0].transfer_function);
+  EXPECT_EQ(page.paints[1].kind, "type3_text");
+  EXPECT_FALSE(page.paints[1].transfer_function);
+}
+
 TEST(InvocationTest, ColoredGlyphsKeepTheirOwnPaints) {
   InvocationPdf pdf;
   pdf.Type3("/T", {{"/a",

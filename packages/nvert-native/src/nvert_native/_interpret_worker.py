@@ -88,6 +88,7 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "intent": paint.intent,
                 "fill_overprint": paint.fill_overprint,
                 "stroke_overprint": paint.stroke_overprint,
+                "transfer_function": paint.transfer_function,
                 "uses_fill": paint.uses_fill,
                 "uses_stroke": paint.uses_stroke,
                 "fill_source": paint.fill_source,
@@ -123,6 +124,7 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "intent": use.intent,
                 "overprint": use.overprint,
                 "transparent": use.transparent,
+                "transfer_function": use.transfer_function,
                 "protected_role": use.protected_role,
                 "has_bbox": use.has_bbox,
                 "bbox": list(use.bbox),
@@ -163,6 +165,7 @@ def _page_record(page: PageInterpretation) -> dict[str, object]:
                 "ctm": list(image.ctm),
                 "opaque": image.opaque,
                 "canvas_cover_eligible": image.canvas_cover_eligible,
+                "transfer_function": image.transfer_function,
             }
             for image in page.images
         ],

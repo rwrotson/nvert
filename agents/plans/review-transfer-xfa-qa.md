@@ -1,0 +1,28 @@
+# Transfer functions, XFA, and QA review
+
+Implement all five approved findings in order, using a separate subagent for each stage. The user authorized automatic continuation and local commit creation. Use the same checkout and verify each commit and Git status before the next stage.
+
+Run focused regressions, `uv run poe check`, `git diff --check`, and `uv run --group docs properdocs build --strict` for each stage. Also run `uv run --group qa poe qa-check` for stage 5. Record the results, any skips with reasons, and the next stage before committing.
+
+## Stages
+
+1. Track active transfer functions in the native interpreter and independent verifier, including /TR2 precedence and graphics state scoping. Reject affected color edits with a page-local UNSUPPORTED_COLOR_CHANGE. Test inversion, explicit background, identity and restored state, and partial mode. Commit `fix(pdf): reject color edits under unsupported transfer functions`.
+2. Reject planned global XFA removal when the final selection is a proper subset of the document. Enforce the rule independently during verification. Test direct and indirect AcroForm, explicit selection, partial replanning, and full-document transformation. Commit `fix(pdf): protect XFA during selected-page transforms`.
+3. Reject planned background changes on static XFA during planning. Keep byte-identical no-ops and make dry-run and publication agree. Test explicit background and added canvas. Commit `fix(pdf): reject unsupported XFA background edits during planning`.
+4. Bound individual snapshot and worker-result reads to 1 MiB. Share application snapshot reading while retaining total limits, file identity, and diagnostics. Test growth and exact limits, and repeat the allocation measurement. Commit `perf(pdf): bound read allocations for snapshots and worker results`.
+5. Replay selected QA renderers and inversion policies in the minimizer. Support all engines, an explicit T3 pair, image mode, and CMYK conversion, preserving existing defaults. Record replay settings and update qualification docs. Commit `fix(qa): replay corpus settings when minimizing failures`.
+
+## Progress
+
+### Stage 1. Transfer functions
+
+- Both original transfer-function regressions failed before the fix. All 11 focused tests passed
+  after rebuilding the native extension. The native interpreter and the verifier independently
+  track transfer state for selected paints, shadings, and recolored images.
+- Ruff, import contracts, mypy, and all 2,932 application tests passed at 95.05% coverage.
+  The native package rebuilt with cached build dependencies and all 304 native tests passed.
+- The first C++ coverage run reached 94.97% branches. A regression for inherited Type 3 glyph
+  paints raised branch coverage to 95.17%, with 98.75% lines and 100% functions.
+- Format and sanitizer checks passed. The sanitizer build skipped three allocator tests because
+  it has no accounted allocator. Those tests passed in the coverage build.
+- The strict documentation build passed. The next stage is XFA selection.
