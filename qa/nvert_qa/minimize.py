@@ -8,11 +8,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
+from typing import Final
 
 import pikepdf
 
 from nvert.services.pdf.errors import InspectionError, PdfError
 from nvert.services.pdf.inspect import inspect_bytes, inspect_document
+from nvert.services.pdf.operations import CmykConversion, ImagePolicy
 from nvert_qa.classify import classify_page
 from nvert_qa.corpus.inspect import inspect_candidate
 from nvert_qa.corpus.run import TransformRejectedError, canvas_pages, publish_check
@@ -23,7 +25,7 @@ from nvert_qa.corpus.store import (
     canonical_json,
     write_atomic,
 )
-from nvert_qa.engines import ENGINE_NAMES
+from nvert_qa.engines import ENGINE_NAMES, OPTIONAL_ENGINE_NAMES
 from nvert_qa.oracle import TierResult, color_tier, drift_tier, geometry_tier, identity_tier
 from nvert_qa.render import RenderError, render_isolated
 
@@ -33,6 +35,8 @@ type Unit = tuple[Instruction, ...]
 
 _OPENING = {"q": "Q", "BT": "ET"}
 _TIERS = ("T0", "T1", "T2", "T3", "render")
+_ENGINES: Final[tuple[str, ...]] = (*ENGINE_NAMES, *OPTIONAL_ENGINE_NAMES)
+_ENGINE_PAIR_SIZE: Final[int] = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,7 +171,8 @@ def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[st
         renders[engine] = (before, after)
     canvas = 0 in canvas_pages(original, output)
     if tier == "T3":
-        result: TierResult = drift_tier(*renders["pdfium"], *renders["mupdf"])
+        first, second = engines
+        result: TierResult = drift_tier(*renders[first], *renders[second])
     elif tier == "T2":
         # As in corpus runs, only independently classified simple pages must match; pages with
         # images or other unclassified content are observed, so they never reproduce a failure.
@@ -183,11 +188,39 @@ def _tier(tier: str, original: bytes, output: bytes, dpi: int, engines: tuple[st
     return result.status == "FAIL"
 
 
-def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate:
-    """Repeat one corpus page check on a candidate one-page PDF."""
+def _selected_engines(
+    tier: str, engine: str, engine_pair: tuple[str, ...] | None
+) -> tuple[str, ...]:
     if tier not in _TIERS:
         raise ValueError(f"cannot minimize tier {tier}")
-    engines = ENGINE_NAMES if tier == "T3" else (engine,)
+    if engine_pair is not None and tier != "T3":
+        raise ValueError("an engine pair requires tier T3")
+    if tier == "T3":
+        engines = ENGINE_NAMES if engine_pair is None else engine_pair
+        if (
+            len(engines) != _ENGINE_PAIR_SIZE
+            or len(set(engines)) != _ENGINE_PAIR_SIZE
+            or any(name not in _ENGINES for name in engines)
+        ):
+            raise ValueError("tier T3 requires two distinct supported engines")
+        return engines
+    if engine not in _ENGINES:
+        raise ValueError(f"unknown render engine {engine}")
+    return (engine,)
+
+
+def failure_predicate(  # noqa: PLR0913 - replay all parameters of the corpus check
+    check: str,
+    tier: str,
+    engine: str,
+    dpi: int,
+    *,
+    engine_pair: tuple[str, ...] | None = None,
+    images: ImagePolicy = "skip",
+    cmyk_conversion: CmykConversion = "profile",
+) -> Predicate:
+    """Repeat one corpus page check on a candidate one-page PDF."""
+    engines = _selected_engines(tier, engine, engine_pair)
 
     def predicate(data: bytes) -> bool:
         with tempfile.TemporaryDirectory(prefix="nvert-qa-minimize-") as directory:
@@ -197,7 +230,13 @@ def failure_predicate(check: str, tier: str, engine: str, dpi: int) -> Predicate
             try:
                 inventory = inspect_document(source)
                 output = publish_check(
-                    source, hashlib.sha256(data).hexdigest(), inventory, check, folder
+                    source,
+                    hashlib.sha256(data).hexdigest(),
+                    inventory,
+                    check,
+                    folder,
+                    images=images,
+                    cmyk_conversion=cmyk_conversion,
                 ).read_bytes()
             except PdfError, ValueError, TransformRejectedError:
                 return False
@@ -252,8 +291,12 @@ def write_minimized(  # noqa: PLR0913 - the report records every reproduction pa
     tier: str,
     engine: str,
     dpi: int,
+    engine_pair: tuple[str, ...] | None = None,
+    images: ImagePolicy = "skip",
+    cmyk_conversion: CmykConversion = "profile",
 ) -> Path:
     """Write the local minimized page and its JSON report under the corpus directory."""
+    engines = _selected_engines(tier, engine, engine_pair)
     folder = root / "minimized" / f"{sha256}-p{page}"
     folder.mkdir(parents=True, exist_ok=True)
     write_atomic(folder / "page.pdf", result.data)
@@ -263,8 +306,10 @@ def write_minimized(  # noqa: PLR0913 - the report records every reproduction pa
         "page": page,
         "check": check,
         "tier": tier,
-        "engine": engine,
+        "engine": "+".join(engines),
         "dpi": dpi,
+        "images": images,
+        "cmyk_conversion": cmyk_conversion,
         "status": "MINIMIZED" if result.reproduced else "NOT_REPRODUCED",
         "units_before": result.units_before,
         "units_after": result.units_after,
@@ -283,17 +328,34 @@ def main() -> None:
     parser.add_argument("--corpus-dir", type=Path, default=DEFAULT_CORPUS_DIR)
     parser.add_argument("--check", choices=("noop", "comment", "invert"), default="noop")
     parser.add_argument("--tier", choices=_TIERS, default="T0")
-    parser.add_argument("--engine", choices=ENGINE_NAMES, default="pdfium")
+    parser.add_argument("--engine", choices=_ENGINES, default="pdfium")
+    parser.add_argument("--engine-pair", metavar="FIRST,SECOND", help="renderer pair for tier T3")
+    parser.add_argument("--images", choices=("skip", "recolor"), default="skip")
+    parser.add_argument("--cmyk-conversion", choices=("profile", "formula"), default="profile")
     parser.add_argument("--dpi", type=int, default=72)
     parser.add_argument("--deadline", type=float, default=300)
     args = parser.parse_args()
     try:
+        engine_pair = (
+            tuple(name.strip() for name in args.engine_pair.split(","))
+            if args.engine_pair is not None
+            else None
+        )
+        predicate = failure_predicate(
+            args.check,
+            args.tier,
+            args.engine,
+            args.dpi,
+            engine_pair=engine_pair,
+            images=args.images,
+            cmyk_conversion=args.cmyk_conversion,
+        )
         store = ObjectStore(args.corpus_dir)
         path = store.verify(args.sha256, store.path(args.sha256).stat().st_size)
         result = minimize(
             path.read_bytes(),
             args.page,
-            failure_predicate(args.check, args.tier, args.engine, args.dpi),
+            predicate,
             deadline_seconds=args.deadline,
         )
         folder = write_minimized(
@@ -305,6 +367,9 @@ def main() -> None:
             tier=args.tier,
             engine=args.engine,
             dpi=args.dpi,
+            engine_pair=engine_pair,
+            images=args.images,
+            cmyk_conversion=args.cmyk_conversion,
         )
     except (CorpusError, OSError, ValueError, IndexError, pikepdf.PdfError) as error:
         code = error.code if isinstance(error, CorpusError) else "MINIMIZE_INVALID"

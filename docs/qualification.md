@@ -146,6 +146,16 @@ Only one process can write to a run at a time. If `corpus-run` reports `RUN_BUSY
 active process finishes to resume the same run.
 `corpus-minimize` applies the same T2 rule as the corpus run: only pages that the independent
 classifier marks simple must match, so a skipped image never reproduces a T2 failure.
+Use the failed record's renderer and DPI when reproducing a check. Select one renderer with
+`--engine`, or pass the two renderers in a T3 record to `--engine-pair` in the same order.
+The default T3 pair is PDFium and MuPDF. For inversion, pass the run's `--images` and
+`--cmyk-conversion` values if they differ from `skip` and `profile`. The minimizer's JSON
+report records the renderer or T3 pair and both inversion policy values.
+
+```bash
+uv run --group qa poe corpus-minimize <sha256> <page> --check invert --tier T3 \
+  --engine-pair poppler,pdfjs --dpi 144 --images recolor --cmyk-conversion formula
+```
 
 A local five-engine run on 2026-10-27 covered the first page of each of the 300 locked smoke PDFs
 at 72 and 144 DPI with `--images skip`. It recorded 129 PASS files, 160 REJECTED files,

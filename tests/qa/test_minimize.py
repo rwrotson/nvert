@@ -1,10 +1,14 @@
 import json
+import sys
 from collections.abc import Callable
 from io import BytesIO
 from pathlib import Path
+from unittest.mock import Mock, call, sentinel
 
 import pikepdf
+import pytest
 
+from nvert_qa import minimize as minimizer
 from nvert_qa.corpus.store import ObjectStore
 from nvert_qa.minimize import (
     _tier,
@@ -16,6 +20,7 @@ from nvert_qa.minimize import (
     with_units,
     write_minimized,
 )
+from nvert_qa.oracle import TierResult
 
 SEEDED = b"0.5 g"
 
@@ -112,6 +117,98 @@ def test_publication_predicate_does_not_fail_on_clean_page(
     predicate = failure_predicate("comment", "T0", "pdfium", 72)
     assert not predicate(extract_page(source.read_bytes(), 0))
     assert digest
+
+
+@pytest.mark.parametrize(
+    ("flags", "engines", "policies"),
+    [
+        ([], ("pdfium", "mupdf"), {"images": "skip", "cmyk_conversion": "profile"}),
+        (
+            [
+                "--engine-pair",
+                "poppler,pdfjs",
+                "--images",
+                "recolor",
+                "--cmyk-conversion",
+                "formula",
+            ],
+            ("poppler", "pdfjs"),
+            {"images": "recolor", "cmyk_conversion": "formula"},
+        ),
+    ],
+)
+def test_cli_replays_t3_engine_pair_and_inversion_policies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: list[str],
+    engines: tuple[str, str],
+    policies: dict[str, str],
+) -> None:
+    source = tmp_path / "source.pdf"
+    source.write_bytes(_document([b"0 g 0 0 20 20 re f"]))
+    digest, _ = ObjectStore(tmp_path).import_file(source)
+    publish = Mock(return_value=source)
+    render = Mock(
+        side_effect=(
+            sentinel.first_before,
+            sentinel.first_after,
+            sentinel.second_before,
+            sentinel.second_after,
+        )
+    )
+    drift = Mock(return_value=TierResult("T3", "PASS"))
+    monkeypatch.setattr(minimizer, "publish_check", publish)
+    monkeypatch.setattr(minimizer, "render_isolated", render)
+    monkeypatch.setattr(minimizer, "drift_tier", drift)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "corpus-minimize",
+            digest,
+            "0",
+            "--corpus-dir",
+            str(tmp_path),
+            "--check",
+            "invert",
+            "--tier",
+            "T3",
+            *flags,
+        ],
+    )
+
+    minimizer.main()
+
+    assert publish.call_args.kwargs == policies
+    assert [entry.args[1:] for entry in render.call_args_list] == [
+        (engine, 0, 72) for engine in engines for _ in range(2)
+    ]
+    assert drift.call_args_list == [
+        call(
+            sentinel.first_before,
+            sentinel.first_after,
+            sentinel.second_before,
+            sentinel.second_after,
+        )
+    ]
+    report_path = tmp_path / "minimized" / f"{digest}-p0" / "report.json"
+    report = json.loads(report_path.read_bytes())
+    assert report["engine"] == "+".join(engines)
+    assert {key: report[key] for key in policies} == policies
+
+
+@pytest.mark.parametrize(
+    ("tier", "pair", "message"),
+    [
+        ("T0", ("pdfium", "mupdf"), "requires tier T3"),
+        ("T3", ("pdfium",), "requires two distinct supported engines"),
+        ("T3", ("pdfium", "pdfium"), "requires two distinct supported engines"),
+        ("T3", ("pdfium", "unknown"), "requires two distinct supported engines"),
+    ],
+)
+def test_invalid_engine_pair_is_rejected(tier: str, pair: tuple[str, ...], message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        failure_predicate("invert", tier, "pdfium", 72, engine_pair=pair)
 
 
 def test_t2_reproduces_only_on_simple_pages(make_pdf: Callable[..., Path]) -> None:

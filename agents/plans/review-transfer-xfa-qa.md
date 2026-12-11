@@ -59,3 +59,14 @@ Run focused regressions, `uv run poe check`, `git diff --check`, and `uv run --g
 - The full check passed with 2,945 application tests at 95.06% coverage and 306 native package
   tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
   The strict documentation build and `git diff --check` passed. The next stage is QA replay.
+
+### Stage 5. QA replay
+
+- Stage 4 was committed as `8b05a54`.
+- Both CLI regressions reproduced before the fix. The minimizer accepts every supported renderer,
+  an ordered T3 pair, and the two inversion policies. Reports record the renderer or pair and
+  both policy values. All 13 focused tests and strict QA type checks passed.
+- The full check passed with 2,945 application tests at 95.06% coverage and 306 native package
+  tests. C++ lint, coverage, and sanitizer checks passed with the same allocator skips as stage 1.
+- The full QA check passed with all 319 tests. The strict documentation build and
+  `git diff --check` passed. Implementation and verification are complete.
