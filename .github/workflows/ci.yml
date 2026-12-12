@@ -128,7 +128,25 @@ jobs:
       - run: |
           "NVERT_NATIVE_PREFIX=$env:RUNNER_TEMP/nvert-native-deps" >> $env:GITHUB_ENV
           "ZLIB_ROOT=$env:VCPKG_INSTALLATION_ROOT/installed/x64-windows-static" >> $env:GITHUB_ENV
-      - run: ./packages/nvert-native/tools/install_windows_deps.ps1
+          "NVERT_WINDOWS_IMAGE=$env:ImageVersion" >> $env:GITHUB_ENV
+      - name: Restore Windows native dependencies
+        id: windows-deps
+        uses: actions/cache/restore@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.NVERT_NATIVE_PREFIX }}
+            ${{ env.ZLIB_ROOT }}
+          key: nvert-native-windows-2022-${{ runner.arch }}-${{ env.NVERT_WINDOWS_IMAGE }}-${{ hashFiles('packages/nvert-native/tools/install_windows_deps.ps1') }}
+      - if: steps.windows-deps.outputs.cache-hit != 'true'
+        run: ./packages/nvert-native/tools/install_windows_deps.ps1
+      - name: Save Windows native dependencies
+        if: steps.windows-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ${{ env.NVERT_NATIVE_PREFIX }}
+            ${{ env.ZLIB_ROOT }}
+          key: ${{ steps.windows-deps.outputs.cache-primary-key }}
       - run: |
           "CMAKE_PREFIX_PATH=$env:NVERT_NATIVE_PREFIX" >> $env:GITHUB_ENV
           $zlib = "$env:ZLIB_ROOT/lib/libzs.lib"
@@ -137,12 +155,12 @@ jobs:
       - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv build --package nvert-native
       - run: uv build --package nvert
-      - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
-      - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
       - run: |
           $wheel = Get-Item dist/nvert_native-*.whl
           uv pip install --reinstall-package nvert-native --no-deps $wheel.FullName
       - run: uv run --no-sync pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
+      - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
       - run: uv run --no-sync python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:

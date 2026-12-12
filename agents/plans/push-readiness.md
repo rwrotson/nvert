@@ -31,3 +31,5 @@ The Python CI jobs also exposed an assertion that depended on terminal styling. 
 The Windows runner built the native dependencies but its CMake module did not recognize the static zlib 1.4 filename. Pass the library path from vcpkg to the isolated builds. Run the native tests and final archive identity check against the built wheel.
 
 The Windows zlib fix let CMake reach qpdf discovery in run 48906273744. qpdf built both its DLL and import library, but neither was included in the selected install components. Install qpdf's default component on Windows and check for both files before building the extension.
+
+Run 48908075076 passed all macOS and Linux jobs, including native archive qualification. Windows built both distributions but the wheel probe exited before reporting a result. Report its stderr on failure, test the Windows wheel before archive qualification, and cache the dependency installation by runner image and installer hash.

@@ -118,10 +118,12 @@ def _check_archive(
         [str(python), "-I", "-c", _PROBE, str(sample)],
         cwd=root,
         env=clean_env,
-        check=True,
+        check=False,
         capture_output=True,
         text=True,
     )
+    if result.returncode:
+        raise RuntimeError(f"{archive.name} probe exited {result.returncode}:\n{result.stderr}")
     record = json.loads(result.stdout)
     if not isinstance(record, dict) or any(
         not Path(str(record[key])).is_relative_to(environment.resolve())
