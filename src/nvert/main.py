@@ -1,5 +1,6 @@
 import sys
 from typing import Final
+from warnings import catch_warnings, filterwarnings
 
 from pydantic import ValidationError
 
@@ -20,4 +21,11 @@ def main() -> None:
         sys.exit(CONFIG_ERROR_EXIT_CODE)
     setup_logging(settings.log)
     get_console()
-    app()
+    # pyHanko's lazy signing import can write a warning before a JSON diagnostic.
+    with catch_warnings():
+        filterwarnings(
+            "ignore",
+            message=r"DSA is deprecated and support will be removed in a future release\.",
+            module=r"pyhanko\.sign\.signers\.pdf_cms$",
+        )
+        app()

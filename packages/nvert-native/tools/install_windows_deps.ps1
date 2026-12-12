@@ -10,7 +10,7 @@ New-Item -ItemType Directory -Force $work, $env:NVERT_NATIVE_PREFIX | Out-Null
 function Get-VerifiedArchive {
     param([string]$Url, [string]$Name, [string]$Sha256)
     $archive = Join-Path $work $Name
-    & curl.exe --fail --location --retry 3 --output $archive $Url
+    & curl.exe --fail --location --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 --output $archive $Url
     if ($LASTEXITCODE -ne 0) { throw "Failed to download $Name" }
     if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne $Sha256) {
         throw "SHA256 mismatch for $Name"
@@ -24,10 +24,10 @@ $vcpkg = Join-Path $env:VCPKG_INSTALLATION_ROOT 'vcpkg.exe'
 if ($LASTEXITCODE -ne 0) { throw 'vcpkg dependency installation failed' }
 
 Get-VerifiedArchive `
-    'https://github.com/qpdf/qpdf/releases/download/v12.4.2/qpdf-12.4.2.tar.gz' `
-    'qpdf-12.4.2.tar.gz' `
-    '8a58af5b6141319287c1883bec8bd1bd545b7567b7fc5e6ce5d25a1c85f36397'
-$qpdf = Join-Path $work 'qpdf-12.4.2'
+    'https://github.com/qpdf/qpdf/releases/download/v12.4.3/qpdf-12.4.3.tar.gz' `
+    'qpdf-12.4.3.tar.gz' `
+    'c65364f01a47bdbbe3347288fcb47974138192b780827ef815fc677429733563'
+$qpdf = Join-Path $work 'qpdf-12.4.3'
 $vcpkgInstalled = Join-Path $qpdf 'vcpkg/installed'
 New-Item -ItemType Directory -Force $vcpkgInstalled | Out-Null
 Copy-Item -Recurse (Join-Path $env:VCPKG_INSTALLATION_ROOT 'installed/x64-windows-static') $vcpkgInstalled
@@ -45,10 +45,10 @@ if ($LASTEXITCODE -ne 0) { throw 'qpdf headers installation failed' }
 Copy-Item (Join-Path $qpdf 'LICENSE.txt') $env:NVERT_NATIVE_PREFIX
 
 Get-VerifiedArchive `
-    'https://downloads.sourceforge.net/project/lcms/lcms/2.19.1/lcms2-2.19.1.tar.gz' `
-    'lcms2-2.19.1.tar.gz' `
-    'bfc54f7bab59fbc921012014a8032e4cba4abd46db47d46b76416a8c0b2815c8'
-$lcms = Join-Path $work 'lcms2-2.19.1'
+    'https://github.com/mm2/Little-CMS/releases/download/lcms2.20/lcms2-2.20.tar.gz' `
+    'lcms2-2.20.tar.gz' `
+    '18ff5504fa9cc8a2b1f3591180d90ead16c8a2ea78e530523b46eab70e1ca6b9'
+$lcms = Join-Path $work 'lcms2-2.20'
 $lcmsBuild = Join-Path $work 'lcms-build'
 & cmake -S $lcms -B $lcmsBuild -G 'Visual Studio 17 2022' -A x64 `
     "-DCMAKE_INSTALL_PREFIX=$env:NVERT_NATIVE_PREFIX" `

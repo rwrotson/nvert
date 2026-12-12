@@ -68,9 +68,12 @@ pages. Its `inspect()` method obtains structural counts in a bounded worker, and
 starts a fresh worker for each page. The parent validates the typed summary and clears the
 previous result before every call. The snapshot is deleted when the context closes.
 
-Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2,
-and Little CMS 2 with `pkg-config` version 2.19. The isolated Python build pins nanobind 2.15.0 and
+Build prerequisites are a C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.3,
+and Little CMS 2 with `pkg-config` version 2.20. The isolated Python build pins nanobind 2.15.0 and
 scikit-build-core 1.1.1.
+
+On Windows, set `NVERT_NATIVE_PREFIX` to the absolute installation prefix containing both
+libraries. The extension searches its `bin` directory for DLLs.
 
 The C++ sources follow the Google C++ Style Guide. From the repository root, `uv run poe cpp-check`
 checks formatting with clang-format, lints with cpplint and clang-tidy, runs the GoogleTest suite

@@ -24,7 +24,9 @@ def test_main_calls_startup_sequence() -> None:
 
 
 def test_no_app_variables_leak_into_tests() -> None:
-    assert not [name for name in os.environ if name.startswith("NVERT_")]
+    assert not [
+        name for name in os.environ if name.startswith("NVERT_") and name != "NVERT_NATIVE_PREFIX"
+    ]
 
 
 def test_main_rejects_invalid_configuration(

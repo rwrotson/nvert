@@ -66,7 +66,7 @@ print(json.dumps({
     'hard_memory_limit': hard_memory_limit,
 }))
 """
-_LCMS_VERSION = 2190
+_LCMS_VERSION = 2200
 
 
 def _sample_pdf(path: Path) -> None:
@@ -128,7 +128,7 @@ def _check_archive(
         for key in ("package_path", "extension_path")
     ):
         raise RuntimeError("native import did not come from the installed archive")
-    if record["qpdf_version"] != "12.4.2" or record["lcms_version"] != _LCMS_VERSION:
+    if record["qpdf_version"] != "12.4.3" or record["lcms_version"] != _LCMS_VERSION:
         raise RuntimeError("installed native package uses unexpected library versions")
     return {
         "archive": archive.name,

@@ -1,4 +1,11 @@
+import os
+import sys
 from dataclasses import dataclass
+from pathlib import Path
+
+if sys.platform == "win32" and (prefix := os.environ.get("NVERT_NATIVE_PREFIX")):
+    # Keep the DLL search directory registered for this process.
+    _dll_directory = os.add_dll_directory(Path(prefix) / "bin")
 
 from nvert_native._core import (
     BackgroundCandidate,

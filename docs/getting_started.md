@@ -4,15 +4,19 @@
 
 - Python 3.14+
 - [uv](https://docs.astral.sh/uv/getting-started/installation/)
-- A C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2, and Little CMS 2.19
-
-On macOS: `brew install qpdf little-cms2 pkgconf cmake ninja`.
+- A C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.3, and Little CMS 2.20
 
 ## Installation
 
 ```bash
 git clone <repo-url>
 cd nvert
+```
+
+Follow the [native dependency setup](https://github.com/rwrotson/nvert#requirements) for macOS
+before syncing the Python environment.
+
+```bash
 uv sync --all-groups --no-group qa --locked
 uv run pre-commit install
 ```

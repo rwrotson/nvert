@@ -22,8 +22,16 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: brew install qpdf little-cms2 pkgconf cmake ninja
-      - run: uv sync --locked --all-groups --no-group qa
+      - &macos-native-deps
+        name: Build pinned native dependencies
+        run: |
+          brew install jpeg-turbo openssl@3 pkgconf cmake ninja
+          export NVERT_NATIVE_PREFIX="$RUNNER_TEMP/nvert-native-deps"
+          export CMAKE_PREFIX_PATH="$(brew --prefix jpeg-turbo):$(brew --prefix openssl@3)"
+          bash packages/nvert-native/tools/install_unix_deps.sh
+          echo "NVERT_NATIVE_PREFIX=$NVERT_NATIVE_PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$NVERT_NATIVE_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+      - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv run --no-sync poe fmt-check
       - run: uv run --no-sync poe lint
       - run: uv run --no-sync poe lint-imports
@@ -38,8 +46,8 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: brew install qpdf little-cms2 pkgconf cmake ninja
-      - run: uv sync --locked --all-groups --no-group qa
+      - *macos-native-deps
+      - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv run --no-sync poe test
 
   native:
@@ -49,13 +57,13 @@ jobs:
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
         with:
           enable-cache: true
-      - run: brew install qpdf little-cms2 pkgconf cmake ninja
-      - run: uv sync --locked --all-groups --no-group qa
+      - *macos-native-deps
+      - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv build --package nvert-native
       - run: uv build --package nvert
       - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
       - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
-      - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --no-sync pytest -q -n 0 packages/nvert-native/tests
       - run: uv run --no-sync poe cpp-coverage
       - run: uv run --no-sync poe cpp-sanitize
       - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
@@ -86,16 +94,16 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y cmake curl libjpeg-dev libssl-dev ninja-build pkg-config zlib1g-dev
-      - run: bash packages/nvert-native/tools/install_linux_deps.sh
+      - run: bash packages/nvert-native/tools/install_unix_deps.sh
       - run: |
           echo "PKG_CONFIG_PATH=$NVERT_NATIVE_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           echo "LD_LIBRARY_PATH=$NVERT_NATIVE_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" >> "$GITHUB_ENV"
-      - run: uv sync --locked --all-groups --no-group qa
+      - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv build --package nvert-native
       - run: uv build --package nvert
       - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
       - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
-      - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --no-sync pytest -q -n 0 packages/nvert-native/tests
       - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -123,13 +131,12 @@ jobs:
       - run: ./packages/nvert-native/tools/install_windows_deps.ps1
       - run: |
           "CMAKE_PREFIX_PATH=$env:NVERT_NATIVE_PREFIX" >> $env:GITHUB_ENV
-          "$env:NVERT_NATIVE_PREFIX/bin" >> $env:GITHUB_PATH
-      - run: uv sync --locked --all-groups --no-group qa
+      - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv build --package nvert-native
       - run: uv build --package nvert
       - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
       - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
-      - run: uv run --locked --package nvert-native --reinstall-package nvert-native pytest -q -n 0 packages/nvert-native/tests
+      - run: uv run --no-sync pytest -q -n 0 packages/nvert-native/tests
       - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -150,7 +157,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
-      - run: brew install qpdf little-cms2 pkgconf cmake ninja
+      - *macos-native-deps
       - run: uv venv
       - run: uv pip install --resolution lowest-direct --group dev -e .
       # Rebuild the workspace extension when uv has a cached editable wheel.

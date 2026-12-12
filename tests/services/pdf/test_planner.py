@@ -80,7 +80,7 @@ def test_invert_edits_operands_and_supplies_initial_colors(content_pdf: Build) -
         "DeviceGray is interpreted as neutral screen gray",
         "DeviceRGB is interpreted as encoded sRGB",
     )
-    assert plan.qpdf_version == "12.4.2"
+    assert plan.qpdf_version == "12.4.3"
     assert plan_bytes(source, Invert()) == plan
 
 

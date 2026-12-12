@@ -42,7 +42,7 @@ def _library_record(
         if len(paths) != 1:
             raise RuntimeError(f"expected one {library} DLL in {prefix / 'bin'}")
         path = paths[0].resolve(strict=True)
-        version = "12.4.2" if module == "libqpdf" else "2.19"
+        version = "12.4.3" if module == "libqpdf" else "2.20"
         license_path = (prefix / license_name).resolve(strict=True)
     else:
         version = _pkg_config("--modversion", module)

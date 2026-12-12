@@ -22,9 +22,9 @@ from nvert.utils.console import get_console
 
 @pytest.fixture(autouse=True)
 def isolated_environment(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Keep the developer's NVERT_* variables and .env file out of every test."""
+    """Isolate application settings while preserving the native library location."""
     for name in list(os.environ):
-        if name.startswith("NVERT_"):
+        if name.startswith("NVERT_") and name != "NVERT_NATIVE_PREFIX":
             monkeypatch.delenv(name)
     monkeypatch.chdir(tmp_path)
 

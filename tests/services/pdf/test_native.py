@@ -40,7 +40,7 @@ def test_interpretation_matches_the_inventory(content_pdf: Build) -> None:
     assert [page.page_index for page in result.pages] == [0, 1]
     assert result.pages[0].paints[0].fill_source == 0
     assert result.pages[1].spans == ()
-    assert result.qpdf_version == "12.4.2"
+    assert result.qpdf_version == "12.4.3"
     assert result.lcms_version > 0
 
 

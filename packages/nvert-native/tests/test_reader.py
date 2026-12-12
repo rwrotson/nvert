@@ -105,8 +105,8 @@ def test_native_reader_reports_structure_and_versions(tmp_path: Path) -> None:
     assert summary.page_count == 1
     assert summary.approximate_object_count == 4
     assert not summary.encrypted
-    assert summary.qpdf_version == "12.4.2"
-    assert summary.lcms_version >= 2190
+    assert summary.qpdf_version == "12.4.3"
+    assert summary.lcms_version == 2200
     with pytest.raises(AttributeError):
         summary.page_count = 2
 
@@ -968,8 +968,8 @@ def test_isolated_inspection_rejects_invalid_summary(tmp_path: Path) -> None:
                     "page_count": True,
                     "approximate_object_count": 4,
                     "encrypted": False,
-                    "qpdf_version": "12.4.2",
-                    "lcms_version": 2190,
+                    "qpdf_version": "12.4.3",
+                    "lcms_version": 2200,
                 },
             }
         )

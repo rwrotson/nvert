@@ -6,10 +6,18 @@ A CLI that inverts PDF color schemes **without rasterizing** content. Edits happ
 
 - Python 3.14+
 - uv
-- C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.2, and Little CMS 2.19
+- C++20 compiler, CMake, Ninja, pkg-config, libqpdf 12.4.3, and Little CMS 2.20
 
-On macOS, install the native build dependencies with
-`brew install qpdf little-cms2 pkgconf cmake ninja`.
+On macOS, use the same pinned source build as CI. Keep the installation prefix available while
+using nvert.
+
+```bash
+brew install jpeg-turbo openssl@3 pkgconf cmake ninja
+export NVERT_NATIVE_PREFIX="$HOME/.local/share/nvert/native"
+CMAKE_PREFIX_PATH="$(brew --prefix jpeg-turbo):$(brew --prefix openssl@3)" \
+  bash packages/nvert-native/tools/install_unix_deps.sh
+export PKG_CONFIG_PATH="$NVERT_NATIVE_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+```
 
 ## Installation
 

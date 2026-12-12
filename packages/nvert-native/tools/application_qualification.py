@@ -473,7 +473,11 @@ def _qualify(
     environment = root / ("wheel" if application.suffix == ".whl" else "sdist")
     python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     console = environment / ("Scripts/nvert.exe" if os.name == "nt" else "bin/nvert")
-    variables = {key: value for key, value in os.environ.items() if not key.startswith("NVERT_")}
+    variables = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("NVERT_") or key == "NVERT_NATIVE_PREFIX"
+    }
     variables["NVERT_LOG__DIR"] = str(root / "logs")
     variables["NVERT_LOG__LEVEL"] = "ERROR"
     _run([uv, "venv", "--python", sys.executable, str(environment)], root, variables)

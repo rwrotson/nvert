@@ -13,7 +13,7 @@ members = [
 ]
 constraints = [
     { name = "certifi", specifier = ">=2026.10.18" },
-    { name = "filelock", specifier = ">=4.2.1" },
+    { name = "filelock", specifier = ">=4.5.0" },
     { name = "urllib3", specifier = ">=2.8.0" },
     { name = "virtualenv", specifier = ">=21.14.13" },
 ]
@@ -774,11 +774,11 @@ wheels = [
 
 [[package]]
 name = "filelock"
-version = "4.2.1"
+version = "4.5.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/d5/98/771d8ca889f220d7d7e352addf500666368f0fd081c6080a83767580c6e4/filelock-4.2.1.tar.gz", hash = "sha256:c4c937ccac2a813cee448e662a56366cfb374c0f8702e75f295c412cc1c5d5a3", size = 650997, upload-time = "2026-10-17T16:48:14.435Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/62/2b/b397e0df0d9245c76d36a1cf494542bf4740cdfef8ffa9740cf7021e296d/filelock-4.5.1.tar.gz", hash = "sha256:12898bdcbcf55f9e8aaca891edb9d8005cec14e6526e5f8e76d35046e168d405", size = 766204, upload-time = "2026-12-11T17:50:56.656Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/28/00/db89d339bc4ecdc8087fa7b8607ba22ffc27bf96286f340c9620bea428b3/filelock-4.2.1-py3-none-any.whl", hash = "sha256:7be2662e9e826b9bba28afc0f843a123280d799a2ea44bb5d35ccec67905ae44", size = 162455, upload-time = "2026-10-17T16:48:12.937Z" },
+    { url = "https://files.pythonhosted.org/packages/44/5d/bbfbb4081910aea682908901ccceb34158e6bc97f575c75e9841b4037946/filelock-4.5.1-py3-none-any.whl", hash = "sha256:45cc800b5371a30a688357e39462584ea36dfacc1409aa6e9fc384de395922aa", size = 249241, upload-time = "2026-12-11T17:50:54.995Z" },
 ]
 
 [[package]]
@@ -1787,7 +1787,7 @@ requires-dist = [
     { name = "platformdirs", specifier = ">=4.12.4" },
     { name = "pydantic", specifier = ">=2.14.0" },
     { name = "pydantic-settings", specifier = ">=2.15.0" },
-    { name = "pyhanko", specifier = "==0.37.0" },
+    { name = "pyhanko", specifier = "==0.38.2" },
     { name = "pypdf", specifier = ">=6.21.4" },
     { name = "rich", specifier = ">=15.0.0" },
     { name = "structlog", specifier = ">=26.1.0" },
@@ -2323,7 +2323,7 @@ wheels = [
 
 [[package]]
 name = "pyhanko"
-version = "0.37.0"
+version = "0.38.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2333,14 +2333,14 @@ dependencies = [
     { name = "pyhanko-certvalidator" },
     { name = "tzlocal" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9b/90/9f09846764171aeeb953b7c1de0df292e4eb2d8d746d49722aebd4022d40/pyhanko-0.37.0.tar.gz", hash = "sha256:86a2647720ac798d7e5e1bca8f7a11959b0a13034a74cdb3357f6f40b2fd1e43", size = 7988521, upload-time = "2026-08-31T22:32:14.846Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/a0/3e3f62eee1e90d5b245a2b21bd5099c53c2d95bb7821db30c6bf415b3a6d/pyhanko-0.38.2.tar.gz", hash = "sha256:2c18ab33367ee8df2df81637a2a321951d769ed7194d9c5aa04a5b5041c33d82", size = 8018822, upload-time = "2026-11-19T21:59:31.173Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/1c/6e/e6dfe44b6669574cf37f37efbe67cc969cb69e27620ac5e5ff7b45bab607/pyhanko-0.37.0-py3-none-any.whl", hash = "sha256:79046d8057edec5fcc61aa66dc1041262f5248eec473c33a89905a0a661eed05", size = 477303, upload-time = "2026-08-31T22:32:13.303Z" },
+    { url = "https://files.pythonhosted.org/packages/7b/7f/01b57148a40097e5845bf71d46297295391fe19c7a4a5b1382eaa5eeba1f/pyhanko-0.38.2-py3-none-any.whl", hash = "sha256:041051105ddf3ace6571605ddccae0f3e444a6e99f0bd54ec88281684282ad41", size = 486594, upload-time = "2026-11-19T21:59:29.503Z" },
 ]
 
 [[package]]
 name = "pyhanko-certvalidator"
-version = "0.32.1"
+version = "0.33.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiohttp" },
@@ -2350,9 +2350,9 @@ dependencies = [
     { name = "oscrypto" },
     { name = "uritools" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/2d/94/559f4ffadb51fbc33d0ce8cee34f1a32f1ee6d4ada3495d6e7ef1c9d1a0c/pyhanko_certvalidator-0.32.1.tar.gz", hash = "sha256:4780e5697f9d8a02fb4648a1b8f2cd0df67615cae491298491467ca53c0fc08d", size = 597230, upload-time = "2026-09-10T05:50:23.783Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cc/6a/60655ae82fefa671cd4ae9232b4c69cbffa9ddb06f70e94188d142b8abdd/pyhanko_certvalidator-0.33.1.tar.gz", hash = "sha256:b393848acd48e4727b4a8cd3fdc168afcea169b5d3b13781947034de0fac848e", size = 606807, upload-time = "2026-12-08T22:44:17.122Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/f4/49/81f92016547077d004a883864da9148e725741f365064a1c9dfe5558f49a/pyhanko_certvalidator-0.32.1-py3-none-any.whl", hash = "sha256:76100cdda13bd085beaa94d4b9080fe6f4ee67248976ec9a19c4d58642558a2b", size = 115685, upload-time = "2026-09-10T05:50:22.023Z" },
+    { url = "https://files.pythonhosted.org/packages/97/d5/30e4e6aba8f2a894e7d37aba8b0d883abb83260a2c2b29c29d792909af8e/pyhanko_certvalidator-0.33.1-py3-none-any.whl", hash = "sha256:25e40350a8a1d00ccc634038f243e894735009d9a8b0ad1d83e48db877799631", size = 119492, upload-time = "2026-12-08T22:44:15.719Z" },
 ]
 
 [[package]]

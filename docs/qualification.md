@@ -76,14 +76,11 @@ No universal viewer equivalence is claimed.
 
 ## Installed archive qualification
 
-The macOS native CI lane builds the native and application distributions and probes each archive
-from a fresh environment outside the checkout. A Linux lane is configured on Ubuntu 24.04 with
-checksum-verified qpdf 12.4.2 and Little CMS 2.19.1 source builds. It checks the installed native
-wheel and source archive, the application wheel and source archive, native Python tests, and hashes
-of the linked libraries, licenses, extension, and archives. The Linux wheel uses external shared
-libraries from the build environment. A Windows Server 2022 lane is also configured with
-checksum-verified qpdf and Little CMS source builds and external DLLs. Neither the Linux nor
-Windows lane has yet been observed passing in CI.
+The macOS, Ubuntu 24.04, and Windows Server 2022 native CI lanes build checksum-verified
+qpdf 12.4.3 and Little CMS 2.20 from source. They probe the native and application wheels and
+source archives in fresh environments outside the checkout. Qualification includes native Python
+tests and hashes of the linked libraries, licenses, extension, and archives. The wheels use the
+shared libraries from the build environment. Linux and Windows CI evidence is pending.
 Application archive qualification exercises installed CLI inspection and transformation with
 reports, checks that collisions preserve existing files, and verifies explicit overwrite of both
 the PDF and report. On Windows, it also holds the final report open during replacement after
@@ -321,4 +318,3 @@ generations rendered other annotations in MuPDF, which takes the newest definiti
 rejected. A CLI replay of all 5,000 files publishes 3,992 (197 more) with no verification failure
 and no earlier publication changed; the newly published files pass T1, T2, and T3 in PDFium and
 MuPDF. Longer tails stay rejected because qpdf looks for startxref only in the last kilobyte.
-

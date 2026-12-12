@@ -27,6 +27,6 @@
 ## CI and release
 
 - [CI](../../.github/workflows/ci.yml) runs on pushes and PRs to `main` and `dev` and is reusable via `workflow_call`. Keep workflow permissions at `contents: read` and pin actions to commit SHAs.
-- Native macOS jobs install system libraries through Homebrew. Linux and Windows build pinned libraries using `packages/nvert-native/tools/install_linux_deps.sh` and `install_windows_deps.ps1`. See the workflow for check and qualification jobs.
+- Native CI jobs build checksum-verified libraries using `packages/nvert-native/tools/install_unix_deps.sh` on macOS and Linux and `install_windows_deps.ps1` on Windows. See the workflow for build prerequisites and library search paths.
 - [Release](../../.github/workflows/release.yml) runs CI first, then deploys docs to GitHub Pages on `v*` tags or manual dispatch. The Pages source must be **GitHub Actions**. The `github-pages` environment must allow `v*` tags through an explicit rule or unrestricted deployment. The deploy job uses `pages: write`, `id-token: write`, and `contents: read`. Release publishing is limited to GitHub Pages.
 - [Dependabot](../../.github/dependabot.yml) opens weekly grouped updates for uv, Actions, and pre-commit. See [versioning and changelog](../../README.md#versioning--changelog) for Commitizen commands.

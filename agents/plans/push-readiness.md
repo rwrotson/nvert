@@ -1,0 +1,25 @@
+# Push readiness
+
+Resolve the dependency audit and native CI blockers before publishing `main`. Verify each stage, record its outcome here, and provide a Conventional Commit message before continuing. The user creates commits.
+
+## Stage 1. Python dependency audit
+
+Raise the transitive `filelock` security floor to `4.5.0` and update only that dependency in `uv.lock`. Verify the lockfile and run the same dependency audit as CI.
+
+Completed. The lockfile resolved `filelock` to `4.5.1`; all other package versions stayed the same. `uv lock --check` passed. The CI audit found 30 known vulnerabilities in the committed `4.2.1` and none in the updated lockfile.
+
+## Stage 2. Pinned native builds
+
+Pin qpdf 12.4.3 and Little CMS 2.20 in CMake, the source installers, installed archive checks, and tests that assert runtime versions. Use the same checksum-verified source releases on macOS, Linux, and Windows. Extend the Linux installer to macOS and use it in each macOS CI job. Set the private installation prefix for pkg-config discovery and macOS library loading. On Windows, register its DLL directory with Python before loading the native extension.
+
+Update the build instructions and remove the extra trailing blank line in `docs/qualification.md`. Check the workflow with actionlint and the shell script with `bash -n`. Run the full local check, strictly build the documentation, and qualify the native and application wheel and sdist on macOS. Check the full diff against `origin/main`. Record Linux and Windows results when CI runs.
+
+The archive checks also exposed a JSON CLI failure with current transitive dependencies. Update pyHanko to 0.38.2 and pyhanko-certvalidator to 0.33.1 to address their published advisories. Scope the DSA warning filter to pyHanko's signing module during CLI execution so error diagnostics remain valid JSON. Local runs of the CI dependency audit and Trivy scan passed. Trivy found no high or critical findings.
+
+On macOS arm64, both packages passed wheel and sdist qualification in clean environments. The native probes confirmed qpdf 12.4.3, Little CMS 2.20, and worker memory enforcement. Both application archives passed the installed CLI scenarios, including JSON collision and rejection diagnostics. All 2,945 application tests passed at 95.06% coverage, and 306 native Python tests passed. Strict docs, actionlint, Bash syntax, and the diff against the current `origin/main` also passed.
+
+C++ format and lint, coverage, and sanitizers passed. Coverage reached 98.75% of lines, 95.17% of branches, and 100% of functions. Three allocator tests were skipped under sanitizers as expected. Linux and Windows qualification remains pending until CI runs.
+
+The `lowest-direct` environment passed all 2,945 application tests with three workers. The auto-worker run had a single five-second CLI FIFO timeout. All three FIFO cases passed on their own before the full retry.
+
+The local QA check passed strict type checking and all 319 tests.
