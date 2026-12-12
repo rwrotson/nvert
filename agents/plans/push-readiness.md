@@ -18,7 +18,7 @@ The archive checks also exposed a JSON CLI failure with current transitive depen
 
 On macOS arm64, both packages passed wheel and sdist qualification in clean environments. The native probes confirmed qpdf 12.4.3, Little CMS 2.20, and worker memory enforcement. Both application archives passed the installed CLI scenarios, including JSON collision and rejection diagnostics. All 2,945 application tests passed at 95.06% coverage, and 306 native Python tests passed. Strict docs, actionlint, Bash syntax, and the diff against the current `origin/main` also passed.
 
-C++ format and lint, coverage, and sanitizers passed. Coverage reached 98.75% of lines, 95.17% of branches, and 100% of functions. Three allocator tests were skipped under sanitizers as expected. Linux and Windows qualification remains pending until CI runs.
+C++ format and lint, coverage, and sanitizers passed. Coverage reached 98.75% of lines, 95.17% of branches, and 100% of functions. Three allocator tests were skipped under sanitizers as expected.
 
 The `lowest-direct` environment passed all 2,945 application tests with three workers. The auto-worker run had a single five-second CLI FIFO timeout. All three FIFO cases passed on their own before the full retry.
 
@@ -35,3 +35,5 @@ The Windows zlib fix let CMake reach qpdf discovery in run 48906273744. qpdf bui
 Run 48908075076 passed all macOS and Linux jobs, including native archive qualification. Windows built both distributions but the wheel probe exited before reporting a result. Report its stderr on failure, test the Windows wheel before archive qualification, and cache the dependency installation by runner image and installer hash.
 
 Run 48930675809 confirmed the Windows wheel could import and run direct native operations. Isolated operations could not set their memory budget, and the RSS probe watched the venv redirector. Declare the Win32 job API signatures, launch the base interpreter with virtual environment discovery preserved, and recognize fatal Windows worker exit codes. Exercise both RSS and hard limits against the installed package.
+
+[Run 48931738165](https://github.com/rwrotson/nvert/actions/runs/48931738165) passed Linux and Windows native tests and archive qualification. Both native archives reported qpdf 12.4.3, Little CMS 2.20, and enforcement of RSS and hard memory limits on both platforms. Both Windows application archives passed publication rollback. The Windows job restored its dependency cache.

@@ -80,7 +80,8 @@ The macOS, Ubuntu 24.04, and Windows Server 2022 native CI lanes build checksum-
 qpdf 12.4.3 and Little CMS 2.20 from source. They probe the native and application wheels and
 source archives in fresh environments outside the checkout. Qualification includes native Python
 tests and hashes of the linked libraries, licenses, extension, and archives. The wheels use the
-shared libraries from the build environment. Linux and Windows CI evidence is pending.
+shared libraries from the build environment. The Linux and Windows jobs verified both distribution
+formats for both packages. [GitHub Actions qualification run](https://github.com/rwrotson/nvert/actions/runs/48931738165)
 Application archive qualification exercises installed CLI inspection and transformation with
 reports, checks that collisions preserve existing files, and verifies explicit overwrite of both
 the PDF and report. On Windows, it also holds the final report open during replacement after
