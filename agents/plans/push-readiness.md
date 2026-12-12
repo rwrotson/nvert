@@ -27,3 +27,5 @@ The local QA check passed strict type checking and all 319 tests.
 The first GitHub Actions run (48904724583) passed Linux archive qualification but exposed an incidental RSS ceiling in a probe-retry test. That test now uses the standard worker budget and runs on platforms with per-child peak RSS. The same run exposed qpdf's zero fallback for out-of-range real operands on the macOS runner. Geometry now decodes instruction operands with checked, locale-independent conversion.
 
 The Python CI jobs also exposed an assertion that depended on terminal styling. The help-output test now checks the rendered text with ANSI escapes removed.
+
+The Windows runner built the native dependencies but its CMake module did not recognize the static zlib 1.4 filename. Pass the library path from vcpkg to the isolated builds. Run the native tests and final archive identity check against the built wheel.

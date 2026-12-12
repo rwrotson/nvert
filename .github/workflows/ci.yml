@@ -131,13 +131,19 @@ jobs:
       - run: ./packages/nvert-native/tools/install_windows_deps.ps1
       - run: |
           "CMAKE_PREFIX_PATH=$env:NVERT_NATIVE_PREFIX" >> $env:GITHUB_ENV
+          $zlib = "$env:ZLIB_ROOT/lib/libzs.lib"
+          if (-not (Test-Path $zlib)) { throw "Static zlib library missing at $zlib" }
+          "SKBUILD_CMAKE_DEFINE=ZLIB_LIBRARY_RELEASE=$zlib" >> $env:GITHUB_ENV
       - run: uv sync --locked --all-groups --no-group qa --reinstall-package nvert-native
       - run: uv build --package nvert-native
       - run: uv build --package nvert
       - run: uv run --no-sync python packages/nvert-native/tools/archive_qualification.py > dist/native-archive-qualification.json
       - run: uv run --no-sync python packages/nvert-native/tools/application_qualification.py > dist/application-qualification.json
+      - run: |
+          $wheel = Get-Item dist/nvert_native-*.whl
+          uv pip install --reinstall-package nvert-native --no-deps $wheel.FullName
       - run: uv run --no-sync pytest -q -n 0 packages/nvert-native/tests
-      - run: uv run --locked --package nvert-native python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
+      - run: uv run --no-sync python packages/nvert-native/tools/qualification.py > dist/native-qualification.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: native-qualification-windows
