@@ -42,6 +42,13 @@ if ($LASTEXITCODE -ne 0) { throw 'qpdf build failed' }
 if ($LASTEXITCODE -ne 0) { throw 'qpdf library installation failed' }
 & cmake --install $qpdfBuild --config Release --component dev
 if ($LASTEXITCODE -ne 0) { throw 'qpdf headers installation failed' }
+# qpdf leaves its Windows DLL and import library in the default component.
+& cmake --install $qpdfBuild --config Release --component Unspecified
+if ($LASTEXITCODE -ne 0) { throw 'qpdf Windows runtime and import library installation failed' }
+if (-not (Test-Path "$env:NVERT_NATIVE_PREFIX/lib/qpdf.lib") -or
+    -not (Get-ChildItem "$env:NVERT_NATIVE_PREFIX/bin" -Filter 'qpdf*.dll')) {
+    throw 'qpdf installation is missing its Windows DLL or import library'
+}
 Copy-Item (Join-Path $qpdf 'LICENSE.txt') $env:NVERT_NATIVE_PREFIX
 
 Get-VerifiedArchive `

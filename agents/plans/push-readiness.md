@@ -29,3 +29,5 @@ The first GitHub Actions run (48904724583) passed Linux archive qualification bu
 The Python CI jobs also exposed an assertion that depended on terminal styling. The help-output test now checks the rendered text with ANSI escapes removed.
 
 The Windows runner built the native dependencies but its CMake module did not recognize the static zlib 1.4 filename. Pass the library path from vcpkg to the isolated builds. Run the native tests and final archive identity check against the built wheel.
+
+The Windows zlib fix let CMake reach qpdf discovery in run 48906273744. qpdf built both its DLL and import library, but neither was included in the selected install components. Install qpdf's default component on Windows and check for both files before building the extension.
