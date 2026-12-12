@@ -568,6 +568,8 @@ def test_isolated_scan_rejects_unavailable_rss_monitor(
 def test_isolated_scan_retries_transient_rss_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    if not hasattr(os, "wait4") or sys.platform not in ("darwin", "linux"):
+        pytest.skip("per-child peak RSS is unavailable")
     real_probe = isolated._worker_rss_bytes
     calls = 0
 
@@ -580,7 +582,8 @@ def test_isolated_scan_retries_transient_rss_probe(
 
     monkeypatch.setattr(isolated, "_worker_rss_bytes", probe)
     with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.2)"]) as process:
-        assert isolated._wait_worker_with_peak(process, 64 * 1024 * 1024, 3) == 0
+        # A reaped child can report the memory footprint inherited from pytest.
+        assert isolated._wait_worker_with_peak(process, 512 * 1024 * 1024, 3) == 0
     assert calls >= 2
 
 

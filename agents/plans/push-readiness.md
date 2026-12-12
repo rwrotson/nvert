@@ -23,3 +23,7 @@ C++ format and lint, coverage, and sanitizers passed. Coverage reached 98.75% of
 The `lowest-direct` environment passed all 2,945 application tests with three workers. The auto-worker run had a single five-second CLI FIFO timeout. All three FIFO cases passed on their own before the full retry.
 
 The local QA check passed strict type checking and all 319 tests.
+
+The first GitHub Actions run (48904724583) passed Linux archive qualification but exposed an incidental RSS ceiling in a probe-retry test. That test now uses the standard worker budget and runs on platforms with per-child peak RSS. The same run exposed qpdf's zero fallback for out-of-range real operands on the macOS runner. Geometry now decodes instruction operands with checked, locale-independent conversion.
+
+The Python CI jobs also exposed an assertion that depended on terminal styling. The help-output test now checks the rendered text with ANSI escapes removed.

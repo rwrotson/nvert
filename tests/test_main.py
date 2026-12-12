@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from rich.text import Text
 
 from nvert.main import CONFIG_ERROR_EXIT_CODE, main
 
@@ -72,7 +73,8 @@ def test_main_keeps_stdout_usable_when_file_logging_fails(
     assert warning["level"] == "warning"
     assert "File logging unavailable" in warning["event"]
     if logs_dir_unavailable:
-        assert "--help" in result.stdout
-        assert "File logging unavailable" not in result.stdout
+        help_text = Text.from_ansi(result.stdout).plain
+        assert "--help" in help_text
+        assert "File logging unavailable" not in help_text
     else:
         assert json.loads(result.stdout)["page_count"] == 1

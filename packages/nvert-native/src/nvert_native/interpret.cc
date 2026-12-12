@@ -10,9 +10,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <locale>
 #include <map>
 #include <numbers>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -1075,11 +1077,10 @@ class ContentInterpreter {
   bool OperandNumbers(std::array<double, N>* values) const {
     if (!HasNumbers(N)) return false;
     for (std::size_t i = 0; i < N; ++i) {
-      // qpdf throws on integers beyond 64 bits; read every operand as a real.
-      const Operand& operand = operands_[i];
-      const std::string real =
-          operand.kind == "integer" ? operand.value + ".0" : operand.value;
-      (*values)[i] = QPDFObjectHandle::parse(real).getNumericValue();
+      // qpdf can return zero when a real cannot be converted.
+      std::istringstream input(operands_[i].value);
+      input.imbue(std::locale::classic());
+      if (!(input >> (*values)[i])) return false;
     }
     return AllFinite(*values);
   }
