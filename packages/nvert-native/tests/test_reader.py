@@ -420,14 +420,13 @@ def test_isolated_scan_contains_worker_crash(
 ) -> None:
     source = tmp_path / "worker-crash.pdf"
     _make_pdf(source)
+    crash = "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"
+    if sys.platform == "win32":
+        crash = "import ctypes; ctypes.windll.kernel32.ExitProcess(0xC0000005)"
     monkeypatch.setattr(
         isolated,
         "_command",
-        lambda *_: [
-            sys.executable,
-            "-c",
-            "import os, signal; os.kill(os.getpid(), signal.SIGKILL)",
-        ],
+        lambda *_: [sys.executable, "-c", crash],
     )
 
     with pytest.raises(NativeWorkerError) as error:
@@ -733,7 +732,9 @@ def test_job_objects_are_unavailable_elsewhere() -> None:
         _worker._apply_job_memory_limit(2048)
 
 
-@pytest.mark.skipif(sys.platform != "darwin", reason="the accounted allocator exists on macOS")
+@pytest.mark.skipif(
+    sys.platform not in ("darwin", "win32"), reason="requires a direct worker memory budget"
+)
 def test_budget_stops_a_worker_allocation_beyond_it(tmp_path: Path) -> None:
     source = tmp_path / "worker-input.pdf"
     result = tmp_path / "worker-result.json"

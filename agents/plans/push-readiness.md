@@ -33,3 +33,5 @@ The Windows runner built the native dependencies but its CMake module did not re
 The Windows zlib fix let CMake reach qpdf discovery in run 48906273744. qpdf built both its DLL and import library, but neither was included in the selected install components. Install qpdf's default component on Windows and check for both files before building the extension.
 
 Run 48908075076 passed all macOS and Linux jobs, including native archive qualification. Windows built both distributions but the wheel probe exited before reporting a result. Report its stderr on failure, test the Windows wheel before archive qualification, and cache the dependency installation by runner image and installer hash.
+
+Run 48930675809 confirmed the Windows wheel could import and run direct native operations. Isolated operations could not set their memory budget, and the RSS probe watched the venv redirector. Declare the Win32 job API signatures, launch the base interpreter with virtual environment discovery preserved, and recognize fatal Windows worker exit codes. Exercise both RSS and hard limits against the installed package.

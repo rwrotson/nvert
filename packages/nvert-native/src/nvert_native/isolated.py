@@ -1317,7 +1317,13 @@ def _read_summary(path: Path, policy: WorkerPolicy, expected_sha256: str) -> Iso
     return summary
 
 
+_WINDOWS_FATAL_STATUS: Final[int] = 0xC0000000
+
+
 def _exit_status(code: int) -> str:
+    # Windows reports fatal NTSTATUS codes as unsigned process exit codes.
+    if sys.platform == "win32" and code >= _WINDOWS_FATAL_STATUS:
+        return "NATIVE_CRASH"
     if code >= 0:
         return "WORKER_FAILED"
     cpu_signal = getattr(signal, "SIGXCPU", None)
@@ -1517,9 +1523,21 @@ def _start_worker(
 
 
 def _run_worker(command: list[str], policy: WorkerPolicy) -> None:
+    executable = None
+    environment = None
+    if (
+        sys.platform == "win32"
+        and command[0] == sys.executable
+        and sys._base_executable != sys.executable
+    ):
+        # Track the Python process rather than the Windows venv redirector.
+        executable = sys._base_executable
+        environment = {**os.environ, "__PYVENV_LAUNCHER__": sys.executable}
     try:
         process = subprocess.Popen(  # noqa: S603 - fixed module argv, no shell
             command,
+            executable=executable,
+            env=environment,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

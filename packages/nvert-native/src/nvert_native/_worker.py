@@ -93,19 +93,37 @@ def _apply_job_memory_limit(limit: int) -> None:
         )
 
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    job = kernel32.CreateJobObjectW(None, None)
+    create_job = kernel32.CreateJobObjectW
+    create_job.argtypes = [wintypes.LPVOID, wintypes.LPCWSTR]
+    create_job.restype = wintypes.HANDLE
+    set_information = kernel32.SetInformationJobObject
+    set_information.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
+    set_information.restype = wintypes.BOOL
+    current_process = kernel32.GetCurrentProcess
+    current_process.argtypes = []
+    current_process.restype = wintypes.HANDLE
+    assign_process = kernel32.AssignProcessToJobObject
+    assign_process.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    assign_process.restype = wintypes.BOOL
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [wintypes.HANDLE]
+    close_handle.restype = wintypes.BOOL
+
+    job = create_job(None, None)
     if not job:
         raise OSError(ctypes.get_last_error(), "cannot create a job object")
-    limits = _ExtendedLimits()
-    limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_PROCESS_MEMORY
-    limits.ProcessMemoryLimit = limit
-    if not kernel32.SetInformationJobObject(
-        job,
-        _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
-        ctypes.byref(limits),
-        ctypes.sizeof(limits),
-    ) or not kernel32.AssignProcessToJobObject(job, kernel32.GetCurrentProcess()):
-        raise OSError(ctypes.get_last_error(), "cannot limit worker memory")
+    try:
+        limits = _ExtendedLimits()
+        limits.BasicLimitInformation.LimitFlags = _JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        limits.ProcessMemoryLimit = limit
+        if not set_information(
+            job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+        ):
+            raise OSError(ctypes.get_last_error(), "cannot set job memory limit")
+        if not assign_process(job, current_process()):
+            raise OSError(ctypes.get_last_error(), "cannot assign worker to job object")
+    finally:
+        close_handle(job)
 
 
 def _scan_response(
